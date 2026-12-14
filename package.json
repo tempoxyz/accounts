@@ -169,6 +169,7 @@
     "CHANGELOG.md"
   ],
   "dependencies": {
+    "@stablelib/nacl": "catalog:",
     "jose": "catalog:",
     "ox": "catalog:",
     "xstate": "catalog:"

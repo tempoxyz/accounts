@@ -179,7 +179,7 @@ export async function refresh(
     // The pending rotation of the sent token that another refresh recorded, such as another tab's,
     // whose attempts went unanswered while this one waited for the lock.
     const joined = latest?.find(
-      (entry) => entry.from === sentDigest && !entry.to,
+      (entry) => entry.from === sentDigest && !entry.to && !entry.toDigest,
     )
     const pending = !latest || !!joined
     // A call that waited for the lock behind another context's retries shares a window from its
@@ -230,7 +230,8 @@ export async function refresh(
         checked &&
         own !== undefined &&
         entry?.id === own &&
-        entry.to === undefined
+        entry.to === undefined &&
+        !entry.toDigest
       )
     }
     // Where the lock spans every context, it serializes the refreshes of this store, so a refusal
@@ -579,10 +580,12 @@ export async function refresh(
     // since Tempo ID rotated the sent token already.
     await context.session.reload().catch(() => undefined)
     // A refresh may omit the ID token, which still names the same user, so the session keeps it.
+    // One that it returns names the user's role in the organization now.
     const session = {
       ...current,
       ...tokens,
       idToken: tokens.idToken ?? current.idToken,
+      ...(current.user ? { user: Api.refreshed(current.user, tokens) } : {}),
     }
     return change.commit(session).then(
       () => {

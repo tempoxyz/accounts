@@ -13,6 +13,7 @@ import * as ApiAccount from './ApiAccount.js'
 import * as Login from './Login.js'
 import { request } from './Request.js'
 import type { Tokens } from './Tokens.js'
+import * as User from './User.js'
 
 /**
  * A headless authorization, without its access key for a sign-in without `accessKey`, and whether
@@ -28,28 +29,22 @@ export type Result = (Authorization | Api.WithoutAccessKey) & {
 }
 
 /**
- * Sends `POST /v1/account`, which creates the user's first Tempo Account, then
- * `POST /v1/authorize`. A sign-in without an access key skips the account. Each refusal is marked
- * `signedIn`. An authorization for a user other than `userId` throws `session_changed`.
+ * Sends `POST /v1/authorize`. Each refusal is marked `signedIn`. An authorization for a user other
+ * than `userId` throws `session_changed`.
  */
 export async function authorize(
   auth: Config,
   options: authorize.Options,
 ): Promise<Result> {
-  const { accessKey, challenge, getFn } = options
+  const { accessKey, challenge, getFn, organization } = options
   // The user is signed in already, so every failure from here on, access key generation included, is marked.
   try {
     const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
-    if (resolved)
-      await Api.json(
-        await Api.post(auth, '/v1/account', {
-          json: { client_id: auth.clientId },
-        }),
-      )
     const json = request(auth, {
       accessKey: resolved &&
         accessKey && { ...accessKey, account: resolved.signer },
       challenge,
+      organization,
     })
     // The access key's lifetime counts from the request, so a slow response leaves it whole.
     const span = lifetime(json)
@@ -64,13 +59,18 @@ export async function authorize(
           ? ApiAccount.authorization(body, {
               ...resolved,
               challenged: challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: Api.issuer(auth),
               sentAt,
             })
           : Api.withoutAccessKey(body, {
               challenged: challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: Api.issuer(auth),
               sentAt,
             })
         if (authorization.user.id !== options.userId) throw sessionChanged()
+        User.assertOrganization(authorization.user, organization)
         return authorization
       },
     })
@@ -99,6 +99,11 @@ export declare namespace authorize {
     challenge?: string | undefined
     /** Runs the ceremony of the passkey that owns the account. Defaults to `navigator.credentials.get`. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. Needs the `openid`
+     * scope. Absent, the request names no organization.
+     */
+    organization?: string | undefined
     /** The user that the sign-in verified. */
     userId: string
   }
@@ -138,13 +143,21 @@ export async function complete(
           ? ApiAccount.authorization(signed, {
               ...resolved,
               challenged: options.request.challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: Api.issuer(auth),
               sentAt,
             })
           : Api.withoutAccessKey(signed, {
               challenged: options.request.challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: Api.issuer(auth),
               sentAt,
             })
         if (authorization.user.id !== body.user.id) throw sessionChanged()
+        User.assertOrganization(
+          authorization.user,
+          options.request.organization,
+        )
         return authorization
       },
     })
@@ -216,6 +229,7 @@ export async function prepare(auth: Config, options: prepare.Options) {
     accessKey: resolved &&
       accessKey && { ...accessKey, account: resolved.signer },
     challenge: options.challenge,
+    organization: options.organization,
   })
   return { accessKey: resolved, authorize, lifetime: lifetime(authorize) }
 }

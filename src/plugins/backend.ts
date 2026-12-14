@@ -138,6 +138,7 @@ export function backend(options: backend.Options) {
           sessions: options.sessions({
             clientId: config.clientId,
             dpop: config.dpop,
+            issuer: config.issuer,
             scope: config.scope,
             url: config.url,
           }),
@@ -207,12 +208,11 @@ export function backend(options: backend.Options) {
         /**
          * Ends the connection of the app and the session's user at
          * `POST /v1/connection/disconnect`, with the session's access token, after a refresh if
-         * necessary. Tempo ID removes the user's consent and every token of the app, and revokes each
-         * live access key of the connection, as `connection.disconnect` does on a page. The call then
-         * deletes the session without a revocation, as `end` with `revoke: false` does, since Tempo ID
-         * revoked its refresh token, and reads a second revocation as reuse. The user's Tempo ID
-         * session stays. Returns the revoked access keys, and in `remaining` those that Tempo ID could
-         * not revoke. A session that a sign-in stores under `id` during the request stays, if Tempo
+         * necessary. Tempo ID removes the user's consent and every token of the app, as
+         * `connection.disconnect` does on a page. The call then deletes the session without a
+         * revocation, as `end` with `revoke: false` does, since Tempo ID revoked its refresh token,
+         * and reads a second revocation as reuse. The user's Tempo ID session stays. Returns in
+         * `remaining` the connection's live access keys, which Tempo ID does not revoke. A session that a sign-in stores under `id` during the request stays, if Tempo
          * ID issued its tokens in a later second than the tokens of the request. Returns `undefined`
          * without a session, and for a SIWE session, and sends no request. The app deletes the
          * session cookie itself.
@@ -254,7 +254,7 @@ export function backend(options: backend.Options) {
             }),
           )
           await sessions.end({ id, issuedAt, revoke: false })
-          return { remaining: body.remaining ?? [], revoked: body.revoked }
+          return { remaining: body.remaining ?? [] }
         },
         /**
          * Revokes the session's refresh token at Tempo ID's `POST /oauth2/revoke`, then deletes the
@@ -472,7 +472,7 @@ export function backend(options: backend.Options) {
                 !Api.sameAudience(firstToken, { other: provedToken }))
             )
               return first
-            await response.body?.cancel()
+            void response.body?.cancel().catch(() => undefined)
             return { response: await send(proved), sent: proved }
           }
           const tokenHeaders = await abortable(() => headers(), signal)
@@ -503,7 +503,7 @@ export function backend(options: backend.Options) {
             !Api.resendable(init.body)
           )
             return response
-          await response.body?.cancel()
+          void response.body?.cancel().catch(() => undefined)
           return (await attempt(renewed)).response
         },
         /**
@@ -705,6 +705,7 @@ export function backend(options: backend.Options) {
                 // No backend sign-in starts a guest session, so none offers one.
                 guest: false,
                 loginHint: parameters.loginHint,
+                organization: parameters.organization,
                 par: parameters.par,
                 prompt: parameters.prompt,
                 redirectUri: parameters.redirectUri ?? config.redirectUri,
@@ -736,6 +737,7 @@ export function backend(options: backend.Options) {
             funding: parameters.funding,
             id,
             loginHint: parameters.loginHint,
+            organization: parameters.organization,
             par: parameters.par,
             prompt: parameters.prompt,
             redirectUri: parameters.redirectUri ?? config.redirectUri,
@@ -1209,6 +1211,8 @@ export declare namespace backend {
          * to the DPoP key of that process, which must be the same. Absent without a DPoP key.
          */
         dpop?: Accounts.Config['dpop']
+        /** Public issuer of tokens when different from the transport origin. */
+        issuer?: string | undefined
         /**
          * The scopes of the instance's tokens, separated by spaces, such as
          * `openid email offline_access`. A sign-in requests them.
@@ -1338,6 +1342,16 @@ export declare namespace backend {
        * field is empty.
        */
       loginHint?: string | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+       *
+       * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+       * `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
       /**
        * Whether the request goes to `POST /oauth2/par` first
        * ([RFC 9126](https://www.rfc-editor.org/rfc/rfc9126)). The dialog's frame takes only a

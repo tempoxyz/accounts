@@ -58,7 +58,7 @@ export type Store = {
    * another process took the lock over, so the holder writes nothing after it. The lock then runs
    * `fn` again under a new hold. An aborted `options.signal` ends the wait for the lock, which then
    * rejects with the signal's reason and runs no `fn`, so a waiter that gave up polls no store and
-   * keeps no process alive. `Store.file`, `Store.postgres`, and `Store.redis` end their waits at it.
+   * keeps no process alive. `Store.file`, `Store.memory`, `Store.postgres`, and `Store.redis` end their waits at it.
    */
   lock?:
     | (<result>(
@@ -73,6 +73,8 @@ export type Store = {
    * A shared store, such as a database, keeps no private key. Defaults to `false`.
    */
   private?: boolean | undefined
+  /** Whether a locked device can read completed rotation digests without their successor tokens. */
+  protectedRotations?: boolean | undefined
   /** Deletes the value at `key`. */
   removeItem: (key: string) => Promise<void>
   /**

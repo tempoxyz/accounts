@@ -99,16 +99,6 @@ export function durableObject(
         async get(options) {
           return Rpc.unwrap(await stub(options).get({ ...options, tempoIdUrl }))
         },
-        async revoke(options) {
-          return Rpc.unwrap(
-            await stub(options).revoke({ ...options, tempoIdUrl }),
-          )
-        },
-        async revokeAccessKey(options) {
-          return Rpc.unwrap(
-            await stub(options).revokeAccessKey({ ...options, tempoIdUrl }),
-          )
-        },
       },
       prepared: {
         async prepare(options) {
@@ -153,8 +143,7 @@ export declare namespace durableObject {
     /**
      * Reaches the connections in the objects of `namespace`: a `Connections.Adapter` of
      * `accounts/internal`. The instance calls it once with the API's client ID and resource. It
-     * returns `connections`, whose `connect`, `get`, `revoke`, and `revokeAccessKey` call the
-     * object of a connection, and `prepared`, whose `prepare`, `read`, and `remove` call the
+     * returns `connections`, whose `connect` and `get` call the object of a connection, and `prepared`, whose `prepare`, `read`, and `remove` call the
      * object of an app. A stub's own `connect` opens a TCP socket, so `connect` calls the RPC
      * method `resolve`.
      */

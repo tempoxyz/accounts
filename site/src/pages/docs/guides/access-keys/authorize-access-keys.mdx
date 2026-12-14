@@ -53,6 +53,8 @@ export const accounts = Accounts.create({
 | <SourceLink name="Permissions.limits" path="src/Permissions.ts">`limits`</SourceLink> | The amount of each token that the access key may spend, in total or for each <SourceLink name="Limit.period" path="src/Permissions.ts">`period`</SourceLink> |
 | <SourceLink name="Permissions.scopes" path="src/Permissions.ts">`scopes`</SourceLink> | The calls that the access key may make. Absent, the package fills transfers of each token of the limits                                                      |
 
+Each limit must fit in an unsigned 256-bit integer after conversion to base units. If a limit falls outside that range, the SDK rejects the sign-in with `invalid_field` before it sends the request.
+
 Tempo ID refuses an [access key without bounds](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#access-keys-without-bounds), such as one without <SourceLink name="Permissions.limits" path="src/Permissions.ts">`limits`</SourceLink>.
 
 ### Request the access key at sign-in
@@ -261,7 +263,7 @@ Without a Tempo ID session, the call returns `undefined`, and empties the instan
 
 ### Sign with a passkey on the page
 
-If a passkey owns the Tempo Account, <SourceLink name="authorize" path="src/Accounts.ts">`accounts.authorize`</SourceLink> rejects with the reason `webauthn_required`. With <SourceLink name="authorize.passkey" path="src/internal/Core.ts">`passkey`</SourceLink> set to `true`, the passkey's ceremony runs on the page, so the call needs a click.
+A passkey owns each Tempo Account, so without a ceremony <SourceLink name="authorize" path="src/Accounts.ts">`accounts.authorize`</SourceLink> rejects with the reason `webauthn_required`. With <SourceLink name="authorize.passkey" path="src/internal/Core.ts">`passkey`</SourceLink> set to `true`, the passkey's ceremony runs on the page, so the call needs a click.
 
 :::code-group
 

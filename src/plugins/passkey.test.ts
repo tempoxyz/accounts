@@ -16,6 +16,100 @@ import * as Store from '../Store.js'
 import { passkey } from './index.js'
 
 describe('passkey', () => {
+  test('signInNative requires a native client and an explicit transport before any proof or prompt', async () => {
+    for (const redirectUri of ['https://app.example.com', 'example:/login']) {
+      const accounts = Accounts.create({
+        clientId: 'example',
+        plugins: [passkey()],
+        redirectUri,
+        ...(redirectUri.startsWith('https') ? { fetch } : {}),
+      })
+      await expect(
+        accounts.passkey.signInNative({
+          attest: () => Promise.reject(new Error('Unexpected attestation')),
+          getFn: () => Promise.reject(new Error('Unexpected prompt')),
+        }),
+      ).rejects.toThrowErrorMatchingInlineSnapshot(
+        `[Error: Native sign-in requires a custom redirect URI, an HTTPS issuer and a transport that refuses redirects.]`,
+      )
+    }
+  })
+
+  test.each([
+    { attestation: '', proof: '' },
+    { attestation: ' \t', proof: 'proof' },
+    { attestation: 'attestation', proof: '\t ' },
+  ])(
+    'signInNative rejects a blank attestation or proof before the options request (%#)',
+    async (credentials) => {
+      const accounts = Accounts.create({
+        clientId: 'example',
+        fetch,
+        plugins: [passkey()],
+        redirectUri: 'example:/login',
+        url: 'https://127.0.0.1:9',
+      })
+
+      const result = accounts.passkey.signInNative({
+        attest: () => Promise.resolve(credentials),
+        getFn: () => Promise.reject(new Error('Unexpected prompt')),
+      })
+
+      await expect(result).rejects.toThrowErrorMatchingInlineSnapshot(
+        `[Error: Supply the client attestation and a fresh proof.]`,
+      )
+    },
+  )
+
+  test('signInNative checks the ceremony before it requests a proof', async () => {
+    const accounts = Accounts.create({
+      clientId: 'example',
+      fetch,
+      plugins: [passkey()],
+      redirectUri: 'example:/login',
+    })
+    await expect(
+      accounts.passkey.signInNative({
+        attest: () => Promise.reject(new Error('Unexpected proof')),
+        getFn: undefined as never,
+      }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: Supply the native passkey ceremony.]`,
+    )
+  })
+
+  test('signInNative tolerates a corrupt chain selection and preserves other storage errors', async () => {
+    for (const error of [
+      new Store.InvalidValueError(),
+      new Error('Unavailable'),
+    ]) {
+      const memory = Store.memory()
+      const accounts = Accounts.create({
+        clientId: 'example',
+        fetch,
+        plugins: [passkey()],
+        redirectUri: 'example:/login',
+        store: Store.from({
+          ...memory,
+          getItem: (name) =>
+            name.endsWith(':chain')
+              ? Promise.reject(error)
+              : memory.getItem(name),
+        }),
+      })
+      await expect(
+        accounts.passkey.signInNative({
+          attest: () => Promise.reject(new Error('Proof requested')),
+          getFn: () => Promise.reject(new Error('Unexpected prompt')),
+        }),
+      ).rejects.toThrow(
+        error instanceof Store.InvalidValueError
+          ? 'Proof requested'
+          : 'Unavailable',
+      )
+    }
+  })
+
   // Nothing listens at the URL, so each request rejects with a network error.
   function create() {
     return Accounts.create({
@@ -53,7 +147,7 @@ describe('passkey', () => {
       .catch((error: unknown) => error)
 
     expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The sign-in received no response. Check the connection, and sign in again.]`,
+      `[Accounts.RequestError: The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.]`,
     )
     expect({
       session: await accounts.session.get(),
@@ -295,7 +389,7 @@ describe('passkey', () => {
 
     expect(available).toMatchInlineSnapshot(`false`)
     expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The sign-in received no response. Check the connection, and sign in again.]`,
+      `[Accounts.RequestError: The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.]`,
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
   })
@@ -865,17 +959,17 @@ describe('passkey', () => {
     ).toMatchInlineSnapshot(`
       [
         {
-          "message": "The user signed out of the app, so the passkey would join the account of the user who signed out. Sign in before the registration.",
+          "message": "The user signed out of the app, so the passkey would belong to the user who signed out. Sign in before the registration.",
           "reason": "session_required",
           "status": 0,
         },
         {
-          "message": "The user signed out of the app, so the passkey would join the account of the user who signed out. Sign in before the registration.",
+          "message": "The user signed out of the app, so the passkey would belong to the user who signed out. Sign in before the registration.",
           "reason": "session_required",
           "status": 0,
         },
         {
-          "message": "The user signed out of the app, so the passkey would join the account of the user who signed out. Sign in before the registration.",
+          "message": "The user signed out of the app, so the passkey would belong to the user who signed out. Sign in before the registration.",
           "reason": "session_required",
           "status": 0,
         },
@@ -954,7 +1048,7 @@ describe('passkey', () => {
     await expect.poll(() => signIns.length).toBe(3)
     expect({ after, during, locked, paths, signIns }).toMatchInlineSnapshot(`
       {
-        "after": "The registration received no response. Check the connection, and register the passkey again.",
+        "after": "The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.",
         "during": "session_required",
         "locked": true,
         "paths": [
@@ -1238,6 +1332,269 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn throws Store.InvalidFileError, and sends no request, for a file that holds no valid JSON', async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      // Nothing listens at the URL, so an options request would reject with `Accounts.RequestError`.
+      const error = await accounts.passkey
+        .signIn({ accessKey: false })
+        .catch((error: unknown) =>
+          String(error).replace(directory, '<directory>'),
+        )
+
+      expect({ error, paths }).toMatchInlineSnapshot(`
+        {
+          "error": "Store.InvalidFileError: Invalid file: <directory>/session.json holds no valid JSON. Remove the file, and sign in again.",
+          "paths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test("prepare's signIn throws Store.InvalidFileError, and sends no request after the prepare, for a file that holds no valid JSON", async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      const prepared = accounts.passkey.prepare({
+        accessKey: false,
+        available: true,
+      })
+      await prepared.available
+      const before = paths.length
+      // Nothing listens at the URL, so the sign-in would reject with `Accounts.RequestError`.
+      const error = await prepared
+        .signIn()
+        .catch((error: unknown) =>
+          String(error).replace(directory, '<directory>'),
+        )
+      paths.splice(0, before)
+
+      expect({ error, paths }).toMatchInlineSnapshot(`
+        {
+          "error": "Store.InvalidFileError: Invalid file: <directory>/session.json holds no valid JSON. Remove the file, and sign in again.",
+          "paths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test('register with accessKey throws Store.InvalidFileError, and sends no request, for a file that holds no valid JSON', async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      // Nothing listens at the URL, so the registration would reject with `Accounts.RequestError`.
+      const error = await accounts.passkey
+        .register({
+          accessKey: {
+            expiry: '7d',
+            limits: [{ limit: '100', token: 'ousd' }],
+          },
+        })
+        .catch((error: unknown) =>
+          String(error).replace(directory, '<directory>'),
+        )
+
+      expect({ error, paths }).toMatchInlineSnapshot(`
+        {
+          "error": "Store.InvalidFileError: Invalid file: <directory>/session.json holds no valid JSON. Remove the file, and sign in again.",
+          "paths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test("signIn, prepare's signIn and register with accessKey keep the session, throw the store's error, and send no request, for a file that the process cannot read", async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    const kept = Path.join(directory, 'kept.json')
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey(), committer()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      await accounts.test.commit()
+      // A directory takes the file's place, so each read fails, also for a process that runs as root,
+      // which file permissions do not stop.
+      Fs.renameSync(file, kept)
+      Fs.mkdirSync(file)
+      const name = (error: unknown) => (error as NodeJS.ErrnoException).code
+      const signIn = await accounts.passkey
+        .signIn({ accessKey: false })
+        .catch(name)
+      // The direct sign-in sent nothing, before the prepare's own requests start.
+      const signInPaths = [...paths]
+      const prepared = accounts.passkey.prepare({
+        accessKey: false,
+        available: true,
+      })
+      await expect
+        .poll(() => paths.includes('/v1/auth/passkey/options'))
+        .toBe(true)
+      const before = paths.length
+      const preparedSignIn = await prepared.signIn().catch(name)
+      const register = await accounts.passkey
+        .register({ accessKey: { expiry: '1h' }, name: 'User' })
+        .catch(name)
+      paths.splice(0, before)
+      Fs.rmdirSync(file)
+      Fs.renameSync(kept, file)
+      const session = await accounts.session.get()
+
+      expect({
+        paths,
+        preparedSignIn,
+        register,
+        session: session?.refreshToken,
+        signIn,
+        signInPaths,
+      }).toMatchInlineSnapshot(`
+        {
+          "paths": [],
+          "preparedSignIn": "EISDIR",
+          "register": "EISDIR",
+          "session": "refresh-token",
+          "signIn": "EISDIR",
+          "signInPaths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test("prepare's signIn requests the chain that a file selects once it holds valid JSON again, after the prepare's read failed", async () => {
+    const chains: number[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        const path = new URL(input instanceof Request ? input.url : input)
+          .pathname
+        if (
+          path === '/v1/auth/passkey/options' &&
+          typeof init?.body === 'string'
+        ) {
+          const body = JSON.parse(init.body) as {
+            continue?: {
+              authorize?: { key_authorization?: { chainId?: string } }
+            }
+          }
+          chains.push(
+            Number(body.continue?.authorize?.key_authorization?.chainId),
+          )
+        }
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      const prepared = accounts.passkey.prepare({
+        accessKey: { expiry: '1h' },
+        available: true,
+      })
+      await expect.poll(() => chains.length).toBe(1)
+      // The damaged file is removed, and another process on the file selects chain 1337.
+      Fs.rmSync(file)
+      const other = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [passkey()],
+        store: Store.file(file),
+        url: 'http://127.0.0.1:9',
+      })
+      await other.switchChain({ chainId: 1337 })
+      await prepared.signIn().catch(() => undefined)
+
+      expect({
+        chainId: accounts.config.chainId,
+        chains,
+      }).toMatchInlineSnapshot(`
+        {
+          "chainId": 1337,
+          "chains": [
+            42431,
+            1337,
+            1337,
+          ],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
   test('register throws session_required, and sends no request, after a sign-out when the store refuses each read', async () => {
     const paths: string[] = []
     const path = Path.join(
@@ -1362,9 +1719,44 @@ describe('passkey', () => {
       .catch((error: unknown) => error)
 
     expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The registration received no response. Check the connection, and register the passkey again.]`,
+      `[Accounts.RequestError: The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.]`,
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
+  })
+
+  test('signIn, prepare, and register name a page of no first-party app in the error of an options request without a response, since the browser reads a refused CORS preflight as no response', async () => {
+    const accounts = create()
+
+    const errors = await Promise.all(
+      [
+        accounts.passkey.signIn({ accessKey: false }),
+        accounts.passkey.prepare({ accessKey: false }).signIn(),
+        accounts.passkey.register(),
+      ].map((call) =>
+        call.then(
+          () => undefined,
+          (error: unknown) => error as Accounts.RequestError,
+        ),
+      ),
+    )
+
+    expect(errors.map((error) => [error?.status, error?.message]))
+      .toMatchInlineSnapshot(`
+        [
+          [
+            0,
+            "The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.",
+          ],
+          [
+            0,
+            "The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.",
+          ],
+          [
+            0,
+            "The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.",
+          ],
+        ]
+      `)
   })
 
   test('throws invalid_public_key, which quotes no part of the value, for a private key passed as `accessKey.publicKey` to `passkey.signIn` and `passkey.register`', async () => {

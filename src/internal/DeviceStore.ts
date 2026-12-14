@@ -17,6 +17,9 @@ import * as StoreValue from './StoreValue.js'
  */
 const lock = Lock.create()
 
+// A caller of `lock` can hold any name while it writes, so writes need a separate queue.
+const write = Lock.create()
+
 /**
  * The `connect` of every preset's store. React Native has no page's `BroadcastChannel`, and every
  * preset reads the one secure store of the device, which no instance owns, so the `connect` lives
@@ -68,7 +71,7 @@ export function create(secureStore: create.SecureStore): Store.Store {
     // instances read sign-outs from the store instead.
     ...(typeof WeakRef === 'function' ? { connect } : {}),
     async getItem(key) {
-      const text = await secureStore.getItemAsync(encode(key))
+      const text = await write(key, () => secureStore.getItemAsync(encode(key)))
       return text === null ? undefined : StoreValue.parse(text)
     },
     // Each value goes through ox's `Json`, which has no form of a `CryptoKey`, so the store keeps
@@ -81,13 +84,13 @@ export function create(secureStore: create.SecureStore): Store.Store {
     // Each write of a key waits for the earlier writes of the key on the device, also of another
     // preset's store, so no write lands between the read and the write of an `update`.
     removeItem: (key) =>
-      lock(`${key}:write`, () => secureStore.deleteItemAsync(encode(key))),
+      write(key, () => secureStore.deleteItemAsync(encode(key))),
     setItem: (key, value) =>
-      lock(`${key}:write`, () =>
+      write(key, () =>
         secureStore.setItemAsync(encode(key), StoreValue.stringify(value)),
       ),
     update: (key, fn) =>
-      lock(`${key}:write`, async () => {
+      write(key, async () => {
         const text = await secureStore.getItemAsync(encode(key))
         const { result, value } = fn(
           text === null ? undefined : StoreValue.parse(text),

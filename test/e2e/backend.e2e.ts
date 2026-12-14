@@ -560,7 +560,10 @@ test.describe('backend', () => {
       })
 
       const other = await browser.newContext()
+      // The new visitor's sign-in creates a passkey, which this context's authenticator holds.
+      const passkeys = Playwright.authenticators(other)
       const visitor = await other.newPage()
+      await passkeys.of(visitor)
       const visitorEmail = `accounts-test+${crypto.randomUUID()}@example.org`
 
       await test.step('reads no session in a second browser', async () => {
@@ -581,6 +584,7 @@ test.describe('backend', () => {
         )
         expect(await session(page, { email })).toBe(account)
         await capture('second user', visitor)
+        passkeys.stop()
         await other.close()
       })
     })
@@ -862,10 +866,11 @@ test.describe('backend', () => {
   })
 
   test.describe('sign-in with an emailed code', () => {
-    test('signs in from the app’s own form, with no page and no request of the browser to Tempo ID', async ({
+    test('refuses a user with no Tempo Account, since only the browser creates the passkey account, and sets no session', async ({
       capture,
       code,
       email,
+      errors,
       page,
     }) => {
       const requests: string[] = []
@@ -874,90 +879,21 @@ test.describe('backend', () => {
       })
       await page.goto(emailedUrl)
 
-      const account =
-        await test.step('redeems the code in the backend, which holds the session', async () => {
-          const signedIn = await Playwright.signIn_custom(page, { code, email })
+      await test.step('returns Tempo ID’s refusal of the access key, from the backend', async () => {
+        const signedIn = await Playwright.signIn_custom(page, { code, email })
 
-          expect(signedIn).toEqual({
-            state: 'fulfilled',
-            value: {
-              body: {
-                account: expect.stringMatching(/^0x[0-9a-fA-F]{40}$/),
-                email,
-                key: expect.stringMatching(/^0x[0-9a-fA-F]{40}$/),
-                proved: null,
-              },
-              status: 200,
-            },
-          })
-          expect(await Playwright.run(page, { name: 'Session' })).toEqual({
-            state: 'fulfilled',
-            value: {
-              body: { account: signedIn.value.body.account, email },
-              status: 200,
-            },
-          })
-          expect(await Playwright.run(page, { name: 'Storage' })).toEqual({
-            state: 'fulfilled',
-            value: { cookie: '', holdsToken: false },
-          })
-          expect(requests).toEqual([])
-          await capture('signed in')
-          return signedIn.value.body.account as `0x${string}`
-        })
-
-      await test.step('sends 1 OUSD with the session’s access key, from the backend', async () => {
-        const recipient = privateKeyToAddress(generatePrivateKey())
-        await Chain.fund({ address: account })
-        const sent = await Playwright.send(page, { amount: '1', to: recipient })
-
-        expect(sent).toMatchObject({
+        expect(signedIn).toMatchObject({
           state: 'fulfilled',
-          value: { status: 200 },
+          value: { body: { error: 'rejected' }, status: 400 },
         })
-        expect(
-          await Chain.balance({ address: recipient, token: Chain.ousd }),
-        ).toBe(parseUnits('1', 6))
-        await capture('sent')
-      })
-
-      await test.step('ends the session at the sign-out', async () => {
-        expect(await Playwright.run(page, { name: 'Sign out' })).toEqual({
-          state: 'fulfilled',
-          value: { body: null, status: 204 },
-        })
-
+        // The browser logs each response with a failure status.
+        expect(errors.splice(0)).toEqual([Web.consoleErrors[400]])
         expect(await Playwright.run(page, { name: 'Session' })).toEqual({
           state: 'fulfilled',
           value: { body: null, status: 200 },
         })
         expect(requests).toEqual([])
-        await capture('signed out')
-      })
-    })
-
-    test('returns a proof of the backend’s challenge, which the backend verifies on the node', async ({
-      capture,
-      code,
-      email,
-      page,
-    }) => {
-      await page.goto(emailedUrl)
-
-      await test.step('proves the Tempo Account and the access key of the session', async () => {
-        const signedIn = await Playwright.signIn_custom(page, {
-          code,
-          email,
-          name: 'Sign in with a challenge',
-        })
-
-        expect(signedIn).toMatchObject({
-          state: 'fulfilled',
-          value: { body: { email }, status: 200 },
-        })
-        const { account, key, proved } = signedIn.value.body
-        expect(proved).toEqual({ accessKey: key, account })
-        await capture('proved')
+        await capture('refused')
       })
     })
 

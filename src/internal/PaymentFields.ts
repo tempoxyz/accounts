@@ -60,20 +60,25 @@ export function amount(value: string): string {
  * const hex = Payment.memo('inv-1042') // '0x696e762d31303432'
  * ```
  *
- * @throws {RequestError} `invalid_request` with the field `memo`, for a memo that holds no byte, or
- * more than 32 bytes.
+ * @throws {RequestError} `invalid_request` with the reason `invalid_field` and the field `memo`,
+ * for a value other than a string of 1 to 32 bytes.
  */
 export function memo(value: string): `0x${string}` {
-  const hex = hexPattern.test(value)
-    ? (value as `0x${string}`)
-    : Hex.fromString(value)
-  if (Hex.size(hex) >= 1 && Hex.size(hex) <= 32) return hex
+  // TextEncoder converts a number or null to text, which the chain would record as the memo.
+  if (typeof value === 'string') {
+    const hex = hexPattern.test(value)
+      ? (value as `0x${string}`)
+      : Hex.fromString(value)
+    const size = Hex.size(hex)
+    if (size >= 1 && size <= 32) return hex
+  }
 
   throw new RequestError({
     code: 'invalid_request',
     field: 'memo',
     message:
-      'Invalid `memo`: it holds no byte, or more than 32 bytes. Pass text or hex of 1 to 32 bytes.',
+      'Invalid `memo`: expected a string of 1 to 32 bytes. Pass text or hex, or omit the memo.',
+    reason: 'invalid_field',
     status: 0,
   })
 }

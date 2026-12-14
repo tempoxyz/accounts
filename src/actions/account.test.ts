@@ -178,6 +178,32 @@ describe('Actions.account.PageRequiredError', () => {
 })
 
 describe('Actions.account.updateAccessKey', () => {
+  test('refuses an update without limits or scopes instead of returning an approval URL', async () => {
+    const { auth, requests } = recording()
+
+    const result = await AccountActions.updateAccessKey(auth, {
+      accessKey: '0x9f10000000000000000000000000000000000f08',
+      account: '0xff5deded16eb46018387144ff8bf41f26afb41af',
+      chainId: 42431,
+      mode: 'redirect',
+      redirectUri: 'https://app.example/callback',
+    }).catch((error: unknown) => {
+      if (!(error instanceof Accounts.RequestError)) throw error
+      return { field: error.field, reason: error.reason, status: error.status }
+    })
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [],
+        "result": {
+          "field": "update",
+          "reason": "invalid_field",
+          "status": 0,
+        },
+      }
+    `)
+  })
+
   test('refuses a negative limit and a repeated token before any request', async () => {
     const { auth, requests } = recording()
     const token = '0x20c0000000000000000000000000000000000000'
@@ -185,6 +211,7 @@ describe('Actions.account.updateAccessKey', () => {
       accessKey: '0x9f1000000000000000000000000000000000f08',
       account: '0xff5deded16eb46018387144ff8bf41f26afb41af',
       chainId: 42431,
+      mode: 'redirect',
     } as const
 
     const errors = await Promise.all(

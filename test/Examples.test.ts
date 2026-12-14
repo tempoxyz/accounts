@@ -249,12 +249,12 @@ describe('examples/mobile', () => {
               contents: (
                 {
                   'expo-secure-store':
-                    'export async function getItemAsync() { return null }\nexport async function setItemAsync() {}\nexport async function deleteItemAsync() {}',
+                    'export const AFTER_FIRST_UNLOCK = 0\nexport async function getItemAsync() { return null }\nexport async function setItemAsync() {}\nexport async function deleteItemAsync() {}',
                   'expo-web-browser':
                     'export async function openAuthSessionAsync() { return { type: "cancel" } }',
                   // React Native's views, as elements that a server render prints.
                   'react-native':
-                    "import { createElement } from 'react'\nexport const SafeAreaView = (props) => createElement('main', null, props.children)\nexport const Text = (props) => createElement('p', null, props.children)\nexport const Button = (props) => createElement('button', null, props.title)",
+                    "import { createElement } from 'react'\nexport const AppState = { addEventListener: () => ({ remove() {} }) }\nexport const SafeAreaView = (props) => createElement('main', null, props.children)\nexport const Text = (props) => createElement('p', null, props.children)\nexport const Button = (props) => createElement('button', null, props.title)",
                   'react-native-get-random-values': '',
                 } as Record<string, string>
               )[args.path]!,

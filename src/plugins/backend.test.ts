@@ -117,7 +117,7 @@ describe('backend', () => {
     const account = TempoAccount.deserialize({
       address: signedIn.accessKey!.account,
       keys: [],
-      owner: 'secp256k1',
+      owner: 'webAuthn',
       realm: { id: 'default', name: 'Tempo' },
     })
 
@@ -870,7 +870,7 @@ describe('backend', () => {
     `)
   })
 
-  test("returns the disconnection's revoked and remaining access keys when the write of the index fails after the session is gone", async () => {
+  test("returns the disconnection's remaining access keys when the write of the index fails after the session is gone", async () => {
     const requests: string[] = []
     const server = Http.createServer((request, response) => {
       requests.push(`${request.method} ${request.url}`)
@@ -881,12 +881,6 @@ describe('backend', () => {
             {
               address: '0x0000000000000000000000000000000000000002',
               reason: 'webauthn_required',
-            },
-          ],
-          revoked: [
-            {
-              address: '0x0000000000000000000000000000000000000001',
-              transaction: null,
             },
           ],
         }),
@@ -944,12 +938,6 @@ describe('backend', () => {
             {
               "address": "0x0000000000000000000000000000000000000002",
               "reason": "webauthn_required",
-            },
-          ],
-          "revoked": [
-            {
-              "address": "0x0000000000000000000000000000000000000001",
-              "transaction": null,
             },
           ],
         },
@@ -1642,6 +1630,7 @@ describe('backend', () => {
               return response.end('{"ok":true}')
             }
             response.writeHead(401, {
+              'content-encoding': 'gzip',
               'content-type': 'application/json',
               'dpop-nonce': 'nonce-1',
               'www-authenticate': 'DPoP error="use_dpop_nonce"',
@@ -1684,6 +1673,16 @@ describe('backend', () => {
       const accounts = Accounts.create({
         clientId: 'https://app.example.com',
         dpop,
+        fetch: (async (input, init) => {
+          const response = await fetch(input, init)
+          if (response.status === 401)
+            await expect(
+              response.clone().text(),
+            ).rejects.toThrowErrorMatchingInlineSnapshot(
+              `[TypeError: terminated]`,
+            )
+          return response
+        }) as typeof globalThis.fetch,
         plugins: [
           backend(kind === 'a store' ? { store } : { sessions: adapter }),
         ],
@@ -2309,6 +2308,36 @@ describe('backend', () => {
     `)
   })
 
+  test('start names the organization in the authorization request of a sealed start without an access key', async () => {
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({
+          secret: 'a-secret-of-at-least-32-characters!',
+          store: Store.memory(),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+
+    const { sealed, url } = await accounts.backend.start({
+      accessKey: false,
+      organization: 'org_7Hq2LmN9pR4sT6vW8xY0zA1b',
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+
+    expect({
+      organization: new URL(url).searchParams.get('organization'),
+      sealed: typeof sealed,
+    }).toMatchInlineSnapshot(`
+      {
+        "organization": "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+        "sealed": "string",
+      }
+    `)
+  })
+
   test('complete redeems no sealed start of another app with the same secret, and sends no request', async () => {
     const secret = 'a-secret-of-at-least-32-characters!'
     const [first, second] = [
@@ -2340,6 +2369,36 @@ describe('backend', () => {
       )
 
     expect(error).toMatchInlineSnapshot(`"Accounts.PendingNotFoundError"`)
+  })
+
+  test('complete names the lifetime of a sign-in with `funding` in Accounts.PendingNotFoundError after a denial', async () => {
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id, url } = await accounts.backend.start({
+      accessKey: false,
+      funding: { amount: '5' },
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+    const callback = `https://app.example.com/callback?error=access_denied&state=${state}`
+
+    const denied = await accounts.backend.complete({ id, url: callback }).then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.code,
+    )
+    const again = await accounts.backend.complete({ id, url: callback }).then(
+      () => undefined,
+      (error: Error) => error.message,
+    )
+
+    expect(denied).toMatchInlineSnapshot(`"access_denied"`)
+    expect(again).toMatchInlineSnapshot(
+      `"No sign-in in progress for this session ID, or it started more than 10 minutes ago, or 20 with a funding hint. Start the sign-in again."`,
+    )
   })
 
   test('complete redeems no callback of a redirect in progress under an ID that is no session ID', async () => {
@@ -2955,7 +3014,7 @@ describe('backend', () => {
         })
         .then(() => {
           response.writeHead(200, { 'content-type': 'application/json' })
-          response.end(JSON.stringify({ remaining: [], revoked: [] }))
+          response.end(JSON.stringify({ remaining: [] }))
         })
         .catch(() => {
           response.writeHead(500).end()
@@ -3018,7 +3077,6 @@ describe('backend', () => {
         "keptNewer": true,
         "result": {
           "remaining": [],
-          "revoked": [],
         },
       }
     `)

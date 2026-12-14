@@ -27,6 +27,8 @@ export type AccessKey<chainId extends number = number> = {
   account: Address.Address
   /** The chain the access key acts on, from its authorization. */
   chainId: chainId
+  /** The device store holds the private key but cannot read it until unlock. */
+  deviceKey?: true | undefined
   /** The signed authorization, in the node's RPC format. */
   keyAuthorization: KeyAuthorization.Rpc
   /**

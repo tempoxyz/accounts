@@ -6,21 +6,26 @@
 /* istanbul ignore file -- Expo's modules run only in a native app, which only an app drives. */
 import * as SecureStore from 'expo-secure-store'
 import * as WebBrowser from 'expo-web-browser'
-import type { Hex } from 'ox'
 import { AppState } from 'react-native'
+import * as KeychainEntry from '../expo/KeychainEntry.js'
+import * as RotationJournal from '../expo/RotationJournal.js'
 import type * as AccessKey from '../internal/AccessKey.js'
-import * as AccessKeyMeta from '../internal/AccessKeyMeta.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
-import type * as Session from '../Session.js'
+import type * as Store from '../Store.js'
 import { redirect } from './redirect.js'
 
 /** The prefix of the session's entries in the secure store. */
 const session = DeviceStore.encode('tempo-id:session:')
 
 /** The suffix of the entry that holds the private keys of a session entry's access keys. */
-const keys = '.keys'
+const keys = '__keys.'
+
+/** No encoded store key contains adjacent underscores, so this copy has its own namespace. */
+const primary = '__session'
+const rotated = DeviceStore.encode(':rotated')
+const unanswered = DeviceStore.encode(':unanswered')
 
 /**
  * Returns the plugins of an Expo app, from `accounts/expo`. The first sets the instance's `store`,
@@ -43,7 +48,11 @@ const keys = '.keys'
  * account's private key. While the device is locked, the session reads without them, so it refreshes
  * but signs nothing. When the app comes to the foreground, through `AppState` of `react-native`,
  * the session takes them again. A revocation removes a private key from the entry too. An existing
- * entry takes this accessibility, and gives up its private keys, at its next write.
+ * entry takes this accessibility, and gives up its private keys, at its first unlocked read.
+ *
+ * With the `dpop` plugin, pass it the preset's store, `secureStore()`, so the DPoP key stays beside
+ * the session. `Accounts.create` throws for a DPoP key that lasts as long as the process beside the
+ * preset, since the next launch could not refresh the session.
  *
  * The preset has an entry of its own, since it imports Expo modules that only an Expo app installs,
  * so a React Native app without Expo never resolves them. `expo-secure-store`, `expo-web-browser`,
@@ -78,29 +87,80 @@ const keys = '.keys'
 export function expo(options: expo.Options) {
   const { ephemeral = true, redirectUri } = options
 
-  const device = keychain()
-  const store = DeviceStore.create(device.store)
+  const store = secureStore()
 
   return [
     Plugin.from({
       config: () => ({ redirectUri, store }),
       id: 'expo',
       setup(context) {
-        // An app that a sync launched while the device was locked holds its session without the
-        // private keys of its access keys. The app comes to the foreground only on an unlocked
-        // device, so the session takes them then.
+        if (context.config.store !== store) return
+        const resume = () =>
+          void context.session.resumeRevocations?.().catch(() => undefined)
+        resume()
         AppState.addEventListener('change', (state) => {
           if (state !== 'active') return
-          // A listener returns nothing to await. While the keychain refuses the entry, `unlock`
-          // keeps it omitted, so the next activation reads it again.
-          void (async () => {
-            const privateKeys = await device.unlock()
-            const current = context.session.get()
-            if (!privateKeys || !current) return
-            await context.session
-              .change({ update: true })
-              .commit(attach(current, privateKeys))
-          })().catch(() => undefined)
+          resume()
+          // Capture the change under the refresh lock, before reading the protected entries. A
+          // sign-out during the read overtakes it. The store already holds the restored material.
+          void context.session
+            .exclusive(async (hold) => {
+              const current = context.session.get()
+              if (!current) return
+              const pending = [
+                current.accessKey,
+                ...(current.accessKeys ?? []),
+              ].some((entry) => entry?.deviceKey)
+              if (!pending) return
+              const change = context.session.change({
+                hold,
+                locked: true,
+                stored: true,
+                update: true,
+              })
+              const saved = await context.session.stored()
+              if (
+                !saved ||
+                saved.refreshToken !== current.refreshToken ||
+                saved.user?.id !== current.user?.id
+              )
+                return
+              const restored = [
+                saved.accessKey,
+                ...(saved.accessKeys ?? []),
+              ].filter((entry) => entry?.privateKey)
+              const fill = (entry: AccessKey.AccessKey) => {
+                if (!entry.deviceKey) return entry
+                const match = restored.find(
+                  (other) =>
+                    other?.account === entry.account &&
+                    other.chainId === entry.chainId &&
+                    other.keyAuthorization.keyId ===
+                      entry.keyAuthorization.keyId,
+                )
+                if (!match?.privateKey) return entry
+                const { deviceKey: _, ...data } = entry
+                return {
+                  ...data,
+                  privateKey: match.privateKey,
+                } as AccessKey.AccessKey
+              }
+              const accessKey = current.accessKey && fill(current.accessKey)
+              const accessKeys = current.accessKeys?.map(fill)
+              if (
+                accessKey === current.accessKey &&
+                !accessKeys?.some(
+                  (entry, i) => entry !== current.accessKeys?.[i],
+                )
+              )
+                return
+              await change.commit({
+                ...current,
+                accessKey,
+                accessKeys,
+              } as typeof current)
+            })
+            .catch(() => undefined)
         })
       },
     }),
@@ -121,7 +181,7 @@ export function expo(options: expo.Options) {
 
 /**
  * Returns the functions of `expo-secure-store` that the preset's store calls, with the accessibility
- * of each entry on iOS, and `unlock`, which reads the private keys that a locked read omitted.
+ * of each entry on iOS.
  *
  * An app can send a request while the device is locked, such as a sync in the background, and its
  * refresh rotates the refresh token. The keychain refuses each read and write of an entry that only
@@ -129,170 +189,264 @@ export function expo(options: expo.Options) {
  * The private keys of its access keys sign transactions, so they move to an entry with the default.
  */
 function keychain() {
-  // `expo-secure-store` before 58 keeps an entry's accessibility when it overwrites the entry. So the
-  // first write of each session entry in the process deletes the entry first, under the store's
-  // write lock of the key, and an entry that an earlier version wrote takes the new accessibility.
-  const moved = new Set<string>()
-  // The text of the private keys that each session entry's own entry holds, as last read or written.
-  // A write of the same private keys while the device is locked, such as of a refresh, then skips the
-  // entry, which the keychain refuses.
-  const held = new Map<string, string>()
-  // The session entries whose entry of private keys the keychain refused at the last read, since the
-  // device was locked. A write keeps that entry, since the session holds none of its private keys.
-  const omitted = new Set<string>()
+  function isSession(key: string) {
+    if (!key.startsWith(session) || !key.endsWith('_005d')) return false
+    try {
+      const tuple: unknown = JSON.parse(
+        key
+          .slice(session.length)
+          .replace(/_([a-f0-9]{4})/g, (_, code: string) =>
+            String.fromCharCode(Number.parseInt(code, 16)),
+          ),
+      )
+      return (
+        Array.isArray(tuple) &&
+        (tuple.length === 3 || tuple.length === 4) &&
+        typeof tuple[0] === 'string' &&
+        typeof tuple[1] === 'string' &&
+        typeof tuple[2] === 'number'
+      )
+    } catch {
+      return false
+    }
+  }
+
+  function auxiliary(key: string, suffix: string) {
+    return key.endsWith(suffix) && isSession(key.slice(0, -suffix.length))
+  }
+
+  function references(value: parse.ReturnType) {
+    return new Set(
+      entries(value).flatMap((entry) =>
+        entry.deviceKey && entry.keyAuthorization?.keyId
+          ? [entry.keyAuthorization.keyId]
+          : [],
+      ),
+    )
+  }
+
+  async function write(
+    key: string,
+    value: parse.Value,
+    previous: parse.ReturnType,
+    legacy: boolean,
+  ) {
+    if (
+      value.state?.session?.refreshToken &&
+      !previous?.state?.session?.refreshToken
+    )
+      await RotationJournal.initialize(key + rotated)
+    const existing = references(previous)
+    const added = new Map<string, string>()
+    for (const entry of entries(value)) {
+      const id = entry.keyAuthorization?.keyId
+      if (entry.privateKey !== undefined) {
+        if (!id || !/^0x[0-9a-f]+$/i.test(id))
+          throw new StoreValue.InvalidValueError()
+        if (!existing.has(id)) added.set(id, entry.privateKey)
+        entry.deviceKey = true
+        delete entry.privateKey
+      } else if (!id || !existing.has(id)) delete entry.deviceKey
+    }
+    const retained = references(value)
+    const remove = [
+      ...new Set([...(previous?.remove ?? []), ...existing]),
+    ].filter((id) => !retained.has(id))
+    const options = { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK }
+    const save = (record: parse.Value) =>
+      SecureStore.setItemAsync(key + primary, JSON.stringify(record), options)
+    if (legacy) value.legacy = true
+    if (remove.length) value.remove = remove
+
+    await KeychainEntry.run({
+      ...(added.size
+        ? {
+            type: 'install.start' as const,
+            // Reserve only new IDs. The last session and all its referenced keys remain usable.
+            // A reservation with no primary falls back to any legacy copy on restart.
+            reserve: () =>
+              save({
+                ...(previous ?? { fallback: true }),
+                remove: [...added.keys()],
+              }),
+            install: () =>
+              finish(
+                [...added].map(([id, material]) =>
+                  SecureStore.setItemAsync(
+                    key + keys + id,
+                    JSON.stringify(material),
+                  ),
+                ),
+              ),
+          }
+        : { type: 'write.start' as const }),
+      publish: () => save(value),
+      retire: () => clean(key, value),
+    })
+  }
+
+  // Never release the entry lock on the first refusal while sibling I/O can still mutate a slot.
+  async function finish(writes: readonly Promise<void>[]) {
+    const results = await Promise.allSettled(writes)
+    for (const result of results)
+      if (result.status === 'rejected') throw result.reason
+  }
+
+  async function clean(key: string, value: parse.Value) {
+    if (!value.remove && !value.legacy && !value.fallback) return
+    await finish([
+      ...(value.remove ?? []).map((id) =>
+        SecureStore.deleteItemAsync(key + keys + id),
+      ),
+      ...(value.legacy
+        ? [
+            SecureStore.deleteItemAsync(key),
+            SecureStore.deleteItemAsync(key + '.keys'),
+          ]
+        : []),
+    ])
+    if (value.fallback) return SecureStore.deleteItemAsync(key + primary)
+    delete value.remove
+    delete value.legacy
+    await SecureStore.setItemAsync(key + primary, JSON.stringify(value), {
+      keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
+    })
+  }
+
+  async function read(key: string) {
+    const text = await SecureStore.getItemAsync(key + primary)
+    if (text !== null) {
+      const value = parse(text)
+      if (!value) throw new StoreValue.InvalidValueError()
+      if (value.remove || value.legacy || value.fallback)
+        await KeychainEntry.run({
+          type: 'cleanup.resume',
+          retire: () => clean(key, value),
+        })
+      if (!value.fallback) return value
+    }
+    const old = await SecureStore.getItemAsync(key)
+    if (old === null) return undefined
+    const value = parse(old)
+    if (!value) throw new StoreValue.InvalidValueError()
+    // The device is unlocked now. Move inline material before returning, rather than waiting
+    // until a refresh may already have exchanged the token after the device locked.
+    const split = await SecureStore.getItemAsync(key + '.keys')
+    if (split !== null) {
+      const material = StoreValue.parse(split)
+      if (typeof material !== 'object' || !material)
+        throw new StoreValue.InvalidValueError()
+      for (const entry of entries(value)) {
+        const id = entry.keyAuthorization?.keyId
+        if (!entry.privateKey && id && id in material) {
+          const secret = Reflect.get(material, id)
+          if (typeof secret !== 'string' || !/^0x[0-9a-f]+$/i.test(secret))
+            throw new StoreValue.InvalidValueError()
+          entry.privateKey = secret
+        }
+      }
+    }
+    await write(key, value, undefined, true)
+    return value
+  }
+
+  // Older writers could give an auxiliary entry the primary's accessibility. Bootstrap a new
+  // default-protected slot before even reading that legacy value. A crash before deletion retries
+  // from the protected copy; a crash before copying retries from the intact old entry.
+  async function protectedValue(key: string) {
+    const destination = key + '__protected'
+    let value = await SecureStore.getItemAsync(destination)
+    if (value === null) {
+      await SecureStore.setItemAsync(destination, 'null')
+      value = 'null'
+    }
+    if (value === 'null') {
+      value = await SecureStore.getItemAsync(key)
+      await SecureStore.setItemAsync(destination, value ?? '[]')
+    }
+    await SecureStore.deleteItemAsync(key)
+    return value
+  }
 
   const store: DeviceStore.create.SecureStore = {
     async deleteItemAsync(key) {
-      await SecureStore.deleteItemAsync(key)
-      if (!key.startsWith(session)) return
-
-      await SecureStore.deleteItemAsync(key + keys)
-      held.delete(key)
-      omitted.delete(key)
+      if (auxiliary(key, rotated)) return RotationJournal.removeItem(key)
+      if (auxiliary(key, unanswered)) {
+        await SecureStore.deleteItemAsync(key)
+        return SecureStore.deleteItemAsync(key + '__protected')
+      }
+      if (!isSession(key)) return SecureStore.deleteItemAsync(key)
+      const old = await read(key)
+      if (old) await write(key, {}, old, false)
+      await SecureStore.deleteItemAsync(key + primary)
     },
     async getItemAsync(key) {
-      const text = await SecureStore.getItemAsync(key)
-      if (text === null || !key.startsWith(session)) return text
-
-      const value = parse(text)
-      const missing = entries(value).some(
-        (entry) => !entry.privateKey && entry.keyAuthorization?.keyId,
+      if (auxiliary(key, rotated)) return RotationJournal.getItem(key)
+      if (auxiliary(key, unanswered)) return protectedValue(key)
+      if (!isSession(key)) return SecureStore.getItemAsync(key)
+      const value = await read(key)
+      if (!value) return null
+      const ids = [...references(value)]
+      if (!ids.length) return JSON.stringify(value)
+      const material = new Map(
+        await KeychainEntry.run({
+          type: 'read.start',
+          open: () =>
+            Promise.all(
+              ids.map(async (id) => {
+                const text = await SecureStore.getItemAsync(
+                  key + keys + id,
+                ).catch(() => null)
+                if (text === null) return [id, undefined] as const
+                const parsed = StoreValue.parse(text)
+                if (
+                  typeof parsed !== 'string' ||
+                  !/^0x[0-9a-f]+$/i.test(parsed)
+                )
+                  throw new StoreValue.InvalidValueError()
+                return [id, parsed] as const
+              }),
+            ),
+        }),
       )
-      if (!missing) return text
-
-      // While the device is locked, the keychain refuses the entry, so the session reads without its
-      // private keys, and still refreshes.
-      const stored = await SecureStore.getItemAsync(key + keys).then(
-        (stored) => {
-          omitted.delete(key)
-          return stored
-        },
-        () => {
-          omitted.add(key)
-          return null
-        },
-      )
-      if (stored === null) return text
-
-      const privateKeys = parseKeys(stored)
-      held.set(key, stored)
       for (const entry of entries(value)) {
-        const privateKey = entry.keyAuthorization?.keyId
-          ? privateKeys[entry.keyAuthorization.keyId]
-          : undefined
-        if (!entry.privateKey && privateKey) entry.privateKey = privateKey
+        if (!entry.deviceKey) continue
+        const data = material.get(entry.keyAuthorization?.keyId ?? '')
+        if (data) {
+          entry.privateKey = data
+          delete entry.deviceKey
+        }
       }
       return JSON.stringify(value)
     },
     async setItemAsync(key, text) {
-      if (!key.startsWith(session))
-        return await SecureStore.setItemAsync(key, text)
-
+      if (auxiliary(key, rotated)) return RotationJournal.setItem(key, text)
+      if (auxiliary(key, unanswered)) {
+        await SecureStore.setItemAsync(key + '__protected', text)
+        return SecureStore.deleteItemAsync(key)
+      }
+      if (!isSession(key)) return SecureStore.setItemAsync(key, text)
       const value = parse(text)
-      const privateKeys: Record<string, string> = {}
-      for (const entry of entries(value)) {
-        const keyId = entry.keyAuthorization?.keyId
-        if (!entry.privateKey || !keyId) continue
-        privateKeys[keyId] = entry.privateKey
-        delete entry.privateKey
-      }
-
-      // A readable entry holds exactly the session's private keys, so a revocation, which drops a
-      // private key, removes it from the entry too. A session read while the device was locked holds
-      // none of them, so it keeps the entry, and `unlock` reads it.
-      const next = JSON.stringify(privateKeys)
-      if (!omitted.has(key) && held.get(key) !== next) {
-        if (next === '{}') await SecureStore.deleteItemAsync(key + keys)
-        else await SecureStore.setItemAsync(key + keys, next)
-        held.set(key, next)
-      }
-
-      if (!moved.has(key)) {
-        await SecureStore.deleteItemAsync(key)
-        moved.add(key)
-      }
-
-      await SecureStore.setItemAsync(
-        key,
-        value ? JSON.stringify(value) : text,
-        { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK },
-      )
+      if (!value) throw new StoreValue.InvalidValueError()
+      // Only the keychain writer can create recovery metadata.
+      delete value.fallback
+      delete value.legacy
+      delete value.remove
+      await write(key, value, await read(key), false)
     },
   }
-
-  /**
-   * Reads the entry of private keys of each session entry that a locked read omitted, and returns
-   * the private keys by the ID of their access key. Returns `undefined` while the keychain refuses
-   * the entries, and for no omitted entry.
-   */
-  async function unlock(): Promise<Record<string, Hex.Hex> | undefined> {
-    let result: Record<string, Hex.Hex> | undefined
-    for (const key of omitted) {
-      const stored = await SecureStore.getItemAsync(key + keys).catch(
-        () => undefined,
-      )
-      if (stored === undefined) continue
-
-      omitted.delete(key)
-      if (stored === null) continue
-
-      held.set(key, stored)
-      result = { ...result, ...parseKeys(stored) }
-    }
-    return result
-  }
-
-  return { store, unlock }
-}
-
-/** Returns `session` with the private keys of its access keys from `privateKeys`, by the ID of each access key. */
-function attach(
-  session: Session.Any,
-  privateKeys: Record<string, Hex.Hex>,
-): Session.Any {
-  const fill = (entry: AccessKey.AccessKey): AccessKey.AccessKey => {
-    const privateKey = privateKeys[entry.keyAuthorization.keyId]
-    if (AccessKeyMeta.held(entry) || !privateKey) return entry
-    const { account, chainId, keyAuthorization, lifetime } = entry
-    return {
-      account,
-      chainId,
-      keyAuthorization,
-      lifetime,
-      privateKey,
-    }
-  }
-  return {
-    ...session,
-    accessKey: session.accessKey && fill(session.accessKey),
-    accessKeys: session.accessKeys?.map(fill),
-  } as Session.Any
+  return store
 }
 
 /** Returns the access keys of a session entry's value, which the entry holds by reference. */
 function entries(value: parse.ReturnType): parse.Entry[] {
   const current = value?.state?.session
-  return [current?.accessKey, ...(current?.accessKeys ?? [])].filter(
-    (entry) => entry !== undefined,
-  )
-}
-
-/**
- * Returns the private keys of an entry of private keys, by the ID of each access key. Throws
- * {@link StoreValue.InvalidValueError}, which quotes none of `text`, for text that holds no JSON
- * object, since the text holds private keys.
- */
-function parseKeys(text: string): Record<string, Hex.Hex> {
-  const value = (() => {
-    try {
-      return JSON.parse(text) as unknown
-    } catch {
-      return undefined
-    }
-  })()
-  if (typeof value !== 'object' || value === null)
-    throw new StoreValue.InvalidValueError()
-  return value as Record<string, Hex.Hex>
+  return [
+    current?.accessKey,
+    current?.key,
+    ...(current?.accessKeys ?? []),
+    ...(current?.keys ?? []),
+  ].filter((entry) => entry !== undefined)
 }
 
 /** Returns the value of a session entry's text, or `undefined` for text that holds no JSON object. */
@@ -310,16 +464,23 @@ function parse(text: string): parse.ReturnType {
 declare namespace parse {
   /** An access key of a session, with only the fields that the store moves. */
   type Entry = {
+    deviceKey?: true | undefined
     keyAuthorization?: { keyId?: string | undefined } | undefined
     privateKey?: string | undefined
   }
   type ReturnType = Value | undefined
   /** The value of a session entry, with only the fields that the store moves. */
   type Value = {
+    fallback?: true
+    legacy?: boolean
+    remove?: string[]
     state?:
       | {
           session?:
             | {
+                refreshToken?: string | undefined
+                key?: Entry | undefined
+                keys?: Entry[] | undefined
                 accessKey?: Entry | undefined
                 accessKeys?: Entry[] | undefined
               }
@@ -327,6 +488,34 @@ declare namespace parse {
         }
       | undefined
   }
+}
+
+/**
+ * Returns the store of the `expo` preset, from `accounts/expo`: the device's secure store from
+ * `expo-secure-store`. Pass it to the `dpop` plugin, so the DPoP key stays beside the session, and a
+ * session that the app restores after a restart refreshes. The store keeps the private key as a
+ * JWK, which only the app reads. The store orders writes to each key independently of any name
+ * the app holds through `lock`. Every store that the function returns shares the device's secure
+ * store, its lock, and its sign-outs with the preset's store. React Native has no `crypto.subtle`,
+ * so the app installs a WebCrypto polyfill before it calls `dpop`.
+ *
+ * @example
+ * ```ts
+ * import { Accounts } from 'accounts'
+ * import { expo, secureStore } from 'accounts/expo'
+ * import { dpop } from 'accounts/plugins'
+ *
+ * const accounts = Accounts.create({
+ *   clientId: 'client_…',
+ *   plugins: [
+ *     expo({ redirectUri: 'com.example.app:/callback' }),
+ *     await dpop({ store: secureStore() }),
+ *   ],
+ * })
+ * ```
+ */
+export function secureStore(): Store.Store {
+  return { ...DeviceStore.create(keychain()), protectedRotations: true }
 }
 
 export declare namespace expo {

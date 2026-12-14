@@ -6,6 +6,7 @@
 import type * as EmailActions from '../actions/email.js'
 import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
+import * as EmailCode from '../internal/EmailCode.js'
 import * as SignIn from '../internal/SignIn.js'
 import type * as TempoAccount from '../internal/TempoAccount.js'
 import * as Plugin from '../Plugin.js'
@@ -177,13 +178,13 @@ export function email(options: email.Options = {}) {
               userIp: parameters.userIp,
             })
           }
-          // The stored refusals and the stored chain load beside the request, so the sign-in that
-          // follows reads no store before its request. A page loads the chain with the instance. A
-          // failed read of the chain keeps it, and the sign-in reads it again.
+          // The sign-in's actions, the stored refusals, and the stored chain load beside the request,
+          // so the sign-in that follows loads no chunk and reads no store before its request. The
+          // request waits for none of them. A page loads the chain with the instance. A failed load
+          // of the actions or the chain keeps it, and the sign-in loads it again.
           await Promise.all([
-            import('../actions/email.js').then((EmailActions) =>
-              EmailActions.sendCode(config, { email: parameters.email }),
-            ),
+            EmailCode.sendCode(config, { email: parameters.email }),
+            import('../actions/email.js').catch(() => undefined),
             context.chain.load().catch(() => undefined),
             loadUnlisted(),
           ])
@@ -224,7 +225,7 @@ export function email(options: email.Options = {}) {
          *   third-party app, such as an origin, without client authentication. The call sends no
          *   request.
          * @throws {Accounts.RequestError} With `invalid_field`, the field `code`, and status 0,
-         *   when `code` holds other than 6 digits. The call sends no request, and prompts for no
+         *   unless `code` is a string with 6 digits. The call sends no request, and prompts for no
          *   passkey, so the code stays valid.
          * @throws {Accounts.RequestError} When Tempo ID refuses the sign-in. After a refusal of a
          *   `link`, the code stays valid, so call again without `link`.
@@ -257,7 +258,7 @@ export function email(options: email.Options = {}) {
          *     carries the access key.
          *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
          *     33658.
-         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative. The call
+         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits. The call
          *     throws before the request that carries the access key.
          *   - `empty_limits` or `empty_scopes` with status 0: `accessKey.limits` or
          *     `accessKey.scopes` is empty. The call throws before the request that carries the
@@ -266,6 +267,9 @@ export function email(options: email.Options = {}) {
          *     name one call on a target, or `spenders` or a scope's `recipients` hold the zero
          *     address or a repeated address. The call throws before the request that carries the
          *     access key.
+         *   - `scope_without_limit` with status 0: An `accessKey.scopes` entry names a token that
+         *     Tempo ID lists, such as pathUSD, which `accessKey.limits` leaves out. The call throws
+         *     before the request that carries the access key.
          *   - `expiry_exceeds_maximum`, `limit_exceeds_maximum`: The access key exceeds the
          *     headless
          *     [ceiling](https://github.com/tempoxyz/id/blob/main/docs/errors.md#headless-ceiling).
@@ -277,6 +281,8 @@ export function email(options: email.Options = {}) {
          * @throws {Accounts.RequestError} On a page, when Tempo ID refuses the authorization. The
          *   user is signed in, and `signedIn` is `true`.
          *   - `foreign_account`: The access key names a Tempo Account that is not the user's.
+         *   - `organization_membership_required`: The user is not a member of `organization`,
+         *     which `meta.organization` names.
          *   - `rejected`: The user holds no Tempo Account, and the app's first realm creates none.
          *   - `upgrade_required`: The call cannot run a passkey ceremony, and the access key waits
          *     for a wallet.tempo passkey's upgrade. For a user without an account,
@@ -290,7 +296,7 @@ export function email(options: email.Options = {}) {
          *   - `webauthn_rejected`: The assertion of the passkey step did not verify, or was spent
          *     before.
          * @throws {Accounts.RequestError} On a backend, when Tempo ID refuses the access key. It
-         *   returns the key rule, negative limit, empty limits or scopes, headless ceiling, and
+         *   returns the key rule, limit outside the uint256 range, empty limits or scopes, headless ceiling, and
          *   `challenge_not_permitted` refusals of the authorization request, and these `reason`
          *   values:
          *   - `foreign_account`: The access key names an account that is not the user's.
@@ -384,6 +390,7 @@ export function email(options: email.Options = {}) {
               email: parameters.email,
               getFn,
               link,
+              organization: parameters.organization,
               registration: parameters.registration,
             }
             const EmailActions = await import('../actions/email.js')
@@ -501,6 +508,7 @@ export declare namespace email {
     /** The parameters on a backend, which an instance with `clientSecret` or `clientAssertion` is. */
     type Backend = Shared & {
       link?: undefined
+      organization?: undefined
       registration?: undefined
       /** The end user's IP address, which rate limits count in place of the backend's. */
       userIp?: string | undefined
@@ -514,6 +522,13 @@ export declare namespace email {
        * code stays valid, so call again without `link`.
        */
       link?: string | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
       /**
        * Whether to return passkey registration options as `registration`, in the same request as
        * the sign-in, which `passkey.register` takes. Defaults to `false`.

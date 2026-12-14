@@ -257,6 +257,8 @@ test.describe('challenges', () => {
         const signed =
           await test.step('returns the account and its signature, and no access key', async () => {
             await Playwright.signIn(frame, { code, email })
+            // The new passkey signs the challenge at Approve.
+            await Playwright.approve(frame)
             const session = await Playwright.outcome(page, { name: 'Sign in' })
 
             expect(session).toMatchObject({
