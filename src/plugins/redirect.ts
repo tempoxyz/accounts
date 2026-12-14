@@ -609,6 +609,8 @@ export function redirect(options: redirect.Options = {}) {
                 at - entry.at < joinInterval &&
                 entry.signOuts === started &&
                 entry.selection.chainId === selection.chainId &&
+                entry.selection.permissionsChain ===
+                  selection.permissionsChain &&
                 entry.selection.snapshot === selection.snapshot &&
                 snapshotOf(entry.parameters, entry.defaults) ===
                   selection.snapshot

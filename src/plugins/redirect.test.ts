@@ -271,7 +271,7 @@ describe('redirect', () => {
     `)
   })
 
-  test('keeps the selected chain with its default permissions while the sign-out flag loads', async () => {
+  test('keeps default permissions on their selected chain beside an explicit request for equal permissions', async () => {
     const flag = Promise.withResolvers<void>()
     const memory = Store.memory()
     const reads: number[] = []
@@ -310,18 +310,28 @@ describe('redirect', () => {
       url: 'http://127.0.0.1:9',
     })
 
+    const explicit = accounts.redirect.signIn({
+      accessKey: { expiry: '1d', limits: [{ limit: '1', token: 'ousd' }] },
+    })
     const pending = accounts.redirect.signIn()
     await expect.poll(() => reads.length).toBe(1)
     await accounts.switchChain({ chainId: 4217 })
     flag.resolve()
-    await pending
+    await Promise.all([explicit, pending])
 
-    expect({ reads, requests }).toMatchInlineSnapshot(`
+    expect({
+      reads,
+      requests: requests.sort((a, b) => a.chainId.localeCompare(b.chainId)),
+    }).toMatchInlineSnapshot(`
       {
         "reads": [
           42431,
         ],
         "requests": [
+          {
+            "chainId": "0x1079",
+            "limit": "0xf4240",
+          },
           {
             "chainId": "0xa5bf",
             "limit": "0xf4240",
