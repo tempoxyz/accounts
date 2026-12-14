@@ -49,6 +49,46 @@ describe('create', () => {
     `)
   })
 
+  test('drains a large unleased backlog in arrival order', async () => {
+    const lock = Lock.create()
+    const calls: number[] = []
+    await Promise.all(
+      Array.from({ length: 24_000 }, (_, i) =>
+        lock('one', () => Promise.resolve(calls.push(i))),
+      ),
+    )
+    expect(calls.every((call, i) => call === i)).toBe(true)
+    expect(calls.length).toBe(24_000)
+  })
+
+  test('reclaims idle names without a follower or owner cleanup', async () => {
+    const queues: NonNullable<Parameters<typeof Lock.create>[0]> = new Map()
+    const lock = Lock.create(queues)
+    const end = Promise.withResolvers<void>()
+    const expired = Promise.withResolvers<void>()
+    const calls = Array.from({ length: 140 }, (_, i) =>
+      lock(String(i), () => expired.promise, { lease: 20 }),
+    )
+    const live = lock('live', () => end.promise, { lease: 60_000 })
+    const indefinite = lock('indefinite', () => end.promise)
+    try {
+      expect(queues.size).toBe(142)
+      await expect
+        .poll(() => [...queues.keys()], { timeout: 5000 })
+        .toEqual(['live', 'indefinite'])
+      const replacement = lock('0', () => end.promise)
+      expired.resolve()
+      await Promise.all(calls)
+      expect([...queues.keys()]).toEqual(['live', 'indefinite', '0'])
+      end.resolve()
+      await Promise.all([live, indefinite, replacement])
+      expect(queues.size).toBe(0)
+    } finally {
+      expired.resolve()
+      end.resolve()
+    }
+  })
+
   test('keeps one timer per waiting request across registration handoffs', async () => {
     const lock = Lock.create()
     const timers = await countResources('Timeout', () =>
@@ -59,8 +99,8 @@ describe('create', () => {
       ),
     )
 
-    // The owner needs no timer. Each queued request arms one for recovery.
-    expect(timers).toMatchInlineSnapshot(`31`)
+    // One shared sweep timer and one recovery timer per queued request.
+    expect(timers).toMatchInlineSnapshot(`32`)
   })
 
   test('does not schedule follower checks when a handoff cannot shorten the lease', async () => {

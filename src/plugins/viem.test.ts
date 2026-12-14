@@ -3715,12 +3715,25 @@ describe('viem on a Worker', () => {
       stdin: {
         contents: `
           import { createActor, waitFor } from 'xstate'
+          import * as Lock from '../internal/Lock.ts'
           import { memory } from '../Store.ts'
           import { machines } from './viem.ts'
+          const queues = new Map()
+          const idleLock = Lock.create(queues)
           const store = memory()
           let first
           export default {
             async fetch(request) {
+              const path = new URL(request.url).pathname
+              if (path === '/idle') {
+                for (const name of ['unused', 'live'])
+                  void idleLock(name, () => new Promise(() => {}), { lease: name === 'unused' ? 10 : 60_000 })
+                return Response.json([...queues.keys()])
+              }
+              if (path === '/sweep') {
+                await idleLock('unrelated', async () => {})
+                return Response.json([...queues.keys()])
+              }
               const entered = Promise.withResolvers()
               const lock = (...args) => {
                 const result = store.lock(...args)
@@ -3770,6 +3783,13 @@ describe('viem on a Worker', () => {
       }),
     )
     onTestFinished(() => worker.dispose())
+
+    const idle = await worker.dispatchFetch('http://localhost/idle')
+    expect(await idle.json()).toEqual(['unused', 'live'])
+    // The Worker drops the first request's sweep timer. A different lock name resumes it.
+    await new Promise((resolve) => setTimeout(resolve, 1100))
+    const swept = await worker.dispatchFetch('http://localhost/sweep')
+    expect(await swept.json()).toEqual(['live'])
 
     const first = await worker.dispatchFetch('http://localhost/first')
     expect(await first.json()).toMatchInlineSnapshot(`"filling"`)
