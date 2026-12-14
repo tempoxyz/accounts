@@ -5,6 +5,7 @@
 import { Address } from 'ox'
 import { RequestError } from '../Accounts.js'
 import type * as Session from '../Session.js'
+import type { AccessKey } from './AccessKey.js'
 import * as Permissions from './Permissions.js'
 export { amount, memo, to } from './PaymentFields.js'
 
@@ -34,25 +35,20 @@ export type Payment = {
 }
 
 /**
- * Returns whether the limits of the session's access key on `options.chainId` name `token`, a token
- * that the chain lists. An access key spends only the tokens that its limits name, whatever the
- * amount. Returns `true` without an access key on the chain, and for an access key without limits.
+ * Returns whether the payer's access key lists `token` in its limits. A key with no limits can
+ * spend any token.
  *
  * @example
  * ```ts
- * if (!Payment.limited(session, 'ousd', { chainId: tempo.id })) await signInAgain()
+ * if (!Payment.limited(accessKey, 'ousd', { chainId: tempo.id })) await signInAgain()
  * ```
  */
 export function limited(
-  session: Pick<Session.Any, 'accessKey' | 'accessKeys'>,
+  accessKey: AccessKey,
   token: string,
   options: limited.Options,
 ): boolean {
   const { chainId } = options
-  const accessKey = [session.accessKey, ...(session.accessKeys ?? [])].find(
-    (entry) => entry && Number(entry.chainId) === chainId,
-  )
-  if (!accessKey) return true
   const { limits } = accessKey.keyAuthorization
   if (!limits) return true
 

@@ -3626,20 +3626,6 @@ describe('pay', () => {
       '0x0123456789012345678901234567890123456789012345678901234567890124'
     const accessKey = Account.fromSecp256k1(privateKey, { access: owner })
     const requests: string[] = []
-    // A native app's instance, such as an Expo app's, whose access key sends up to 100 pathUSD.
-    const accounts = Accounts.create({
-      chain: 1337,
-      clientId: 'client_1',
-      fetch: (input, init) => {
-        requests.push(
-          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
-        )
-        return globalThis.fetch(input, init)
-      },
-      plugins: [viem()],
-      store: Store.memory(),
-      url: 'http://127.0.0.1:9',
-    })
     const session = Session.from({
       accessKey: {
         account: owner.address,
@@ -3663,6 +3649,30 @@ describe('pay', () => {
       user: { email: 'user@example.com', id: 'user_1' },
     })
 
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+      {
+        state: { session },
+        version: 0,
+      },
+    )
+    // A native app's instance, such as an Expo app's, whose access key sends up to 100 pathUSD.
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      plugins: [viem()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
     // 1 alphaUSD, a listed token that the limits leave out, is below the limit of pathUSD.
     const error = await accounts
       .pay({
@@ -3683,6 +3693,32 @@ describe('pay', () => {
           "name": "Actions.account.PageRequiredError",
         }
       `)
+    const payment = {
+      amount: '1',
+      to: owner.address,
+      token: '0x20c0000000000000000000000000000000000001',
+    } as const
+    const failures = await Promise.all(
+      [
+        accounts.pay({
+          ...payment,
+          account: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        }),
+        accounts.pay({
+          ...payment,
+          session: {
+            ...session,
+            accessKey: { ...session.accessKey!, privateKey: undefined },
+          },
+        }),
+      ].map((result) => result.catch((error: Error) => error.name)),
+    )
+    expect(failures).toMatchInlineSnapshot(`
+      [
+        "Accounts.AccessKeyRequiredError",
+        "Accounts.AccessKeyRequiredError",
+      ]
+    `)
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 

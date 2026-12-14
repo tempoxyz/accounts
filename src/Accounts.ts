@@ -1251,7 +1251,8 @@ export type Accounts<
      * attempt ends. A payment above what is left of a limit, which only the node knows, throws it
      * with the node's refusal as its `cause`. So does a call outside the access key's scopes, with
      * a message that names the scopes. A payment of a token that the access key's limits leave out
-     * throws it before any request, with a message that names the token, also without `session`.
+     * throws it without a viem transaction attempt. Without `session`, resolving the payer can
+     * first read Tempo ID.
      * A payment of an access key that the chain holds revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
      * the node's refusal. Examples are a revocation on Tempo ID's connections page, and a device
      * whose clock is behind the chain's. On an instance without a plugin that sends a payment,
@@ -3735,6 +3736,7 @@ export function create<
           sender: false,
         })
       }
+      const sessionAtSend = fixed ?? context.session.get()
       const attempt = send(0)
       // Reserve the popup before awaiting the lazy chunk only when no plugin send is in flight.
       const reserved =
@@ -3759,24 +3761,19 @@ export function create<
                 (error: unknown) => Api.unloaded(error, { noun: 'payment' }),
               )
               Payment.token(parameters.token, { chainId })
-              const holder = fixed ?? current
-              if (!holder) return sent
-              if (!fixed) {
-                const live = [
-                  holder.accessKey,
-                  ...(holder.accessKeys ?? []),
-                ].some(
-                  (entry) =>
-                    entry &&
-                    Number(entry.chainId) === chainId &&
-                    AccessKey_internal.held(entry) &&
-                    !AccessKey_internal.expired(entry),
-                )
-                if (!live) throw new AccessKeyRequiredError()
-              }
-              // An access key spends only the tokens that its limits name, so no amount of another
-              // token sends, and the message names the token, not the amount.
-              if (Payment.limited(holder, parameters.token, { chainId }))
+              if (!sessionAtSend) return sent
+              const key = [
+                sessionAtSend.accessKey,
+                ...(sessionAtSend.accessKeys ?? []),
+              ].find((entry) => entry && Number(entry.chainId) === chainId)
+              if (
+                !key ||
+                !AccessKey_internal.held(key) ||
+                AccessKey_internal.expired(key) ||
+                key.account.toLowerCase() !== account.toLowerCase()
+              )
+                throw new AccessKeyRequiredError()
+              if (Payment.limited(key, parameters.token, { chainId }))
                 return sent
               const AccountActions = await loadActions()
               throw new AccountActions.PageRequiredError({
