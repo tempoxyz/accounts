@@ -144,16 +144,30 @@ export function create(path?: string): Store.Store {
   // Writes run in order, so a later write never lands before an earlier one.
   let pending: Promise<unknown> = Promise.resolve()
 
-  let batch: { entries: ReturnType<typeof read>; keys: Set<string> } | undefined
+  let batch:
+    | {
+        entries: ReturnType<typeof read>
+        keys: Set<string>
+        source: ReturnType<typeof readFile>
+      }
+    | undefined
 
-  /** Reads the file's entries, or none for a file that does not exist. */
-  async function read(): Promise<Record<string, Expiry.Entry<unknown>>> {
+  /** Reads the file once for each group of parallel callers. */
+  async function readFile() {
     const { Fs } = node()
     const target = resolve()
     const text = await Fs.readFile(target, 'utf8').catch((error: unknown) => {
       if ((error as { code?: unknown }).code === 'ENOENT') return undefined
       throw error
     })
+    return { target, text }
+  }
+
+  /** Decodes independent entries for each caller, even when reads share the file's text. */
+  async function read(
+    source = readFile(),
+  ): Promise<Record<string, Expiry.Entry<unknown>>> {
+    const { target, text } = await source
     if (text === undefined) return {}
 
     const entries = (() => {
@@ -246,16 +260,18 @@ export function create(path?: string): Store.Store {
       // A restore reads the chain and the session together. Close the batch before the I/O
       // settles, so a later read sees a write of another process even while this read runs.
       if (!batch) {
-        batch = { entries: read(), keys: new Set() }
+        const source = readFile()
+        batch = { entries: read(source), keys: new Set(), source }
         queueMicrotask(() => {
           batch = undefined
         })
       }
-      const duplicate = batch.keys.has(key)
+      // Decode the same bytes again only when two callers need independent copies of one value.
+      const entries = batch.keys.has(key) ? read(batch.source) : batch.entries
       batch.keys.add(key)
-      const entry = (await batch.entries)[key]
+      const entry = (await entries)[key]
       if (!entry || Expiry.expired(entry)) return undefined
-      return duplicate ? structuredClone(entry.value) : entry.value
+      return entry.value
     },
     json: true,
     // Each process holds its own Web Locks, so the processes on the file, such as two runs of a CLI,

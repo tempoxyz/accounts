@@ -59,6 +59,24 @@ describe('Store.file', () => {
     expect(first === second).toMatchInlineSnapshot(`false`)
   })
 
+  test('behavior: parallel reads of a deeply nested entry both return its value', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const path = Path.join(directory, 'store.json')
+    const store = File.create(path)
+    const nested = '{"child":'.repeat(1_800) + 'null' + '}'.repeat(1_800)
+    await Fs.writeFile(path, '{"session":{"value":' + nested + '}}')
+
+    const [first, second] = await Promise.all([
+      store.getItem('session'),
+      store.getItem('session'),
+    ])
+
+    expect(JSON.stringify(first)).toBe(nested)
+    expect(JSON.stringify(second)).toBe(nested)
+    expect(first === second).toMatchInlineSnapshot(`false`)
+  })
+
   test('behavior: in a Worker with `nodejs_compat`, whose file system each isolate keeps in memory, creation throws NodeRequiredError', async () => {
     // A Worker's `node:fs` writes to memory of its isolate, which other isolates never read and
     // which an eviction drops, so a session there would vanish.
