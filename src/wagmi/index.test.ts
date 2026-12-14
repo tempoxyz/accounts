@@ -1749,6 +1749,45 @@ describe('tempoId', () => {
     `)
   })
 
+  test.each(['before', 'after'] as const)(
+    'ignores app change observers added %s the end of a reconnected session',
+    async (when) => {
+      const config = createConfig({
+        chains,
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            store: await sessionStore(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports,
+      })
+      const connector = config.connectors[0]!
+      const events: string[] = []
+      connector.emitter.on('connect', () => {})
+      connector.emitter.on('disconnect', () => events.push('disconnect'))
+      await reconnect(config)
+      expect(config.state.connections.has(connector.uid)).toMatchInlineSnapshot(
+        `true`,
+      )
+
+      if (when === 'before') connector.emitter.on('change', () => {})
+      await (await connector.getInstance()).signOut()
+      if (when === 'after') connector.emitter.on('change', () => {})
+      expect(config.state.connections.has(connector.uid)).toMatchInlineSnapshot(
+        `false`,
+      )
+      await connector.disconnect()
+
+      expect(events).toMatchInlineSnapshot(`
+        [
+          "disconnect",
+        ]
+      `)
+    },
+  )
+
   test('emits no second disconnect when the instance already signed out', async () => {
     const config = createConfig({
       chains,
@@ -5398,6 +5437,7 @@ describe('machines.disconnect', () => {
     ) => readonly machines.disconnect.Event[]
   } = {
     'connection.start': () => [{ type: 'connection.start' }],
+    'listeners.action': () => [{ handler: listener, type: 'listeners.action' }],
     'listeners.connected': () => [
       {
         candidates: new WeakSet([listener]),
@@ -5437,6 +5477,7 @@ describe('machines.disconnect', () => {
   const traversal = {
     events: (snapshot: machines.disconnect.Snapshot) => [
       ...events['connection.start'](snapshot),
+      ...events['listeners.action'](snapshot),
       ...events['listeners.connected'](snapshot),
       ...events['listeners.disconnected'](snapshot),
       ...events['listeners.setup'](snapshot),
