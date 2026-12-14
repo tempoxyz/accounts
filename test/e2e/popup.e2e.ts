@@ -4,6 +4,7 @@
  * popup blocker, and a page whose `Cross-Origin-Opener-Policy` severs the popup's handle to it.
  * @module
  */
+import { Json } from 'ox'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -570,6 +571,61 @@ test.describe('popup', () => {
       release()
     }
   })
+
+  for (const [form, limit] of [
+    ['base units', 2n ** 256n],
+    [
+      'decimal',
+      '115792089237316195423570985008687907853269984665640564039457584007913129.639936',
+    ],
+  ] as const)
+    test(`refuses a ${form} limit above 256 bits without a second popup while the default dialog loads`, async ({
+      capture,
+      page,
+    }) => {
+      const query = new URLSearchParams({
+        accessKey: Json.stringify({
+          limits: [{ limit, token: Chain.ousd }],
+        }),
+        default: '1',
+        reauthorize: '0',
+      })
+      const popups: string[] = []
+      page.on('popup', (popup) => popups.push(popup.url()))
+      const { promise, resolve } = Promise.withResolvers<void>()
+      await page.route('**/assets/DefaultDialogLoader-*.js', async (route) => {
+        await promise
+        await route.continue()
+      })
+
+      try {
+        await page.goto(`${urls.dialog}?${query}`)
+
+        await test.step('keeps the first popup and opens no second popup', async () => {
+          await Playwright.popup(page, {
+            open: () =>
+              Playwright.start(page, {
+                name: 'Sign in in a popup without an access key',
+              }),
+          })
+          await Playwright.start(page, { name: 'Sign in in a popup' })
+          await Playwright.start(page, { name: 'Sign out' })
+
+          expect(popups).toEqual(['about:blank'])
+          expect(
+            await Playwright.outcome(page, {
+              name: 'Sign in in a popup without an access key',
+            }),
+          ).toMatchObject({
+            state: 'rejected',
+            value: { name: 'Accounts.SupersededError' },
+          })
+          await capture('invalid limit')
+        })
+      } finally {
+        resolve()
+      }
+    })
 
   test('honors signal abort, popup close, replacement, and sign-out while the default dialog chunk loads', async ({
     capture,

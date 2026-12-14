@@ -88,6 +88,7 @@ export class NodeRequiredError extends Error {
  * stored as ox's `Json`, so a `bigint` survives. Every string can name an entry, including
  * `constructor` and `__proto__`.
  *
+ * Parallel calls to `getItem` in one turn share a file read. Each call returns an independent value.
  * A read skips an expired entry, and a write deletes the expired entries.
  * A removal of an absent entry, and a write of the value and
  * expiry that an entry holds, such as a second sign-out's, write nothing, and create no file or
@@ -146,14 +147,30 @@ export function create(path?: string): Store.Store {
   // Writes run in order, so a later write never lands before an earlier one.
   let pending: Promise<unknown> = Promise.resolve()
 
-  /** Reads the file's entries, or none for a file that does not exist. */
-  async function read(): Promise<Record<string, Expiry.Entry<unknown>>> {
+  let batch:
+    | {
+        entries: ReturnType<typeof read>
+        keys: Set<string>
+        source: ReturnType<typeof readFile>
+      }
+    | undefined
+
+  /** Reads the file once for each group of parallel callers. */
+  async function readFile() {
     const { Fs } = node()
     const target = resolve()
     const text = await Fs.readFile(target, 'utf8').catch((error: unknown) => {
       if ((error as { code?: unknown }).code === 'ENOENT') return undefined
       throw error
     })
+    return { target, text }
+  }
+
+  /** Decodes independent entries for each caller, even when reads share the file's text. */
+  async function read(
+    source = readFile(),
+  ): Promise<Record<string, Expiry.Entry<unknown>>> {
+    const { target, text } = await source
     const entries = (() => {
       if (text === undefined) return {}
       try {
@@ -244,7 +261,19 @@ export function create(path?: string): Store.Store {
     },
     async getItem(key) {
       await pending.catch(() => undefined)
-      const entry = (await read())[key]
+      // A restore reads the chain and the session together. Close the batch before the I/O
+      // settles, so a later read sees a write of another process even while this read runs.
+      if (!batch) {
+        const source = readFile()
+        batch = { entries: read(source), keys: new Set(), source }
+        queueMicrotask(() => {
+          batch = undefined
+        })
+      }
+      // Decode the same bytes again only when two callers need independent copies of one value.
+      const entries = batch.keys.has(key) ? read(batch.source) : batch.entries
+      batch.keys.add(key)
+      const entry = (await entries)[key]
       if (!entry || Expiry.expired(entry)) return undefined
       return entry.value
     },

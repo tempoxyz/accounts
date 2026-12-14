@@ -85,6 +85,30 @@ function grants(target: BrowserContext | Page) {
 }
 
 test.describe('session', () => {
+  test('releases dropped instances on a shared memory store', async ({
+    capture,
+    page,
+  }) => {
+    await page.goto(`${passive}&store=memory&preload=0`)
+    await test.step('drops the peers after they open their channels', async () => {
+      expect(
+        (await Playwright.run(page, { name: 'Drop instances' })).value,
+      ).toBe(20)
+      await capture('dropped')
+    })
+
+    await test.step('keeps no session reader alive through a channel', async () => {
+      await expect
+        .poll(async () => {
+          await page.requestGC()
+          return (await Playwright.run(page, { name: 'Count live readers' }))
+            .value
+        })
+        .toBe(0)
+      await capture('collected')
+    })
+  })
+
   test('restores the session at a page load with no request for tokens', async ({
     capture,
     code,
@@ -766,6 +790,46 @@ test.describe('useSession', () => {
 
       await expect(page.locator('#history')).toHaveText('pending signedOut')
       await capture('signed out')
+    })
+  })
+
+  test('retries the session check on a mount after HTTP 408', async ({
+    capture,
+    errors,
+    page,
+  }) => {
+    const checks: string[] = []
+    await page.route(`${TempoId.url}/v1/auth/session`, (route) => {
+      checks.push(route.request().method())
+      const headers = {
+        'access-control-allow-credentials': 'true',
+        'access-control-allow-origin': Apps.web.url,
+      }
+      if (checks.length === 1) return route.fulfill({ headers, status: 408 })
+      return route.fulfill({ headers, json: { user: null } })
+    })
+    await page.clock.install()
+
+    await test.step('stays signed out after the timeout', async () => {
+      await page.goto(`${url}?preload=0`)
+
+      await expect(page.locator('#history')).toHaveText('pending signedOut')
+      expect(errors.splice(0)).toEqual([expect.stringContaining('408')])
+      await capture('signed out')
+    })
+
+    await test.step('checks once more only when a reader mounts', async () => {
+      await page.clock.runFor(30_001)
+      expect(checks).toEqual(['GET'])
+      await Playwright.run(page, {
+        name: 'Mount a reader without a session call',
+      })
+
+      await expect(page.locator('#history')).toHaveText(
+        'pending signedOut pending signedOut',
+      )
+      expect(checks).toEqual(['GET', 'GET'])
+      await capture('checked again')
     })
   })
 

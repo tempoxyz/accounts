@@ -2,6 +2,8 @@
 
 The end-to-end suite runs the package in Chromium, in small apps that use it as an app does. Each app signs a user in at a local Tempo ID, and acts on a local Tempo node. A second node serves a second chain, which an app switches to. The suite covers what a browser alone shows: the dialog's frame, a popup window, a redirect, the storage and the renewal of a session, a transaction that the access key signs, the cookie of a session that an app's backend holds, and a transaction whose fees a relay route pays. Tempo ID's own suite, in `tempoxyz/id`, covers Tempo ID's pages and API.
 
+The session suite also checks how long a page keeps each instance alive. It drops 20 instances on one memory store and asks Chromium to collect them. No session channel should keep a dropped instance alive.
+
 ## Model
 
 | Part                     | Role                                                                         |
@@ -284,6 +286,8 @@ One build serves every page. The server answers each path with the app's entry, 
 | `/mpp/`           | `dialog()`, then `mpp()`: each control pays one route of the MPP app                     |
 | `/wagmi/`         | The `tempoId` connector of a wagmi config: "Connect" signs in through the dialog         |
 
+On `/redirect/`, a callback with pending state but no code, error, or guest selection shows `invalid_request` without a token exchange.
+
 The page's query sets the options that a spec varies. Tempo ID matches a redirect URI exactly, so a page that is its own redirect URI, such as `/redirect/`, returns without its query. Its query thus sets only the request items of "Sign in" and the options of "Deposit".
 
 | Parameter          | Effect                                                                          |
@@ -363,6 +367,7 @@ The wagmi page shows the outcome of each hook of wagmi as the other pages show a
 - A transfer pays its fee in the token that it sends, and the fee counts against the limit of that token. Assert a remainder within a bound, not as an exact value.
 - A call that is no transfer names a limited token in `feeToken`, since the access key pays no fee in another token.
 - With `retry=0`, a refused transaction rejects with the node's error. Without it, the Viem client opens Tempo ID's page for the refusal, and the spec approves or closes it.
+- For a negative limit period, the dialog sign-in rejects with `invalid_period` and status 0 before the dialog opens.
 - Tempo ID refuses a sign-in of the app's own form with an `Accounts.RequestError`, and the browser logs the response. The spec asserts the log, and removes it from `errors`.
 
 ### Backend sessions and sponsorship

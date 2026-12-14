@@ -403,7 +403,7 @@ export function device(options: device.Options = {}) {
          *     carries the access key.
          *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
          *     33658.
-         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative, or a `funding`
+         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits, or a `funding`
          *     amount, currency, or token is malformed, with the `field`, such as `funding.amount`. The
          *     call throws before the request that carries the access key.
          *   - `empty_limits` or `empty_scopes` with status 0: `accessKey.limits` or

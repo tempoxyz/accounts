@@ -360,6 +360,44 @@ describe('email', () => {
     `)
   })
 
+  test('signIn refuses a limit above 256 bits before it sends the code', async () => {
+    const paths: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'tempo-example-web',
+      fetch(input, init) {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [email()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.email
+      .signIn({
+        accessKey: { limits: [{ limit: 2n ** 256n, token: 'ousd' }] },
+        code: '123456',
+        email: 'user@example.com',
+      })
+      .catch((error: Accounts.RequestError) => ({
+        field: error.field,
+        reason: error.reason,
+        status: error.status,
+      }))
+
+    expect(paths).toMatchInlineSnapshot('[]')
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "field": "accessKey.limits.0.limit",
+        "reason": "invalid_field",
+        "status": 0,
+      }
+    `)
+  })
+
   test('signIn refuses a code without exactly 6 digits with invalid_field and status 0, on a page and on a backend, before any request or prompt', async () => {
     const paths: string[] = []
     // Records the path of each request, which then fails with a network error.
@@ -518,21 +556,30 @@ describe('email', () => {
     )
   })
 
-  test('signIn throws RequestError, not TypeError, for a code that is no string, such as from an untyped request body', async () => {
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'tempo-example-web',
-      plugins: [email()],
-      store: Store.memory(),
-      url: 'http://127.0.0.1:9',
-    })
+  test.each([
+    { code: null },
+    { code: { toString: null } },
+    { code: ['123', '456'] },
+    { code: 123456 },
+  ])(
+    'signIn refuses a non-string code (%j) before verification',
+    async ({ code }) => {
+      const accounts = create()
 
-    const error = await accounts.email
-      .signIn({ code: null as never, email: 'user@example.com' })
-      .catch((error: unknown) => error)
+      const error = await accounts.email
+        .signIn({ code: code as never, email: 'user@example.com' })
+        .catch((error: unknown) => error)
 
-    expect(error instanceof Accounts.RequestError).toMatchInlineSnapshot(`true`)
-  })
+      expect(error instanceof Accounts.RequestError).toMatchInlineSnapshot(
+        `true`,
+      )
+      if (!(error instanceof Accounts.RequestError)) throw error
+      expect(error.field).toMatchInlineSnapshot(`"code"`)
+      expect(error.reason).toMatchInlineSnapshot(`"invalid_field"`)
+      expect(error.status).toMatchInlineSnapshot(`0`)
+    },
+  )
+
   test('signIn on an instance that loaded the stored refusals sends no chain that another instance on the same store refused since', async () => {
     // Tempo ID refuses the chain of the account's view as unlisted, and signs in without it.
     const verifies: string[] = []
