@@ -85,17 +85,26 @@ function grants(target: BrowserContext | Page) {
 }
 
 test.describe('session', () => {
-  test('reports a rejection without a reason to the error boundary', async ({
+  test('reports the authorization rejection to the error boundary', async ({
     capture,
     page,
   }) => {
-    await test.step('shows the failure of the authorization at the first mount', async () => {
+    await test.step('shows a rejection without a reason on mount', async () => {
       await page.goto(`${url}?preload=0&reauthorize=reject`)
 
       await expect(page.locator('#failure')).toHaveText(
         '{"message":"undefined","name":null}',
       )
       await capture('restore failed')
+    })
+
+    await test.step('shows the rejected function without calling it as a state updater', async () => {
+      await page.goto(`${url}?preload=0&reauthorize=reject-function`)
+
+      await expect(page.locator('#failure')).toHaveText(
+        JSON.stringify({ message: String(String), name: null }),
+      )
+      await capture('rejected function')
     })
   })
 
