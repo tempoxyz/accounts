@@ -1799,9 +1799,7 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   async function deferCheck(token: string) {
-    await queueCheck({ at: Date.now(), from: digest(token), to: token }).catch(
-      () => undefined,
-    )
+    await queueCheck({ at: Date.now(), from: digest(token), to: token })
   }
 
   /** Retries a replaced session's revocation only while its replacement still owns the store. */
@@ -1830,7 +1828,7 @@ export function create(options: create.Options): create.ReturnType {
         // revocations on its own; a stale queue row must not supersede its pending replacement.
         for (const { row, replaced } of unchecked.values())
           await queueCheck(row, replaced).catch(() => undefined)
-        const [known, stored, digests, queued] = await Promise.all([
+        const [known, stored, digests, persisted] = await Promise.all([
           rotations.read(),
           read({
             onError: () => {
@@ -1838,9 +1836,13 @@ export function create(options: create.Options): create.ReturnType {
             },
           }),
           revoked.read(),
-          unchecked.size ? [] : readQueue(),
+          readQueue(),
         ])
         if (unread || !known) return
+        const shadowed = new Set(unchecked.keys())
+        for (const { replaced } of unchecked.values())
+          if (replaced) shadowed.add(checkKey(replaced))
+        const queued = persisted.filter((row) => !shadowed.has(checkKey(row)))
         let entries = known
         const active = stored?.refreshToken && digest(stored.refreshToken)
         if (!active) {
@@ -1852,15 +1854,20 @@ export function create(options: create.Options): create.ReturnType {
           if (released.size) {
             entries = releaseOwners(entries, released)
             await store.setItem(`${name}:rotated`, entries)
-            await store.update?.(key, (value) => ({
-              result: undefined,
-              value: Array.isArray(value)
-                ? value.filter(
-                    (row: Rotation) =>
-                      !(row.deferred === 'signedOut' && released.has(row.from)),
-                  )
-                : value,
-            }))
+            // Once the journal records the release, a refused cleanup can wait for the next run.
+            await store
+              .update?.(key, (value) => ({
+                result: undefined,
+                value: Array.isArray(value)
+                  ? value.filter(
+                      (row: Rotation) =>
+                        !(
+                          row.deferred === 'signedOut' && released.has(row.from)
+                        ),
+                    )
+                  : value,
+              }))
+              .catch(() => undefined)
           }
           for (const check of queued) {
             const { from, to: token } = check
@@ -1870,7 +1877,8 @@ export function create(options: create.Options): create.ReturnType {
             // The send ID lives on this device, not at the issuer. Until a completed link
             // identifies the current token, neither loss of history nor expiry proves anything.
             if (last && pendingCheck(last)) {
-              if (!pending || last.from !== from) await queueCheck(last, check)
+              if (!pending || last.from !== from)
+                await queueCheck(last, check).catch(() => undefined)
               continue
             }
             if (pending && !last?.toDigest) continue
@@ -1899,14 +1907,16 @@ export function create(options: create.Options): create.ReturnType {
               await store.setItem(`${name}:rotated`, entries)
             }
             if (last && !last.toDigest) continue
-            await store.update?.(key, (value) => ({
-              result: undefined,
-              value: Array.isArray(value)
-                ? value.filter(
-                    (row: Rotation) => checkKey(row) !== checkKey(check),
-                  )
-                : value,
-            }))
+            await store
+              .update?.(key, (value) => ({
+                result: undefined,
+                value: Array.isArray(value)
+                  ? value.filter(
+                      (row: Rotation) => checkKey(row) !== checkKey(check),
+                    )
+                  : value,
+              }))
+              .catch(() => undefined)
           }
         }
         const handled = new Set(digests)
@@ -3941,7 +3951,7 @@ export function create(options: create.Options): create.ReturnType {
         // After a crash the saved primary may still name a spent predecessor. The journal is
         // authoritative even for a freshly launched instance that never saw the write fail.
         if (!entries) {
-          await deferCheck(revoking.refreshToken)
+          pendingWrite = await settle(deferCheck(revoking.refreshToken))
           revoking = undefined
         }
         const last = terminal
