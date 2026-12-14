@@ -1676,7 +1676,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     /** Emits the end of wagmi's connection to wagmi. */
     function endConnection() {
+      // wagmi removes its change listener only when it removes this connector's connection.
+      // An event before its pending connect publishes removes nothing, so raw cleanup can retry.
+      const listeners = config.emitter.listenerCount('change')
       config.emitter.emit('disconnect')
+      if (config.emitter.listenerCount('change') < listeners)
+        disconnects.send({ type: 'connection.removed' })
     }
 
     /** Emits the end of the session to the providers' listeners. */
@@ -2244,7 +2249,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         // A sign-in that commits during the sign-out holds a new session, which stays connected.
         if (context!.session.get()) {
           if (stale) disconnects.send({ type: 'connection.start' })
-        } else if (stale) endConnection()
+        } else if (!disconnects.getSnapshot().context.removed) endConnection()
       },
       getAccounts,
       getChainId,
@@ -2509,6 +2514,10 @@ export namespace machines {
     actions: {
       /** Ends wagmi's connection and the providers' sessions. The connector provides it. */
       end: () => {},
+      /** Acknowledges that wagmi removed this connection. */
+      remove: assign({ removed: true }),
+      /** A new connection has not been removed. */
+      reset: assign({ removed: false }),
       /** Counts a sign-out that settled. */
       finish: assign((args) => ({ runs: args.context.runs - 1 })),
       /** Counts a sign-out that started. */
@@ -2531,13 +2540,17 @@ export namespace machines {
       events: {} as disconnect.Event,
     },
   }).createMachine({
-    context: { runs: 0 },
+    context: { removed: false, runs: 0 },
     id: 'disconnect',
     initial: 'idle',
+    on: {
+      'connection.removed': { actions: 'remove' },
+      'connection.start': { actions: 'reset' },
+    },
     states: {
       clearing: {
         on: {
-          'connection.start': { target: 'signingOut' },
+          'connection.start': { actions: 'reset', target: 'signingOut' },
           'signOut.fail': [
             { actions: 'finish', guard: 'last', target: 'idle' },
             { actions: 'finish' },
@@ -2560,7 +2573,7 @@ export namespace machines {
       expired: {
         entry: 'end',
         on: {
-          'connection.start': { target: 'connected' },
+          'connection.start': { actions: 'reset', target: 'connected' },
           'session.change': { guard: 'addressed', target: 'idle' },
           'session.clear': { target: 'lapsed' },
           'signOut.start': { actions: 'start', target: 'clearing' },
@@ -2569,7 +2582,7 @@ export namespace machines {
       },
       held: {
         on: {
-          'connection.start': { target: 'connected' },
+          'connection.start': { actions: 'reset', target: 'connected' },
           'session.change': [
             { guard: 'addressed', target: 'connected' },
             { target: 'idle' },
@@ -2580,13 +2593,13 @@ export namespace machines {
       },
       idle: {
         on: {
-          'connection.start': { target: 'connected' },
+          'connection.start': { actions: 'reset', target: 'connected' },
           'signOut.start': { actions: 'start', target: 'clearing' },
         },
       },
       lapsed: {
         on: {
-          'connection.start': { target: 'connected' },
+          'connection.start': { actions: 'reset', target: 'connected' },
           'session.change': { guard: 'addressed', target: 'idle' },
           'signOut.start': { actions: 'start', target: 'clearing' },
         },
@@ -2612,12 +2625,18 @@ export namespace machines {
   export declare namespace disconnect {
     /** The machine's context. */
     type Context = {
+      /** Whether wagmi consumed a disconnect for the last connection. */
+      removed: boolean
       /** The sign-outs of `disconnect` in progress. */
       runs: number
     }
 
     /** An event of a connector. */
     type Event =
+      | {
+          /** wagmi removed its connection in response to a disconnect event. */
+          type: 'connection.removed'
+        }
       | {
           /** wagmi connected this connector here, at a `connect`, a `reconnect`, or a sign-in. */
           type: 'connection.start'

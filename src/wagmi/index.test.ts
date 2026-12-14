@@ -1392,6 +1392,44 @@ describe('tempoId', () => {
     `)
   })
 
+  test('clears a connection published after its session ended', async () => {
+    const writing = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          store: await sessionStore(),
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      storage: createStorage({
+        storage: {
+          getItem: () => null,
+          removeItem: () => {},
+          async setItem(name) {
+            if (name !== 'wagmi.recentConnectorId') return
+            writing.resolve()
+            await release.promise
+          },
+        },
+      }),
+      transports,
+    })
+    const connector = config.connectors[0]!
+    const instance = await connector.getInstance()
+    const connecting = connect(config, { connector })
+    await writing.promise
+    await instance.signOut()
+    release.resolve()
+    await connecting
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"connected"`)
+
+    await connector.disconnect()
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
   test('emits no second disconnect when the instance already signed out', async () => {
     const config = createConfig({
       chains,
@@ -4838,6 +4876,7 @@ describe('machines.disconnect', () => {
       snapshot: machines.disconnect.Snapshot,
     ) => readonly machines.disconnect.Event[]
   } = {
+    'connection.removed': () => [{ type: 'connection.removed' }],
     'connection.start': () => [{ type: 'connection.start' }],
     'session.change': () => [
       { addressed: false, type: 'session.change' },
@@ -4858,6 +4897,7 @@ describe('machines.disconnect', () => {
   /** The traversal of the machine's graph, keyed by the state. */
   const traversal = {
     events: (snapshot: machines.disconnect.Snapshot) => [
+      ...events['connection.removed'](snapshot),
       ...events['connection.start'](snapshot),
       ...events['session.change'](snapshot),
       ...events['session.clear'](snapshot),
