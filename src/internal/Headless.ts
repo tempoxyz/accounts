@@ -130,24 +130,13 @@ export async function complete(
         json: options.authorize,
         step: pending,
       }).catch(async (error: unknown) => {
-        // `webauthn_required` of `sign` is only its failed ceremony, before any request. The
-        // device holds the step's passkey, so a closed or pending prompt is the user's choice.
-        if (
-          !held ||
-          !(error instanceof RequestError) ||
-          error.reason !== 'webauthn_required'
-        )
-          throw error
-        try {
-          closed(error.cause)
-        } catch (thrown) {
-          if (thrown === error.cause) throw error
-          const user =
-            typeof options.user === 'function'
-              ? await options.user()
-              : options.user
-          if (user === null || user === body.user.id) aborted = thrown
-        }
+        const cancellation = closedStep(error, { held, verified: body.user.id })
+        if (!cancellation) throw error
+        const user =
+          typeof options.user === 'function'
+            ? await options.user()
+            : options.user
+        aborted = cancellation(user)
         throw aborted ?? error
       })
       return { sentAt, signed: await Api.json<Api.Headless>(response) }
@@ -418,6 +407,11 @@ export declare namespace post {
  * `DOMException`.
  */
 export function closed(error: unknown): never {
+  throw closedError(error) ?? error
+}
+
+/** Returns the cancellation of a closed or pending prompt, not of an unrelated refusal. */
+function closedError(error: unknown) {
   const cause = (
     error as
       | { cause?: { message?: unknown; name?: unknown } | undefined }
@@ -425,7 +419,7 @@ export function closed(error: unknown): never {
   )?.cause
   const name = cause?.name
   if (name === 'NotAllowedError' || name === 'AbortError')
-    throw Object.assign(new Error('The user closed the passkey prompt.'), {
+    return Object.assign(new Error('The user closed the passkey prompt.'), {
       cause: error,
       name: 'AbortError',
     })
@@ -437,13 +431,38 @@ export function closed(error: unknown): never {
     typeof cause?.message === 'string' &&
     /\bpending\b/i.test(cause.message)
   )
-    throw Object.assign(
+    return Object.assign(
       new Error(
         'Another passkey prompt is pending on the page. Complete or close it, then try again.',
       ),
       { cause: error, name: 'AbortError' },
     )
-  throw error
+}
+
+/**
+ * A closed step of the sign-in credential can keep the session. Decide against the current user
+ * after the prompt closes; other errors need no session read and keep the original refusal.
+ */
+export function closedStep(error: unknown, options: closedStep.Options) {
+  if (
+    !options.held ||
+    !(error instanceof RequestError) ||
+    error.reason !== 'webauthn_required'
+  )
+    return undefined
+  const abort = closedError(error.cause)
+  if (!abort) return undefined
+  return (user: string | null | undefined) =>
+    user === null || user === options.verified ? abort : undefined
+}
+
+export declare namespace closedStep {
+  type Options = {
+    /** Whether the options of the step allow the credential used for sign-in. */
+    held: boolean
+    /** The user verified by the sign-in. */
+    verified: string
+  }
 }
 
 /**
