@@ -606,7 +606,7 @@ test.describe('redirect', () => {
           __N: true,
           as: location.pathname + location.search + location.hash,
           key: 'checkout',
-          url: '/[tab]?tab=send&code=forged&iss=id&state=forged#amount',
+          url: '/[tab]?tab=send&guest=preview&guest=preview&code=forged&iss=id&state=app&state=forged#amount',
         },
         '',
       )
@@ -622,7 +622,30 @@ test.describe('redirect', () => {
         __N: true,
         as: Apps.web.paths.redirect + '#amount',
         key: 'checkout',
-        url: '/[tab]?tab=send#amount',
+        url: '/[tab]?tab=send&guest=preview&guest=preview&state=app#amount',
+      })
+      await capture('clean history entry')
+    })
+  })
+
+  test('falls back to the clean visible URL for an invalid Pages Router route', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() =>
+      history.replaceState({ __N: true, key: 'checkout', url: 'http://[' }, ''),
+    )
+    await page.goto(`${url}?tab=send&code=forged&state=forged#amount`)
+
+    await test.step('keeps the route key and finishes cleanup', async () => {
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      const path = Apps.web.paths.redirect + '?tab=send#amount'
+      expect(page.url()).toBe(`${url}?tab=send#amount`)
+      expect(await page.evaluate(() => history.state)).toEqual({
+        __N: true,
+        as: path,
+        key: 'checkout',
+        url: path,
       })
       await capture('clean history entry')
     })

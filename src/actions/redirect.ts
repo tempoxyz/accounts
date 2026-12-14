@@ -228,14 +228,34 @@ export function complete(
           '__N' in state &&
           state.__N === true
         ) {
-          const route = new URL(
-            'url' in state && typeof state.url === 'string' ? state.url : path,
-            url,
-          )
-          for (const name of callback) {
-            route.searchParams.delete(name)
-            for (const value of clean.searchParams.getAll(name))
-              route.searchParams.append(name, value)
+          let route = clean
+          if ('url' in state && typeof state.url === 'string') {
+            try {
+              route = new URL(state.url, url)
+            } catch {
+              // An unusable internal route falls back to the clean visible URL.
+            }
+          }
+          if (route !== clean) {
+            for (const name of callback) {
+              // Only remove values the visible URL lost. Rewrites can add their own route parameters.
+              const removed = new Map<string, number>()
+              for (const value of url.searchParams.getAll(name))
+                removed.set(value, (removed.get(value) ?? 0) + 1)
+              for (const value of clean.searchParams.getAll(name)) {
+                const n = removed.get(value)
+                if (n === 1) removed.delete(value)
+                else if (n) removed.set(value, n - 1)
+              }
+              if (!removed.size) continue
+              const values = route.searchParams.getAll(name)
+              route.searchParams.delete(name)
+              for (const value of values) {
+                const n = removed.get(value)
+                if (n) removed.set(value, n - 1)
+                else route.searchParams.append(name, value)
+              }
+            }
           }
           state = {
             ...state,
