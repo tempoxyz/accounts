@@ -350,16 +350,16 @@ export function create(
    * runs without it.
    */
   async function exclusive(id: string, refused?: string) {
-    if (!store.lock) return refresh(id, refused)
+    if (!store.lock) return refresh(id, { refused })
     let started = false
     return await store
       .lock(refreshKey(id), () => {
         started = true
-        return refresh(id, refused)
+        return refresh(id, { refused })
       })
       .catch((error: unknown) => {
         if (started) throw error
-        return refresh(id, refused)
+        return refresh(id, { refused })
       })
   }
 
@@ -423,7 +423,7 @@ export function create(
    * stays, and one of them that can refresh refreshes under the lock.
    */
   async function expire(id: string) {
-    for (;;) {
+    for (let attempt = 0; attempt < expiryAttempts; attempt++) {
       const stored = await replace(id, {
         matches: (current) => {
           if (!current || renewable(current)) return false
@@ -434,6 +434,7 @@ export function create(
       if (renewable(stored)) return exclusive(id)
       // The replacement expired after the comparison. Compare again rather than remove it by ID.
     }
+    throw new Error('Session expiry could not confirm the stored session.')
   }
 
   /**
@@ -443,8 +444,17 @@ export function create(
    */
   async function refresh(
     id: string,
-    refused?: string,
+    options: { attempt?: number | undefined; refused?: string | undefined },
   ): Promise<Stored | undefined> {
+    const { attempt = 1, refused } = options
+    // Replicas may disagree on every read. Release the refresh lock rather than retry forever.
+    function replacement(current: Stored | undefined) {
+      if (!current || usable(current)) return current
+      if (attempt >= expiryAttempts)
+        throw new Error('Session expiry could not confirm the stored session.')
+      return refresh(id, { attempt: attempt + 1, refused })
+    }
+
     const stored = await read(id)
     if (!stored) return stored
     // A SIWE session holds no tokens, so it ends at its expiry.
@@ -453,7 +463,7 @@ export function create(
       const current = await replace(id, {
         matches: (value) => value?.method === 'siwe' && !serves(value),
       })
-      return current && (usable(current) ? current : refresh(id, refused))
+      return replacement(current)
     }
     if (stored.accessKey && AccessKey.expired(stored.accessKey)) {
       // The session can no longer act, so it ends without a refresh. The deletion comes first, so no
@@ -469,7 +479,7 @@ export function create(
           !!value.accessKey &&
           AccessKey.expired(value.accessKey),
       })
-      if (current) return usable(current) ? current : refresh(id, refused)
+      if (current) return replacement(current)
       if (!refreshToken) return undefined
       const sent = unknown.has(refreshToken) || revoked.has(refreshToken)
       revoked.delete(refreshToken)
@@ -494,7 +504,7 @@ export function create(
             ? !fresh(value) || value.accessToken === refused
             : !serves(value)),
       })
-      if (current) return usable(current) ? current : refresh(id, refused)
+      if (current) return replacement(current)
       if (refreshToken) revoked.delete(refreshToken)
       return undefined
     }
@@ -1607,6 +1617,9 @@ export declare namespace start {
 
 /** Unpadded URL-safe Base64 for session IDs. */
 const base64url = { pad: false, url: true } as const
+
+/** Maximum comparisons before a session expiry defers to a later request. */
+const expiryAttempts = 3
 
 /**
  * A session ID: 1 to 128 characters of URL-safe Base64's alphabet. The name of an instance's own

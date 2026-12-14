@@ -67,6 +67,45 @@ describe('backend', () => {
     expect(saved?.method).toBe('tempo-id')
   })
 
+  test('stops refresh when the read and the conditional deletion keep finding different expired access keys', async () => {
+    const primary = Store.memory()
+    const replica = Store.memory()
+    const id = 'existing_session'
+    let comparisons = 0
+    const accounts = instance({
+      store: Store.from({
+        ...replica,
+        update(key, fn) {
+          if (++comparisons > 3) throw new Error('Unexpected extra comparison.')
+          return primary.update!(key, fn)
+        },
+      }),
+    })
+    await Promise.all([
+      instance({ store: primary }).backend.save({
+        id,
+        session: session({ expiry: -60, refreshToken: 'primary-token' }),
+      }),
+      accounts.backend.save({
+        id,
+        session: session({ expiry: -60, refreshToken: 'replica-token' }),
+      }),
+    ])
+
+    await expect(
+      accounts.backend.get({ id }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: Session expiry could not confirm the stored session.]`,
+    )
+    expect(comparisons).toMatchInlineSnapshot(`3`)
+    expect(await primary.getItem(`tempo-id:session:${id}`)).toBeDefined()
+
+    await accounts.backend.save({ id, session: session({ expiry: 3600 }) })
+    expect((await accounts.backend.get({ id }))?.method).toMatchInlineSnapshot(
+      `"tempo-id"`,
+    )
+  })
+
   test('returns undefined for a session whose access key expired, and deletes it', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
