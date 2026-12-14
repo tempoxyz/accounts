@@ -12,7 +12,7 @@ import type * as Funding from '../internal/Funding.js'
 import * as Login from '../internal/Login.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
-import type { Permissions } from '../Permissions.js'
+import type { WithAccount, WithAddress } from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 
@@ -1122,9 +1122,17 @@ export function redirect(options: redirect.Options = {}) {
 
 /** Copies the permission values that the browser request reads after the store settles. */
 function copyPermissions(
-  value: Permissions | SignIn.External,
-): Permissions | SignIn.External {
-  const { chainId, expiry, limits, scopes, ...key } = value
+  value: WithAccount | WithAddress,
+): WithAccount | WithAddress {
+  const { chainId, expiry, limits, scopes } = value
+  const key = (() => {
+    if ('address' in value) {
+      const { access, address, type, witness } = value
+      return { access, address, type, witness }
+    }
+    const { account, publicKey, type } = value
+    return publicKey === undefined ? { account } : { publicKey, type }
+  })()
   return {
     ...key,
     chainId,

@@ -433,6 +433,68 @@ describe('redirect', () => {
     expect(opens).toMatchInlineSnapshot(`2`)
   })
 
+  test('keeps each account named by the default addressed access key', async () => {
+    const accountsNamed = [
+      '0x1111111111111111111111111111111111111111',
+      '0x2222222222222222222222222222222222222222',
+    ] as const
+    const requests: { account: string; keyType: string; witness: string }[] = []
+    let reads = 0
+    const accounts = Accounts.create({
+      accessKey() {
+        const access = accountsNamed[reads++]!
+        const permissions = {
+          address: '0x3333333333333333333333333333333333333333',
+          expiry: '1d',
+          limits: [{ limit: '1', token: 'ousd' }],
+        } satisfies Permissions.WithAddress
+        Object.setPrototypeOf(permissions, {
+          get access() {
+            return access
+          },
+          type: 'p256',
+          witness: `0x${'44'.repeat(32)}`,
+        })
+        return permissions
+      },
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            const encoded = new URL(url).searchParams.get('key_authorization')!
+            const { account, keyType, witness } = JSON.parse(
+              Buffer.from(encoded, 'base64url').toString(),
+            ) as (typeof requests)[number]
+            requests.push({ account, keyType, witness })
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await Promise.all([accounts.redirect.signIn(), accounts.redirect.signIn()])
+
+    expect(requests.sort((a, b) => a.account.localeCompare(b.account)))
+      .toMatchInlineSnapshot(`
+        [
+          {
+            "account": "0x1111111111111111111111111111111111111111",
+            "keyType": "p256",
+            "witness": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          },
+          {
+            "account": "0x2222222222222222222222222222222222222222",
+            "keyType": "p256",
+            "witness": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          },
+        ]
+      `)
+  })
+
   test('reads the access key once for a system browser sign-in', async () => {
     let reads = 0
     let opens = 0
