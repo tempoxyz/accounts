@@ -1727,14 +1727,18 @@ export function mpp(options: mpp.Options = {}) {
         // timeout, keeps the instance's session, as the core actions' reloads do. A browser's
         // tabs, and the instances on a `local` store with `connect`, receive each sign-out as a
         // message, whose handler also runs the plugins' hooks, so they read nothing.
-        const checkStored = async () => {
+        const checkStored = async (signal: AbortSignal | undefined) => {
+          if (signal?.aborted) throw Retry.aborted(signal)
           check()
           if (messaged(instance.config.store)) return
           if (fresh) {
             fresh = false
             return
           }
-          await context.session.reload().catch(() => undefined)
+          await Retry.abortable(
+            context.session.reload().catch(() => undefined),
+            { signal },
+          )
           check()
         }
         // The calls of `close` in progress. Their final voucher signs the amount spent, so the access
@@ -1760,12 +1764,18 @@ export function mpp(options: mpp.Options = {}) {
             'replayable' | 'signal'
           > = {},
         ) =>
-          retried(send, {
-            ...request,
-            accessKey,
-            kinds: ['balance'],
-            overrides,
-          })
+          retried(
+            async () => {
+              await checkStored(request.signal)
+              return send()
+            },
+            {
+              ...request,
+              accessKey,
+              kinds: ['balance'],
+              overrides,
+            },
+          )
         // The manager's getters read its own state, so the guard inherits them.
         return Object.create(manager, {
           close: {
@@ -1780,29 +1790,17 @@ export function mpp(options: mpp.Options = {}) {
           },
           fetch: {
             value: (...args: Parameters<mpp.SessionManager['fetch']>) =>
-              funded(
-                async () => {
-                  await checkStored()
-                  return manager.fetch(...args)
-                },
-                {
-                  replayable: () => resendable(...args),
-                  signal: signalOf(...args),
-                },
-              ).catch(rethrow),
+              funded(() => manager.fetch(...args), {
+                replayable: () => resendable(...args),
+                signal: signalOf(...args),
+              }).catch(rethrow),
           },
           sse: {
             value: (...args: Parameters<mpp.SessionManager['sse']>) =>
-              funded(
-                async () => {
-                  await checkStored()
-                  return manager.sse(...args)
-                },
-                {
-                  replayable: () => resendable(...args),
-                  signal: signalOf(...args),
-                },
-              ).catch(rethrow),
+              funded(() => manager.sse(...args), {
+                replayable: () => resendable(...args),
+                signal: signalOf(...args),
+              }).catch(rethrow),
           },
           topUp: {
             value: (...args: Parameters<mpp.SessionManager['topUp']>) => {
@@ -1810,7 +1808,6 @@ export function mpp(options: mpp.Options = {}) {
               // channel while the deposit page shows, and the retry must not top up that one.
               const channelId = manager.channelId
               return funded(async () => {
-                await checkStored()
                 if (manager.channelId !== channelId)
                   throw new Error(
                     "Invalid top-up: the session's channel changed while the top-up waited. Call `topUp` again, which tops up the current channel.",
@@ -1821,13 +1818,9 @@ export function mpp(options: mpp.Options = {}) {
           },
           ws: {
             value: (...args: Parameters<mpp.SessionManager['ws']>) =>
-              funded(
-                async () => {
-                  await checkStored()
-                  return manager.ws(...args)
-                },
-                { signal: args[1]?.signal },
-              ).catch(rethrow),
+              funded(() => manager.ws(...args), {
+                signal: args[1]?.signal,
+              }).catch(rethrow),
           },
         }) as mpp.SessionManager
       }
@@ -1996,7 +1989,7 @@ export declare namespace mpp {
      * An abort of a request's `signal`, as of the `signal` of `retry`, rejects the payment with the
      * signal's reason. The screen closes once no payment or transaction waits on it, so a screen
      * that another payment shares stays open. A session manager's `fetch`, `sse`, and `ws` take the
-     * `signal` of their `init`.
+     * `signal` of their `init`. An abort also ends the wait for the session manager's store read.
      *
      * A screen stays open while the instance's session can change, such as through a sign-in in
      * another tab. If the session then names another user, or holds no access key of the Tempo

@@ -1850,6 +1850,51 @@ describe('mpp', () => {
     `)
   })
 
+  test(
+    'aborts a session manager request while its Postgres read waits for a transaction',
+    { timeout: 30_000 },
+    async () => {
+      const database = new PGlite()
+      onTestFinished(() => database.close())
+      const reads: string[] = []
+      const store = Store.postgres({
+        query: (text, values) => {
+          reads.push(text)
+          return database.query(text, [...values])
+        },
+      })
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const accounts = instance({ store })
+      await accounts.session.get()
+      const manager = accounts.mpp.session()
+      const controller = new AbortController()
+      const errors: unknown[] = []
+
+      // The transaction holds the connection until the request rejects.
+      await database.transaction(async () => {
+        reads.length = 0
+        const request = manager
+          .fetch('http://127.0.0.1:9', {
+            signal: controller.signal,
+          })
+          .catch((error: unknown) => errors.push(error))
+        await expect.poll(() => reads.length).toBe(1)
+        controller.abort(new Error('The request timed out.'))
+
+        await expect.poll(() => errors.length).toBe(1)
+        await request
+        expect(errors).toMatchInlineSnapshot(`
+        [
+          [Error: The request timed out.],
+        ]
+      `)
+      })
+    },
+  )
+
   test("rejects a charge with the reason of the request's signal when it aborts during a store read that stalls", async () => {
     const memory = Store.memory()
     const controller = new AbortController()
