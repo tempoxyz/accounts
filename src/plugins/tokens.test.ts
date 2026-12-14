@@ -210,7 +210,7 @@ describe('tokens', () => {
     `)
   })
 
-  test('userInfo sends the access token of a token that verifyAccessToken returned, and refuses a copy of it', async () => {
+  test('userInfo sends the token verified from a multi-space Bearer header, and refuses a copy of the verified token', async () => {
     const keys = await issuer()
     const authorizations: (string | null)[] = []
     const accounts = instance({
@@ -225,7 +225,7 @@ describe('tokens', () => {
     })
     const accessToken = await keys.sign()
     const token = await accounts.tokens.verifyAccessToken(
-      request({ authorization: `Bearer ${accessToken}` }),
+      request({ authorization: `Bearer  ${accessToken}` }),
     )
 
     const user = await accounts.tokens.userInfo({ accessToken: token! })
