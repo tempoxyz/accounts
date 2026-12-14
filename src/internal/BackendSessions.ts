@@ -418,9 +418,15 @@ export function create(
       return undefined
     }
 
+    const tag = stored.tag
+    const stillCurrent = (current: Stored | undefined) =>
+      current?.method !== 'siwe' &&
+      current?.tag === tag &&
+      refreshTokenOf(current) === refreshToken
+
     /**
      * Writes the refresh's result, or deletes the session when `next` is absent, only while the store
-     * still holds the refresh token that the refresh read. Otherwise a save, another sign-in, or an
+     * still holds the refresh token and sign-in tag that the refresh read. Otherwise a save, another sign-in, or an
      * `end` replaced or deleted the session, which stays so. With `update`, the check and the write
      * are one step, so an `end` of another process between them keeps the session ended.
      */
@@ -436,8 +442,7 @@ export function create(
               const parsed = parse(id, value)
               // A session of another owner reads as absent, as `read` reads it.
               const current = parsed && owns(owner, parsed) ? parsed : undefined
-              if (refreshTokenOf(current) !== refreshToken)
-                throw { current, tag: replaced }
+              if (!stillCurrent(current)) throw { current, tag: replaced }
               return {
                 ...(next ? lifetime(next) : {}),
                 result: next,
@@ -452,7 +457,7 @@ export function create(
           })
       }
       const current = await read(id)
-      if (refreshTokenOf(current) !== refreshToken) return current
+      if (!stillCurrent(current)) return current
       if (next) await store.setItem(sessionKey(id), next, lifetime(next))
       else await store.removeItem(sessionKey(id))
       return next
@@ -514,6 +519,11 @@ export function create(
   }
 
   async function get(options: get.Options): Promise<get.ReturnType> {
+    const stored = await getStored(options)
+    return stored && view(stored, options.id)
+  }
+
+  async function getStored(options: get.Options): Promise<Stored | undefined> {
     const { id } = options
     // A save in progress replaces the session, so the read waits for it.
     await saving.get(id)?.catch(() => undefined)
@@ -523,14 +533,14 @@ export function create(
     const before = guarded()
     if (before) {
       await before.catch(() => undefined)
-      return get(options)
+      return getStored(options)
     }
     const inProgress = refreshes.get(id)
     const stored = inProgress ? await inProgress : await read(id)
     const after = guarded()
     if (after) {
       await after.catch(() => undefined)
-      return get(options)
+      return getStored(options)
     }
     if (!stored || ending.has(id)) return undefined
     // An API refused the access token that the session still holds, such as after Tempo ID ended the
@@ -539,10 +549,10 @@ export function create(
       stored.method !== 'siwe' &&
       stored.accessToken === options.refused &&
       !stored.renewed
-    if (!refused && usable(stored)) return view(stored, id)
+    if (!refused && usable(stored)) return stored
     // A session without a refresh token never refreshes, so it takes no refresh lock: it serves
     // until its access token expires, as `refresh` serves it, and otherwise `expire` ends it.
-    if (!renewable(stored) && serves(stored)) return view(stored, id)
+    if (!renewable(stored) && serves(stored)) return stored
 
     // The map entry is set before the refresh's first await, so every later read shares it, and a
     // save or a callback that starts later waits for it.
@@ -553,8 +563,7 @@ export function create(
         : expire(id)
       ).finally(() => refreshes.delete(id))
     refreshes.set(id, refreshing)
-    const next = await refreshing
-    return next && view(next, id)
+    return refreshing
   }
 
   const sessions: create.ReturnType = {
@@ -952,11 +961,15 @@ export function create(
       })
     },
     get,
-    async headers(options) {
-      const session = await get({ id: options.id, refused: options.refused })
+    async headers(options, onGrant) {
+      const session = await getStored({
+        id: options.id,
+        refused: options.refused,
+      })
       if (!session || session.method === 'siwe') return undefined
       // Every API refuses a token that another DPoP key binds, so the request goes unsent.
       Api.checkBound(auth, { accessToken: session.accessToken })
+      if (session.tag) onGrant?.(session.tag)
       return Api.tokenHeaders(auth, {
         accessToken: session.accessToken,
         method: options.method,
@@ -1196,9 +1209,11 @@ export declare namespace create {
      * Returns the headers that send the session's access token to `url` with `method`, after a
      * refresh if necessary: a `DPoP` proof with the key that bound the token, or a Bearer token.
      * Returns `undefined` without a session, and for a SIWE session, which holds no access token.
+     * Reports the sign-in tag from the same read to `onGrant`, when the stored session has one.
      */
     headers: (
       options: headers.Options,
+      onGrant?: (tag: string) => void,
     ) => Promise<Record<string, string> | undefined>
     /**
      * Stores a challenge of the session `id`, with an `expiresAt` of the challenge's expiry: the
@@ -1450,6 +1465,14 @@ export declare namespace get {
 }
 
 export declare namespace headers {
+  /** One read of the adapter, with the sign-in tag separate from the HTTP headers. */
+  type Credential = {
+    /** The sign-in tag, when the adapter reports one. */
+    grant: string | undefined
+    /** The headers to send with the request. */
+    headers: Record<string, string>
+  }
+
   type Options = Pick<get.Options, 'refused'> & {
     /** The session ID. */
     id: string
@@ -1632,16 +1655,17 @@ type StoredTempoId = Omit<BackendSession, 'account' | 'id' | 'method'> & {
    */
   renewed?: true | undefined
   /**
-   * The tag of the session's entry in the index of its `sid`, which a store without `indexes`
-   * keeps elsewhere. A refresh keeps it, and the deletion of the session drops it. Absent without
-   * a `sid`, and in an entry of an earlier release.
+   * The tag of this sign-in. A refresh keeps it. When the session names a `sid`, its index
+   * uses the same tag. An earlier entry can lack it.
    */
   tag?: string | undefined
 }
 
-/** Returns `stored` with `tag`, which only a session with a `sid` keeps. */
+/** Records the sign-in tag for the logout index and for requests that sign each redirect. */
 function tagged(stored: StoredTempoId, tag: string | undefined): StoredTempoId {
-  return tag !== undefined && stored.sid ? { ...stored, tag } : stored
+  return tag !== undefined && (stored.sid || Api.bound(stored.accessToken))
+    ? { ...stored, tag }
+    : stored
 }
 
 /** Returns whether `session` is a SIWE session, whose stored form is itself. */
@@ -1828,22 +1852,43 @@ function claims(token: string | undefined) {
 }
 
 /**
- * Returns whether two authorization headers from the session adapter represent the same credential
- * or a renewal of the same DPoP grant. A changed token without a complete binding never matches.
+ * Returns whether the redirected request can use the next read of its DPoP credential.
+ * A changed token needs the original sign-in tag and matching claims. An earlier adapter
+ * reports no tag, so only the original token can follow.
  */
-export function sameCredential(first: string, next: string) {
-  if (first === next) return true
+export function sameCredential(
+  first: headers.Credential,
+  next: headers.Credential,
+) {
+  const authorization = first.headers.authorization
+  const candidate = next.headers.authorization
+  if (
+    !authorization ||
+    !candidate ||
+    !first.headers.dpop ||
+    !next.headers.dpop ||
+    first.grant !== next.grant
+  )
+    return false
+  if (authorization === candidate) return true
+  if (!first.grant) return false
+
   const binding = (authorization: string) => {
     const match = /^DPoP ([^ ]+)$/i.exec(authorization)
     const value = claims(match?.[1])
     if (!value) return undefined
-    const { aud, client_id, cnf, iss, sid, sub } = value
+    const { aud, client_id, cnf, iss, org_id, org_role, scope, sid, sub } =
+      value
     const jkt = (cnf as { jkt?: unknown } | null)?.jkt
     const audiences = Array.isArray(aud) ? aud : [aud]
     if (
       ![client_id, iss, sid, sub, jkt].every(
         (part) => typeof part === 'string' && part.length > 0,
       ) ||
+      (org_id !== undefined && (typeof org_id !== 'string' || !org_id)) ||
+      (org_role !== undefined &&
+        (!org_id || typeof org_role !== 'string' || !org_role)) ||
+      (scope !== undefined && typeof scope !== 'string') ||
       !audiences.length ||
       !audiences.every(
         (part): part is string => typeof part === 'string' && part.length > 0,
@@ -1856,11 +1901,16 @@ export function sameCredential(first: string, next: string) {
       sid,
       sub,
       jkt,
+      org_id,
+      org_role,
+      scope === undefined
+        ? null
+        : [...new Set(scope.split(' ').filter(Boolean))].sort(),
       [...new Set(audiences)].sort(),
     ])
   }
-  const left = binding(first)
-  return left !== undefined && left === binding(next)
+  const left = binding(authorization)
+  return left !== undefined && left === binding(candidate)
 }
 
 /** Returns the refresh token of a stored session, or `undefined` for a SIWE session or none. */

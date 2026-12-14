@@ -174,14 +174,15 @@ export function durableObject(
         )
         return wire && current(Rpc.fromWire(wire), options.id)
       },
-      async headers(options) {
+      async headers(options, onGrant) {
         if (!named(options.id)) return undefined
-        return Rpc.unwrap(
-          await stub(options.id).headers({
-            ...options,
-            ...settings,
-          }),
-        )
+        const result = await stub(options.id).headers({
+          ...options,
+          ...settings,
+        })
+        const headers = Rpc.unwrap(result)
+        if (headers && result.grant) onGrant?.(result.grant)
+        return headers
       },
       async issue(options) {
         Rpc.unwrap(await stub(options.id).issue({ ...options, ...settings }))

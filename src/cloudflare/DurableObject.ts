@@ -372,10 +372,15 @@ export function sessions<env>(
       return Rpc.wrap(() => this.#store.getItem(options.key))
     }
 
-    headers(options: sessions.Call<BackendSessions.headers.Options>) {
-      return Rpc.wrap(async () =>
-        (await this.#sessions(options)).headers(options),
+    async headers(options: sessions.Call<BackendSessions.headers.Options>) {
+      let grant: string | undefined
+      const result = await Rpc.wrap(async () =>
+        (await this.#sessions(options)).headers(options, (tag) => {
+          grant = tag
+        }),
       )
+      // The tag belongs to the RPC result, never to the HTTP headers sent to the API.
+      return result.ok && grant ? { ...result, grant } : result
     }
 
     issue(options: sessions.Call<BackendSessions.issue.Options>) {
@@ -687,9 +692,12 @@ export declare namespace sessions {
     /** Returns the value of the object's entry at `key`, or `undefined`. */
     getItem: (options: { key: string }) => Promise<Rpc.Result<unknown>>
     /** Returns the headers that send the session's access token, signed with the object's key. */
-    headers: (
-      options: Call<BackendSessions.headers.Options>,
-    ) => Promise<Rpc.Result<Record<string, string> | undefined>>
+    headers: (options: Call<BackendSessions.headers.Options>) => Promise<
+      Rpc.Result<Record<string, string> | undefined> & {
+        /** The sign-in tag of these headers. An earlier object reports none. */
+        grant?: string | undefined
+      }
+    >
     /**
      * Stores a challenge of the session: its SIWE sign-in's, or an approval's. The `siwe` plugin
      * stores each challenge with `issue` and spends it with `take`, in the object of its session

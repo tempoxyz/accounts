@@ -371,7 +371,8 @@ export function backend(options: backend.Options) {
          * once with its reason, also during a refresh, which continues for the session's other reads.
          *
          * After a redirect outside a page, only the hop that sent the token retries. A renewed DPoP
-         * token may follow the redirect if its issuer, app, session, subject, audiences and key match.
+         * token may follow only within the original sign-in, with unchanged issuer, app, session, subject,
+         * audiences, organization, scopes and proof key. Without a sign-in tag, only the original token may follow.
          * In a page, the browser hides the hops. Only a GET or HEAD that ends at the original origin can retry,
          * and it starts at the original URL.
          *
@@ -406,11 +407,6 @@ export function backend(options: backend.Options) {
           })()
           let method = (init.method ?? 'GET').toUpperCase()
           const redirects: Api.tokenFetch.Redirects = new WeakMap()
-          let credential: string | undefined
-          const matches = (authorization: string | undefined) =>
-            credential === undefined ||
-            (authorization !== undefined &&
-              BackendSessions.sameCredential(credential, authorization))
           // The sessions sign the request with the configuration that redeemed the tokens, such as a
           // Durable Object's, whose DPoP key bound them. The proof holds `nonce`, or else the API's
           // last nonce.
@@ -422,16 +418,41 @@ export function backend(options: backend.Options) {
               url?: URL | undefined
             } = {},
           ) => {
-            const tokenHeaders = await sessions.headers({
-              id: parameters.id,
-              method: options.method ?? method,
-              nonce: options.nonce ?? nonces.get(url.origin),
-              refused: options.refused,
-              url: (options.url ?? url).href,
-            })
+            let grant: string | undefined
+            const tokenHeaders = await sessions.headers(
+              {
+                id: parameters.id,
+                method: options.method ?? method,
+                nonce: options.nonce ?? nonces.get(url.origin),
+                refused: options.refused,
+                url: (options.url ?? url).href,
+              },
+              (tag) => {
+                grant = tag
+              },
+            )
             // An adapter can name the headers in any case, such as `DPoP`, so the call reads them
             // in lower case.
-            return tokenHeaders && Object.fromEntries(new Headers(tokenHeaders))
+            return (
+              tokenHeaders && {
+                grant,
+                headers: Object.fromEntries(new Headers(tokenHeaders)),
+              }
+            )
+          }
+          // An abort during a slow refresh or the read of a slow body rejects at once with the
+          // signal's reason, as in `session.fetch`, so a caller tells a cancellation from a refusal.
+          const signal = init.signal ?? undefined
+          const first = await abortable(() => headers(), signal)
+          if (!first) return undefined
+          let redirected = false
+          const matches = (next: BackendSessions.headers.Credential) => {
+            if (redirected) return BackendSessions.sameCredential(first, next)
+            // A retry can itself redirect. Never switch a known DPoP grant before that hop.
+            return (
+              !first.headers.dpop ||
+              (!!next.headers.dpop && first.grant === next.grant)
+            )
           }
           const send = async (tokenHeaders: Record<string, string>) => {
             let current = tokenHeaders.dpop
@@ -463,19 +484,18 @@ export function backend(options: backend.Options) {
                           }),
                         signal,
                       )
-                      credential ??= tokenHeaders.authorization
+                      redirected = true
                       if (
-                        !credential ||
-                        !next?.dpop ||
-                        !next.authorization ||
-                        !matches(next.authorization)
+                        !next?.headers.authorization ||
+                        !next.headers.dpop ||
+                        !matches(next)
                       )
                         throw new TypeError(
                           'The session changed before the redirected request.',
                         )
                       return {
-                        authorization: next.authorization,
-                        dpop: next.dpop,
+                        authorization: next.headers.authorization,
+                        dpop: next.headers.dpop,
                       }
                     }
                   : undefined,
@@ -495,9 +515,6 @@ export function backend(options: backend.Options) {
               nonces.set(url.origin, next)
             return response
           }
-          // An abort during a slow refresh or the read of a slow body rejects at once with the
-          // signal's reason, as in `session.fetch`, so a caller tells a cancellation from a refusal.
-          const signal = init.signal ?? undefined
           /**
            * Sends the request, and sends it once more with a proof of the nonce that a
            * `use_dpop_nonce` refusal names (RFC 9449 §9), as `Actions.fetch` does. Returns the
@@ -524,22 +541,23 @@ export function backend(options: backend.Options) {
             // Sessions that ignore `nonce`, such as of an earlier release, sign no proof of it, which
             // the API refuses again, so the call sends no second request.
             const firstToken = accessTokenOf(first.sent)
-            const provedToken = proved && accessTokenOf(proved)
+            const provedToken = proved && accessTokenOf(proved.headers)
             if (
-              !proved?.dpop ||
-              !matches(proved.authorization) ||
-              Api.proofNonce(proved.dpop) !== nonce ||
+              !proved?.headers.dpop ||
+              !matches(proved) ||
+              Api.proofNonce(proved.headers.dpop) !== nonce ||
               (firstToken &&
                 provedToken &&
                 !Api.sameAudience(firstToken, { other: provedToken }))
             )
               return first
             void response.body?.cancel().catch(() => undefined)
-            return { response: await send(proved), sent: proved }
+            return {
+              response: await send(proved.headers),
+              sent: proved.headers,
+            }
           }
-          const tokenHeaders = await abortable(() => headers(), signal)
-          if (!tokenHeaders) return undefined
-          const { response, sent } = await attempt(tokenHeaders)
+          const { response, sent } = await attempt(first.headers)
           const target = redirects.get(response)
           if (response.redirected && !target && !response.ok) return response
           const refuses = await abortable(
@@ -556,7 +574,7 @@ export function backend(options: backend.Options) {
             target?.init.headers.get('authorization')?.split(' ')[1] ??
             accessTokenOf(sent)
           if (target) {
-            if (sent.dpop) credential ??= sent.authorization
+            if (first.headers.dpop || sent.dpop) redirected = true
             // The adapter supplies fresh token headers. Carry forward only the caller's headers
             // that the redirect kept, not other credentials from the adapter's earlier read.
             const headers = new Headers()
@@ -570,11 +588,10 @@ export function backend(options: backend.Options) {
             () => headers({ refused }).catch(() => undefined),
             signal,
           )
-          const nextToken = renewed && accessTokenOf(renewed)
+          const nextToken = renewed && accessTokenOf(renewed.headers)
           if (
             !renewed ||
-            (credential !== undefined && !renewed.dpop) ||
-            !matches(renewed.authorization) ||
+            !matches(renewed) ||
             nextToken === refused ||
             (refused &&
               nextToken &&
@@ -583,7 +600,7 @@ export function backend(options: backend.Options) {
           )
             return response
           void response.body?.cancel().catch(() => undefined)
-          const result = (await attempt(renewed)).response
+          const result = (await attempt(renewed.headers)).response
           return response.redirected ? Api.afterRedirect(result) : result
         },
         /**
@@ -872,7 +889,7 @@ export function backend(options: backend.Options) {
         const session = sealed
           ? await unseal({ id, parsed, sealed, tag })
           : localSessions
-            ? await localSessions.complete({ id, url: parsed })
+            ? await localSessions.complete({ id, tag, url: parsed })
             : await sessions.complete({ id, tag, url: parsed.href })
         await Promise.all([
           session.sid
@@ -1219,10 +1236,12 @@ export declare namespace backend {
     get: (options: { id: string }) => Promise<Session.Cookie | undefined>
     /**
      * Returns the headers that send the session's access token for a request, or `undefined`
-     * without a Tempo ID session.
+     * without a Tempo ID session. If supported, report the sign-in tag of those headers to `onGrant`.
+     * A save or sign-in assigns a new tag. A refresh preserves it.
      */
     headers: (
       options: BackendSessions.headers.Options,
+      onGrant?: (tag: string) => void,
     ) => Promise<Record<string, string> | undefined>
     /** Stores a challenge of the session: its SIWE sign-in's, or an approval's. */
     issue: (options: BackendSessions.issue.Options) => Promise<void>

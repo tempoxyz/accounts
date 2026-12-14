@@ -2006,6 +2006,14 @@ describe('backend', () => {
     'iss',
     'cnf',
     'missing sid',
+    'org_id',
+    'org_role',
+    'scope',
+    'saved replacement',
+    'saved identical token',
+    'saved after refusal',
+    'saved during refresh',
+    'legacy adapter',
     'replaced after refusal',
     'hidden redirect',
   ] as const)(
@@ -2016,6 +2024,9 @@ describe('backend', () => {
         aud: ['resource', 'userinfo'],
         client_id: 'app',
         iss: 'issuer',
+        org_id: 'organization',
+        org_role: 'member',
+        scope: 'openid profile',
         sid: 'session',
         sub: 'user',
       }
@@ -2025,7 +2036,17 @@ describe('backend', () => {
         ...claims,
         aud: ['userinfo', 'resource'],
         jti: 'next',
-        ...(['aud', 'client_id', 'iss', 'sid', 'sub'].includes(kind)
+        scope: 'profile openid',
+        ...([
+          'aud',
+          'client_id',
+          'iss',
+          'org_id',
+          'org_role',
+          'scope',
+          'sid',
+          'sub',
+        ].includes(kind)
           ? { [kind]: 'changed' }
           : {}),
         ...(kind === 'missing sid' ? { sid: undefined } : {}),
@@ -2040,7 +2061,23 @@ describe('backend', () => {
       const store = Store.memory()
       const api = await listen((request, response) => {
         const handle = async () => {
-          if (request.url === '/oauth2/token')
+          if (request.url === '/oauth2/token') {
+            if (kind === 'saved during refresh') {
+              // A second replica saves under the same ID, even with the same refresh token.
+              const replica = Accounts.create({
+                clientId: 'app',
+                dpop,
+                plugins: [backend({ store })],
+                url: api,
+              })
+              await replica.backend.save({
+                id,
+                session: {
+                  ...session({ expiry: 3600, refreshToken: 'refresh' }),
+                  accessToken: last,
+                },
+              })
+            }
             return response
               .writeHead(200, { 'content-type': 'application/json' })
               .end(
@@ -2051,6 +2088,7 @@ describe('backend', () => {
                   token_type: 'DPoP',
                 }),
               )
+          }
           const token = request.headers.authorization?.slice(5)
           const { payload, protectedHeader } = await jwtVerify(
             String(request.headers.dpop),
@@ -2073,6 +2111,20 @@ describe('backend', () => {
           ]).get(token ?? '')
           requests.push(`${request.method} ${request.url} ${used} ${valid}`)
           if (request.url === '/start') {
+            if (
+              kind === 'saved replacement' ||
+              kind === 'saved identical token'
+            ) {
+              await accounts.backend.save({
+                id,
+                session: {
+                  ...session({ expiry: 3600 }),
+                  accessToken:
+                    kind === 'saved identical token' ? original : renewed,
+                },
+              })
+              return response.writeHead(307, { location: '/write' }).end()
+            }
             // The credential enters the refresh window after the first hop sends it.
             const stored = (await store.getItem(key)) as Record<string, unknown>
             await store.setItem(key, {
@@ -2092,12 +2144,18 @@ describe('backend', () => {
                 'www-authenticate': 'DPoP error="use_dpop_nonce"',
               })
               .end()
-          if (request.url === '/read' && token === renewed)
+          if (request.url === '/read' && token === renewed) {
+            if (kind === 'saved after refusal')
+              await accounts.backend.save({
+                id,
+                session: { ...session({ expiry: 3600 }), accessToken: last },
+              })
             return response
               .writeHead(401, {
                 'www-authenticate': 'DPoP error="invalid_token"',
               })
               .end()
+          }
           response.end('ok')
         }
         handle().catch(() => response.writeHead(500).end())
@@ -2112,7 +2170,24 @@ describe('backend', () => {
               ? { ...init, redirect: 'follow' }
               : init,
           )) as typeof globalThis.fetch,
-        plugins: [backend({ store })],
+        plugins: [
+          backend(
+            kind === 'legacy adapter'
+              ? {
+                  sessions(config) {
+                    const sessions = BackendSessions.create(
+                      Accounts.from(config),
+                      { store },
+                    )
+                    return {
+                      ...sessions,
+                      headers: (options) => sessions.headers(options),
+                    }
+                  },
+                }
+              : { store },
+          ),
+        ],
         url: api,
       })
       const { id } = await accounts.backend.save({
@@ -2137,7 +2212,10 @@ describe('backend', () => {
             "GET /read last true",
           ]
         `)
-      } else if (kind === 'replaced after refusal') {
+      } else if (
+        kind === 'replaced after refusal' ||
+        kind === 'saved after refusal'
+      ) {
         expect((await result)?.status).toMatchInlineSnapshot(`401`)
         expect(requests).toMatchInlineSnapshot(`
           [

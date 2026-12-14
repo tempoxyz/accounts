@@ -746,6 +746,38 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
+  test('returns the tag of each saved grant separately from its HTTP headers', async () => {
+    const result = await run([
+      "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
+      'const session = { accessToken: "access", expiresAt: Date.now() + 3600000, idToken, user: { id: "user_1" } }',
+      'const { id } = await accounts.backend.save({ session })',
+      'const options = { id, method: "GET", url: "https://api.example.com/me" }',
+      'const adapter = Sessions.durableObject(namespace)({ clientId: "app", url: "http://127.0.0.1:9" })',
+      'const tags = []',
+      'const read = () => adapter.headers(options, (tag) => tags.push(tag))',
+      'const headers = await read()',
+      'await read()',
+      'await accounts.backend.save({ id, session })',
+      'await read()',
+      'const object = env.SESSIONS.getByName(JSON.stringify(["app", id]))',
+      'const plain = (await object.headers({ ...options, tempoIdUrl: "http://127.0.0.1:9" })).value',
+      'return Response.json({ headers, plain, stable: tags.length === 3 && tags[0] === tags[1], replaced: tags[1] !== tags[2] })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "headers": {
+          "authorization": "Bearer access",
+        },
+        "plain": {
+          "authorization": "Bearer access",
+        },
+        "replaced": true,
+        "stable": true,
+      }
+    `)
+  })
+
   test('behavior: an end that overlaps a save of the ID returns the tag of the session that it deletes, which no read returns', async () => {
     const result = await run([
       "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
