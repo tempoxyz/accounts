@@ -431,7 +431,7 @@ export async function fetch(
   // `DPoP-Nonce` (RFC 9449 §9). Only that refusal sends the request again, once.
   const nonce = proved ? Api.dpopNonce(response) : undefined
   if (nonce === undefined || !Api.resendable(init.body)) return response
-  await response.body?.cancel().catch(() => undefined)
+  void response.body?.cancel().catch(() => undefined)
   return (await send(nonce)).response
 }
 

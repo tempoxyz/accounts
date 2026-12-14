@@ -1630,6 +1630,7 @@ describe('backend', () => {
               return response.end('{"ok":true}')
             }
             response.writeHead(401, {
+              'content-encoding': 'gzip',
               'content-type': 'application/json',
               'dpop-nonce': 'nonce-1',
               'www-authenticate': 'DPoP error="use_dpop_nonce"',
@@ -1672,6 +1673,16 @@ describe('backend', () => {
       const accounts = Accounts.create({
         clientId: 'https://app.example.com',
         dpop,
+        fetch: (async (input, init) => {
+          const response = await fetch(input, init)
+          if (response.status === 401)
+            await expect(
+              response.clone().text(),
+            ).rejects.toThrowErrorMatchingInlineSnapshot(
+              `[TypeError: terminated]`,
+            )
+          return response
+        }) as typeof globalThis.fetch,
         plugins: [
           backend(kind === 'a store' ? { store } : { sessions: adapter }),
         ],

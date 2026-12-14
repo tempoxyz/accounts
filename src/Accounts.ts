@@ -3991,11 +3991,10 @@ export function create<
             return response
           // When the resend read its token, for the refresh after a refusal of it.
           const renewedAt = Date.now()
-          await response.body?.cancel().catch(() => undefined)
+          void response.body?.cancel().catch(() => undefined)
           // The check of this call's own refresh starts before the resend, so a success of the API
           // with the token while the resend waits ends it unrecorded. A token that another call
-          // replaced during the cancel starts no check, so it never replaces the record of the
-          // newer token.
+          // replaced starts no check, so it never replaces the record of the newer token.
           const finish =
             refreshed && context.session.get()?.accessToken === renewed
               ? refused.check(key, renewed)

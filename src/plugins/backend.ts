@@ -471,7 +471,7 @@ export function backend(options: backend.Options) {
                 !Api.sameAudience(firstToken, { other: provedToken }))
             )
               return first
-            await response.body?.cancel()
+            void response.body?.cancel().catch(() => undefined)
             return { response: await send(proved), sent: proved }
           }
           const tokenHeaders = await abortable(() => headers(), signal)
@@ -502,7 +502,7 @@ export function backend(options: backend.Options) {
             !Api.resendable(init.body)
           )
             return response
-          await response.body?.cancel()
+          void response.body?.cancel().catch(() => undefined)
           return (await attempt(renewed)).response
         },
         /**

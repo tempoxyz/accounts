@@ -4865,7 +4865,9 @@ describe('session.fetch', () => {
   const readRefusal = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const response = await fetch(input, init)
     if (response.status === 401)
-      await expect(response.clone().text()).rejects.toThrow()
+      await expect(
+        response.clone().text(),
+      ).rejects.toThrowErrorMatchingInlineSnapshot(`[TypeError: terminated]`)
     return response
   }) as typeof globalThis.fetch
 
@@ -5563,18 +5565,19 @@ describe('session.fetch', () => {
     `)
   })
 
-  test('keeps the refusal of a newer token, when a call resumes from the cancel of its first body after another call refreshed', async () => {
+  test('keeps the refusal of a newer token when the first resend finishes later, without waiting for body cancellation', async () => {
     const store = Store.memory()
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
     const requests: string[] = []
     let refreshes = 0
-    // The cancel of the first response body waits, so another call refreshes in between.
+    // Hold the first resend until another call refreshes. Its discarded body is still cancelling.
     let release = () => {}
     const released = new Promise<void>((resolve) => {
       release = resolve
     })
     let cancels = 0
+    let resends = 0
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
@@ -5616,6 +5619,12 @@ describe('session.fetch', () => {
               { headers, status: 401 },
             ),
           )
+        if (requests.length === 3) {
+          resends++
+          return released.then(
+            () => new Response(null, { headers, status: 401 }),
+          )
+        }
         return Promise.resolve(
           new Response(JSON.stringify({ error: 'invalid_token' }), {
             headers,
@@ -5641,7 +5650,7 @@ describe('session.fetch', () => {
 
     const url = 'https://app.example.com/api'
     const pending = accounts.session.fetch({ url })
-    await expect.poll(() => cancels).toBe(1)
+    await expect.poll(() => [cancels, resends]).toEqual([1, 1])
     // Another call refreshes, and the API refuses the token of its refresh.
     const statuses = [(await accounts.session.fetch({ url })).status]
     await new Promise((resolve) => setTimeout(resolve))
@@ -5657,9 +5666,9 @@ describe('session.fetch', () => {
           "GET /api Bearer access-token",
           "POST /oauth2/token",
           "GET /api Bearer access-token-1",
+          "GET /api Bearer access-token-1",
           "POST /oauth2/token",
           "GET /api Bearer access-token-2",
-          "GET /api Bearer access-token-1",
           "GET /api Bearer access-token-2",
         ],
         "statuses": [
