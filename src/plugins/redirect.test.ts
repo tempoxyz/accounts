@@ -275,16 +275,14 @@ describe('redirect', () => {
   test('keeps default permissions on their selected chain beside an explicit request for equal permissions', async () => {
     const flag = Promise.withResolvers<void>()
     const memory = Store.memory()
+    const limit: Permissions.Limit = { limit: '1', token: 'ousd' }
     const reads: number[] = []
     const requests: { chainId: string; limit: string }[] = []
     const accounts = Accounts.create({
       accessKey: (): Permissions.Permissions => {
         const chain = accounts.chain.get()
         reads.push(chain)
-        return {
-          expiry: '1d',
-          limits: [{ limit: chain === 42431 ? '1' : '100', token: 'ousd' }],
-        }
+        return { expiry: '1d', limits: [limit] }
       },
       chain: 42431,
       clientId: 'example-mobile',
@@ -316,6 +314,7 @@ describe('redirect', () => {
     })
     const pending = accounts.redirect.signIn()
     await expect.poll(() => reads.length).toBe(1)
+    limit.limit = '100'
     await accounts.switchChain({ chainId: 4217 })
     flag.resolve()
     await Promise.all([explicit, pending])

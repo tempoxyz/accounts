@@ -12,6 +12,7 @@ import type * as Funding from '../internal/Funding.js'
 import * as Login from '../internal/Login.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
+import type { Permissions } from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 
@@ -531,11 +532,13 @@ export function redirect(options: redirect.Options = {}) {
           const prepare = () => {
             selection.chainId = context.config.chainId
             if (copy.accessKey === undefined && copy.prompt !== 'none') {
-              copy.accessKey =
-                SignIn.accessKey(context, undefined, {
-                  challenge: copy.challenge !== undefined,
-                }) ?? false
-              if (copy.accessKey) selection.permissionsChain = selection.chainId
+              const permissions = SignIn.accessKey(context, undefined, {
+                challenge: copy.challenge !== undefined,
+              })
+              copy.accessKey = permissions
+                ? copyPermissions(permissions)
+                : false
+              if (permissions) selection.permissionsChain = selection.chainId
             }
             selection.snapshot = snapshotOf(copy, defaults)
           }
@@ -1115,6 +1118,32 @@ export function redirect(options: redirect.Options = {}) {
     },
     id: 'redirect',
   })
+}
+
+/** Copies the permission values that the browser request reads after the store settles. */
+function copyPermissions(
+  value: Permissions | SignIn.External,
+): Permissions | SignIn.External {
+  const { chainId, expiry, limits, scopes, ...key } = value
+  return {
+    ...key,
+    chainId,
+    expiry,
+    limits: limits?.map(({ limit, period, spenders, token }) => ({
+      limit,
+      period,
+      spenders: spenders && [...spenders],
+      token,
+    })),
+    scopes:
+      scopes === 'any'
+        ? scopes
+        : scopes?.map(({ address, recipients, selector }) => ({
+            address,
+            recipients: recipients && [...recipients],
+            selector,
+          })),
+  }
 }
 
 function invalidSilent(parameters: redirect.signIn.Parameters) {
