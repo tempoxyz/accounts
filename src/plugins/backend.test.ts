@@ -2096,6 +2096,7 @@ describe('backend', () => {
     'saved after refusal',
     'saved during refresh',
     'legacy adapter',
+    'untagged retry',
     'replaced after refusal',
     'hidden redirect',
   ] as const)(
@@ -2223,6 +2224,17 @@ describe('backend', () => {
             [last, 'last'],
           ]).get(token ?? '')
           requests.push(`${request.method} ${request.url} ${used} ${valid}`)
+          if (kind === 'untagged retry') {
+            if (request.url === '/start' && token === original)
+              return response
+                .writeHead(401, {
+                  'www-authenticate': 'DPoP error="invalid_token"',
+                })
+                .end()
+            if (request.url === '/start')
+              return response.writeHead(303, { location: '/receipt' }).end()
+            return response.end('ok')
+          }
           if (request.url === '/start') {
             if (
               kind === 'saved replacement' ||
@@ -2285,7 +2297,7 @@ describe('backend', () => {
           )) as typeof globalThis.fetch,
         plugins: [
           backend(
-            kind === 'legacy adapter'
+            kind === 'legacy adapter' || kind === 'untagged retry'
               ? {
                   sessions(config) {
                     const sessions = BackendSessions.create(
@@ -2356,6 +2368,15 @@ describe('backend', () => {
           [
             "POST /start original true",
             "GET /read renewed true",
+          ]
+        `)
+      } else if (kind === 'untagged retry') {
+        expect((await result)?.status).toMatchInlineSnapshot(`200`)
+        expect(requests).toMatchInlineSnapshot(`
+          [
+            "POST /start original true",
+            "POST /start renewed true",
+            "GET /receipt renewed true",
           ]
         `)
       } else if (kind === 'hidden redirect') {

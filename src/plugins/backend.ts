@@ -445,16 +445,20 @@ export function backend(options: backend.Options) {
           const signal = init.signal ?? undefined
           const first = await abortable(() => headers(), signal)
           if (!first) return undefined
-          let redirected = false
+          // Pin the credential that starts the redirect chain, including after a direct retry.
+          let pinned: BackendSessions.headers.Credential | undefined
           const matches = (next: BackendSessions.headers.Credential) => {
-            if (redirected) return BackendSessions.sameCredential(first, next)
+            if (pinned) return BackendSessions.sameCredential(pinned, next)
             // A retry can itself redirect. Never switch a known DPoP grant before that hop.
             return (
               !first.headers.dpop ||
               (!!next.headers.dpop && first.grant === next.grant)
             )
           }
-          const send = async (tokenHeaders: Record<string, string>) => {
+          const send = async (
+            credential: BackendSessions.headers.Credential,
+          ) => {
+            const tokenHeaders = credential.headers
             let current = tokenHeaders.dpop
               ? Api.proofNonce(tokenHeaders.dpop)
               : undefined
@@ -484,7 +488,7 @@ export function backend(options: backend.Options) {
                           }),
                         signal,
                       )
-                      redirected = true
+                      pinned ??= credential
                       if (
                         !next?.headers.authorization ||
                         !next.headers.dpop ||
@@ -520,13 +524,15 @@ export function backend(options: backend.Options) {
            * `use_dpop_nonce` refusal names (RFC 9449 §9), as `Actions.fetch` does. Returns the
            * response and the headers that sent it.
            */
-          const attempt = async (tokenHeaders: Record<string, string>) => {
-            const response = await send(tokenHeaders)
-            const first = { response, sent: tokenHeaders }
+          const attempt = async (
+            credential: BackendSessions.headers.Credential,
+          ) => {
+            const response = await send(credential)
+            const first = { response, sent: credential }
             // The retry proves the nonce of this refusal, since a concurrent request to the API can
             // replace the last nonce of its origin first.
             const nonce =
-              'dpop' in tokenHeaders ? Api.dpopNonce(response) : undefined
+              'dpop' in credential.headers ? Api.dpopNonce(response) : undefined
             if (
               response.redirected ||
               nonce === undefined ||
@@ -540,7 +546,7 @@ export function backend(options: backend.Options) {
             )
             // Sessions that ignore `nonce`, such as of an earlier release, sign no proof of it, which
             // the API refuses again, so the call sends no second request.
-            const firstToken = accessTokenOf(first.sent)
+            const firstToken = accessTokenOf(first.sent.headers)
             const provedToken = proved && accessTokenOf(proved.headers)
             if (
               !proved?.headers.dpop ||
@@ -553,11 +559,11 @@ export function backend(options: backend.Options) {
               return first
             void response.body?.cancel().catch(() => undefined)
             return {
-              response: await send(proved.headers),
-              sent: proved.headers,
+              response: await send(proved),
+              sent: proved,
             }
           }
-          const { response, sent } = await attempt(first.headers)
+          const { response, sent } = await attempt(first)
           const target = redirects.get(response)
           if (response.redirected && !target && !response.ok) return response
           const refuses = await abortable(
@@ -572,9 +578,9 @@ export function backend(options: backend.Options) {
           // The refused token is the one of the last send, which a nonce's resend can read anew.
           const refused =
             target?.init.headers.get('authorization')?.split(' ')[1] ??
-            accessTokenOf(sent)
+            accessTokenOf(sent.headers)
           if (target) {
-            if (first.headers.dpop || sent.dpop) redirected = true
+            if (first.headers.dpop || sent.headers.dpop) pinned ??= sent
             // The adapter supplies fresh token headers. Carry forward only the caller's headers
             // that the redirect kept, not other credentials from the adapter's earlier read.
             const headers = new Headers()
@@ -600,7 +606,7 @@ export function backend(options: backend.Options) {
           )
             return response
           void response.body?.cancel().catch(() => undefined)
-          const result = (await attempt(renewed.headers)).response
+          const result = (await attempt(renewed)).response
           return response.redirected ? Api.afterRedirect(result) : result
         },
         /**
