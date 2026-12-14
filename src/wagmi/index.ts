@@ -1112,8 +1112,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // earlier chain again.
     const connects = createActor(machines.connect).start()
 
-    // Wagmi's connect action announces its call synchronously. A direct call also returns
-    // accounts, but no config will subscribe on the strength of that result.
+    // An action can delegate through an async wrapper. Its registration is still due after
+    // the message's turn. Direct calls do not announce a registration.
     config.emitter.on('message', (message) => {
       if (message.type !== 'connecting') return
       disconnects.send({ message, type: 'action.announce' })
@@ -1752,12 +1752,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // `isAuthorized` refuses such a session, so a late read connects it neither.
       if (foreign(session!)) return
       disconnects.send({ type: 'connection.start' })
+      const setup = disconnects.getSnapshot().context.connect
       const handler = emitConnection(config.emitter, {
         data: { accounts: addresses, chainId: getInstance().chain.get() },
-        setup: disconnects.getSnapshot().context.connect,
+        setup,
         type: 'connect',
       })
-      if (handler) register(handler, false)
+      if (setup && handler)
+        register({ connect: setup, disconnect: handler }, false)
     }
 
     /**
@@ -1792,41 +1794,63 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     /**
      * Wagmi passes the connector an emitter, not its config. Its connect and reconnect actions
      * synchronously detach the setup handler and register their change and disconnect handlers
-     * after connector.connect returns. Only the owning config detaches the callback captured
-     * at setup. Another config and an app observer can make the same calls with their own callbacks.
+     * after connector.connect returns. A new shared config removes a setup callback that never
+     * followed this emitter. A returning config removes one of the callbacks already on record.
      */
     function trackActions(connect: () => void) {
       const emitter = config.emitter
       const off = emitter.off.bind(emitter)
       const on = emitter.on.bind(emitter)
-      type Registration = { event: 'change' | 'disconnect'; owner: boolean }
+      type Registration = { connect: object; event: 'change' | 'disconnect' }
       let next: Registration | undefined
       emitter.off = (event, listener) => {
-        off(event, listener)
         next = undefined
-        if (event !== 'connect' || !disconnects.getSnapshot().context.awaiting)
-          return
-        next = { event: 'change', owner: listener === connect }
-        queueMicrotask(() => {
-          next = undefined
-        })
+        if (event === 'connect') {
+          const known =
+            listener === connect ||
+            disconnects
+              .getSnapshot()
+              .context.handlers.some((entry) => entry.connect === listener)
+          // An app can move its own active observer through the same three emitter calls.
+          const discovering = disconnects.getSnapshot().context.awaiting > 0
+          if (
+            known ||
+            (discovering &&
+              !emitter._emitter.listeners('connect').includes(listener))
+          ) {
+            next = { connect: listener, event: 'change' }
+            queueMicrotask(() => {
+              next = undefined
+            })
+          }
+        }
+        off(event, listener)
       }
       emitter.on = (event, listener) => {
         on(event, listener)
         const registration = next
         next = undefined
         if (event !== registration?.event) return
-        if (event === 'change')
-          next = { event: 'disconnect', owner: registration.owner }
-        else register(listener, registration.owner)
+        if (event === 'change') {
+          // The setup callback can reattach change itself. Only an action switches callbacks.
+          if (listener !== registration.connect)
+            next = { connect: registration.connect, event: 'disconnect' }
+        } else
+          register(
+            { connect: registration.connect, disconnect: listener },
+            true,
+          )
       }
     }
 
-    /** Records a possible disconnect handler. Only an action of the owning config claims a result. */
-    function register(handler: object, action: boolean) {
+    /** Keeps the callback pair while either end still follows the emitter. */
+    function register(handler: machines.disconnect.Handlers, action: boolean) {
       disconnects.send({
         action,
-        active: config.emitter._emitter.listeners('disconnect'),
+        active: [
+          ...config.emitter._emitter.listeners('connect'),
+          ...config.emitter._emitter.listeners('disconnect'),
+        ],
         handler,
         type: 'listeners.register',
       })
@@ -1837,13 +1861,15 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       const { handlers } = disconnects.getSnapshot().context
       return config.emitter._emitter
         .listeners('disconnect')
-        .some((fn) => handlers.includes(fn))
+        .some((fn) => handlers.some((entry) => entry.disconnect === fn))
     }
 
     /** Emits the end of wagmi's connection to wagmi. */
     function endConnection() {
       emitConnection(config.emitter, {
-        handlers: disconnects.getSnapshot().context.handlers,
+        handlers: disconnects
+          .getSnapshot()
+          .context.handlers.map((entry) => entry.disconnect),
         removed: () => disconnects.send({ type: 'connection.removed' }),
         type: 'disconnect',
       })
@@ -2697,28 +2723,42 @@ export namespace machines {
    */
   export const disconnect = setup({
     actions: {
-      /** Keeps the message until the action calls connect or the turn ends. */
+      /** Keeps the latest announcement. An earlier unconsumed action can still delegate. */
       announce: assign((args) => {
         assertEvent(args.event, 'action.announce')
-        return { announcement: args.event.message }
+        return {
+          announcement: args.event.message,
+          awaiting:
+            args.context.awaiting +
+            Number(args.context.announcement !== undefined),
+        }
       }),
-      /** Forgets the consumed or expired announcement. */
-      clear: assign({ announcement: undefined }),
+      /** A synchronous delegate reserves its registration only if it succeeds. */
+      consume: assign({ announcement: undefined }),
+      /** Preserve the registration, not the identity, of a call that may delegate later. */
+      expire: assign((args) => ({
+        announcement: undefined,
+        awaiting: args.context.awaiting + 1,
+      })),
       /** Counts a sign-out that settled. */
       finish: assign((args) => ({ runs: args.context.runs - 1 })),
-      /** Records possible handlers until the owning config claims its connector result. */
+      /** Tracks each config by its callbacks, not by when its connector promise settled. */
       register: assign((args) => {
         assertEvent(args.event, 'listeners.register')
-        const { action, active, handler } = args.event
-        const awaiting = Math.max(0, args.context.awaiting - Number(action))
-        // Once the owning config claims every result, no candidate belongs to another config.
-        // Until then, a shared config can still publish a row needing its own disconnect.
-        const others = awaiting
-          ? args.context.handlers.filter(
-              (fn) => fn !== handler && active.includes(fn),
-            )
-          : []
-        return { awaiting, handlers: [...others, handler] }
+        const { active, handler } = args.event
+        const others = args.context.handlers.filter(
+          (entry) =>
+            entry.connect !== handler.connect &&
+            (active.includes(entry.connect) ||
+              active.includes(entry.disconnect)),
+        )
+        return {
+          awaiting: Math.max(
+            0,
+            args.context.awaiting - Number(args.event.action),
+          ),
+          handlers: [...others, handler],
+        }
       }),
       /** Acknowledges that wagmi removed this connection. */
       remove: assign({ removed: true }),
@@ -2772,8 +2812,8 @@ export namespace machines {
     initial: 'idle',
     on: {
       'action.announce': { actions: 'announce' },
-      'action.consume': { actions: 'clear' },
-      'action.expire': { actions: 'clear', guard: 'current' },
+      'action.consume': { actions: 'consume' },
+      'action.expire': { actions: 'expire', guard: 'current' },
       'connection.removed': { actions: 'remove' },
       'connection.start': { actions: 'reset' },
       'listeners.register': { actions: 'register' },
@@ -2893,12 +2933,12 @@ export namespace machines {
     type Context = {
       /** The unconsumed connecting message in this turn, if any. */
       announcement: object | undefined
-      /** Connector results not claimed by the owning config. A shared config exposes no action identity. */
+      /** Announced or reconnected config actions that can still register their handlers. */
       awaiting: number
       /** Wagmi's initial connect handler, if setup observed it. */
       connect: (() => void) | undefined
-      /** The owning config's disconnect handler and candidates for unclaimed results. */
-      handlers: readonly object[]
+      /** The callbacks of the configs that use this connector. */
+      handlers: readonly Handlers[]
       /** Whether wagmi received the disconnect and its handler no longer follows it. */
       removed: boolean
       /** The sign-outs of `disconnect` in progress. */
@@ -2918,12 +2958,12 @@ export namespace machines {
           type: 'action.consume'
         }
       | {
-          /** Whether an action of the owning config claimed a connector result. */
+          /** Whether a config action registered this pair, rather than its setup callback. */
           action: boolean
-          /** The current disconnect listeners of the shared emitter. */
+          /** The current connect and disconnect listeners of the shared emitter. */
           active: readonly object[]
-          /** The possible disconnect handler. */
-          handler: object
+          /** The callbacks of the config that registered. */
+          handler: Handlers
           /** A possible config handler subscribed to disconnect. */
           type: 'listeners.register'
         }
@@ -2938,7 +2978,7 @@ export namespace machines {
           type: 'connection.removed'
         }
       | {
-          /** Whether connector.connect returned a result for wagmi to publish. */
+          /** Whether the connector returned a result for an identified config action. */
           action?: boolean | undefined
           /** wagmi connected this connector here, at a `connect`, a `reconnect`, or a sign-in. */
           type: 'connection.start'
@@ -2980,6 +3020,14 @@ export namespace machines {
           /** A `disconnect` call started its sign-out. */
           type: 'signOut.start'
         }
+
+    /** A config's stable callback identities. */
+    type Handlers = {
+      /** The setup callback that the config removes when connecting. */
+      connect: object
+      /** The callback that follows the active connection. */
+      disconnect: object
+    }
 
     /** A running machine. */
     type Actor = ActorRefFrom<typeof disconnect>

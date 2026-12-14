@@ -1663,9 +1663,14 @@ describe('tempoId', () => {
     },
   )
 
-  test.each(['before', 'after'] as const)(
-    'clears a shared config that registers %s the config whose row ends first',
-    async (order) => {
+  test.each([
+    ['before', 'direct'],
+    ['before', 'wrapped'],
+    ['after', 'direct'],
+    ['after', 'wrapped'],
+  ] as const)(
+    'clears a shared config that registers %s the config whose row ends first (%s connector)',
+    async (order, method) => {
       const owner = createConfig({
         chains,
         connectors: [
@@ -1698,8 +1703,21 @@ describe('tempoId', () => {
         }),
         transports,
       })
-      const connecting = connect(second, { connector })
+      const connecting = connect(second, {
+        connector:
+          method === 'direct'
+            ? connector
+            : {
+                ...connector,
+                async connect(options) {
+                  await Promise.resolve()
+                  return connector.connect(options)
+                },
+              },
+      })
       await writing.promise
+      const events: string[] = []
+      connector.emitter.on('disconnect', () => events.push('disconnect'))
       try {
         if (order === 'before') await connect(first, { connector })
         expect(first.state.connections.size).toMatchInlineSnapshot(`1`)
@@ -1714,6 +1732,8 @@ describe('tempoId', () => {
       await connector.disconnect()
 
       expect(second.state.connections.size).toMatchInlineSnapshot(`0`)
+      await connector.disconnect()
+      expect(events).toEqual(['disconnect', 'disconnect'])
     },
   )
 
@@ -5363,20 +5383,44 @@ describe('machines.connect', () => {
 })
 
 describe('machines.disconnect', () => {
-  test('consumes a connect announcement once and expires only its own message', () => {
+  test('keeps a registration for an action that delegates after its turn', () => {
     const actor = createActor(machines.disconnect).start()
     const first = {}
     const second = {}
     actor.send({ message: first, type: 'action.announce' })
-    expect(actor.getSnapshot().context.announcement).toBe(first)
-    actor.send({ type: 'action.consume' })
-    expect(actor.getSnapshot().context.announcement).toBeUndefined()
-
     actor.send({ message: second, type: 'action.announce' })
     actor.send({ message: first, type: 'action.expire' })
     expect(actor.getSnapshot().context.announcement).toBe(second)
+    actor.send({ type: 'action.consume' })
     actor.send({ message: second, type: 'action.expire' })
     expect(actor.getSnapshot().context.announcement).toBeUndefined()
+    expect(actor.getSnapshot().context.awaiting).toBe(1)
+
+    actor.send({
+      action: true,
+      active: [listener],
+      handler: { connect: listener, disconnect: listener },
+      type: 'listeners.register',
+    })
+    expect(actor.getSnapshot().context.awaiting).toBe(0)
+  })
+
+  test('retains callback pairs while the config follows connect or disconnect', () => {
+    const actor = createActor(machines.disconnect).start()
+    const first = { connect: () => {}, disconnect: () => {} }
+    const second = { connect: () => {}, disconnect: () => {} }
+    const third = { connect: () => {}, disconnect: () => {} }
+
+    for (const handler of [first, second, third]) {
+      actor.send({
+        action: true,
+        active: [first.connect, handler.disconnect],
+        handler,
+        type: 'listeners.register',
+      })
+    }
+
+    expect(actor.getSnapshot().context.handlers).toEqual([first, third])
   })
 
   test.each([false, true])(
@@ -5606,11 +5650,11 @@ describe('machines.disconnect', () => {
       { type: 'connection.start' },
       { action: true, type: 'connection.start' },
     ],
-    'listeners.register': (snapshot) => [
+    'listeners.register': () => [
       {
-        action: snapshot.context.awaiting > 0,
+        action: true,
         active: [listener],
-        handler: listener,
+        handler: { connect: listener, disconnect: listener },
         type: 'listeners.register',
       },
     ],
