@@ -1001,7 +1001,7 @@ describe('mpp', () => {
     )
   })
 
-  test("reads the registration mark of a fixed session's access key from the store of `backend({ store })` without the `viem` plugin", async () => {
+  test("reads only the fixed session's active registration mark from the store of `backend({ store })` without the `viem` plugin", async () => {
     const memory = Store.memory()
     const reads: string[] = []
     const store = Store.from({
@@ -1018,16 +1018,17 @@ describe('mpp', () => {
       url: 'http://127.0.0.1:9',
     })
 
-    // Nothing listens at the URL, so a request that the payer sends rejects with a network error.
-    await accounts
-      .mpp({ session: session({ expiry: 3600 }) })
-      .fetch('http://127.0.0.1:9/fortune')
-      .catch(() => undefined)
+    const owner = Secp256k1.randomPrivateKey()
+    const fixed = Session.from({
+      ...session({ expiry: 3600, owner }),
+      accessKeys: [session({ chainId: 4217, expiry: 3600, owner }).accessKey!],
+    })
 
-    expect(reads.map((key) => key.split(':').slice(0, 2).join(':')))
-      .toMatchInlineSnapshot(`
+    await accounts.mpp({ session: fixed }).fetch('data:text/plain,fortune')
+
+    expect(reads.map((key) => key.split(',')[0])).toMatchInlineSnapshot(`
       [
-        "tempo-id:registered",
+        "tempo-id:registered:[42431",
       ]
     `)
   })
@@ -3900,6 +3901,41 @@ describe('mpp', () => {
           200,
           200,
         ],
+      }
+    `)
+  })
+
+  test('signs once per request after the API supplies a DPoP nonce', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    let reads = 0
+    const accounts = instance({
+      dpop: {
+        ...dpop,
+        get privateKey() {
+          reads++
+          return dpop.privateKey
+        },
+      },
+      fetch: api.fetch,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+    const payer = accounts.mpp()
+    await payer.fetch('https://api.example.com/notes')
+
+    const before = reads
+    const response = await payer.fetch('https://api.example.com/notes')
+
+    expect({
+      privateKeyReads: reads - before,
+      requests: api.requests.length,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "privateKeyReads": 1,
+        "requests": 3,
+        "status": 200,
       }
     `)
   })

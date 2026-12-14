@@ -332,6 +332,43 @@ test.describe('redirect', () => {
     })
   })
 
+  test('rejects a callback with the pending state but no code or error', async ({
+    capture,
+    page,
+  }) => {
+    const exchanges: string[] = []
+    page.on('request', (request) => {
+      if (request.url() === `${TempoId.url}/oauth2/token`)
+        exchanges.push(request.method())
+    })
+    await page.goto(url)
+
+    const state = await test.step('starts a redirect', async () => {
+      const authorize = page.waitForRequest(`${TempoId.url}/oauth2/authorize*`)
+      await Playwright.start(page, { name: 'Sign in' })
+      const value = new URL((await authorize).url()).searchParams.get('state')
+      await page.waitForURL(`${TempoId.url}/**`)
+      expect(value).toBeTruthy()
+      await capture('redirect started')
+      return value!
+    })
+
+    await test.step('returns without a code and shows the refusal', async () => {
+      await page.goto(`${url}?state=${encodeURIComponent(state)}`)
+
+      await expect(page.locator('#failure')).toBeVisible()
+      expect(await Playwright.failure(page)).toMatchObject({
+        code: 'invalid_request',
+        message: 'Missing `code` in the callback URL. Start sign-in again.',
+        name: 'Accounts.RequestError',
+        status: 400,
+      })
+      expect(page.url()).toBe(url)
+      expect(exchanges).toEqual([])
+      await capture('missing code')
+    })
+  })
+
   test('surfaces login_required at the return of an interactive redirect, even with another silent ticket in sessionStorage', async ({
     capture,
     page,

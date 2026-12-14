@@ -259,7 +259,9 @@ export function passkey(options: passkey.Options = {}) {
          *     token the call revokes. Sign in with the new passkey.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. If the last request receives no response, Tempo
-         *   ID can hold the passkey, so the authenticator keeps it.
+         *   ID can hold the passkey, so the authenticator keeps it. A page of no first-party app
+         *   receives no CORS grant, so its options request also receives no response, and the
+         *   message names that cause.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out, or when another passkey prompt of the page is pending. The session
          *   does not change.
@@ -598,7 +600,8 @@ export function passkey(options: passkey.Options = {}) {
          *   - `passkey_not_permitted`: No realm's relying party covers both the page and Tempo ID.
          *   - `invalid_origin`: The page's origin is missing, or is no redirect URI's origin.
          *   - `rejected`: The app is not a first-party app, or is a native app, which signs in
-         *     through `redirect.signIn`.
+         *     through `redirect.signIn`. On a page, the browser refuses the response of an app
+         *     that is not first-party, so the call throws with `status` 0 instead.
          * @throws {Accounts.RequestError} When Tempo ID refuses the authorization. The user is
          *   signed in, and `signedIn` is `true`.
          *   - `foreign_account`: The access key names a Tempo Account that is not the user's.
@@ -619,7 +622,7 @@ export function passkey(options: passkey.Options = {}) {
          *     carries the access key.
          *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
          *     33658.
-         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative. The call
+         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits. The call
          *     throws before the request that carries the access key.
          *   - `duplicate_scope` or `invalid_recipients` with status 0: Two `accessKey.scopes`
          *     name one call on a target, or `spenders` or a scope's `recipients` hold the zero
@@ -649,7 +652,9 @@ export function passkey(options: passkey.Options = {}) {
          *   authorization, saves no new session, and empties the current one.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. Before the sign-in verifies, `signedIn` is
-         *   `false` and the session does not change.
+         *   `false` and the session does not change. A page of no first-party app receives no
+         *   CORS grant, so its options request also receives no response, and the message names
+         *   that cause.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out, or when another passkey prompt of the page is pending, such as at a
          *   second click. That prompt continues. The session does not change.
@@ -913,8 +918,10 @@ export declare namespace passkey {
       available: Promise<boolean>
       /**
        * Signs in as `passkey.signIn` does, with the handle's options, and sets the instance's
-       * session. Requests new options if the handle holds none, or if they are older than 4 minutes. A
-       * call during the passkey prompt of the handle's sign-in returns that sign-in's promise.
+       * session. Requests new options if the handle holds none, after 4 minutes, or when the
+       * access key's duration ends. A call during the prompt returns the same sign-in promise.
+       *
+       * @throws {Accounts.RequestError} With `expiry_passed` if the access key's Unix expiry has passed.
        *
        * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request receives
        *   no response, as `passkey.signIn` throws it.

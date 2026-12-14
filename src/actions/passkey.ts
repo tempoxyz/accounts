@@ -71,7 +71,10 @@ const preparedLifetime = 4 * 60 * 1000
  * ceremony without a request. With `available`, the handle uses that value and sends no
  * `GET /v1/realms`. Create a new handle when the request options change.
  *
- * The handle owns its options. A sign-in uses them once, and requests new ones after 4 minutes.
+ * A sign-in uses the options once. They expire after 4 minutes or when the access key expires,
+ * whichever comes first. A duration starts again with new options. A past Unix time throws
+ * `Accounts.RequestError` with `expiry_passed` without a prompt.
+ *
  * A ceremony that the user cancels leaves them unspent for the next sign-in. A sign-in that sends
  * its assertion spends their challenge, so after a refusal the handle prepares new options.
  *
@@ -232,7 +235,9 @@ export declare namespace prepare {
     available: Promise<boolean>
     /**
      * Signs in as {@link signIn} does, with the handle's options. Requests new options if the
-     * handle holds none, or if they are older than 4 minutes.
+     * handle holds none, after 4 minutes, or when the access key's duration ends.
+     *
+     * @throws {Accounts.RequestError} With `expiry_passed` if the access key's Unix expiry has passed.
      */
     signIn: (
       options?: SignInOptions,
@@ -316,9 +321,12 @@ export async function register<
     RegistrationOptions.usable(options.registration) &&
     (!headless || RegistrationOptions.bound(options.registration))
       ? options.registration
-      : await RegistrationOptions.request(Api.answered(auth, unregistered), {
-          authorize: headless?.authorize,
-        })
+      : await RegistrationOptions.request(
+          Api.answered(auth, unregisteredOptions),
+          {
+            authorize: headless?.authorize,
+          },
+        )
   const deserialized = Registration.deserializeOptions(prepared.options)
   const passkey = await Registration.create(
     // ox reads `createFn` beside creation options at runtime, which its types admit only beside flat options.
@@ -838,7 +846,7 @@ export async function signInNative(
 
   async function headers() {
     const { attestation, proof } = await attest()
-    if (!attestation || !proof)
+    if (!attestation?.trim() || !proof?.trim())
       throw new Error('Supply the client attestation and a fresh proof.')
     return {
       'OAuth-Client-Attestation': attestation,
@@ -937,9 +945,9 @@ export declare namespace signInNative {
     /** Returns a fresh proof from the same installation at options and verify.
      * The second proof includes the native callback's App Attest assertion as `app_assertion`. */
     attest: () => Promise<{
-      /** The client attestation issued for the app installation. */
+      /** The app installation's client attestation. A blank value stops the request. */
       attestation: string
-      /** A fresh proof of possession signed by that installation. */
+      /** A fresh proof of possession from that installation. A blank value stops the request. */
       proof: string
     }>
     /** Runs the iOS passkey prompt for an associated relying party with user verification. */
@@ -1015,6 +1023,17 @@ const unregistered = {
 }
 
 /**
+ * The error message of a registration options request without a response. The browser also reads a
+ * refused CORS preflight as no response, such as on a page of no first-party app, so the message names
+ * that cause too. The proof request follows a granted options request, so {@link unregistered} names
+ * the connection alone.
+ */
+const unregisteredOptions = {
+  message:
+    'The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.',
+}
+
+/**
  * Returns `auth` whose sign-in requests throw `RequestError` with status 0 when they receive no
  * response. The authorization after the sign-in keeps the `signedIn` error of `Api.signedIn`.
  */
@@ -1022,6 +1041,19 @@ function offline(auth: Config) {
   return Api.answered(auth, {
     message:
       'The sign-in received no response. Check the connection, and sign in again.',
+  })
+}
+
+/**
+ * Returns `auth` whose options request throws `RequestError` with status 0 when it receives no
+ * response. The browser also reads a refused CORS preflight as no response, such as on a page of no
+ * first-party app, so the message names that cause too. The verify request follows a granted options
+ * request, so {@link offline} names the connection alone.
+ */
+function unprepared(auth: Config) {
+  return Api.answered(auth, {
+    message:
+      'The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.',
   })
 }
 
@@ -1092,7 +1124,7 @@ async function requestOptions(
   const requested = await Api.json<{
     options: Types.CredentialRequestOptions<true>
   }>(
-    await Api.post(offline(auth), '/v1/auth/passkey/options', {
+    await Api.post(unprepared(auth), '/v1/auth/passkey/options', {
       json: {
         ...(allow ? { allow } : {}),
         // The realms of the request's app decide the relying party, which must cover the page's origin.
@@ -1104,7 +1136,10 @@ async function requestOptions(
   return {
     accessKey,
     authorize,
-    expiresAt: requestedAt + preparedLifetime,
+    // The challenge signs the requested expiry, so it cannot authorize a later one.
+    expiresAt: lifetime
+      ? Math.min(requestedAt + preparedLifetime, lifetime.expiry * 1000)
+      : requestedAt + preparedLifetime,
     lifetime,
     options: Authentication.deserializeOptions(requested.options),
     request: options,

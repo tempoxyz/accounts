@@ -6,6 +6,7 @@
 import type * as EmailActions from '../actions/email.js'
 import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
+import * as EmailCode from '../internal/EmailCode.js'
 import * as SignIn from '../internal/SignIn.js'
 import type * as TempoAccount from '../internal/TempoAccount.js'
 import * as Plugin from '../Plugin.js'
@@ -177,13 +178,13 @@ export function email(options: email.Options = {}) {
               userIp: parameters.userIp,
             })
           }
-          // The stored refusals and the stored chain load beside the request, so the sign-in that
-          // follows reads no store before its request. A page loads the chain with the instance. A
-          // failed read of the chain keeps it, and the sign-in reads it again.
+          // The sign-in's actions, the stored refusals, and the stored chain load beside the request,
+          // so the sign-in that follows loads no chunk and reads no store before its request. The
+          // request waits for none of them. A page loads the chain with the instance. A failed load
+          // of the actions or the chain keeps it, and the sign-in loads it again.
           await Promise.all([
-            import('../actions/email.js').then((EmailActions) =>
-              EmailActions.sendCode(config, { email: parameters.email }),
-            ),
+            EmailCode.sendCode(config, { email: parameters.email }),
+            import('../actions/email.js').catch(() => undefined),
             context.chain.load().catch(() => undefined),
             loadUnlisted(),
           ])
@@ -224,7 +225,7 @@ export function email(options: email.Options = {}) {
          *   third-party app, such as an origin, without client authentication. The call sends no
          *   request.
          * @throws {Accounts.RequestError} With `invalid_field`, the field `code`, and status 0,
-         *   when `code` holds other than 6 digits. The call sends no request, and prompts for no
+         *   unless `code` is a string with 6 digits. The call sends no request, and prompts for no
          *   passkey, so the code stays valid.
          * @throws {Accounts.RequestError} When Tempo ID refuses the sign-in. After a refusal of a
          *   `link`, the code stays valid, so call again without `link`.
@@ -257,7 +258,7 @@ export function email(options: email.Options = {}) {
          *     carries the access key.
          *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
          *     33658.
-         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative. The call
+         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits. The call
          *     throws before the request that carries the access key.
          *   - `empty_limits` or `empty_scopes` with status 0: `accessKey.limits` or
          *     `accessKey.scopes` is empty. The call throws before the request that carries the
@@ -296,7 +297,7 @@ export function email(options: email.Options = {}) {
          *   - `webauthn_rejected`: The assertion of the passkey step did not verify, or was spent
          *     before.
          * @throws {Accounts.RequestError} On a backend, when Tempo ID refuses the access key. It
-         *   returns the key rule, negative limit, empty limits or scopes, headless ceiling, and
+         *   returns the key rule, limit outside the uint256 range, empty limits or scopes, headless ceiling, and
          *   `challenge_not_permitted` refusals of the authorization request, and these `reason`
          *   values:
          *   - `foreign_account`: The access key names an account that is not the user's.

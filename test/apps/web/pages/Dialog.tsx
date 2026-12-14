@@ -11,7 +11,9 @@
  * @module
  */
 import { Accounts } from 'accounts'
+import { Accounts as Lite } from 'accounts/lite'
 import { dialog } from 'accounts/plugins'
+import { react } from 'accounts/react'
 import { Addresses } from 'viem/tempo'
 import * as App from '../App.js'
 
@@ -63,8 +65,19 @@ export async function start() {
       .preload({ ...payment, ...preloadOptions, amount: '150' })
       .then((value) => (preloaded = value))
 
+  const readers: WeakRef<typeof accounts.session.status.get>[] = []
   App.mount(accounts, {
     actions: {
+      'Count live readers': () =>
+        Promise.resolve(readers.filter((reader) => reader.deref()).length),
+      'Drop instances': async () => {
+        const options = await App.options()
+        for (let i = 0; i < 20; i++) {
+          const peer = Lite.create({ ...options, plugins: [react()] })
+          readers.push(new WeakRef(peer.session.status.get))
+        }
+        return readers.length
+      },
       // An access key of the default limit of 100 sends 5 OUSD, and the payment page sends 150.
       'Pay 5 OUSD': () => accounts.pay({ ...payment, amount: '5' }),
       'Pay 150 OUSD': () => accounts.pay({ ...payment, amount: '150' }),
