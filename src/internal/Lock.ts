@@ -63,10 +63,14 @@ export function create(): NonNullable<Store.Store['lock']> {
       if (!next) queues.delete(name)
       else if (held === owner) {
         grant(next)
-        // Only the new owner wakes for ordinary locks. For a lease, each remaining request
-        // needs a timer of its own in case the new owner's Worker request ends.
-        if (next.lease === undefined) next.wake?.()
-        else for (const pending of queue) pending.wake?.()
+        // Waiters keep their own timers if those already wake by the new owner's deadline.
+        // A shorter or first lease needs an earlier check in each waiter's Worker request.
+        if (
+          next.expiresAt !== undefined &&
+          (held.expiresAt === undefined || next.expiresAt < held.expiresAt)
+        )
+          for (const pending of queue) pending.wake?.()
+        else next.wake?.()
       }
     }
   }

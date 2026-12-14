@@ -2,6 +2,7 @@
  * Tests the order of the calls of the lock in memory, and the end of a wait at an aborted signal.
  * @module
  */
+import * as AsyncHooks from 'node:async_hooks'
 import { describe, expect, test } from 'vite-plus/test'
 
 import * as Lock from './Lock.js'
@@ -47,6 +48,62 @@ describe('create', () => {
       ]
     `)
   })
+
+  test('keeps one timer per waiting request across registration handoffs', async () => {
+    const lock = Lock.create()
+    const scope = new AsyncHooks.AsyncLocalStorage<boolean>()
+    let timers = 0
+    const hook = AsyncHooks.createHook({
+      init(_id, type) {
+        if (type === 'Timeout' && scope.getStore()) timers++
+      },
+    }).enable()
+    try {
+      await scope.run(true, () =>
+        Promise.all(
+          Array.from({ length: 32 }, () =>
+            lock('key', () => Promise.resolve(), { lease: 60_000 }),
+          ),
+        ),
+      )
+    } finally {
+      hook.disable()
+    }
+
+    // The owner needs no timer. Each queued request arms one for recovery.
+    expect(timers).toMatchInlineSnapshot(`31`)
+  })
+
+  test.each([undefined, 60_000])(
+    'observes an earlier deadline after an owner with lease %s',
+    async (lease) => {
+      const lock = Lock.create()
+      const firstStarted = Promise.withResolvers<void>()
+      const endFirst = Promise.withResolvers<void>()
+      const endSecond = Promise.withResolvers<void>()
+      const first = lock(
+        'key',
+        () => {
+          firstStarted.resolve()
+          return endFirst.promise
+        },
+        { lease },
+      )
+      const second = lock('key', () => endSecond.promise, { lease: 20 })
+      const third = lock('key', () => Promise.resolve('third'), {
+        signal: AbortSignal.timeout(2_000),
+      })
+
+      await firstStarted.promise
+      endFirst.resolve()
+      try {
+        expect(await third).toMatchInlineSnapshot(`"third"`)
+      } finally {
+        endSecond.resolve()
+        await Promise.all([first, second])
+      }
+    },
+  )
 
   test('retires only the expired owner and ignores its late release', async () => {
     const lock = Lock.create()
