@@ -220,26 +220,49 @@ export function complete(
       }
       const path = clean.pathname + clean.search + clean.hash
       try {
-        const state: unknown = window.history.state
-        // Next's App Router treats its own state as an internal update. Let it adopt the URL
-        // before restoring the app's state, including any custom fields and the original marker.
+        let state: unknown = window.history.state
+        // The Pages Router replays both URLs on Back. Its internal route can differ from the visible path.
         if (
+          state &&
+          typeof state === 'object' &&
+          '__N' in state &&
+          state.__N === true
+        ) {
+          const route = new URL(
+            'url' in state && typeof state.url === 'string' ? state.url : path,
+            url,
+          )
+          for (const name of callback) {
+            route.searchParams.delete(name)
+            for (const value of clean.searchParams.getAll(name))
+              route.searchParams.append(name, value)
+          }
+          state = {
+            ...state,
+            as: path,
+            url: route.pathname + route.search + route.hash,
+          }
+        }
+        // The App Router treats its own state as an internal update. Let it adopt the URL first.
+        const appRouter =
           state &&
           typeof state === 'object' &&
           '__NA' in state &&
           state.__NA === true
-        )
-          window.history.replaceState(null, '', path)
+        if (appRouter) window.history.replaceState(null, '', path)
         try {
           window.history.replaceState(state, '', path)
         } catch (error) {
-          // Same-origin code can mutate the in-memory state after the browser stored its copy.
-          if (
-            !(error instanceof DOMException) ||
-            error.name !== 'DataCloneError'
-          )
-            throw error
-          window.history.replaceState(null, '', path)
+          // Once the URL is clean, restoring custom fields is best effort.
+          if (!appRouter) {
+            // Same-origin code can mutate the in-memory state after the browser stored its copy.
+            if (
+              !(error instanceof DOMException) ||
+              error.name !== 'DataCloneError'
+            )
+              throw error
+            window.history.replaceState(null, '', path)
+          }
         }
       } catch (error) {
         await discard(auth, early)

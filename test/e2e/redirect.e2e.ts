@@ -596,6 +596,66 @@ test.describe('redirect', () => {
     })
   })
 
+  test('cleans the visible and internal Pages Router URLs before Back replays them', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      history.replaceState(
+        {
+          __N: true,
+          as: location.pathname + location.search + location.hash,
+          key: 'checkout',
+          url: '/[tab]?tab=send&code=forged&iss=id&state=forged#amount',
+        },
+        '',
+      )
+    })
+    await page.goto(`${url}?code=forged&iss=id&state=forged#amount`)
+
+    await test.step('returns to the clean entry with its internal route intact', async () => {
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await page.evaluate(() => history.pushState(null, '', '?next'))
+      await page.goBack()
+      expect(page.url()).toBe(`${url}#amount`)
+      expect(await page.evaluate(() => history.state)).toEqual({
+        __N: true,
+        as: Apps.web.paths.redirect + '#amount',
+        key: 'checkout',
+        url: '/[tab]?tab=send#amount',
+      })
+      await capture('clean history entry')
+    })
+  })
+
+  test('finishes sign-in when the App Router cannot restore custom history state', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      if (!new URL(location.href).searchParams.has('code')) return
+      history.replaceState({ __NA: true, route: 'checkout' }, '')
+      const replace = history.replaceState.bind(history)
+      history.replaceState = (data, title, url) => {
+        if (data?.route === 'checkout')
+          throw new DOMException('History write limit', 'SecurityError')
+        replace(data, title, url)
+      }
+    })
+    await page.goto(url)
+    await Playwright.start(page, { name: 'Sign in' })
+    await Playwright.signIn(page, { code, email })
+
+    await test.step('completes the exchange after the URL is clean', async () => {
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      expect(page.url()).toBe(url)
+      await capture('signed in')
+    })
+  })
+
   test('cleans the callback URL when live history state is not cloneable', async ({
     capture,
     page,
