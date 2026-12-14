@@ -63,7 +63,7 @@ export const accounts = Accounts.create({
 
 ### Provide the config
 
-Pass <SourceLink name="wagmi.wagmi" path="src/wagmi/index.ts">`accounts.wagmi`</SourceLink> to wagmi's provider, which restores the connection of a saved [session](/docs/guides/user-session) at mount.
+Pass <SourceLink name="wagmi.wagmi" path="src/wagmi/index.ts">`accounts.wagmi`</SourceLink> to wagmi's provider, which restores the connection of a saved [session](/docs/guides/user-session) at mount. While wagmi reconnects, hide the sign-in button.
 
 :::code-group
 
@@ -95,6 +95,7 @@ export function App() {
   const [connector] = useConnectors()
   const connect = useConnect()
 
+  if (connection.status === 'reconnecting') return null
   if (connection.status !== 'connected')
     return (
       <button
@@ -141,6 +142,7 @@ export function App() {
   const [connector] = useConnectors()
   const connect = useConnect()
 
+  if (connection.status === 'reconnecting') return null
   if (connection.status !== 'connected')
     return (
       <button
@@ -174,6 +176,7 @@ export function App() {
   const connect = useConnect()
   const send = Hooks.token.useTransferSync() // [!code ++]
 
+  if (connection.status === 'reconnecting') return null
   if (connection.status !== 'connected')
     return (
       <button

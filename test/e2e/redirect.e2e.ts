@@ -332,6 +332,43 @@ test.describe('redirect', () => {
     })
   })
 
+  test('rejects a callback with the pending state but no code or error', async ({
+    capture,
+    page,
+  }) => {
+    const exchanges: string[] = []
+    page.on('request', (request) => {
+      if (request.url() === `${TempoId.url}/oauth2/token`)
+        exchanges.push(request.method())
+    })
+    await page.goto(url)
+
+    const state = await test.step('starts a redirect', async () => {
+      const authorize = page.waitForRequest(`${TempoId.url}/oauth2/authorize*`)
+      await Playwright.start(page, { name: 'Sign in' })
+      const value = new URL((await authorize).url()).searchParams.get('state')
+      await page.waitForURL(`${TempoId.url}/**`)
+      expect(value).toBeTruthy()
+      await capture('redirect started')
+      return value!
+    })
+
+    await test.step('returns without a code and shows the refusal', async () => {
+      await page.goto(`${url}?state=${encodeURIComponent(state)}`)
+
+      await expect(page.locator('#failure')).toBeVisible()
+      expect(await Playwright.failure(page)).toMatchObject({
+        code: 'invalid_request',
+        message: 'Missing `code` in the callback URL. Start sign-in again.',
+        name: 'Accounts.RequestError',
+        status: 400,
+      })
+      expect(page.url()).toBe(url)
+      expect(exchanges).toEqual([])
+      await capture('missing code')
+    })
+  })
+
   test('surfaces login_required at the return of an interactive redirect, even with another silent ticket in sessionStorage', async ({
     capture,
     page,
@@ -556,6 +593,48 @@ test.describe('redirect', () => {
       expect(exchanges).toEqual([])
       expect((await Playwright.run(page, { name: 'Session' })).value).toBeNull()
       await capture('signed out')
+    })
+  })
+
+  test('cleans the callback URL when live history state is not cloneable', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      history.replaceState({ route: 'checkout' }, '')
+      history.state.callback = () => {}
+    })
+
+    await test.step('drops the code and the unusable state', async () => {
+      await page.goto(`${url}?code=forged&state=forged`)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(page.url()).toBe(url)
+      expect(await page.evaluate(() => history.state)).toBeNull()
+      await capture('clean URL')
+    })
+  })
+
+  test('drops an unsolicited code without adding absent redirect parameters', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      sessionStorage.setItem(
+        'tempo-id-test:redirect-query',
+        '?error=notice&iss=checkout&state=checkout&state=checkout',
+      )
+    })
+
+    await test.step('keeps only the app parameters on the page', async () => {
+      await page.goto(
+        `${url}?tab=send&code=unrequested&state=other&iss=checkout&state=checkout#amount`,
+      )
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(page.url()).toBe(
+        `${url}?tab=send&iss=checkout&state=checkout#amount`,
+      )
+      await capture('clean URL')
     })
   })
 

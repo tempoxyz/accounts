@@ -58,6 +58,8 @@ type Base = {
   silent?: boolean | undefined
   /** The value that the callback must echo, so a forged callback fails. */
   state: string
+  /** The public ID token issuer for a posted result when configured separately. */
+  tokenIssuer?: string | undefined
   /** The PKCE verifier that redeems the code. */
   verifier: string
 }

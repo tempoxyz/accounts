@@ -8,6 +8,7 @@
  */
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Vm from 'node:vm'
 import { decodeJwt, exportJWK, generateKeyPair } from 'jose'
 import { Address, Base64, Hex, Secp256k1, Signature } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
@@ -579,6 +580,21 @@ describe('audience', () => {
   })
 })
 
+describe('resendable', () => {
+  test('accepts an ArrayBuffer from another realm, such as an iframe', () => {
+    const body: ArrayBuffer = Vm.runInNewContext('new ArrayBuffer(8)')
+
+    expect(Api.resendable(body)).toMatchInlineSnapshot(`true`)
+  })
+
+  test('rejects a stream even with the tag of an ArrayBuffer', () => {
+    const body = new ReadableStream()
+    Object.defineProperty(body, Symbol.toStringTag, { value: 'ArrayBuffer' })
+
+    expect(Api.resendable(body)).toMatchInlineSnapshot(`false`)
+  })
+})
+
 describe('refusesToken', () => {
   test('refuses for a 401 whose challenge names invalid_token', async () => {
     const response = Response.json(
@@ -790,6 +806,78 @@ describe('user', () => {
       }
     `)
   })
+
+  test('names the issuer setting instead of asking for another sign-in when the issuer differs', () => {
+    const clientId = 'app'
+    const claims = {
+      aud: clientId,
+      exp: Math.floor(Date.now() / 1000) + 60,
+      iss: 'https://id.example.com',
+      sub: 'user',
+    }
+    const payload = Base64.fromString(JSON.stringify(claims), {
+      pad: false,
+      url: true,
+    })
+    const tokens = {
+      accessToken: 'access-token',
+      expiresAt: 0,
+      idToken: `header.${payload}.signature`,
+      refreshToken: 'refresh-token',
+    }
+
+    expect(() =>
+      Api.user(tokens, { clientId, issuer: 'https://proxy.example.com' }),
+    ).toThrowErrorMatchingInlineSnapshot(
+      `[Accounts.RequestError: Invalid ID token: the issuer differs from the expected origin. Check the \`issuer\` and \`url\` settings.]`,
+    )
+  })
+
+  test('requires the issuer, this app alone, and a future expiry at sign-in', () => {
+    const issuer = 'https://id.example.com'
+    const clientId = 'app'
+    const now = Math.floor(Date.now() / 1000)
+    const claims = { aud: clientId, exp: now + 60, iss: issuer, sub: 'user' }
+    const results = [
+      {},
+      { iss: 'https://other.example.com' },
+      { iss: undefined },
+      { aud: undefined },
+      { aud: [clientId, 'other'] },
+      { exp: undefined },
+      { exp: now },
+    ].map((fields) => {
+      const payload = Base64.fromString(
+        JSON.stringify({ ...claims, ...fields }),
+        { pad: false, url: true },
+      )
+      try {
+        return Api.user(
+          {
+            accessToken: 'token',
+            expiresAt: 0,
+            idToken: `e30.${payload}.signature`,
+            refreshToken: 'refresh',
+          },
+          { clientId, issuer },
+        ).id
+      } catch (error) {
+        return (error as RequestError).code
+      }
+    })
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "user",
+        "server_error",
+        "server_error",
+        "server_error",
+        "server_error",
+        "server_error",
+        "server_error",
+      ]
+    `)
+  })
+
   test('reads the organization of an ID token from org_id and org_role, and none without them', () => {
     const idToken = (claims: Record<string, unknown>) =>
       `header.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.signature`

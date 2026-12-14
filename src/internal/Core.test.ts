@@ -26,7 +26,13 @@ const owner = Account.fromSecp256k1(
 describe('authorize', () => {
   test('keeps the tokens of an authorization whose read of the account fails, and revokes them at the sign-out', async () => {
     const idToken = `e30.${Base64.fromString(
-      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      JSON.stringify({
+        aud: 'tempo-example-web',
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: 'https://id.invalid',
+        sub: 'user_1',
+      }),
       { pad: false, url: true },
     )}.sig`
     const requests: string[] = []
@@ -1015,7 +1021,13 @@ describe('getSession', () => {
       valid: true,
     })
     const idToken = `e30.${Base64.fromString(
-      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      JSON.stringify({
+        aud: 'tempo-example-web',
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: 'https://id.invalid',
+        sub: 'user_1',
+      }),
       { pad: false, url: true },
     )}.sig`
     const hooked: string[] = []
@@ -1098,7 +1110,13 @@ describe('getSession', () => {
       valid: true,
     })
     const idToken = `e30.${Base64.fromString(
-      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      JSON.stringify({
+        aud: 'tempo-example-web',
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: 'https://id.invalid',
+        sub: 'user_1',
+      }),
       { pad: false, url: true },
     )}.sig`
     const hooked: string[] = []
@@ -1179,7 +1197,13 @@ describe('getSession', () => {
       valid: true,
     })
     const idToken = `e30.${Base64.fromString(
-      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      JSON.stringify({
+        aud: 'tempo-example-web',
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: 'https://id.invalid',
+        sub: 'user_1',
+      }),
       { pad: false, url: true },
     )}.sig`
     const hooked: string[] = []
@@ -1262,7 +1286,13 @@ describe('getSession', () => {
       valid: true,
     })
     const idToken = `e30.${Base64.fromString(
-      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      JSON.stringify({
+        aud: 'tempo-example-web',
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: 'https://id.invalid',
+        sub: 'user_1',
+      }),
       { pad: false, url: true },
     )}.sig`
     const hooked: string[] = []
@@ -1347,7 +1377,13 @@ describe('getSession', () => {
       valid: true,
     })
     const idToken = `e30.${Base64.fromString(
-      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      JSON.stringify({
+        aud: 'tempo-example-web',
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: 'https://id.invalid',
+        sub: 'user_1',
+      }),
       { pad: false, url: true },
     )}.sig`
     const hooked: string[] = []
