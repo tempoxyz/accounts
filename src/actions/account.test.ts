@@ -175,6 +175,17 @@ describe('Actions.account.PageRequiredError', () => {
       `"No browser window: the payment page opens only from a page. Outside a page, the session's access key makes only the calls that its scopes allow, so this payment needs a sign-in for an access key whose scopes allow it."`,
     )
   })
+
+  test("names the payment's token, not an amount, for a payment page whose token the access key's limits leave out", () => {
+    const error = new AccountActions.PageRequiredError({
+      payment: true,
+      token: false,
+    })
+
+    expect(error.message).toMatchInlineSnapshot(
+      `"No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, and its limits leave out the payment's token, so this payment needs a sign-in for an access key whose limits name the token."`,
+    )
+  })
 })
 
 describe('Actions.account.updateAccessKey', () => {

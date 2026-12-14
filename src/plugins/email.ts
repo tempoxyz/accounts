@@ -316,6 +316,8 @@ export function email(options: email.Options = {}) {
          * @throws {Accounts.RequestError} With `invalid_field`, `rate_limited`,
          *   `upstream_unavailable`, or `unexpected`, when a field is missing or malformed, or a
          *   retry later may succeed.
+         * @throws {Accounts.RequestError} With `server_error` and `status` 200, when the sign-in
+         *   response holds an ID token that the app cannot read.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. Before the code verifies, `signedIn` is `false`
          *   and the session does not change. The request may have spent the code, so if Tempo ID

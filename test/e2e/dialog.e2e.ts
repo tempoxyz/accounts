@@ -363,6 +363,122 @@ test.describe('dialog', () => {
     })
   })
 
+  test('preloads on a hidden page unless the app chooses to wait for visibility', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'hidden',
+      })
+    })
+    await page.goto(url)
+    await expect(Playwright.frame(page)).toHaveCount(1)
+    await capture('default preload')
+
+    // The session can show signedOut before the plugin has made its preload decision.
+    // Wait for the one-shot visibility listener itself before inspecting or showing the page.
+    const session = await page.context().newCDPSession(page)
+    const hidden = async () => {
+      await page.goto(`${url}?preload=visible`)
+      await expect
+        .poll(async () => {
+          const { result } = await session.send('Runtime.evaluate', {
+            expression:
+              'getEventListeners(document).visibilitychange?.some(listener => listener.once) === true',
+            includeCommandLineAPI: true,
+          })
+          return result.value
+        })
+        .toBe(true)
+      await expect(Playwright.frame(page)).toHaveCount(0)
+    }
+    const show = () =>
+      page.evaluate(() => {
+        Reflect.deleteProperty(document, 'visibilityState')
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+
+    await hidden()
+    await show()
+    await expect(Playwright.frame(page)).toHaveCount(1)
+    await capture('visible preload')
+
+    await test.step('keeps the callback from the call even if the app reuses its options', async () => {
+      await hidden()
+      await Playwright.start(page, { name: 'Defer the isolated callback' })
+      await expect(Playwright.frame(page)).toHaveCount(0)
+      await show()
+      await expect(Playwright.frame(page)).toHaveAttribute(
+        'src',
+        /redirect_uri=.*isolated/,
+      )
+      await capture('original callback')
+    })
+
+    await hidden()
+    await Playwright.start(page, { name: 'Preload the isolated callback' })
+    const frame = Playwright.frame(page)
+    const src = (await frame.getAttribute('src')) ?? ''
+    expect(new URL(src).searchParams.get('redirect_uri')).toBe(
+      new URL('/isolated/', url).href,
+    )
+    await show()
+    await expect(frame).toHaveAttribute('src', src)
+    await session.detach()
+    await capture('newer preload')
+  })
+
+  test('keeps the queued frame unloaded from Continue until the popup closes', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Reflect.deleteProperty(IntersectionObserverEntry.prototype, 'isVisible')
+    })
+    await page.goto(`${url}?preload=0`)
+    await expect(page.locator('#status')).toHaveText('signedOut')
+    await Playwright.idle(page)
+    // CDP without userGesture starts the implicit popup outside a click.
+    const session = await page.context().newCDPSession(page)
+    await session.send('Runtime.evaluate', {
+      expression: `Array.from(document.querySelectorAll('button')).find(button => button.textContent === 'Sign in').click()`,
+    })
+    await session.detach()
+    await Playwright.offered(page)
+    await expect(Playwright.prompt(page)).toContainText(
+      'Continue in a Tempo ID window',
+    )
+
+    let attached = 0
+    page.on('frameattached', (frame) => {
+      if (frame.parentFrame() === page.mainFrame()) attached++
+    })
+    for (const name of [
+      'Preload the isolated callback',
+      'Preload a relative callback',
+    ])
+      await page.getByText(name, { exact: true }).dispatchEvent('click')
+    expect(
+      await Playwright.outcome(page, { name: 'Preload a relative callback' }),
+    ).toMatchObject({ state: 'rejected', value: { name: 'TypeError' } })
+
+    await Playwright.popup(page, {
+      open: () => Playwright.choose(page, { name: 'Continue' }),
+    })
+    expect(attached).toBe(0)
+    await capture('popup without a frame')
+
+    await Playwright.choose(page, { name: 'Cancel' })
+    await expect(Playwright.frame(page)).toHaveAttribute(
+      'src',
+      /redirect_uri=.*isolated/,
+    )
+    expect(attached).toBe(1)
+    await capture('queued frame')
+  })
+
   test('loads the frame before a sign-in, and signs in without it with `preload: false`', async ({
     capture,
     code,

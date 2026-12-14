@@ -128,6 +128,7 @@ export function redirect(options: redirect.Options = {}) {
     selection: {
       chainId?: number
       permissionsChain?: number
+      signOutVersion: number | undefined
       snapshot?: string | undefined
     }
     signOuts: number
@@ -522,7 +523,11 @@ export function redirect(options: redirect.Options = {}) {
           const change = context.session.change({ loading: kept })
           // Restore the chain before reading the app's permissions. Store them on the copy so
           // matching calls and the request use the same value.
-          const selection: Entry['selection'] = {}
+          const selection: Entry['selection'] = {
+            signOutVersion: context.session.signOutVersion
+              ? context.session.signOutVersion()
+              : 0,
+          }
           const prepare = () => {
             selection.chainId = context.config.chainId
             if (copy.accessKey === undefined && copy.prompt !== 'none') {
@@ -658,6 +663,18 @@ export function redirect(options: redirect.Options = {}) {
         const change =
           open &&
           (pendingCall?.change ?? context.session.change({ loading: kept }))
+        const versionOf = context.session.signOutVersion ?? (() => 0)
+        const version = pendingCall
+          ? pendingCall.selection.signOutVersion
+          : versionOf()
+        const requestHint = (email: string | undefined) => {
+          const explicit = parameters.loginHint
+          if (!email || email === explicit || version === undefined)
+            return { loginHint: explicit }
+          return {
+            readLoginHint: () => (version === versionOf() ? email : explicit),
+          }
+        }
         // A silent sign-in shows no Tempo ID page, so it requests nothing that needs one.
         const silent = parameters.prompt === 'none'
         if (invalidSilent(parameters))
@@ -711,7 +728,10 @@ export function redirect(options: redirect.Options = {}) {
           // A sign-out that started during the reads keeps the Tempo ID session too.
           if (silent && (await context.session.signedOut())) return undefined
           if (!silent) {
-            await RedirectActions.start(config, { ...request(), loginHint })
+            await RedirectActions.start(config, {
+              ...request(),
+              ...requestHint(loginHint),
+            })
             return undefined
           }
           // The copy and the mark read the configuration in one tick, after the last await, so an
@@ -775,7 +795,7 @@ export function redirect(options: redirect.Options = {}) {
           try {
             await RedirectActions.start(startConfig, {
               ...request(),
-              loginHint,
+              ...requestHint(loginHint),
             })
             return undefined
           } catch (error) {
@@ -861,12 +881,19 @@ export function redirect(options: redirect.Options = {}) {
                   chainId: { enumerable: true, value: chainId },
                 },
               ) as typeof config)
-        const { pending, url } = await RedirectActions.createUrl(auth, {
-          ...request(),
-          loginHint,
-          ...(signedOut ? { prompt: 'login' as const } : {}),
-        })
-        const callback = await open(url, {
+        const { pending, refresh, url } = await RedirectActions.createUrl(
+          auth,
+          {
+            ...request(),
+            // A preset can delay the removal of the stored email until after the read.
+            ...requestHint(
+              ending || unread !== undefined ? parameters.loginHint : loginHint,
+            ),
+            ...(signedOut ? { prompt: 'login' as const } : {}),
+          },
+        )
+        const refreshed = refresh?.()
+        const callback = await open(refreshed ? await refreshed : url, {
           redirectUri: pending.redirectUri,
         }).finally(pendingCall?.release)
         if (!callback) return undefined
@@ -1321,7 +1348,8 @@ export declare namespace redirect {
       /**
        * The address that Tempo ID's sign-in page fills in its email field, as OpenID Connect's
        * `login_hint`, such as the email of a session whose refresh Tempo ID refused. The field stays
-       * editable. Defaults to the saved session's email.
+       * editable. Defaults to the saved session's email. A sign-in that overlaps a
+       * sign-out uses only an explicit `loginHint`.
        */
       loginHint?: string | undefined
       /**

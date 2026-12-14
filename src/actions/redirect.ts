@@ -447,6 +447,8 @@ export declare namespace createUrl {
       : addressed extends true
         ? Pending.Addressed
         : Pending.Pending
+    /** @internal Rebuilds a request whose saved login hint expired before navigation. */
+    refresh?: (() => Promise<string> | undefined) | undefined
     /** Where to send the browser. */
     url: string
   }
@@ -1075,7 +1077,7 @@ export async function start(
   // Each redirect has its own entry, so the index of pending redirects removes the expired ones that
   // no callback completed. The URL's request runs before the lock, so a stalled request in one tab
   // never holds the lock that every other tab's start waits for.
-  const { pending, url } = await createUrl(auth, options)
+  const { pending, refresh, url } = await createUrl(auth, options)
   // The default store never expires an entry, so an entry without its index row stays. Tabs that
   // start at once each rewrite the index, so the browser's lock runs the rewrites of the default
   // store one at a time. A custom store, which may expire entries, takes no lock, so a stalled
@@ -1123,8 +1125,10 @@ export async function start(
     const failed = results.find((result) => result.status === 'rejected')
     if (failed) throw failed.reason
   })
+  const refreshed = refresh?.()
+  const target = refreshed ? await refreshed : url
   Verifier.save(auth, pending)
-  window.location.assign(url)
+  window.location.assign(target)
 }
 
 export declare namespace start {
