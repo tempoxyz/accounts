@@ -866,7 +866,14 @@ export function feeToken(
   // Viem's chain hook (`if (!request.feeToken && request.chain?.feeToken)`) replaces a falsy
   // `feeToken` such as `0n` with a truthy chain fee token before filling or signing.
   const token = request?.feeToken || chainToken || request?.feeToken
-  if (typeof token === 'bigint') return TokenId.toAddress(token)
+  if (typeof token === 'bigint') {
+    try {
+      return TokenId.toAddress(token)
+    } catch {
+      // An out-of-range ID names no fee token. Keep the original refusal.
+      return undefined
+    }
+  }
   if (typeof token === 'string' && Address.validate(token)) return token
   return undefined
 }

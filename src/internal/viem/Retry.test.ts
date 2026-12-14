@@ -1733,6 +1733,13 @@ describe('feeToken', () => {
   const beta = '0x20c0000000000000000000000000000000000002' as const
   const path = '0x20c0000000000000000000000000000000000000' as const
 
+  test('returns undefined for a fee token ID outside the range of TIP-20 addresses', () => {
+    expect(Retry.feeToken({ feeToken: -1n })).toMatchInlineSnapshot(`undefined`)
+    expect(
+      Retry.feeToken({ chain: { feeToken: 1n << 144n } }),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
   test('prefers call feeToken, then transaction chain feeToken, then client fallback', () => {
     expect({
       callOverridesChainAndFallback: Retry.feeToken(
