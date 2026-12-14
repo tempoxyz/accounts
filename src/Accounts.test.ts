@@ -4874,6 +4874,17 @@ describe('RequestError', () => {
 })
 
 describe('session.fetch', () => {
+  // Read a copy as a diagnostics client would. The 401 body fails to decompress
+  // before the SDK discards it, but the challenge headers remain readable.
+  const readRefusal = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await fetch(input, init)
+    if (response.status === 401)
+      await expect(
+        response.clone().text(),
+      ).rejects.toThrowErrorMatchingInlineSnapshot(`[TypeError: terminated]`)
+    return response
+  }) as typeof globalThis.fetch
+
   test('loads no chunk at the first call, so the request waits for no download', async () => {
     // The program runs the package split into chunks, as an app's bundler splits it. A resolve hook
     // records each chunk that the program loads, so the program prints the chunks of the first call.
@@ -5663,18 +5674,19 @@ describe('session.fetch', () => {
     `)
   })
 
-  test('keeps the refusal of a newer token, when a call resumes from the cancel of its first body after another call refreshed', async () => {
+  test('keeps the refusal of a newer token when the first resend finishes later, without waiting for body cancellation', async () => {
     const store = Store.memory()
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
     const requests: string[] = []
     let refreshes = 0
-    // The cancel of the first response body waits, so another call refreshes in between.
+    // Hold the first resend until another call refreshes. Its discarded body is still cancelling.
     let release = () => {}
     const released = new Promise<void>((resolve) => {
       release = resolve
     })
     let cancels = 0
+    let resends = 0
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
@@ -5716,6 +5728,12 @@ describe('session.fetch', () => {
               { headers, status: 401 },
             ),
           )
+        if (requests.length === 3) {
+          resends++
+          return released.then(
+            () => new Response(null, { headers, status: 401 }),
+          )
+        }
         return Promise.resolve(
           new Response(JSON.stringify({ error: 'invalid_token' }), {
             headers,
@@ -5741,7 +5759,7 @@ describe('session.fetch', () => {
 
     const url = 'https://app.example.com/api'
     const pending = accounts.session.fetch({ url })
-    await expect.poll(() => cancels).toBe(1)
+    await expect.poll(() => [cancels, resends]).toEqual([1, 1])
     // Another call refreshes, and the API refuses the token of its refresh.
     const statuses = [(await accounts.session.fetch({ url })).status]
     await new Promise((resolve) => setTimeout(resolve))
@@ -5757,9 +5775,9 @@ describe('session.fetch', () => {
           "GET /api Bearer access-token",
           "POST /oauth2/token",
           "GET /api Bearer access-token-1",
+          "GET /api Bearer access-token-1",
           "POST /oauth2/token",
           "GET /api Bearer access-token-2",
-          "GET /api Bearer access-token-1",
           "GET /api Bearer access-token-2",
         ],
         "statuses": [
@@ -10554,7 +10572,7 @@ describe('session.fetch', () => {
     `)
   })
 
-  test('sends the DPoP nonce of the last refusal of the API in the proof of the next request, so the next request needs no second round trip', async () => {
+  test('retries with the DPoP nonce despite a corrupt refusal body and reuses it on the next request', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.
     const jkt = Dpop.thumbprint(dpop)
@@ -10589,6 +10607,7 @@ describe('session.fetch', () => {
             return response.end('{"ok":true}')
           }
           response.writeHead(401, {
+            'content-encoding': 'gzip',
             'content-type': 'application/json',
             'dpop-nonce': 'nonce-1',
             'www-authenticate': 'DPoP error="use_dpop_nonce"',
@@ -10609,6 +10628,7 @@ describe('session.fetch', () => {
       chain: 42431,
       clientId: 'https://app.example.com',
       dpop,
+      fetch: readRefusal,
       store,
       url: 'http://127.0.0.1:9',
     })
@@ -10798,6 +10818,7 @@ describe('session.fetch', () => {
       calls.push(auth === `Bearer ${firstToken}` ? 'first' : 'refreshed')
       if (auth === `Bearer ${firstToken}`) {
         response.writeHead(401, {
+          'content-encoding': 'gzip',
           'content-type': 'application/json',
           'www-authenticate': 'Bearer error="invalid_token"',
         })
@@ -10823,6 +10844,7 @@ describe('session.fetch', () => {
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'cli:mcp-example',
+      fetch: readRefusal,
       resource: 'https://mcp.example/mcp',
       store,
       url: origin,

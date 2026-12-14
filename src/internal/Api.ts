@@ -542,7 +542,7 @@ export async function tokenFetch(
       (!changes && !resendable(body))
     )
       return final(response, { integrity, redirected: redirects > 0 })
-    await response.body?.cancel()
+    void response.body?.cancel().catch(() => undefined)
     // The message never names the URL: its userinfo, query, or fragment can hold a token.
     const next = (() => {
       try {
