@@ -225,7 +225,15 @@ describe('redirect', () => {
   test('reads the access key on the stored chain for a system browser sign-in', async () => {
     const reads: number[] = []
     const limits: string[] = []
-    const store = Store.memory()
+    const memory = Store.memory()
+    let markers = 0
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        if (key.startsWith('tempo-id:signed-out:')) markers++
+        return memory.getItem(key)
+      },
+    })
     const options = {
       chain: 4217,
       clientId: 'example-mobile',
@@ -260,11 +268,12 @@ describe('redirect', () => {
 
     await Promise.all([accounts.redirect.signIn(), accounts.redirect.signIn()])
 
-    expect({ limits, reads }).toMatchInlineSnapshot(`
+    expect({ limits, markers, reads }).toMatchInlineSnapshot(`
       {
         "limits": [
           "0xf4240",
         ],
+        "markers": 1,
         "reads": [
           42431,
           42431,
@@ -391,6 +400,72 @@ describe('redirect', () => {
           null,
         ],
         "reads": 1,
+      }
+    `)
+  })
+
+  test('reads a peer’s sign-out before a distinct silent sign-in while the first request is pending', async () => {
+    const chain = Promise.withResolvers<void>()
+    const firstRead = Promise.withResolvers<void>()
+    let cold = true
+    const memory = Store.memory()
+    const prompts: (string | null)[] = []
+    const reads: string[] = []
+    const store = Store.from({
+      async getItem(key) {
+        // Hold the first response, not the state of the store: a peer can still write to it.
+        const value = memory.getItem(key)
+        if (key.endsWith(':chain') && cold) {
+          cold = false
+          await chain.promise
+        }
+        const entry = key.split(':')[1]!
+        if (entry === 'signed-out' || entry === 'signed-out-answered') {
+          const first = !reads.includes(entry)
+          reads.push(entry)
+          if (first) await firstRead.promise
+        }
+        return value
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const options = {
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } satisfies Accounts.create.Options
+    const peer = Accounts.create(options)
+    const accounts = Accounts.create(options)
+
+    const first = accounts.redirect.signIn({ accessKey: false })
+    await peer.signOut()
+    const silent = accounts.redirect.signIn({ prompt: 'none' })
+    chain.resolve()
+    firstRead.resolve()
+    await Promise.all([first, silent])
+
+    expect({ prompts, reads }).toMatchInlineSnapshot(`
+      {
+        "prompts": [
+          null,
+        ],
+        "reads": [
+          "signed-out",
+          "signed-out-answered",
+          "signed-out",
+          "signed-out-answered",
+        ],
       }
     `)
   })

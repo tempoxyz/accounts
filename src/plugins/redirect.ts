@@ -110,7 +110,7 @@ export function redirect(options: redirect.Options = {}) {
   type Entry = {
     /** The time of the call, in milliseconds since the epoch. */
     at: number
-    /** Store reads in flight across candidates on the same store. */
+    /** Login hint reads in flight across candidates on the same store. */
     batch: Map<string, Promise<unknown>>
     /** The instance's configuration that shapes the request, at the call. */
     defaults: {
@@ -224,7 +224,8 @@ export function redirect(options: redirect.Options = {}) {
     // opens without waiting for its revocation and logout, and asks for `prompt=login`.
     const ended = context.session.ended()
     const landed = written.get(context.config)
-    // Overlapping calls can share a read of the same entry, never a settled value.
+    // Overlapping calls can share a pending login hint. A peer can sign out between calls,
+    // so each independent request reads the flag and its answer from the store.
     const getItem = (key: string) => {
       const pending = batch?.get(key)
       if (pending) return pending
@@ -238,14 +239,14 @@ export function redirect(options: redirect.Options = {}) {
     }
     const values = Promise.all([
       hint(context, parameters, getItem),
-      getItem(signedOutKey(context.config))?.then(
+      store?.getItem(signedOutKey(context.config)).then(
         (value) => ({ value }),
         (error: unknown) => ({ error }),
       ),
       // Only a store without an atomic removal holds an answer. A failed read shows no answer,
       // so the sign-in still sends `prompt=login`.
       store && !store.update && !DefaultStore.indexedDbOf(context.config.store)
-        ? getItem(answeredKey(context.config))?.catch(() => undefined)
+        ? store.getItem(answeredKey(context.config)).catch(() => undefined)
         : undefined,
     ])
     return { ended, landed, store, values }
@@ -588,11 +589,12 @@ export function redirect(options: redirect.Options = {}) {
           }
           if (!eligible) return start(kept.then(prepare))
 
-          // Until the stored chain settles, permissions cannot decide whether to join. Start
-          // the independent reads now, so a distinct request adds no store round.
+          // Start a distinct request’s reads beside the chain load. If the inputs can still
+          // match, the marker reads belong to whichever request the restored permissions select.
           if (
             eligible.selection.chainId === undefined &&
-            !invalidSilent(copy)
+            !invalidSilent(copy) &&
+            distinctInputs(copy, eligible.parameters)
           ) {
             try {
               reads = browserReads(context, copy, batch)
@@ -1163,6 +1165,29 @@ function invalidSilent(parameters: redirect.signIn.Parameters) {
       parameters.challenge !== undefined ||
       parameters.funding !== undefined)
   )
+}
+
+/**
+ * Whether the copied inputs already distinguish two browser requests, before the chain and the
+ * default permissions are known. Never evaluate a nested getter just to start store reads early.
+ */
+function distinctInputs(
+  a: redirect.signIn.Parameters,
+  b: redirect.signIn.Parameters,
+) {
+  const keys = Object.keys({ ...a, ...b }) as (keyof typeof a)[]
+  return keys.some((key) => {
+    const left = a[key]
+    const right = b[key]
+    if (typeof left === 'function' || typeof right === 'function') return true
+    // The missing access key can resolve to the explicit one after the chain loads.
+    if (key === 'accessKey' && (left === undefined || right === undefined))
+      return false
+    // Objects of equal contents join even when they are not the same object.
+    return (
+      left !== right && (typeof left !== 'object' || typeof right !== 'object')
+    )
+  })
 }
 
 /** How long a tab waits before another silent sign-in, in milliseconds: an hour. */
