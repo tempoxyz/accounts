@@ -1435,6 +1435,44 @@ describe('tempoId', () => {
     expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
   })
 
+  test('clears a replacement published after its previous connection ended', async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    const instance = await connector.getInstance()
+    await instance.dialog.signIn()
+    await expect.poll(() => getConnection(config).status).toBe('connected')
+    await connect(config, { connector: config.connectors[1]! })
+
+    const ready = Promise.withResolvers<void>()
+    const publish = Promise.withResolvers<void>()
+    const connecting = reconnect(config, {
+      connectors: [
+        {
+          ...connector,
+          async connect(options) {
+            const result = await connector.connect(options)
+            ready.resolve()
+            await publish.promise
+            return result
+          },
+        },
+      ],
+    })
+    await ready.promise
+    try {
+      await instance.signOut()
+      expect(config.state.connections.has(connector.uid)).toBe(false)
+    } finally {
+      publish.resolve()
+      await connecting
+    }
+    expect(config.state.connections.has(connector.uid)).toBe(true)
+
+    await connector.disconnect()
+
+    expect(config.state.connections.has(connector.uid)).toBe(false)
+  })
+
   test('emits no second disconnect for a connection started by an instance event', async () => {
     const config = tabs()()
     const connector = config.connectors[0]!
@@ -4891,6 +4929,8 @@ describe('machines.disconnect', () => {
     )
   }
 
+  const listener = () => {}
+
   /**
    * The events of each type that the connector sends from a snapshot. A sign-out settles only while
    * one runs, and the traversal starts at most two overlapping sign-outs.
@@ -4900,8 +4940,26 @@ describe('machines.disconnect', () => {
       snapshot: machines.disconnect.Snapshot,
     ) => readonly machines.disconnect.Event[]
   } = {
-    'connection.removed': () => [{ type: 'connection.removed' }],
+    'connection.cleanup': () => [
+      { following: false, waiting: true, type: 'connection.cleanup' },
+    ],
     'connection.start': () => [{ type: 'connection.start' }],
+    'listeners.connected': () => [
+      {
+        change: listener,
+        changes: 0,
+        connect: [listener],
+        type: 'listeners.connected',
+      },
+    ],
+    'listeners.disconnected': () => [
+      {
+        after: { following: false, waiting: true },
+        before: { following: true, waiting: false },
+        type: 'listeners.disconnected',
+      },
+    ],
+    'listeners.setup': () => [{ connect: listener, type: 'listeners.setup' }],
     'session.change': () => [
       { addressed: false, type: 'session.change' },
       { addressed: true, type: 'session.change' },
@@ -4921,8 +4979,11 @@ describe('machines.disconnect', () => {
   /** The traversal of the machine's graph, keyed by the state. */
   const traversal = {
     events: (snapshot: machines.disconnect.Snapshot) => [
-      ...events['connection.removed'](snapshot),
+      ...events['connection.cleanup'](snapshot),
       ...events['connection.start'](snapshot),
+      ...events['listeners.connected'](snapshot),
+      ...events['listeners.disconnected'](snapshot),
+      ...events['listeners.setup'](snapshot),
       ...events['session.change'](snapshot),
       ...events['session.clear'](snapshot),
       ...events['session.end'](snapshot),
@@ -4932,7 +4993,12 @@ describe('machines.disconnect', () => {
       ...events['signOut.start'](snapshot),
     ],
     serializeState: (snapshot: machines.disconnect.Snapshot) =>
-      JSON.stringify(snapshot.value),
+      JSON.stringify([
+        snapshot.value,
+        !!snapshot.context.connect,
+        !!snapshot.context.change,
+        snapshot.context.removed,
+      ]),
   }
 })
 
