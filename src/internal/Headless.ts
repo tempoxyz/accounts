@@ -130,13 +130,11 @@ export async function complete(
         json: options.authorize,
         step: pending,
       }).catch(async (error: unknown) => {
-        const cancellation = closedStep(error, { held, verified: body.user.id })
-        if (!cancellation) throw error
-        const user =
-          typeof options.user === 'function'
-            ? await options.user()
-            : options.user
-        aborted = cancellation(user)
+        aborted = await closedStep(error, {
+          held,
+          user: options.user,
+          verified: body.user.id,
+        })
         throw aborted ?? error
       })
       return { sentAt, signed: await Api.json<Api.Headless>(response) }
@@ -443,7 +441,7 @@ function closedError(error: unknown) {
  * A closed step of the sign-in credential can keep the session. Decide against the current user
  * after the prompt closes; other errors need no session read and keep the original refusal.
  */
-export function closedStep(error: unknown, options: closedStep.Options) {
+export async function closedStep(error: unknown, options: closedStep.Options) {
   if (
     !options.held ||
     !(error instanceof RequestError) ||
@@ -452,14 +450,22 @@ export function closedStep(error: unknown, options: closedStep.Options) {
     return undefined
   const abort = closedError(error.cause)
   if (!abort) return undefined
-  return (user: string | null | undefined) =>
-    user === null || user === options.verified ? abort : undefined
+  try {
+    const user =
+      typeof options.user === 'function' ? await options.user() : options.user
+    return user === null || user === options.verified ? abort : undefined
+  } catch {
+    // An unreadable session cannot establish that the prompt belonged to the current user.
+    return undefined
+  }
 }
 
 export declare namespace closedStep {
   type Options = {
     /** Whether the options of the step allow the credential used for sign-in. */
     held: boolean
+    /** The current session user, read only for a closed prompt of the sign-in credential. */
+    user?: complete.Options['user']
     /** The user verified by the sign-in. */
     verified: string
   }
