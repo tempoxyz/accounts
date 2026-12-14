@@ -540,7 +540,7 @@ describe('relay guard', () => {
   })
 
   for (const verify of [false, true])
-    test(`refuses an interrupted body with 400 with verify: ${verify}`, async () => {
+    test(`refuses an interrupted body with 400 in Tempo API mode with verify: ${verify}`, async () => {
       const keys = await issuer()
       const accounts = instance(keys, { verify })
       const body = new ReadableStream<Uint8Array>({
@@ -562,6 +562,35 @@ describe('relay guard', () => {
         }
       `)
     })
+
+  test('returns a JSON-RPC parse error for an interrupted body in Viem mode without verification', async () => {
+    const accounts = Accounts.create({
+      chain: 'testnet',
+      clientId: 'https://app.example',
+      plugins: [relay({ plugins: [], verify: false })],
+      url,
+    })
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new TypeError('Connection reset'))
+      },
+    })
+
+    const response = await accounts.relay.fetch(
+      new Request(request(), { body, duplex: 'half' } as RequestInit),
+    )
+
+    expect({ error: await failure(response), status: response.status })
+      .toMatchInlineSnapshot(`
+      {
+        "error": {
+          "code": -32700,
+          "message": "Parse error",
+        },
+        "status": 200,
+      }
+    `)
+  })
 
   test('refuses a body above 1 MiB with 413, before `authorize`, and reads no more of it', async () => {
     const keys = await issuer()

@@ -331,11 +331,12 @@ export declare namespace relay {
      * no body, as does a proof whose `jti` exceeds 256 characters. The route keeps each proof until
      * it expires, also of a request that `authorize` refuses. While one DPoP key holds 1,000 unexpired proofs, its new one returns 429 with the
      * reason `rate_limited`. While the process holds 100,000, a new one returns 503 with the reason
-     * `temporarily_unavailable`. A body above 1 MiB returns 413,
-     * with the reason `body_too_large`. If the body stream fails, the route returns 400 with
-     * the reason `invalid_request` before it calls `authorize` or the sponsor.
-     * Only Viem's relay with `verify: false` reads the body
-     * itself, and returns its own 413 for a body above 16 MiB. A body that is not one JSON object,
+     * `temporarily_unavailable`.
+     * In Tempo API mode, or in Viem mode with verification, a body above 1 MiB returns 413 with
+     * the reason `body_too_large`. An interrupted body in either case returns 400 with the reason
+     * `invalid_request` before the route calls `authorize` or the sponsor.
+     * In Viem mode with `verify: false`, Viem reads the body itself. An interrupted body returns
+     * HTTP 200 with JSON-RPC error -32700, and a body above 16 MiB returns 413. A body that is not one JSON object,
      * such as a JSON-RPC batch, returns 400 with the reason `invalid_request`, since `authorize`
      * decides once for each request. `authorize` and the relay then receive that object in the
      * route's own encoding, not the bytes of the body. An object that the runtime cannot encode
