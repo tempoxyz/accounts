@@ -433,9 +433,9 @@ describe('passkey', () => {
     `)
   })
 
-  test("available and prepare resolve false, and never reject, when the instance's fetch throws at once", async () => {
+  test('returns false for availability and reports unanswered passkey requests when fetch throws at once', async () => {
     const accounts = Accounts.create({
-      chain: 42431,
+      chain: 1337,
       clientId: 'https://app.example.com',
       // An app's fetch wrapper that allows only HTTPS checks its input before it returns a promise, so it throws at once for this http URL.
       fetch: (input, init) => {
@@ -458,6 +458,40 @@ describe('passkey', () => {
       [
         false,
         false,
+      ]
+    `)
+
+    const errors = await Promise.all(
+      [
+        accounts.passkey.signIn({ accessKey: false }),
+        accounts.passkey.prepare({ accessKey: false }).signIn(),
+        accounts.passkey.register(),
+      ].map((call) =>
+        call.catch((error: unknown) =>
+          error instanceof Accounts.RequestError
+            ? [error.code, error.status, error.cause instanceof TypeError]
+            : error,
+        ),
+      ),
+    )
+
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        [
+          "server_error",
+          0,
+          true,
+        ],
+        [
+          "server_error",
+          0,
+          true,
+        ],
+        [
+          "server_error",
+          0,
+          true,
+        ],
       ]
     `)
   })

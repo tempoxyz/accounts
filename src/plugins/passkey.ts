@@ -764,7 +764,8 @@ export function passkey(options: passkey.Options = {}) {
                     signal.aborted &&
                     path.endsWith('/v1/auth/passkey/options')
                   )
-                    throw reason()
+                    // Identify this cancellation through the transport error, even without a native reason.
+                    throw signal
                   return (config.fetch ?? fetch)(input, init)
                 },
               }
@@ -786,7 +787,9 @@ export function passkey(options: passkey.Options = {}) {
             // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
             // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.
             change.fail(
-              signal?.aborted && !(error instanceof Accounts.RequestError)
+              signal?.aborted &&
+                (!(error instanceof Accounts.RequestError) ||
+                  error.cause === signal)
                 ? reason()
                 : error,
             ),
