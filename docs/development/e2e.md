@@ -367,6 +367,7 @@ The wagmi page shows the outcome of each hook of wagmi as the other pages show a
 - A transfer pays its fee in the token that it sends, and the fee counts against the limit of that token. Assert a remainder within a bound, not as an exact value.
 - A call that is no transfer names a limited token in `feeToken`, since the access key pays no fee in another token.
 - With `retry=0`, a refused transaction rejects with the node's error. Without it, the Viem client opens Tempo ID's page for the refusal, and the spec approves or closes it.
+- For a negative limit period, the dialog sign-in rejects with `invalid_period` and status 0 before the dialog opens.
 - Tempo ID refuses a sign-in of the app's own form with an `Accounts.RequestError`, and the browser logs the response. The spec asserts the log, and removes it from `errors`.
 
 ### Backend sessions and sponsorship

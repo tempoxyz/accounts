@@ -315,6 +315,22 @@ export function permissions(
   auth: Pick<Config, 'chainId'>,
   options: permissions.Options,
 ) {
+  // The duration parser accepts only unsigned digits. Report negative durations at their own fields.
+  const { expiry } = options.accessKey
+  if (typeof expiry === 'string' && /^-\d+[dhmsw]$/.test(expiry))
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'accessKey.expiry',
+      message:
+        'Invalid `expiry`: a negative duration has already passed. Use a future Unix time in seconds, or a positive duration.',
+      reason: 'expiry_passed',
+      status: 0,
+    })
+
+  for (const [index, entry] of (options.accessKey.limits ?? []).entries())
+    if (typeof entry.period === 'string' && /^-\d+[dhmsw]$/.test(entry.period))
+      throw invalidPeriod({ entry, index })
+
   // `Permissions.resolve` fills absent scopes from the limits.
   const resolved = Permissions.resolve(options.accessKey, {
     chainId: auth.chainId,
@@ -409,14 +425,7 @@ export function permissions(
           : (limits[index]?.period ?? 0),
     }))
     .find((item) => !Number.isSafeInteger(item.seconds) || item.seconds < 0)
-  if (period)
-    throw new RequestError({
-      code: 'invalid_request',
-      field: `accessKey.limits.${period.index}.period`,
-      message: `Invalid \`period\` on ${period.entry.token}: ${period.entry.period} is not a whole number of seconds from 0 to ${Number.MAX_SAFE_INTEGER}. Use a whole number of seconds, a duration, such as \`'1d'\`, or 0 for a one-time limit.`,
-      reason: 'invalid_period',
-      status: 0,
-    })
+  if (period) throw invalidPeriod(period)
   // Two limits on one token, such as by its symbol and by its address, are refused before any
   // request, as Tempo ID refuses them, since TIP-1011 limits each token once.
   const duplicate = limits
@@ -728,5 +737,24 @@ function selector(value: string) {
     return AbiFunction.getSelector(value)
   } catch {
     return value
+  }
+}
+
+/** The refusal for a limit whose period lies outside the range of whole seconds. */
+function invalidPeriod(options: invalidPeriod.Options) {
+  const { entry, index } = options
+  return new RequestError({
+    code: 'invalid_request',
+    field: `accessKey.limits.${index}.period`,
+    message: `Invalid \`period\` on ${entry.token}: ${entry.period} is not a whole number of seconds from 0 to ${Number.MAX_SAFE_INTEGER}. Use a whole number of seconds, a duration, such as \`'1d'\`, or 0 for a one-time limit.`,
+    reason: 'invalid_period',
+    status: 0,
+  })
+}
+
+declare namespace invalidPeriod {
+  type Options = {
+    entry: Permissions.Limit
+    index: number
   }
 }
