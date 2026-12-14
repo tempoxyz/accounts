@@ -111,3 +111,7 @@ pnpm waterfall:report --base base.json --json head.json   # each action's change
 ## Recovery comparisons
 
 Compare each recovered flow with a successful equivalent on the base commit. Record early refusals separately, because a failed flow can make fewer calls than a successful recovery.
+
+## Email sign-in
+
+The code form waits for the response to `email.sendCode`, not for the store reads that `email.signIn` needs. To check that distinction, hold the reads open until the form accepts the code. A count of rounds alone cannot show which calls the form waits for.
