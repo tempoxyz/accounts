@@ -186,25 +186,34 @@ export function complete(
     ]
     if (mine || url.searchParams.has('code')) {
       const clean = new URL(url)
+      // Count only registered values, in one pass over the incoming query.
+      const received = new Map<string, Map<string, number>>()
+      if (!mine) {
+        for (const [name, value] of registered) {
+          if (!callback.includes(name)) continue
+          const counts = received.get(name)
+          if (counts) counts.set(value, 0)
+          else received.set(name, new Map([[value, 0]]))
+        }
+        if (received.size > 0)
+          for (const [name, value] of url.searchParams) {
+            const counts = received.get(name)
+            if (!counts) continue
+            const count = counts.get(value)
+            if (count !== undefined) counts.set(value, count + 1)
+          }
+      }
       for (const name of callback) {
         clean.searchParams.delete(name)
-        // An issuer can replace a registered value. On an unsolicited return, keep at most
-        // the number of copies of each registered value that the page actually received.
-        const values = registered.getAll(name)
-        if (mine || values.length === 0) {
-          for (const value of values) clean.searchParams.append(name, value)
-          continue
-        }
-        const counts = new Map(values.map((value) => [value, 0]))
-        for (const [key, value] of url.searchParams) {
-          if (key !== name) continue
-          const count = counts.get(value)
-          if (count !== undefined) counts.set(value, count + 1)
-        }
-        for (const value of values) {
-          const count = counts.get(value)
-          if (!count) continue
-          counts.set(value, count - 1)
+        const counts = received.get(name)
+        for (const value of registered.getAll(name)) {
+          // An issuer can replace a registered value. On an unsolicited return, restore
+          // at most the number of copies of each registered value the page received.
+          if (counts) {
+            const count = counts.get(value)
+            if (!count) continue
+            counts.set(value, count - 1)
+          }
           clean.searchParams.append(name, value)
         }
       }

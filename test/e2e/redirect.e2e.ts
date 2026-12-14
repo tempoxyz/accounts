@@ -597,17 +597,19 @@ test.describe('redirect', () => {
     await page.addInitScript(() => {
       sessionStorage.setItem(
         'tempo-id-test:redirect-query',
-        '?error=notice&state=checkout&state=checkout',
+        '?error=notice&iss=checkout&state=checkout&state=checkout',
       )
     })
 
     await test.step('keeps only the app parameters on the page', async () => {
       await page.goto(
-        `${url}?tab=send&code=unrequested&state=other&state=checkout#amount`,
+        `${url}?tab=send&code=unrequested&state=other&iss=checkout&state=checkout#amount`,
       )
 
       await expect(page.locator('#status')).toHaveText('signedOut')
-      expect(page.url()).toBe(`${url}?tab=send&state=checkout#amount`)
+      expect(page.url()).toBe(
+        `${url}?tab=send&iss=checkout&state=checkout#amount`,
+      )
       await capture('clean URL')
     })
   })
