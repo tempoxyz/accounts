@@ -605,9 +605,8 @@ test.describe('mpp', () => {
       await Chain.fund({ address: privateKeyToAddress(owner) })
       const session = backendSession({ owner })
       const store = Store.memory()
-      const charge = merchant({
-        recipient: privateKeyToAddress(generatePrivateKey()),
-      })
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const charge = merchant({ recipient })
       // Whether the transaction of each credential carries the key authorization.
       const carried: boolean[] = []
       const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -642,6 +641,9 @@ test.describe('mpp', () => {
 
         expect(statuses).toEqual([200, 200, 200])
         expect(carried.filter(Boolean)).toEqual([true])
+        await expect
+          .poll(() => Chain.balance({ address: recipient, token: pathUsd }))
+          .toBe(parseUnits('0.3', 6))
         // A dropped transaction holds its send for about 20 seconds.
         expect(elapsed).toBeLessThan(10_000)
         expect(
