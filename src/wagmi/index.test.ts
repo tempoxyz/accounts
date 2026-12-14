@@ -1421,6 +1421,11 @@ describe('tempoId', () => {
     const instance = await connector.getInstance()
     const connecting = connect(config, { connector })
     await writing.promise
+    const change = () => {}
+    connector.emitter.on('change', change)
+    connector.emitter.once('disconnect', () =>
+      connector.emitter.off('change', change),
+    )
     await instance.signOut()
     release.resolve()
     await connecting

@@ -1025,6 +1025,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     const providers = new Map<number | 'instance', tempoId.Provider>()
     let context: Plugin.Context | undefined
     let instance: Base | undefined
+    let waitingForConnect: (() => boolean) | undefined
     // The account reads of the instance's sessions, which the connectors of several configs share.
     const reads: Reads = source.reads ?? {
       pending: new WeakMap(),
@@ -1676,11 +1677,11 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     /** Emits the end of wagmi's connection to wagmi. */
     function endConnection() {
-      // wagmi removes its change listener only when it removes this connector's connection.
-      // An event before its pending connect publishes removes nothing, so raw cleanup can retry.
-      const listeners = config.emitter.listenerCount('change')
+      // Only wagmi reattaching its own setup listener confirms that it removed the connection.
+      // App listeners can unsubscribe during dispatch, even before wagmi publishes its connection.
+      const waiting = waitingForConnect?.()
       config.emitter.emit('disconnect')
-      if (config.emitter.listenerCount('change') < listeners)
+      if (waiting === false && waitingForConnect?.())
         disconnects.send({ type: 'connection.removed' })
     }
 
@@ -2294,6 +2295,15 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       },
       onDisconnect,
       setup() {
+        // createConfig installs its connect handler immediately before setup, before the
+        // connector is visible to consumers. With no identifiable handler, retry cleanup.
+        if (!waitingForConnect) {
+          const emitter = config.emitter._emitter
+          const [connect] = emitter.listeners('connect')
+          if (connect)
+            waitingForConnect = () =>
+              emitter.listeners('connect').includes(connect)
+        }
         // In a browser, the instance preloads its sign-in as it is created. A server render creates
         // none, since it has no page origin for the client ID. wagmi does not await `setup`, so a
         // failed creation, such as for a duplicate plugin, throws again at the first call instead.
