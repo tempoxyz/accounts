@@ -37,7 +37,10 @@ import type {
  * the rest of the redirect's state. It removes the redirect's state beside the code exchange, and a
  * failed removal rejects. A callback that denies the
  * redirect, such as `error=access_denied`, throws a `RequestError` with that `code` and status 0.
- * The result carries an access key when `start` received `accessKey`.
+ * For an unsolicited code, cleanup keeps only the registered callback parameters present in the URL.
+ * A callback with stored state but no code, error, or guest selection throws a `RequestError` with
+ * `invalid_request` and the `field` `code`. The result carries an access key when `start`
+ * received `accessKey`.
  *
  * If the tab redeemed its code and `store` holds no state of the redirect, such as after another
  * tab completed it, it revokes the code's refresh token and throws a `RequestError` with
@@ -183,10 +186,36 @@ export function complete(
     ]
     if (mine || url.searchParams.has('code')) {
       const clean = new URL(url)
+      // Count only registered values, in one pass over the incoming query.
+      const received = new Map<string, Map<string, number>>()
+      if (!mine) {
+        for (const [name, value] of registered) {
+          if (!callback.includes(name)) continue
+          const counts = received.get(name)
+          if (counts) counts.set(value, 0)
+          else received.set(name, new Map([[value, 0]]))
+        }
+        if (received.size > 0)
+          for (const [name, value] of url.searchParams) {
+            const counts = received.get(name)
+            if (!counts) continue
+            const count = counts.get(value)
+            if (count !== undefined) counts.set(value, count + 1)
+          }
+      }
       for (const name of callback) {
         clean.searchParams.delete(name)
-        for (const value of registered.getAll(name))
+        const counts = received.get(name)
+        for (const value of registered.getAll(name)) {
+          // An issuer can replace a registered value. On an unsolicited return, restore
+          // at most the number of copies of each registered value the page received.
+          if (counts) {
+            const count = counts.get(value)
+            if (!count) continue
+            counts.set(value, count - 1)
+          }
           clean.searchParams.append(name, value)
+        }
       }
       window.history.replaceState(
         null,
@@ -210,7 +239,7 @@ export function complete(
       if (silent && SignIn.interactive(error)) SignIn.markSilent(error)
       throw error
     }
-    if (!url.searchParams.has('code') || !stored) {
+    if (!stored) {
       await removed
       // The code of a redirect of an earlier version stays unredeemed, so the app signs in again.
       if (legacy && url.searchParams.has('code')) {
@@ -226,11 +255,7 @@ export function complete(
       // A callback of a redirect that this tab started, whose state the store lost, such as a store
       // in memory that the page load emptied, is a sign-in that no session keeps. A crafted link
       // carries no such mark. The code stays unredeemed, so the session stays as it was.
-      if (
-        started !== undefined &&
-        stored == null &&
-        url.searchParams.has('code')
-      )
+      if (started !== undefined && url.searchParams.has('code'))
         throw new RequestError({
           code: 'invalid_request',
           field: 'state',
@@ -732,10 +757,13 @@ async function redeem(auth: Config, options: redeem.Options) {
       throw new RequestError({
         cause: error,
         code: error.code,
+        field: error.field,
         message:
           'Invalid code: the code is wrong, expired, or already redeemed. Start sign-in again.',
+        meta: error.meta,
         signedIn: true,
         status: error.status,
+        uri: error.uri,
       })
     // The issuer refuses the client authentication of a confidential app, such as a rotated secret,
     // with `invalid_client` and a description that names no fix.
@@ -809,7 +837,7 @@ declare namespace redeem {
  */
 async function finish_revoke(auth: Config, options: finish.Options) {
   try {
-    return finish(options)
+    return finish({ ...options, auth })
   } catch (error) {
     // A failed revocation leaves a refresh token that nothing holds, so the refusal stays the error.
     const { refresh_token } = options.body
@@ -844,9 +872,9 @@ function finish(
       accessKey: latest,
       chainId: _chainId,
       challenge: challenged,
-      clientId,
+      clientId: pendingClient,
       configured: _configured,
-      issuer: _issuer,
+      issuer: pendingIssuer,
       key: earlier,
       lifetime,
       organization,
@@ -855,6 +883,7 @@ function finish(
       responseMode: _responseMode,
       silent: _silent,
       state: _state,
+      tokenIssuer,
       verifier: _verifier,
       ...material
     } = options.pending as finish.Options['pending'] & {
@@ -862,6 +891,10 @@ function finish(
       key?: 'address' | false | undefined
       resources?: readonly string[] | undefined
     }
+    const clientId = options.auth?.clientId ?? pendingClient
+    const issuer = options.auth
+      ? Api.issuer(options.auth)
+      : (tokenIssuer ?? pendingIssuer)
     const kind = latest ?? earlier
     const authorization = ((): ReturnType<typeof finish> => {
       // `pending.accessKey` decides both the type and the runtime value of the result.
@@ -870,7 +903,7 @@ function finish(
         return {
           ...tokens,
           ...Api.challengeSignature(body, { challenged }),
-          user: Api.user(tokens, { clientId }),
+          user: Api.user(tokens, { clientId, issuer }),
         }
       }
       if (!body.account || !body.key_authorization)
@@ -895,7 +928,7 @@ function finish(
             account: body.account,
             keyAuthorization: body.key_authorization,
           }),
-          user: Api.user(tokens, { clientId }),
+          user: Api.user(tokens, { clientId, issuer }),
         }
       }
       const authorization = ApiAccount.authorization(
@@ -910,6 +943,7 @@ function finish(
         {
           challenged,
           clientId,
+          issuer,
           material,
           signer: AccessKey.own(options.accessKey),
         },
@@ -950,6 +984,8 @@ declare namespace finish {
   type Options = {
     /** The access key that the app passed to `createUrl`, if any. */
     accessKey?: handleCallback.Supplied | undefined
+    /** The instance that exchanged the code. Posted results use the pending request. */
+    auth?: Config | undefined
     /** The token response of the redeemed code. */
     body: Api.TokenResponse
     /** The redirect's state, whose material the authorization's access key holds. */

@@ -48,6 +48,7 @@ import { relay } from '../plugins/relay.js'
 import { viem } from '../plugins/viem.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as InternalSession from '../internal/Session.js'
+import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -61,6 +62,226 @@ describe('tempoId', () => {
     [tempoDevnet.id]: http(),
     [tempoModerato.id]: http(),
   }
+
+  test.each(['address', 'signer'])(
+    'reports a named account after its saved %s is corrected',
+    async (field) => {
+      const owner = Secp256k1.randomPrivateKey()
+      const store = await sessionStore({ owner })
+      const key =
+        'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+      const saved = (await store.getItem(key)) as {
+        state: { session: Session.Session }
+        version: number
+      }
+      const other = createAccessKey({ chainId: tempoModerato.id, owner })
+      await store.setItem(key, {
+        ...saved,
+        state: {
+          session: {
+            ...saved.state.session,
+            accessKeys: [
+              field === 'address'
+                ? { ...other, account: '0xdead' }
+                : { ...other, privateKey: '0x01' },
+            ],
+          },
+        },
+      })
+      let context: Plugin.Context
+      const config = createConfig({
+        chains,
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              Plugin.from({
+                id: 'capture',
+                setup(value) {
+                  context = value
+                },
+              }),
+            ],
+            store,
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports,
+      })
+      const connector = config.connectors[0]!
+      await reconnect(config)
+      const provider = await connector.getProvider({
+        chainId: tempoModerato.id,
+      })
+      if (field === 'signer')
+        expect(
+          await provider.request({ method: 'eth_accounts' }),
+        ).toMatchInlineSnapshot(`[]`)
+      const changes: string[] = []
+      provider.on('accountsChanged', (accounts) => changes.push(...accounts))
+
+      await context!.session
+        .change()
+        .commit(Session.from({ ...saved.state.session, accessKeys: [other] }))
+
+      await expect
+        .poll(() => changes)
+        .toEqual([Address.checksum(other.account)])
+    },
+  )
+
+  test('reports a guest account when its saved public key becomes readable', async () => {
+    let context: Plugin.Context
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          guest: true,
+          plugins: [
+            Plugin.from({
+              id: 'capture',
+              setup(value) {
+                context = value
+              },
+            }),
+          ],
+          store: Store.memory(),
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await connector.getInstance()
+    const guest = await SignIn.guest(context!, {
+      change: context!.session.change(),
+    })
+    await context!.session.change().commit({ ...guest, publicKey: '0x04' })
+    const provider = await connector.getProvider({ chainId: tempoModerato.id })
+    const changes: string[] = []
+    provider.on('accountsChanged', (accounts) => changes.push(...accounts))
+
+    await SignIn.guest(context!, { change: context!.session.change() })
+
+    await expect.poll(() => changes).toEqual([guest.address])
+  })
+
+  test('returns one provider when the chain resolver requests it again', async () => {
+    let lookup: (() => void) | undefined
+    let nested: Promise<tempoId.Provider> | undefined
+    const chain = { ...tempo, id: 123456 }
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          plugins: [
+            viem((id) => {
+              if (id !== chain.id) return {}
+              lookup?.()
+              return { chain }
+            }),
+          ],
+          store: await sessionStore(),
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await reconnect(config)
+    lookup = () => {
+      lookup = undefined
+      nested = connector.getProvider({ chainId: chain.id })
+    }
+
+    const provider = await connector.getProvider({ chainId: chain.id })
+
+    expect((await nested) === provider).toMatchInlineSnapshot(`true`)
+  })
+
+  test.each(['creation', 'account read'])(
+    'reports a named account when its chain was unavailable at %s',
+    async (phase) => {
+      const chain = { ...tempo, id: 123456 }
+      let available = phase === 'account read'
+      let context: Plugin.Context
+      const config = createConfig({
+        chains,
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              viem((id) => (available && id === chain.id ? { chain } : {})),
+              Plugin.from({
+                id: 'capture',
+                setup(value) {
+                  context = value
+                },
+              }),
+            ],
+            store: await sessionStore(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports,
+      })
+      const connector = config.connectors[0]!
+      await reconnect(config)
+      const provider = await connector.getProvider({ chainId: chain.id })
+      const changes: string[] = []
+      provider.on('accountsChanged', (accounts) => changes.push(...accounts))
+      if (phase === 'account read') {
+        available = false
+        expect(
+          await provider.request({ method: 'eth_accounts' }),
+        ).toMatchInlineSnapshot(`[]`)
+      }
+
+      available = true
+      const session = context!.session.get()!
+      await context!.session.change().commit(Session.from({ ...session }))
+      const accounts = await provider.request({ method: 'eth_accounts' })
+
+      expect(accounts.length).toMatchInlineSnapshot(`1`)
+      await expect.poll(() => changes).toEqual(accounts)
+    },
+  )
+
+  test("keeps a named provider's account when a new access key raises its limit", async () => {
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          accessKey: {
+            expiry: '1d',
+            limits: [{ limit: '100', token: 'ousd' }],
+          },
+          clientId: 'https://app.example.com',
+          plugins: [Test.dialog()],
+          store: Store.memory(),
+        }),
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await connector.connect({ signIn })
+    const provider = await connector.getProvider({ chainId: tempo.id })
+    const changes: (readonly string[])[] = []
+    provider.on('accountsChanged', (accounts) => changes.push(accounts))
+    const before = await provider.request({ method: 'eth_accounts' })
+
+    await connector.connect({
+      accessKey: { expiry: '1d', limits: [{ limit: '200', token: 'ousd' }] },
+      signIn: (instance, parameters) => instance.dialog.signIn(parameters),
+    })
+    const after = await provider.request({ method: 'eth_accounts' })
+
+    expect(before.length).toMatchInlineSnapshot(`1`)
+    expect(after[0] === before[0]).toMatchInlineSnapshot(`true`)
+    expect(changes.length).toMatchInlineSnapshot(`0`)
+  })
 
   test("uses the config's first chain without `chainId`", async () => {
     const config = createConfig({
@@ -1443,6 +1664,182 @@ describe('tempoId', () => {
     expect(getConnection(config).connector?.id).toMatchInlineSnapshot(`"mock"`)
   })
 
+  test('delivers one disconnect when a listener before wagmi throws', async () => {
+    const tab = tabs()
+    const first = tab()
+    await connect(first, { connector: first.connectors[0]!, signIn })
+    const config = tab()
+    const connector = config.connectors[0]!
+    connector.emitter.once('disconnect', () => {
+      throw new Error('Interrupted.')
+    })
+    await reconnect(config)
+
+    const results = await Promise.allSettled([
+      connector.disconnect(),
+      connector.disconnect(),
+    ])
+
+    expect(results.map((result) => result.status).sort())
+      .toMatchInlineSnapshot(`
+      [
+        "fulfilled",
+        "rejected",
+      ]
+    `)
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
+  test('delivers disconnect to listeners registered before the connector factory', async () => {
+    const events: string[] = []
+    const factory = tempoId({
+      clientId: 'https://app.example.com',
+      plugins: [Test.dialog()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const config = createConfig({
+      chains,
+      connectors: [
+        (options) => {
+          const record = () => {
+            events.push('record')
+          }
+          options.emitter.on('disconnect', record)
+          options.emitter.once('disconnect', () => {
+            events.push('once')
+            throw new Error('Interrupted.')
+          })
+          options.emitter.once('disconnect', record)
+          return factory(options)
+        },
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await connect(config, { connector, signIn })
+
+    const results = await Promise.allSettled([
+      connector.disconnect(),
+      connector.disconnect(),
+    ])
+
+    expect(results.map((result) => result.status).sort()).toEqual([
+      'fulfilled',
+      'rejected',
+    ])
+    expect(events).toEqual(['record', 'once', 'record'])
+    expect(getConnection(config).status).toBe('disconnected')
+
+    await connect(config, { connector, signIn })
+    await connector.disconnect()
+    expect(events).toEqual(['record', 'once', 'record', 'record'])
+    expect(getConnection(config).status).toBe('disconnected')
+  })
+
+  test('does not replay a disconnect when a listener after wagmi throws', async () => {
+    const tab = tabs()
+    const first = tab()
+    await connect(first, { connector: first.connectors[0]!, signIn })
+    const config = tab()
+    const connector = config.connectors[0]!
+    await reconnect(config)
+    const events: string[] = []
+    connector.emitter.on('disconnect', () => events.push('first'))
+    connector.emitter.once('disconnect', () => {
+      throw new Error('Interrupted.')
+    })
+    connector.emitter.on('disconnect', () => events.push('last'))
+
+    const results = await Promise.allSettled([
+      connector.disconnect(),
+      connector.disconnect(),
+    ])
+
+    expect(events).toEqual(['first', 'last'])
+    expect(results.map((result) => result.status).sort()).toEqual([
+      'fulfilled',
+      'rejected',
+    ])
+    expect(getConnection(config).status).toBe('disconnected')
+  })
+
+  test('disconnects again after an app disconnect listener throws', async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    await connect(config, { connector, signIn })
+    connector.emitter.once('disconnect', () => {
+      throw new Error('Listener failed.')
+    })
+
+    await expect(connector.disconnect()).rejects.toThrow('Listener failed.')
+    await connect(config, { connector, signIn })
+    await connector.disconnect()
+
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
+  test('ends the connection when a later overlapping sign-out hook rejects', async () => {
+    const last = Promise.withResolvers<void>()
+    let calls = 0
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          plugins: [
+            Plugin.from({
+              hooks: {
+                beforeSignOut: () => (++calls === 2 ? last.promise : undefined),
+              },
+              id: 'hold',
+            }),
+          ],
+          store: await sessionStore(),
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports,
+    })
+    await reconnect(config)
+    const connector = config.connectors[0]!
+    const events: string[] = []
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+
+    const first = connector.disconnect()
+    const second = connector.disconnect().catch((error: Error) => error.message)
+    await first
+    last.reject(new Error('Hook failed.'))
+
+    expect(await second).toMatchInlineSnapshot(`"Hook failed."`)
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "disconnect",
+      ]
+    `)
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
+  test('emits one disconnect when two calls end the restored connection', async () => {
+    const tab = tabs()
+    const first = tab()
+    await connect(first, { connector: first.connectors[0]!, signIn })
+    const config = tab()
+    await reconnect(config)
+    const connector = config.connectors[0]!
+    const events: string[] = []
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+
+    await Promise.all([disconnect(config), disconnect(config)])
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "disconnect",
+      ]
+    `)
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
   test("disconnects at `reconnect` once another process's sign-out empties the shared `Store.file`", async () => {
     const key =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
@@ -1959,6 +2356,9 @@ describe('tempoId', () => {
     const { config, connector, events, store } = await expiring({ owner })
     const key =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const named = await connector.getProvider({ chainId: tempo.id })
+    const changes: string[] = []
+    named.on('accountsChanged', (accounts) => changes.push(...accounts))
     const emptied = await connector.getAccounts()
 
     // Another tab saves a valid session of the same account, which a later read adopts.
@@ -1966,6 +2366,9 @@ describe('tempoId', () => {
     const accounts = await connector.getAccounts()
 
     await expect.poll(() => getConnection(config).status).toBe('connected')
+    await expect
+      .poll(() => changes)
+      .toEqual(accounts.map((address) => Address.checksum(address)))
     expect({
       accounts: accounts.length,
       emptied: emptied.length,
@@ -4660,12 +5063,7 @@ describe('machines.disconnect', () => {
   })
 
   test("ends a connected session once at its access keys' expiry, until a change of the session", () => {
-    const ended: string[] = []
-    const actor = createActor(
-      machines.disconnect.provide({
-        actions: { end: () => ended.push('end') },
-      }),
-    ).start()
+    const actor = createActor(machines.disconnect).start()
 
     actor.send({ type: 'connection.start' })
     actor.send({ type: 'session.expire' })
@@ -4680,11 +5078,9 @@ describe('machines.disconnect', () => {
     expect(machines.stale(expired)).toMatchInlineSnapshot(`false`)
     expect(changed.value).toMatchInlineSnapshot(`"idle"`)
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
-    expect(ended).toMatchInlineSnapshot(`
-      [
-        "end",
-      ]
-    `)
+    expect(expired.can({ type: 'session.expire' })).toMatchInlineSnapshot(
+      `false`,
+    )
   })
 
   test('resumes the connection that an expiry ended, also after a read empties the expired session, until a change of the session', () => {
@@ -4776,6 +5172,7 @@ describe('machines.disconnect', () => {
         "held",
         "idle",
         "lapsed",
+        "settled",
         "signingOut",
       ]
     `)
@@ -4817,6 +5214,8 @@ describe('machines.disconnect', () => {
       machines.expired(snapshot) ? [{ type: 'session.clear' }] : [],
     'session.end': () => [{ type: 'session.end' }],
     'session.expire': () => [{ type: 'session.expire' }],
+    'signOut.end': (snapshot) =>
+      snapshot.context.runs > 0 ? [{ type: 'signOut.end' }] : [],
     'signOut.fail': (snapshot) =>
       snapshot.context.runs > 0 ? [{ type: 'signOut.fail' }] : [],
     'signOut.finish': (snapshot) =>
@@ -4833,12 +5232,13 @@ describe('machines.disconnect', () => {
       ...events['session.clear'](snapshot),
       ...events['session.end'](snapshot),
       ...events['session.expire'](snapshot),
+      ...events['signOut.end'](snapshot),
       ...events['signOut.fail'](snapshot),
       ...events['signOut.finish'](snapshot),
       ...events['signOut.start'](snapshot),
     ],
     serializeState: (snapshot: machines.disconnect.Snapshot) =>
-      JSON.stringify(snapshot.value),
+      JSON.stringify([snapshot.value, snapshot.context.runs > 1]),
   }
 })
 

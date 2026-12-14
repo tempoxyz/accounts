@@ -11,7 +11,7 @@ import { RequestError } from '../Accounts.js'
  * digits.
  *
  * @throws {RequestError} `invalid_request` with the reason `invalid_field`, the field `code`, and
- *   status 0, when `value` holds other than 6 digits. The sign-in sends no request, so a typo
+ *   status 0, unless `value` is a string with 6 digits. The sign-in sends no request, so a typo
  *   prompts for no passkey and spends no attempt.
  *
  * @example
@@ -21,7 +21,17 @@ import { RequestError } from '../Accounts.js'
  * ```
  */
 export function from(value: unknown): string {
-  const code = String(value)
+  if (typeof value !== 'string')
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'code',
+      message:
+        'Invalid `code`: expected a string. Pass the 6 digits of the emailed code as a string.',
+      reason: 'invalid_field',
+      status: 0,
+    })
+
+  const code = value
     // Full-width digits, as a Chinese or Japanese input method types them, and Arabic-Indic and
     // Extended Arabic-Indic digits, as an Arabic, Persian, or Urdu keyboard types them. Each run
     // starts at a multiple of 16, so a digit's value is its code point modulo 16.

@@ -168,7 +168,7 @@ export function device(options: device.Options = {}) {
          *
          * @throws {Accounts.RequestError} When Tempo ID refuses the code request, or the code request
          *   receives no response, as `device.signIn` lists.
-         * @throws {Accounts.RequestError} With `server_error` and status 200, when the code response holds
+         * @throws {Accounts.RequestError} With `server_error` and the HTTP response status, when the code response holds
          *   no device code, user code, verification URI, or positive lifetime. Check `url`.
          * @throws {Accounts.RequestError} With `invalid_public_key` and status 0, before any request,
          *   when `accessKey.publicKey` holds no uncompressed public key, such as a private key in its
@@ -405,7 +405,7 @@ export function device(options: device.Options = {}) {
          *     carries the access key.
          *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
          *     33658.
-         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative, or a `funding`
+         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits, or a `funding`
          *     amount, currency, or token is malformed, with the `field`, such as `funding.amount`. The
          *     call throws before the request that carries the access key.
          *   - `empty_limits` or `empty_scopes` with status 0: `accessKey.limits` or
@@ -424,7 +424,7 @@ export function device(options: device.Options = {}) {
          *   receives no response, such as offline. `cause` holds the platform's error.
          * @throws {Accounts.RequestError} With `redirect_refused` and status 0, before `onCode`, when
          *   `url` answers the code request with a redirect. Set `url` to the origin of Tempo ID.
-         * @throws {Accounts.RequestError} With `server_error` and status 200, before `onCode`, when the
+         * @throws {Accounts.RequestError} With `server_error` and the HTTP response status, before `onCode`, when the
          *   code response holds no device code, user code, verification URI, or positive lifetime.
          *   Check `url`.
          * @throws {Accounts.RequestError} While the call polls, with one of the `code` values of

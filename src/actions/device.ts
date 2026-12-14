@@ -21,6 +21,8 @@ import * as AccessKeyMeta from '../internal/AccessKeyMeta.js'
 import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Claim from '../internal/Claim.js'
+import * as DeviceCode from '../internal/DeviceCode.js'
+import * as DeviceResponse from '../internal/DeviceResponse.js'
 import * as AccountActions from './account.js'
 import {
   fundingParameters,
@@ -52,7 +54,7 @@ import type {
  * key. The signature and its submission end at the code's expiry or an abort of `signal`, as a poll
  * does.
  *
- * @throws {RequestError} With `server_error` and status 200, when the code response holds no device
+ * @throws {RequestError} With `server_error` and the HTTP response status, when the code response holds no device
  *   code, user code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `invalid_claim` and status 0, before any request, for a `claim`
  *   without exactly one local secp256k1 owner that meets its threshold. `wait` throws it for a
@@ -157,37 +159,45 @@ export async function authorize<
     Object.assign(new Error('The code request was aborted.'), {
       name: 'AbortError',
     })
-  const code = await Api.json<{
-    device_code: string
-    expires_in: number
-    interval: number
-    user_code: string
-    verification_uri: string
-    verification_uri_complete: string
-  }>(
-    await (auth.fetch ?? fetch)(new URL('/device/code', auth.url), {
+  const response = await (auth.fetch ?? fetch)(
+    new URL('/device/code', auth.url),
+    {
       body,
       method: 'POST',
       // A redirect would post the request to another origin, and each poll refuses it.
       redirect: 'manual',
       signal: options.signal ?? null,
-    }).catch((error: unknown) => {
-      if (options.signal?.aborted) throw aborted()
-      throw new RequestError({
-        cause: error,
-        code: 'server_error',
-        message:
-          'The code request received no response. Check the connection, and request a new code.',
-        status: 0,
-      })
-    }),
+    },
   ).catch((error: unknown) => {
+    if (options.signal?.aborted) throw aborted()
+    throw new RequestError({
+      cause: error,
+      code: 'server_error',
+      message:
+        'The code request received no response. Check the connection, and request a new code.',
+      status: 0,
+    })
+  })
+  const code = await Api.json<{
+    device_code: string
+    expires_in: number
+    interval?: number | undefined
+    user_code: string
+    verification_uri: string
+    verification_uri_complete: string
+  }>(response).catch((error: unknown) => {
     // An abort while the body arrives fails the read of the body, which is no network failure.
     if (options.signal?.aborted) throw aborted()
     throw error
   })
-  checkCode(code, ['device_code', 'user_code', 'verification_uri'])
+  DeviceResponse.check(code, {
+    fields: ['device_code', 'user_code', 'verification_uri'],
+    status: response.status,
+  })
 
+  // RFC 8628 §3.2 makes `interval` optional, so a response without it waits 5 seconds
+  // between polls, and never polls without a wait.
+  const interval_code = DeviceCode.interval(code.interval)
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
   // The claim's submission and handover, which each wait of the grant shares.
@@ -205,7 +215,7 @@ export async function authorize<
     const aborted = () =>
       signal?.reason ??
       Object.assign(new Error('The wait was aborted.'), { name: 'AbortError' })
-    let interval = code.interval
+    let interval = interval_code
     // Doubles at each transient failure in a row, and returns to 1 once a poll is answered.
     let backoff = 1
     let failure: unknown
@@ -420,7 +430,7 @@ export async function authorize<
       }),
     deviceCode: code.device_code,
     expiresIn: code.expires_in,
-    interval: code.interval,
+    interval: interval_code,
     userCode: code.user_code,
     verificationUri: code.verification_uri,
     verificationUriComplete: code.verification_uri_complete,
@@ -517,7 +527,10 @@ export declare namespace authorize {
     deviceCode: string
     /** Seconds until the code expires. */
     expiresIn: number
-    /** Seconds to wait between polls, as Tempo ID sets them. A `slow_down` adds 5. */
+    /**
+     * Seconds to wait between polls, as Tempo ID sets them. Defaults to 5 for a response without a positive
+     * finite `interval`, as RFC 8628 sets the default. A `slow_down` adds 5.
+     */
     interval: number
     /** The code that the user confirms. */
     userCode: string
@@ -552,7 +565,7 @@ export declare namespace authorize {
  * @throws {RequestError} When Tempo ID refuses the code request, or with `server_error` and status 0
  *   when it receives no response. A malformed `funding` throws `invalid_field` with status 0, before
  *   any request.
- * @throws {RequestError} With `server_error` and status 200, when the code response holds no user
+ * @throws {RequestError} With `server_error` and the HTTP response status, when the code response holds no user
  *   code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `upstream_unavailable` and status 503 when Tempo ID cannot read the
  *   guest account's balance. The request moves no funds, so a retry later is safe.
@@ -587,38 +600,43 @@ export async function fund(
       : Object.assign(new Error('The funding code request was aborted.'), {
           name: 'AbortError',
         })
-  const code = await Api.json<{
-    expires_in: number
-    interval: number
-    user_code: string
-    verification_uri: string
-    verification_uri_complete: string
-  }>(
-    await (auth.fetch ?? fetch)(new URL('/device/code', auth.url), {
+  const response = await (auth.fetch ?? fetch)(
+    new URL('/device/code', auth.url),
+    {
       body,
       method: 'POST',
       // A redirect would post the request to another origin.
       redirect: 'manual',
       signal: options.signal ?? null,
-    }).catch((error: unknown) => {
-      if (options.signal?.aborted) throw aborted()
-      throw new RequestError({
-        cause: error,
-        code: 'server_error',
-        message:
-          'The funding code request received no response. Check the connection, and request a new code.',
-        status: 0,
-      })
-    }),
+    },
   ).catch((error: unknown) => {
+    if (options.signal?.aborted) throw aborted()
+    throw new RequestError({
+      cause: error,
+      code: 'server_error',
+      message:
+        'The funding code request received no response. Check the connection, and request a new code.',
+      status: 0,
+    })
+  })
+  const code = await Api.json<{
+    expires_in: number
+    interval?: number | undefined
+    user_code: string
+    verification_uri: string
+    verification_uri_complete: string
+  }>(response).catch((error: unknown) => {
     // An abort while the body arrives fails the read of the body, which is no network failure.
     if (options.signal?.aborted) throw aborted()
     throw error
   })
-  checkCode(code, ['user_code', 'verification_uri'])
+  DeviceResponse.check(code, {
+    fields: ['user_code', 'verification_uri'],
+    status: response.status,
+  })
   return {
     expiresIn: code.expires_in,
-    interval: code.interval,
+    interval: DeviceCode.interval(code.interval),
     userCode: code.user_code,
     verificationUri: code.verification_uri,
     verificationUriComplete: code.verification_uri_complete,
@@ -857,11 +875,20 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
               body.key_authorization ?? claim?.keyAuthorization,
             tokens: Api.tokens(body),
           },
-          { ...resolved, challenged: options.challenged },
+          {
+            ...resolved,
+            challenged: options.challenged,
+            clientId: auth.clientId,
+            issuer: Api.issuer(auth),
+          },
         )
       : Api.withoutAccessKey(
           { ...body, tokens: Api.tokens(body) },
-          { challenged: options.challenged },
+          {
+            challenged: options.challenged,
+            clientId: auth.clientId,
+            issuer: Api.issuer(auth),
+          },
         )
   }
   const authorization = await (async () => {
@@ -1000,28 +1027,6 @@ function copy<value>(value: value): value {
       Object.entries(value).map(([key, item]) => [key, copy(item)]),
     ) as value
   return value
-}
-
-/**
- * Throws for a code response (RFC 8628 §3.2) that is no object, or lacks a field of `fields` or a
- * positive `expires_in`. Without this check, the app shows a code of `undefined`, and the wait ends at once
- * with `expired_token`, which names no fault of the response. `verification_uri_complete` is optional.
- */
-function checkCode(code: unknown, fields: readonly string[]) {
-  const value = (
-    code !== null && typeof code === 'object' ? code : {}
-  ) as Record<string, unknown>
-  const missing = fields.filter(
-    (field) => typeof value[field] !== 'string' || value[field] === '',
-  )
-  if (typeof value.expires_in !== 'number' || !(value.expires_in > 0))
-    missing.push('expires_in')
-  if (missing.length === 0) return
-  throw new RequestError({
-    code: 'server_error',
-    message: `Invalid response: the code response holds no ${missing.map((field) => `\`${field}\``).join(', ')}. Check the instance's \`url\`, then retry the request.`,
-    status: 200,
-  })
 }
 
 /** The message of each RFC 8628 error that ends the poll, as a CLI shows it. */
