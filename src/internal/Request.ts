@@ -315,7 +315,18 @@ export function permissions(
   auth: Pick<Config, 'chainId'>,
   options: permissions.Options,
 ) {
-  // The duration parser accepts only unsigned digits. Report a negative period like negative seconds.
+  // The duration parser accepts only unsigned digits. Report negative durations at their own fields.
+  const { expiry } = options.accessKey
+  if (typeof expiry === 'string' && /^-\d+[dhmsw]$/.test(expiry))
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'accessKey.expiry',
+      message:
+        'Invalid `expiry`: a negative duration has already passed. Use a future Unix time in seconds, or a positive duration.',
+      reason: 'expiry_passed',
+      status: 0,
+    })
+
   for (const [index, entry] of (options.accessKey.limits ?? []).entries())
     if (typeof entry.period === 'string' && /^-\d+[dhmsw]$/.test(entry.period))
       throw invalidPeriod({ entry, index })

@@ -1822,6 +1822,11 @@ test.describe('access keys', () => {
 
     for (const refusal of [
       {
+        accessKey: () => ({ ...five, expiry: '-1h' as const }),
+        name: 'a negative expiry duration',
+        reason: 'expiry_passed',
+      },
+      {
         accessKey: () => ({ ...five, expiry: Date.now() + 3_600_000 }),
         name: 'an expiry in milliseconds',
         reason: 'invalid_expiry',
