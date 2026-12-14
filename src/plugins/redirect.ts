@@ -109,8 +109,6 @@ export function redirect(options: redirect.Options = {}) {
   type Entry = {
     /** The time of the call, in milliseconds since the epoch. */
     at: number
-    /** Resolves with the chain of the request, once the stored selection loads. */
-    chainId: Promise<number>
     /** The instance's configuration that shapes the request, at the call. */
     defaults: {
       clientId: unknown
@@ -124,8 +122,9 @@ export function redirect(options: redirect.Options = {}) {
      */
     parameters: redirect.signIn.Parameters
     promise: Promise<Session.GuestSession | Session.Session | undefined>
+    /** The chain and matching parameters once the stored selection loads. */
+    selection: { chainId?: number; snapshot?: string | undefined }
     signOuts: number
-    snapshot: string
   }
   const signingIn = new WeakMap<Plugin.Context['config'], Entry>()
   // The flag of each instance that signed out since its last sign-in through `open`, so a sign-in that
@@ -318,7 +317,7 @@ export function redirect(options: redirect.Options = {}) {
          *     for an `accessKey.limits` `period` that is fractional, negative, or above
          *     `Number.MAX_SAFE_INTEGER` seconds,
          *     [`invalid_field`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_field)
-         *     for a negative `accessKey.limits` entry, or for a `funding` amount, currency, or token
+         *     for an `accessKey.limits` entry outside the uint256 range, or for a `funding` amount, currency, or token
          *     that Tempo ID refuses, with the `field`, such as `funding.amount`,
          *     [`duplicate_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_limit)
          *     for two `accessKey.limits` on one token, such as by its symbol and by its address,
@@ -364,6 +363,7 @@ export function redirect(options: redirect.Options = {}) {
          *   - With `open`, with `invalid_grant`, when the code was already redeemed, expired, or
          *     carried no key authorization. Only the first redemption, within 10 minutes of the
          *     approval, returns the access key. Start the sign-in again.
+         *     For a refused code, the error keeps the issuer's `field`, `meta`, and `uri`.
          *   - With `open`, with `invalid_client`, when the code exchange's client authentication
          *     fails, such as for a rotated `clientSecret`. Check `clientSecret` or
          *     `clientAssertion`.
@@ -378,7 +378,9 @@ export function redirect(options: redirect.Options = {}) {
          *     an unexpected failure of the redemption. Retry the request.
          *
          *   Without `open`, `session.get()` on the callback's page throws the refusals of the
-         *   callback and of the redemption instead. It throws `invalid_request` when the store
+         *   callback and of the redemption instead. If the callback matches stored state but lacks
+         *   a code, error, or guest selection, it throws `invalid_request` with the `field` `code`.
+         *   It throws `invalid_request` when the store
          *   holds no state of the redirect whose code the tab redeemed, such as after another tab
          *   completed it. If the tab started the redirect with a custom `store` that holds no
          *   state of it, such as one that expired the state, it throws `invalid_request` with
@@ -428,94 +430,90 @@ export function redirect(options: redirect.Options = {}) {
           if (prototype !== Object.prototype && prototype !== null)
             return signIn_(parameters)
           const copy = { ...parameters }
-          // The snapshot and the request must use the same permissions. A silent sign-in
-          // requests no access key, so it never reads the instance's permissions.
-          if (copy.accessKey === undefined && copy.prompt !== 'none') {
-            try {
-              copy.accessKey =
-                SignIn.accessKey(context, undefined, {
-                  challenge: copy.challenge !== undefined,
-                }) ?? false
-            } catch (error) {
-              return Promise.reject(error)
-            }
-          }
           const defaults = {
             clientId: context.config.clientId,
             redirectUri: context.config.redirectUri,
             resource: context.config.resource,
             url: context.config.url,
           }
-          const snapshot = snapshotOf(copy, defaults)
+          const at = Date.now()
           const started = signOuts.get(context.config) ?? 0
           const joined = signingIn.get(context.config)
+          const loading = context.chain.load()
+          const kept = loading.catch(() => undefined)
+          // A sign-out during the load still overtakes a call that ends up opening its own browser.
+          const change = context.session.change({ loading: kept })
+          // Restore the chain before reading the app's permissions. Store them on the copy so
+          // matching calls and the request use the same value.
+          const selection: Entry['selection'] = {}
+          const prepare = () => {
+            if (copy.accessKey === undefined && copy.prompt !== 'none')
+              copy.accessKey =
+                SignIn.accessKey(context, undefined, {
+                  challenge: copy.challenge !== undefined,
+                }) ?? false
+            selection.chainId = context.config.chainId
+            selection.snapshot = snapshotOf(copy, defaults)
+          }
+          const start = (ready?: Promise<void>) => {
+            const release = () => {
+              if (signingIn.get(context.config) === pending)
+                signingIn.delete(context.config)
+            }
+            // Invalid silent parameters can reject before signIn_ reaches its store reads.
+            // In that case a failure to snapshot nested parameters has no other consumer.
+            void ready?.catch(() => undefined)
+            const promise = signIn_(copy, { change, loading, ready, release })
+            const pending = {
+              at,
+              defaults,
+              parameters: copy,
+              promise,
+              selection,
+              signOuts: started,
+            }
+            signingIn.set(context.config, pending)
+            void promise.then(release, release)
+            return promise
+          }
           if (
-            !snapshot ||
             !joined ||
-            Date.now() - joined.at >= joinInterval ||
-            joined.signOuts !== started ||
-            joined.snapshot !== snapshot ||
-            snapshotOf(joined.parameters, joined.defaults) !== snapshot
+            at - joined.at >= joinInterval ||
+            joined.signOuts !== started
           )
-            return start(copy, defaults, snapshot, started)
-          // The pending request takes the stored chain selection, so the chains compare once it
-          // loads. The read is the pending one's, so it adds no round.
-          return (async () => {
-            const [chainId] = await Promise.all([
-              joined.chainId,
-              context.chain.load().catch(() => undefined),
-            ])
-            // The pending one may settle meanwhile. It was pending at the call, so the call joins it.
-            if (
-              chainId === context.config.chainId &&
-              (signOuts.get(context.config) ?? 0) === started
-            )
-              return joined.promise
-            return start(copy, defaults, snapshot, started)
-          })()
-        },
-      }
+            return start(kept.then(prepare))
 
-      /**
-       * Starts a sign-in with `open` and keeps it, while `open` shows, for a sign-in of the same
-       * snapshot to join. It replaces the kept sign-in, so a repeat of the latest call joins the
-       * latest sign-in. Without a snapshot, it keeps none.
-       */
-      function start(
-        parameters: redirect.signIn.Parameters,
-        defaults: Entry['defaults'],
-        snapshot: string | undefined,
-        started: number,
-      ) {
-        if (!snapshot) return signIn_(parameters)
-        const release = () => {
-          if (signingIn.get(context.config) === entry)
-            signingIn.delete(context.config)
-        }
-        // Once `open` settles, the sign-in joins none, so a hook of its commit that signs in again
-        // starts a sign-in of its own in place of a wait on itself.
-        const promise = signIn_(parameters, release)
-        const entry: Entry = {
-          at: Date.now(),
-          chainId: context.chain
-            .load()
-            .catch(() => undefined)
-            .then(() => context.config.chainId),
-          defaults,
-          parameters,
-          promise,
-          signOuts: started,
-          snapshot,
-        }
-        signingIn.set(context.config, entry)
-        // The cleanup only drops the entry. The caller gets `promise` and handles its rejection.
-        void promise.then(release, release)
-        return promise
+          return kept.then(() => {
+            prepare()
+            // Other calls waiting on the same load decide in call order. If the browser closed
+            // during the read, the entry that was pending at the call can still match.
+            const latest = signingIn.get(context.config) ?? joined
+            if (
+              selection.snapshot !== undefined &&
+              selection.snapshot === latest.selection.snapshot &&
+              selection.chainId === latest.selection.chainId &&
+              at - latest.at < joinInterval &&
+              latest.signOuts === started &&
+              (signOuts.get(context.config) ?? 0) === started &&
+              snapshotOf(latest.parameters, latest.defaults) ===
+                selection.snapshot
+            )
+              return latest.promise
+            if (selection.snapshot === undefined)
+              return signIn_(copy, { change, loading })
+            return start()
+          })
+        },
       }
 
       async function signIn_(
         parameters: redirect.signIn.Parameters,
-        shown?: () => void,
+        pendingCall?: {
+          change: ReturnType<typeof context.session.change>
+          loading: Promise<void>
+          ready?: Promise<void> | undefined
+          release?: () => void
+        },
       ): Promise<Session.GuestSession | Session.Session | undefined> {
         // Without `open`, the sign-in leaves the page, so outside one, such as in Node, React
         // Native, a Web Worker or Deno with `--location`, it refuses before any read, and the
@@ -533,9 +531,11 @@ export function redirect(options: redirect.Options = {}) {
         // selection. The reads of the hint and of the sign-out flag need no chain, so they run
         // beside it. A failed read of the selection alone keeps the chain. The change starts at
         // the call, so a sign-out after it overtakes it.
-        const loading = context.chain.load()
+        const loading = pendingCall?.loading ?? context.chain.load()
         const kept = loading.catch(() => undefined)
-        const change = open && context.session.change({ loading: kept })
+        const change =
+          open &&
+          (pendingCall?.change ?? context.session.change({ loading: kept }))
         // The saved session names the user, so once the browser's Tempo ID session expires, the
         // sign-in page holds their address. After a restart, only the store holds it. A refresh
         // that the server refuses erases the session, so the stored email of the last sign-in
@@ -719,6 +719,7 @@ export function redirect(options: redirect.Options = {}) {
           !DefaultStore.indexedDbOf(context.config.store)
             ? store.getItem(answeredKey(context.config)).catch(() => undefined)
             : undefined,
+          pendingCall?.ready,
         ])
         // A store that fails the reads of two entries, such as `Store.file` on a file without valid
         // JSON, fails the save of the session too, so the sign-in rejects before the user signs in.
@@ -779,7 +780,7 @@ export function redirect(options: redirect.Options = {}) {
         })
         const callback = await open(url, {
           redirectUri: pending.redirectUri,
-        }).finally(shown)
+        }).finally(pendingCall?.release)
         if (!callback) return undefined
         // A sign-out that completed while `open` was pending ended the session, so the sign-in
         // redeems no code. A redemption only issues tokens that the commit then revokes. The browser
@@ -1239,7 +1240,7 @@ export declare namespace redirect {
       /**
        * `none` signs in only a browser that holds a Tempo ID session, and shows no Tempo ID page, as
        * OpenID Connect's `prompt=none`. Without a Tempo ID session, the callback restores no session,
-       * and no error. It requests no access key, and takes no `accessKey`, `challenge`, or
+       * and no error. It skips the default access key and takes no `accessKey`, `challenge`, or
        * `funding`. A tab tries at most once an hour, so a page that calls it at each load never
        * loops. After a failed pushed request, it waits a minute.
        *

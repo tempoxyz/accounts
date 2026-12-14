@@ -348,6 +348,68 @@ describe('handleCallback', () => {
     expect(elapsed < 27_000).toMatchInlineSnapshot(`true`)
   }, 35_000)
 
+  test('keeps the details of an expired code when the message names the fix', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(400, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          error: 'invalid_grant',
+          error_description: 'Code expired.',
+          error_uri: 'https://id.example.com/errors/invalid_grant',
+          field: 'code',
+          meta: { lifetime: 600 },
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = from({ clientId: 'app', url: `http://127.0.0.1:${port}` })
+    const url = new URL('xyz.tempo.example.mobile:/callback')
+    const signIn = Pending.from({ ...pending, redirectUri: url.href })
+    url.search = new URLSearchParams({
+      code: 'expired',
+      state: signIn.state,
+    }).toString()
+
+    const error = await handleCallback(auth, { pending: signIn, url }).catch(
+      (error: unknown) => error,
+    )
+    await new Promise((resolve) => server.close(resolve))
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /oauth2/token",
+      ]
+    `)
+    expect(
+      error instanceof RequestError && {
+        code: error.code,
+        field: error.field,
+        message: error.message,
+        meta: error.meta,
+        reason: error.reason,
+        signedIn: error.signedIn,
+        status: error.status,
+        uri: error.uri,
+      },
+    ).toMatchInlineSnapshot(`
+      {
+        "code": "invalid_grant",
+        "field": "code",
+        "message": "Invalid code: the code is wrong, expired, or already redeemed. Start sign-in again.",
+        "meta": {
+          "lifetime": 600,
+        },
+        "reason": undefined,
+        "signedIn": true,
+        "status": 400,
+        "uri": "https://id.example.com/errors/invalid_grant",
+      }
+    `)
+  })
+
   test('names the fix of a refused client authentication, and keeps the description of a refusal with a reason', async () => {
     const secret = 'client-secret'
     const refusals = [
@@ -609,7 +671,7 @@ describe('handleCallback', () => {
           },
           {
             "code": "server_error",
-            "message": "Invalid ID token: the response holds no ID token whose claims parse. Sign in again.",
+            "message": "Invalid ID token: the issuer differs from the expected origin. Check the \`issuer\` and \`url\` settings.",
             "signedIn": true,
           },
         ],

@@ -577,7 +577,7 @@ describe('authorizeUrl', () => {
       ]
     `)
   })
-  test('throws invalid_expiry for an expiry of fractional seconds, and invalid_period for a fractional, negative, or NaN period, and builds no request', async () => {
+  test('throws invalid_expiry for an expiry of fractional seconds, and invalid_period for a fractional period, negative seconds, a negative duration, or NaN, and builds no request', async () => {
     const auth = Accounts.from({ chain: 42431, clientId: 'client_1' })
     const expiry = Math.floor(Date.now() / 1000) + 3600.5
 
@@ -586,6 +586,10 @@ describe('authorizeUrl', () => {
         { expiry, limits: [{ limit: '10', token: 'ousd' }] },
         { expiry: '1d', limits: [{ limit: '10', period: 1.5, token: 'ousd' }] },
         { expiry: '1d', limits: [{ limit: '10', period: -60, token: 'ousd' }] },
+        {
+          expiry: '1d',
+          limits: [{ limit: '10', period: '-1m', token: 'ousd' }],
+        },
         { expiry: '1d', limits: [{ limit: '10', period: NaN, token: 'ousd' }] },
       ].map((accessKey) =>
         Request.authorizeUrl(auth, {
@@ -608,6 +612,12 @@ describe('authorizeUrl', () => {
           "field": "accessKey.expiry",
           "name": "Accounts.RequestError",
           "reason": "invalid_expiry",
+          "status": 0,
+        },
+        {
+          "field": "accessKey.limits.0.period",
+          "name": "Accounts.RequestError",
+          "reason": "invalid_period",
           "status": 0,
         },
         {
@@ -747,28 +757,31 @@ describe('guestParameters', () => {
 })
 
 describe('permissions', () => {
-  test('throws `expiry_passed` with status 0 for an expiry that has passed', () => {
-    const error = (() => {
-      try {
-        Request.permissions({ chainId: 4217 }, { accessKey: { expiry: 1 } })
-      } catch (error) {
-        return error
-      }
-    })()
+  test.each([1, '-1h'] as const)(
+    'throws `expiry_passed` with status 0 for expiry %s',
+    (expiry) => {
+      const error = (() => {
+        try {
+          Request.permissions({ chainId: 4217 }, { accessKey: { expiry } })
+        } catch (error) {
+          return error
+        }
+      })()
 
-    expect(error).toBeInstanceOf(Accounts.RequestError)
-    expect({
-      field: (error as Accounts.RequestError).field,
-      reason: (error as Accounts.RequestError).reason,
-      status: (error as Accounts.RequestError).status,
-    }).toMatchInlineSnapshot(`
+      expect(error).toBeInstanceOf(Accounts.RequestError)
+      expect({
+        field: (error as Accounts.RequestError).field,
+        reason: (error as Accounts.RequestError).reason,
+        status: (error as Accounts.RequestError).status,
+      }).toMatchInlineSnapshot(`
       {
         "field": "accessKey.expiry",
         "reason": "expiry_passed",
         "status": 0,
       }
     `)
-  })
+    },
+  )
 
   test('throws `invalid_expiry` with status 0 for an expiry in milliseconds, such as `Date.now()` plus an hour, on a local chain', () => {
     const error = (() => {

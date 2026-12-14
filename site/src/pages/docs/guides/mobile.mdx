@@ -270,7 +270,7 @@ const result = await accounts.passkey.signInNative({ attest, getFn })
 
 The app provides four platform functions or objects:
 
-- `attest()` returns `{ attestation, proof }`. Reuse the installation's client attestation. Sign a new proof with that installation for each call. The second proof must include `app_assertion` from the native passkey callback.
+- `attest()` returns `{ attestation, proof }`. If either value is blank, the SDK skips the request and throws an error. Reuse the installation's client attestation. Sign a new proof with that installation for each call. The second proof must include `app_assertion` from the native passkey callback.
 - `getFn(options)` calls AuthenticationServices with the associated relying party, the challenge and required user verification. Return the WebAuthn credential.
 - `store` keeps the session in the device's secure storage.
 - `transport` implements the instance's `fetch` for the configured issuer only.

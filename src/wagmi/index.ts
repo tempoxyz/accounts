@@ -52,7 +52,9 @@ import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as ClientId from '../internal/ClientId.js'
 import * as DefaultDialog from '../internal/DefaultDialog.js'
+import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
+import * as Signer from '../internal/Signer.js'
 import type * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import { pluginOptions, settings, viem } from '../plugins/viem.js'
@@ -482,8 +484,8 @@ export declare namespace tempoId {
    * - `eth_signTypedData_v4`: the signature of the typed data.
    * - `personal_sign`: the signature of the message.
    *
-   * The provider emits `accountsChanged` at a new session's account, and `disconnect` at a
-   * sign-out.
+   * The provider emits `accountsChanged` for a new account and `disconnect` at a sign-out.
+   * A new access key for the same account on the provider's chain emits neither event.
    *
    * @throws {Provider.UnauthorizedError} From `personal_sign`, `eth_signTypedData_v4`,
    *   `eth_sendTransaction`, and `eth_signTransaction`, for an address other than the session's
@@ -1155,7 +1157,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       for (const [entry, accountsOf] of named)
         void accountsOf()
           .then((own) => {
-            if (!own[0] || own[0] === reported.get(entry)) return
+            if (!own[0] || !Address.validate(own[0], { strict: false })) {
+              reported.delete(entry)
+              return
+            }
+            const previous = reported.get(entry)
+            if (previous && Address.isEqual(own[0], previous)) return
             reported.set(entry, own[0])
             entry.emit('accountsChanged', own)
           })
@@ -1467,16 +1474,19 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
        * the instance chain's. Empty while signed out.
        */
       async function accountsOf(): Promise<readonly Address.Address[]> {
-        if (!(await restoredSession())) return []
-        // The client's account reads the session at each use, and throws while signed out.
-        const address = (() => {
-          try {
-            return getInstance().viem({ chainId: chainOf() }).account?.address
-          } catch {
-            return undefined
-          }
-        })()
-        return address ? [address] : []
+        const address = (await restoredSession()) && currentAddress()
+        if (address) return [address]
+        reported.delete(listeners)
+        return []
+      }
+
+      /** Returns the account of the held session on the provider's chain, without a restore. */
+      function currentAddress() {
+        try {
+          return getInstance().viem({ chainId: chainOf() }).account?.address
+        } catch {
+          return undefined
+        }
       }
 
       /**
@@ -1511,8 +1521,6 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
       const listeners =
         chainId === undefined ? emitter : Provider.createEmitter()
-      emitters.add(listeners)
-      if (chainId !== undefined) named.set(listeners, accountsOf)
       const provider = {
         ...listeners,
         async request(parameters: {
@@ -1565,7 +1573,34 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           }
         },
       } as unknown as tempoId.Provider
+      // The app's chain resolver can request this provider while its account is being seeded.
       providers.set(chainId ?? 'instance', provider)
+      emitters.add(listeners)
+      if (chainId !== undefined) {
+        named.set(listeners, accountsOf)
+        // A provider created after connect missed the session's first account notification.
+        const session = context?.session.get()
+        if (session) {
+          // Resolve the same signer as the client, without starting a client or its background work.
+          try {
+            const instance = getInstance()
+            const options = instance.viem[settings as never] as viem.Settings
+            if (!Session.expired(session) && options.chain(chainId)) {
+              const address = Session.guest(session)
+                ? GuestKey.account(instance.config, { session }).address
+                : Signer.fromSession(instance.config, session, {
+                    chainId,
+                    signer: 'fallback',
+                  })?.address
+              if (address && Address.validate(address, { strict: false }))
+                reported.set(listeners, address)
+            }
+          } catch {
+            // An unreadable saved signer reports no account until a valid session replaces it.
+          }
+        }
+      }
+
       return provider
     }
 

@@ -220,6 +220,57 @@ describe('redirect', () => {
     `)
   })
 
+  test('reads the access key on the stored chain for a system browser sign-in', async () => {
+    const reads: number[] = []
+    const limits: string[] = []
+    const store = Store.memory()
+    const options = {
+      chain: 4217,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          async open(url) {
+            const encoded = new URL(url).searchParams.get('key_authorization')!
+            const authorization = JSON.parse(
+              Buffer.from(encoded, 'base64url').toString(),
+            ) as {
+              limits: { limit: string }[]
+            }
+            limits.push(authorization.limits[0]!.limit)
+            return undefined
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } satisfies Accounts.create.Options
+    await Accounts.create(options).switchChain({ chainId: 42431 })
+    const accounts = Accounts.create({
+      ...options,
+      accessKey: (): Permissions.Permissions => {
+        const chain = accounts.chain.get()
+        reads.push(chain)
+        const limit = chain === 42431 ? '1' : '100'
+        return { expiry: '1d', limits: [{ limit, token: 'ousd' }] }
+      },
+    })
+
+    await Promise.all([accounts.redirect.signIn(), accounts.redirect.signIn()])
+
+    expect({ limits, reads }).toMatchInlineSnapshot(`
+      {
+        "limits": [
+          "0xf4240",
+        ],
+        "reads": [
+          42431,
+          42431,
+        ],
+      }
+    `)
+  })
+
   test('reads the access key once for a system browser sign-in', async () => {
     let reads = 0
     let opens = 0
@@ -244,6 +295,7 @@ describe('redirect', () => {
     })
 
     await accounts.redirect.signIn()
+
     expect({ opens, reads }).toMatchInlineSnapshot(`
       {
         "opens": 1,
@@ -1242,6 +1294,40 @@ describe('redirect', () => {
           "login-hint",
         ]
       `)
+  })
+
+  test('joins silent sign-ins without reading the default access key, also after sign-out', async () => {
+    let opens = 0
+    let reads = 0
+    const accounts = Accounts.create({
+      accessKey: () => ({
+        expiry: '1d',
+        limits: [{ limit: `${++reads}`, token: 'ousd' }],
+      }),
+      chain: 42431,
+      clientId: 'example-web',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'https://app.example/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await Promise.all([
+      accounts.redirect.signIn({ prompt: 'none' }),
+      accounts.redirect.signIn({ prompt: 'none' }),
+    ])
+    await accounts.signOut()
+    await accounts.redirect.signIn({ prompt: 'none' })
+
+    expect(opens).toMatchInlineSnapshot(`1`)
+    expect(reads).toMatchInlineSnapshot(`0`)
   })
 
   test('prompt none: opens with prompt=none and no access key, returns no session at login_required, and opens nothing after a sign-out', async () => {
