@@ -1443,6 +1443,21 @@ describe('tempoId', () => {
     expect(getConnection(config).connector?.id).toMatchInlineSnapshot(`"mock"`)
   })
 
+  test('disconnects again after an app disconnect listener throws', async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    await connect(config, { connector, signIn })
+    connector.emitter.once('disconnect', () => {
+      throw new Error('Listener failed.')
+    })
+
+    await expect(connector.disconnect()).rejects.toThrow('Listener failed.')
+    await connect(config, { connector, signIn })
+    await connector.disconnect()
+
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
   test('ends the connection when a later overlapping sign-out hook rejects', async () => {
     const last = Promise.withResolvers<void>()
     let calls = 0
@@ -4721,12 +4736,7 @@ describe('machines.disconnect', () => {
   })
 
   test("ends a connected session once at its access keys' expiry, until a change of the session", () => {
-    const ended: string[] = []
-    const actor = createActor(
-      machines.disconnect.provide({
-        actions: { end: () => ended.push('end') },
-      }),
-    ).start()
+    const actor = createActor(machines.disconnect).start()
 
     actor.send({ type: 'connection.start' })
     actor.send({ type: 'session.expire' })
@@ -4741,11 +4751,9 @@ describe('machines.disconnect', () => {
     expect(machines.stale(expired)).toMatchInlineSnapshot(`false`)
     expect(changed.value).toMatchInlineSnapshot(`"idle"`)
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
-    expect(ended).toMatchInlineSnapshot(`
-      [
-        "end",
-      ]
-    `)
+    expect(expired.can({ type: 'session.expire' })).toMatchInlineSnapshot(
+      `false`,
+    )
   })
 
   test('resumes the connection that an expiry ended, also after a read empties the expired session, until a change of the session', () => {

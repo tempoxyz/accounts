@@ -1037,14 +1037,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // ends only once the sign-out settles, so a failed revocation leaves wagmi connected, and wagmi's
     // next `disconnect` calls the connector again, whose sign-out then revokes the refresh token. The
     // next sign-out or sign-in of the instance itself ends that connection too.
-    const disconnects = createActor(
-      machines.disconnect.provide({
-        actions: {
-          disconnect: () => endConnection(),
-          end: () => onDisconnect(),
-        },
-      }),
-    ).start()
+    const disconnects = createActor(machines.disconnect).start()
     // The `connect` calls with `chainId` that switched the chain, so a failed one selects the
     // earlier chain again.
     const connects = createActor(machines.connect).start()
@@ -1275,8 +1268,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           status.status === 'signedOut' &&
           snapshot &&
           InternalSession.machines.expired(snapshot)
-        )
-          disconnects.send({ type: 'session.expire' })
+        ) {
+          const event = { type: 'session.expire' } as const
+          const expires = disconnects.getSnapshot().can(event)
+          disconnects.send(event)
+          if (expires) onDisconnect()
+        }
         if (
           previous.status === 'reauthorizing' &&
           status.status !== 'reauthorizing' &&
@@ -2245,7 +2242,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           throw error
         }
         if (!context!.session.get()) {
+          const ended = disconnects.getSnapshot().matches('settled')
           disconnects.send({ type: 'signOut.end' })
+          if (!ended) endConnection()
           return
         }
         // A sign-in that commits during the sign-out holds a new session, which stays connected.
@@ -2515,10 +2514,6 @@ export namespace machines {
    */
   export const disconnect = setup({
     actions: {
-      /** Emits the end of wagmi's connection without notifying providers again. */
-      disconnect: () => {},
-      /** Ends wagmi's connection and the providers' sessions. The connector provides it. */
-      end: () => {},
       /** Counts a sign-out that settled. */
       finish: assign((args) => ({ runs: args.context.runs - 1 })),
       /** Counts a sign-out that started. */
@@ -2550,11 +2545,11 @@ export namespace machines {
           'connection.start': { target: 'signingOut' },
           'signOut.end': [
             {
-              actions: ['finish', 'disconnect'],
+              actions: 'finish',
               guard: 'last',
               target: 'idle',
             },
-            { actions: ['finish', 'disconnect'], target: 'settled' },
+            { actions: 'finish', target: 'settled' },
           ],
           'signOut.fail': [
             { actions: 'finish', guard: 'last', target: 'idle' },
@@ -2576,7 +2571,6 @@ export namespace machines {
         },
       },
       expired: {
-        entry: 'end',
         on: {
           'connection.start': { target: 'connected' },
           'session.change': { guard: 'addressed', target: 'idle' },
@@ -2633,11 +2627,11 @@ export namespace machines {
         on: {
           'signOut.end': [
             {
-              actions: ['finish', 'disconnect'],
+              actions: 'finish',
               guard: 'last',
               target: 'idle',
             },
-            { actions: ['finish', 'disconnect'], target: 'settled' },
+            { actions: 'finish', target: 'settled' },
           ],
           'signOut.fail': [
             { actions: 'finish', guard: 'last', target: 'held' },
