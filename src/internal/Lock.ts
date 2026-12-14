@@ -45,10 +45,11 @@ export function create(): NonNullable<Store.Store['lock']> {
           grant(turn)
           return await fn()
         }
+        // A Worker's time is sampled per request. No waiter arms a timer beyond the full lease.
         const left =
-          owner.expiresAt === undefined
+          owner.lease === undefined
             ? undefined
-            : owner.expiresAt - Date.now()
+            : Math.min(owner.lease, owner.expiresAt! - performance.now())
         if (left !== undefined && left <= 0) release(owner)
         else await wait(turn, { left, signal })
       }
@@ -63,11 +64,11 @@ export function create(): NonNullable<Store.Store['lock']> {
       if (!next) queues.delete(name)
       else if (held === owner) {
         grant(next)
-        // Waiters keep their own timers if those already wake by the new owner's deadline.
-        // A shorter or first lease needs an earlier check in each waiter's Worker request.
+        // Each waiter has a relative timer in its own request. Compare durations, not absolute
+        // deadlines: a Worker clock can jump between requests without advancing that timer.
         if (
-          next.expiresAt !== undefined &&
-          (held.expiresAt === undefined || next.expiresAt < held.expiresAt)
+          next.lease !== undefined &&
+          (held.lease === undefined || next.lease < held.lease)
         )
           for (const pending of queue) pending.wake?.()
         else next.wake?.()
@@ -85,7 +86,7 @@ type Turn = {
 
 /** Starts the lease at acquisition, not when the call joined the queue. */
 function grant(turn: Turn) {
-  if (turn.lease !== undefined) turn.expiresAt = Date.now() + turn.lease
+  if (turn.lease !== undefined) turn.expiresAt = performance.now() + turn.lease
 }
 
 /** Waits for a grant, a cancellation, or the current owner's deadline in the waiter's request. */

@@ -51,27 +51,35 @@ describe('create', () => {
 
   test('keeps one timer per waiting request across registration handoffs', async () => {
     const lock = Lock.create()
-    const scope = new AsyncHooks.AsyncLocalStorage<boolean>()
-    let timers = 0
-    const hook = AsyncHooks.createHook({
-      init(_id, type) {
-        if (type === 'Timeout' && scope.getStore()) timers++
-      },
-    }).enable()
-    try {
-      await scope.run(true, () =>
-        Promise.all(
-          Array.from({ length: 32 }, () =>
-            lock('key', () => Promise.resolve(), { lease: 60_000 }),
-          ),
+    const timers = await countTimers(() =>
+      Promise.all(
+        Array.from({ length: 32 }, () =>
+          lock('key', () => Promise.resolve(), { lease: 60_000 }),
         ),
-      )
-    } finally {
-      hook.disable()
-    }
+      ),
+    )
 
     // The owner needs no timer. Each queued request arms one for recovery.
     expect(timers).toMatchInlineSnapshot(`31`)
+  })
+
+  test('arms a new timer for a shorter lease even when its absolute deadline moves forward', async () => {
+    const lock = Lock.create()
+    const first = lock(
+      'key',
+      async () => {
+        // Let the clock advance farther than the difference between the two leases.
+        const at = Date.now()
+        await expect.poll(Date.now).toBeGreaterThan(at + 1)
+      },
+      { lease: 60_000 },
+    )
+    const second = lock('key', () => Promise.resolve(), { lease: 59_999 })
+    const third = countTimers(() => lock('key', () => Promise.resolve()))
+
+    const [, , timers] = await Promise.all([first, second, third])
+
+    expect(timers).toMatchInlineSnapshot(`2`)
   })
 
   test.each([undefined, 60_000])(
@@ -174,3 +182,20 @@ describe('create', () => {
     expect(await result).toBe('done')
   })
 })
+
+/** Counts the native timers of one request, not the test runner's or the other requests' timers. */
+async function countTimers(fn: () => Promise<unknown>) {
+  const scope = new AsyncHooks.AsyncLocalStorage<boolean>()
+  let count = 0
+  const hook = AsyncHooks.createHook({
+    init(_id, type) {
+      if (type === 'Timeout' && scope.getStore()) count++
+    },
+  }).enable()
+  try {
+    await scope.run(true, fn)
+  } finally {
+    hook.disable()
+  }
+  return count
+}

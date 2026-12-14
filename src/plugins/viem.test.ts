@@ -3704,6 +3704,76 @@ describe('viem', () => {
   }
 })
 
+describe('viem on a Worker', () => {
+  test('recovers a local registration hold after the owning Worker request ends', async () => {
+    const bundle = await Esbuild.build({
+      bundle: true,
+      conditions: ['workerd', 'worker', 'browser'],
+      external: ['cloudflare:workers'],
+      format: 'esm',
+      platform: 'browser',
+      stdin: {
+        contents: `
+          import { createActor, waitFor } from 'xstate'
+          import { memory } from '../Store.ts'
+          import { machines } from './viem.ts'
+          const store = memory()
+          const machine = machines.hold.provide({ actors: { lock: machines.locked(store, 'key:hold') } })
+          let first
+          export default {
+            async fetch() {
+              const start = () => {
+                const actor = createActor(machine, { input: { shared: true } }).start()
+                actor.send({ type: 'fill.start' })
+                return actor
+              }
+              const held = (actor) => waitFor(actor, (state) => state.matches('filling'), { timeout: 15_000 })
+              const actor = start()
+              if (!first) {
+                await held(actor)
+                first = actor
+                return Response.json(first.getSnapshot().value)
+              }
+              // The first request ended before its timer ran. The waiter acquired on its own.
+              const later = start()
+              await held(actor)
+              const states = [first.getSnapshot().value, actor.getSnapshot().value, later.getSnapshot().value]
+              actor.stop()
+              await held(later)
+              states.push(later.getSnapshot().value)
+              later.stop()
+              return Response.json(states)
+            },
+          }
+        `,
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const worker = new Miniflare(
+      convertV4MiniflareOptions({
+        compatibilityDate: '2026-10-01',
+        compatibilityFlags: ['nodejs_compat'],
+        modules: true,
+        script: bundle.outputFiles[0]!.text,
+      }),
+    )
+    onTestFinished(() => worker.dispose())
+
+    const first = await worker.dispatchFetch('http://localhost/first')
+    expect(await first.json()).toMatchInlineSnapshot(`"filling"`)
+    const next = await worker.dispatchFetch('http://localhost/next')
+    expect(await next.json()).toMatchInlineSnapshot(`
+      [
+        "filling",
+        "filling",
+        "locking",
+        "filling",
+      ]
+    `)
+  }, 30_000)
+})
+
 describe('members', () => {
   test("keeps each action's helpers, such as `token.transfer.estimateGas`", () => {
     const accounts = Accounts.create({
@@ -3828,74 +3898,6 @@ describe('machines.hold', () => {
       }
     `)
   })
-
-  test('recovers a local registration hold after the owning Worker request ends', async () => {
-    const bundle = await Esbuild.build({
-      bundle: true,
-      conditions: ['workerd', 'worker', 'browser'],
-      external: ['cloudflare:workers'],
-      format: 'esm',
-      platform: 'browser',
-      stdin: {
-        contents: `
-          import { createActor, waitFor } from 'xstate'
-          import { memory } from '../Store.ts'
-          import { machines } from './viem.ts'
-          const store = memory()
-          const machine = machines.hold.provide({ actors: { lock: machines.locked(store, 'key:hold') } })
-          let first
-          export default {
-            async fetch() {
-              const start = () => {
-                const actor = createActor(machine, { input: { shared: true } }).start()
-                actor.send({ type: 'fill.start' })
-                return actor
-              }
-              const held = (actor) => waitFor(actor, (state) => state.matches('filling'), { timeout: 15_000 })
-              const actor = start()
-              if (!first) {
-                await held(actor)
-                first = actor
-                return Response.json(first.getSnapshot().value)
-              }
-              // The first request ended before its timer ran. The waiter acquired on its own.
-              const later = start()
-              await held(actor)
-              const states = [first.getSnapshot().value, actor.getSnapshot().value, later.getSnapshot().value]
-              actor.stop()
-              await held(later)
-              states.push(later.getSnapshot().value)
-              later.stop()
-              return Response.json(states)
-            },
-          }
-        `,
-        resolveDir: import.meta.dirname,
-      },
-      write: false,
-    })
-    const worker = new Miniflare(
-      convertV4MiniflareOptions({
-        compatibilityDate: '2026-10-01',
-        compatibilityFlags: ['nodejs_compat'],
-        modules: true,
-        script: bundle.outputFiles[0]!.text,
-      }),
-    )
-    onTestFinished(() => worker.dispose())
-
-    const first = await worker.dispatchFetch('http://localhost/first')
-    expect(await first.json()).toMatchInlineSnapshot(`"filling"`)
-    const next = await worker.dispatchFetch('http://localhost/next')
-    expect(await next.json()).toMatchInlineSnapshot(`
-      [
-        "filling",
-        "filling",
-        "locking",
-        "filling",
-      ]
-    `)
-  }, 30_000)
 
   test('takes the lock of the store at the start of a hold, and ends it with the hold', () => {
     const events: string[] = []
