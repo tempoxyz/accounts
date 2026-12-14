@@ -7,6 +7,7 @@ import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Base64 } from 'ox'
@@ -1067,9 +1068,9 @@ describe('redirect', () => {
             id: 'preset',
           }),
           redirect({
-            async open(url) {
+            open(url) {
               hints.push(new URL(url).searchParams.get('login_hint'))
-              return undefined
+              return Promise.resolve(undefined)
             },
           }),
         ],
@@ -1106,6 +1107,110 @@ describe('redirect', () => {
           null,
         ]
       `)
+    },
+  )
+
+  test.each(['client assertion', 'push'] as const)(
+    'opens only the current request when sign-out starts during the %s',
+    async (phase) => {
+      const held = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const hints: (string | null)[] = []
+      const opened: (string | null)[] = []
+      const server = Http.createServer((request, response) => {
+        const chunks: string[] = []
+        request
+          .setEncoding('utf8')
+          .on('data', (chunk: string) => chunks.push(chunk))
+        request.on('end', () => {
+          hints.push(new URLSearchParams(chunks.join('')).get('login_hint'))
+          const send = () => {
+            response.setHeader('content-type', 'application/json')
+            response.end(
+              JSON.stringify({
+                expires_in: 60,
+                request_uri: `urn:request:${hints.length}`,
+              }),
+            )
+          }
+          if (phase === 'push' && hints.length === 1) {
+            held.resolve()
+            // The test releases the first response after sign-out starts.
+            void resume.promise.then(send)
+          } else send()
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+
+      try {
+        const address = server.address()
+        if (!address || typeof address === 'string')
+          throw new Error('Missing port')
+        const url = `http://127.0.0.1:${address.port}`
+        const store = Store.memory()
+        await store.setItem(
+          `tempo-id:login-hint:${JSON.stringify([url, 'example-mobile'])}`,
+          'previous@example.com',
+        )
+        const accounts = Accounts.create({
+          chain: 42431,
+          clientAssertion: async () => {
+            if (phase === 'client assertion') {
+              held.resolve()
+              await resume.promise
+            }
+            return 'assertion'
+          },
+          clientId: 'example-mobile',
+          plugins: [
+            redirect({
+              open(url) {
+                opened.push(new URL(url).searchParams.get('request_uri'))
+                return Promise.resolve(undefined)
+              },
+              par: true,
+            }),
+          ],
+          redirectUri: 'com.example.app:/callback',
+          store,
+          url,
+        })
+        const signingIn = accounts.redirect.signIn({ accessKey: false })
+        await held.promise
+        const signingOut = accounts.signOut()
+        resume.resolve()
+        await Promise.all([signingIn, signingOut])
+
+        if (phase === 'client assertion')
+          expect({ hints, opened }).toMatchInlineSnapshot(`
+            {
+              "hints": [
+                null,
+              ],
+              "opened": [
+                "urn:request:1",
+              ],
+            }
+          `)
+        else
+          expect({ hints, opened }).toMatchInlineSnapshot(`
+            {
+              "hints": [
+                "previous@example.com",
+                null,
+              ],
+              "opened": [
+                "urn:request:2",
+              ],
+            }
+          `)
+      } finally {
+        resume.resolve()
+        server.closeAllConnections()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      }
     },
   )
 

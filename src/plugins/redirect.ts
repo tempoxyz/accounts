@@ -548,10 +548,14 @@ export function redirect(options: redirect.Options = {}) {
         // The store reads both in one round.
         const versionOf = context.session.signOutVersion ?? (() => 0)
         const version = versionOf()
-        const currentHint = (email: string | undefined) =>
-          version !== undefined && version === versionOf()
-            ? email
-            : parameters.loginHint
+        const requestHint = (email: string | undefined) => {
+          const explicit = parameters.loginHint
+          if (!email || email === explicit || version === undefined)
+            return { loginHint: explicit }
+          return {
+            readLoginHint: () => (version === versionOf() ? email : explicit),
+          }
+        }
         const hint = async () => {
           if (parameters.loginHint) return parameters.loginHint
           const current = context.session.get() ?? context.session.renewing()
@@ -631,7 +635,7 @@ export function redirect(options: redirect.Options = {}) {
           if (!silent) {
             await RedirectActions.start(config, {
               ...request(),
-              loginHint: currentHint(loginHint),
+              ...requestHint(loginHint),
             })
             return undefined
           }
@@ -696,7 +700,7 @@ export function redirect(options: redirect.Options = {}) {
           try {
             await RedirectActions.start(startConfig, {
               ...request(),
-              loginHint: currentHint(loginHint),
+              ...requestHint(loginHint),
             })
             return undefined
           } catch (error) {
@@ -786,16 +790,19 @@ export function redirect(options: redirect.Options = {}) {
           return undefined
         }
         const RedirectActions = await (actions ?? load())
-        const { pending, url } = await RedirectActions.createUrl(config, {
-          ...request(),
-          // A preset can delay the removal of the stored email until after the read.
-          loginHint:
-            ending || unread !== undefined
-              ? parameters.loginHint
-              : currentHint(loginHint),
-          ...(signedOut ? { prompt: 'login' as const } : {}),
-        })
-        const callback = await open(url, {
+        const { pending, refresh, url } = await RedirectActions.createUrl(
+          config,
+          {
+            ...request(),
+            // A preset can delay the removal of the stored email until after the read.
+            ...requestHint(
+              ending || unread !== undefined ? parameters.loginHint : loginHint,
+            ),
+            ...(signedOut ? { prompt: 'login' as const } : {}),
+          },
+        )
+        const refreshed = refresh?.()
+        const callback = await open(refreshed ? await refreshed : url, {
           redirectUri: pending.redirectUri,
         }).finally(shown)
         if (!callback) return undefined

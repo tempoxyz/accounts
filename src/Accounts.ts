@@ -55,6 +55,7 @@ import type { viem } from './plugins/viem.js'
 import type * as React from './react/index.js'
 import * as Session from './Session.js'
 import * as SignIn from './internal/SignIn.js'
+import * as SignOut from './internal/SignOut.js'
 import type { Store } from './Store.js'
 import type * as TempoAccount from './internal/TempoAccount.js'
 
@@ -2417,7 +2418,7 @@ export function create<
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
   let exchanging: Promise<Session.Any | undefined> | undefined
 
-  const signOuts = { pending: 0, started: 0 }
+  const signOuts = SignOut.create()
 
   const context: Plugin.Context = {
     accessKey,
@@ -2504,7 +2505,7 @@ export function create<
       rotations: session.rotations,
       settled: session.settled,
       signedOut: session.signedOut,
-      signOutVersion: () => (signOuts.pending ? undefined : signOuts.started),
+      signOutVersion: signOuts.version,
       status: session.status,
       stored: session.stored,
       unmark: session.unmark,
@@ -4614,8 +4615,7 @@ export function create<
       document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
-    signOuts.started++
-    signOuts.pending++
+    signOuts.start()
     try {
       const before = (async () => {
         for (const plugin of plugins)
@@ -4638,7 +4638,7 @@ export function create<
       if (options.returnTo === undefined) return undefined
       return signInUrl ? { signInUrl } : {}
     } finally {
-      signOuts.pending--
+      signOuts.finish()
     }
   }
 
