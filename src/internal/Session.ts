@@ -3967,7 +3967,8 @@ export function create(options: create.Options): create.ReturnType {
             (current?.refreshToken && digest(current.refreshToken))
           )
             revoking = undefined
-          else if (!last.to) {
+          else {
+            // Record the intent before dispatch. A process that stops here cannot record an answer.
             if (!erased && !ending.kept)
               await store.setItem(
                 `${name}:rotated`,
@@ -3975,10 +3976,10 @@ export function create(options: create.Options): create.ReturnType {
                   row === last ? { ...row, deferred: 'signedOut' } : row,
                 ),
               )
-            revoking = undefined
-          } else {
-            await rotations.write(entries, { from: last.to })
-            revoking = { ...revoking, refreshToken: last.to }
+            else if (last.to) await rotations.write(entries, { from: last.to })
+            revoking = last.to
+              ? { ...revoking, refreshToken: last.to }
+              : undefined
           }
         }
       }
@@ -4162,19 +4163,29 @@ export function create(options: create.Options): create.ReturnType {
           keepalive,
         }),
       )
-      if (covered && terminal?.toDigest && store?.protectedRotations)
-        await store.update?.(`${name}:rotated`, (value) => ({
-          result: undefined,
-          value: Array.isArray(value)
-            ? value.map((row: Rotation) =>
-                row.from === terminal.from &&
-                row.toDigest === terminal.toDigest &&
-                row.deferred === 'signedOut'
-                  ? { ...row, deferred: undefined }
-                  : row,
-              )
-            : value,
-        }))
+      const target = terminal?.to
+      const retired = target && answered.has(target) ? target : undefined
+      const retirement =
+        (covered || retired) && terminal?.toDigest && store?.protectedRotations
+          ? settle(
+              store.update?.(`${name}:rotated`, (value) => {
+                const matches = (row: Rotation) =>
+                  row.from === terminal.from &&
+                  row.toDigest === terminal.toDigest &&
+                  row.deferred === 'signedOut'
+                if (!Array.isArray(value) || !value.some(matches))
+                  return { result: undefined, value }
+                return {
+                  result: undefined,
+                  value: retired
+                    ? rotations.next(value, { from: retired })
+                    : value.map((row: Rotation) =>
+                        matches(row) ? { ...row, deferred: undefined } : row,
+                      ),
+                }
+              }),
+            )
+          : undefined
       if (actor && deferredSuccessors.size > 0) {
         const after = context()
         for (const [token, meta] of deferredSuccessors) {
@@ -4209,7 +4220,7 @@ export function create(options: create.Options): create.ReturnType {
       // Whether the entry holds none of the tokens that a logout outlived, so their marks can go. A
       // write that the store refused, or an entry that the sign-out never read, can still hold them.
       let dropped = false
-      const [, persisted] = await Promise.all([
+      const [, persisted, retirementError] = await Promise.all([
         revoked.write(digests, marks, { always: keepalive }),
         (async () => {
           // An entry that the sign-out could not read is never replaced, so a new read adds the live
@@ -4235,6 +4246,7 @@ export function create(options: create.Options): create.ReturnType {
           dropped = true
           return []
         })(),
+        retirement,
       ])
       // The live tokens that no store holds stay in this instance until the entry holds them: the
       // sign-out's own, whose session the store holds no more, and the unsaved sessions'. After a
@@ -4274,6 +4286,7 @@ export function create(options: create.Options): create.ReturnType {
       if (signedOut) throw signedOut.error
       if (pendingWrite) throw pendingWrite.error
       if (housekeeping) throw housekeeping.error
+      if (retirementError) throw retirementError.error
       // The revocation of an unsaved session's token, or of a retained one, is the only end of that
       // token, so one without an answer rejects, as the sign-out's own does. So is the revocation of
       // an earlier token when this sign-out sends no session revocation of its own, such as a retry

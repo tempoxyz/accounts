@@ -37,6 +37,8 @@ async function run(contents: string) {
                     'export const AFTER_FIRST_UNLOCK = 0',
                     'export const WHEN_UNLOCKED = 5',
                     'const items = new Map()',
+                    'export const snapshot = () => [...items]',
+                    'export const restore = saved => { for (const [key, item] of saved) items.set(key, item) }',
                     'const refuse = (accessible) => { if (globalThis.locked && accessible !== AFTER_FIRST_UNLOCK) throw new Error("User interaction is not allowed.") }',
                     'export async function getItemAsync(key) { globalThis.onRead?.(key); const item = items.get(key); if (item) refuse(item.accessible); return item?.value ?? null }',
                     'export async function setItemAsync(key, value, options) { await globalThis.beforeWrite?.(key, value); const item = items.get(key); if (item) refuse(item.accessible); const accessible = item ? item.accessible : options?.keychainAccessible ?? WHEN_UNLOCKED; refuse(accessible); items.set(key, { accessible, value }) }',
@@ -675,6 +677,68 @@ describe('expo', () => {
     },
     20_000,
   )
+
+  test('recovers an opened successor when the process stops before revocation dispatch', async () => {
+    const boot = `
+      import * as Accounts from './Accounts.ts'
+      import * as Session from './Session.ts'
+      import * as SecureStore from 'expo-secure-store'
+      import { Bytes, Hash } from 'ox'
+      import { expo } from './plugins/expo.ts'
+      const name = 'tempo-id:session:' + JSON.stringify(['https://id.example', 'client', 1337])
+      const digest = token => Hash.sha256(Bytes.fromString(token), {as:'Hex'})
+      let context
+      const create = fetch => Accounts.create({
+        chain:1337, clientId:'client', url:'https://id.example', fetch,
+        plugins:[expo({redirectUri:'app:/return'}), {id:'observer',setup(current){context=current}}],
+      })
+    `
+    const saved = await run(
+      boot +
+        `
+      const accounts = create(async () => {
+        // Stop before the issuer receives anything. Only the keychain crosses the process boundary.
+        await new Promise(resolve => process.stdout.write(JSON.stringify(SecureStore.snapshot()), resolve))
+        process.exit(0)
+      })
+      const store = accounts.config.store
+      await store.setItem(name, {version:0, state:{session:Session.from({
+        accessToken:'access',expiresAt:Date.now()+3600000,refreshToken:'original',user:{id:'user'},
+      })}})
+      await store.setItem(name + ':rotated', [
+        {at:Date.now(),from:digest('original'),to:'successor'},
+        {at:Date.now(),from:digest('other'),to:'other-terminal',deferred:digest('other-owner')},
+      ])
+      await accounts.session.get()
+      await accounts.signOut()
+      throw new Error('No revocation attempted')
+    `,
+    )
+    const result = await run(
+      boot +
+        `
+      import { createServer } from 'node:http'
+      SecureStore.restore(${JSON.stringify(saved)})
+      const requests = []
+      const issuer = createServer(async (request, response) => {
+        let body = ''
+        for await (const chunk of request) body += chunk
+        requests.push([request.url, new URLSearchParams(body).get('token')])
+        response.writeHead(200).end()
+      })
+      await new Promise(resolve => issuer.listen(0, '127.0.0.1', resolve))
+      const accounts = create((input, init) => fetch('http://127.0.0.1:' + issuer.address().port + new URL(input).pathname, init))
+      await context.session.resumeRevocations()
+      await context.session.resumeRevocations()
+      console.log(JSON.stringify({empty: !await accounts.session.get(), requests}))
+      issuer.close()
+    `,
+    )
+    expect(result).toEqual({
+      empty: true,
+      requests: [['/oauth2/revoke', 'successor']],
+    })
+  }, 20_000)
 
   test('keeps the revocation queued through dispatch and finishes it from the saved state on restart', async () => {
     const result = await run(`
