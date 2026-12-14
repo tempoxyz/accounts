@@ -1852,22 +1852,25 @@ export function create(options: create.Options): create.ReturnType {
               .map((row) => row.from),
           )
           if (released.size) {
-            entries = releaseOwners(entries, released)
-            await store.setItem(`${name}:rotated`, entries)
-            // Once the journal records the release, a refused cleanup can wait for the next run.
-            await store
-              .update?.(key, (value) => ({
-                result: undefined,
-                value: Array.isArray(value)
-                  ? value.filter(
-                      (row: Rotation) =>
-                        !(
-                          row.deferred === 'signedOut' && released.has(row.from)
-                        ),
-                    )
-                  : value,
-              }))
-              .catch(() => undefined)
+            const next = releaseOwners(entries, released)
+            if (!(await settle(store.setItem(`${name}:rotated`, next)))) {
+              entries = next
+              // Drop the release only after the journal owns it.
+              await store
+                .update?.(key, (value) => ({
+                  result: undefined,
+                  value: Array.isArray(value)
+                    ? value.filter(
+                        (row: Rotation) =>
+                          !(
+                            row.deferred === 'signedOut' &&
+                            released.has(row.from)
+                          ),
+                      )
+                    : value,
+                }))
+                .catch(() => undefined)
+            }
           }
           for (const check of queued) {
             const { from, to: token } = check
@@ -1890,7 +1893,7 @@ export function create(options: create.Options): create.ReturnType {
             )
               continue
             if (!last || (last.toDigest && !digests.includes(last.toDigest))) {
-              entries = last
+              const next = last
                 ? entries.map((row) =>
                     row === last ? { ...row, deferred: 'signedOut' } : row,
                   )
@@ -1904,7 +1907,8 @@ export function create(options: create.Options): create.ReturnType {
                       toDigest: from,
                     },
                   ]
-              await store.setItem(`${name}:rotated`, entries)
+              if (await settle(store.setItem(`${name}:rotated`, next))) continue
+              entries = next
             }
             if (last && !last.toDigest) continue
             await store
@@ -1956,12 +1960,14 @@ export function create(options: create.Options): create.ReturnType {
             handled.add(entry.toDigest)
             await revoked.write(await revoked.read(), [target])
           }
-          entries = await rotations.write(
-            entries.map((row) =>
-              row.from === entry.from ? { ...row, deferred: undefined } : row,
-            ),
-            { from: target },
-          )
+          entries = await rotations
+            .write(
+              entries.map((row) =>
+                row.from === entry.from ? { ...row, deferred: undefined } : row,
+              ),
+              { from: target },
+            )
+            .catch(() => entries)
         }
       },
       { counted: false },

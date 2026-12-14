@@ -796,6 +796,69 @@ describe('expo', () => {
     })
   }, 20_000)
 
+  test('dispatches recorded sign-outs while the rotation journal refuses writes', async () => {
+    const result = await run(`
+      import * as Accounts from './Accounts.ts'
+      import { Bytes, Hash } from 'ox'
+      import { createServer } from 'node:http'
+      import { expo } from './plugins/expo.ts'
+      const name = 'tempo-id:session:' + JSON.stringify(['https://id.example', 'client', 1337])
+      const journal = name + ':rotated', queue = name + ':unchecked'
+      const digest = token => Hash.sha256(Bytes.fromString(token), {as:'Hex'})
+      const requests = []
+      const issuer = createServer(async (request, response) => {
+        let body = ''
+        for await (const chunk of request) body += chunk
+        requests.push([request.url, new URLSearchParams(body).get('token')])
+        response.writeHead(200).end()
+      })
+      await new Promise(resolve => issuer.listen(0, '127.0.0.1', resolve))
+      let context
+      const accounts = Accounts.create({
+        chain:1337, clientId:'client', url:'https://id.example',
+        fetch: (input, init) => fetch('http://127.0.0.1:' + issuer.address().port + new URL(input).pathname, init),
+        plugins:[expo({redirectUri:'app:/return'}), {id:'observer',setup(current){context=current}}],
+      })
+      const store = accounts.config.store
+      const at = Date.now()
+      await context.session.exclusive(async()=>{})
+      await store.setItem(journal,[
+        {at,from:digest('old-a'),to:'a',deferred:'signedOut'},
+        {at,from:digest('old-b'),to:'b',deferred:'signedOut'},
+        {at,from:digest('old-c'),to:'c',deferred:digest('owner')},
+      ])
+      await store.setItem(queue,[
+        {at,from:digest('owner'),deferred:'signedOut'},
+        {at,from:digest('d'),to:'d'},
+      ])
+      globalThis.beforeWrite = key => { if (key.endsWith('rotated__journal')) throw new Error('journal unavailable') }
+      await context.session.resumeRevocations()
+      await context.session.resumeRevocations()
+      const first = requests.slice()
+      const queued = (await store.getItem(queue)).length
+      globalThis.beforeWrite = undefined
+      await context.session.resumeRevocations()
+      await context.session.resumeRevocations()
+      console.log(JSON.stringify({first, queued, requests, remaining:(await store.getItem(queue)).length}))
+      issuer.close()
+    `)
+    const revoke = '/oauth2/revoke'
+    expect(result).toEqual({
+      first: [
+        [revoke, 'a'],
+        [revoke, 'b'],
+      ],
+      queued: 2,
+      remaining: 0,
+      requests: [
+        [revoke, 'a'],
+        [revoke, 'b'],
+        [revoke, 'c'],
+        [revoke, 'd'],
+      ],
+    })
+  }, 20_000)
+
   test('reports a failed sign-out if neither the journal nor the retry queue can verify it', async () => {
     const result = await run(`
       import * as Accounts from './Accounts.ts'
