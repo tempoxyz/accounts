@@ -5363,6 +5363,22 @@ describe('machines.connect', () => {
 })
 
 describe('machines.disconnect', () => {
+  test('consumes a connect announcement once and expires only its own message', () => {
+    const actor = createActor(machines.disconnect).start()
+    const first = {}
+    const second = {}
+    actor.send({ message: first, type: 'action.announce' })
+    expect(actor.getSnapshot().context.announcement).toBe(first)
+    actor.send({ type: 'action.consume' })
+    expect(actor.getSnapshot().context.announcement).toBeUndefined()
+
+    actor.send({ message: second, type: 'action.announce' })
+    actor.send({ message: first, type: 'action.expire' })
+    expect(actor.getSnapshot().context.announcement).toBe(second)
+    actor.send({ message: second, type: 'action.expire' })
+    expect(actor.getSnapshot().context.announcement).toBeUndefined()
+  })
+
   test.each([false, true])(
     'checks cleanup after removal with following=%s',
     (following) => {
@@ -5582,6 +5598,9 @@ describe('machines.disconnect', () => {
       snapshot: machines.disconnect.Snapshot,
     ) => readonly machines.disconnect.Event[]
   } = {
+    'action.announce': () => [{ message: listener, type: 'action.announce' }],
+    'action.consume': () => [{ type: 'action.consume' }],
+    'action.expire': () => [{ message: listener, type: 'action.expire' }],
     'connection.removed': () => [{ type: 'connection.removed' }],
     'connection.start': () => [
       { type: 'connection.start' },
@@ -5617,6 +5636,9 @@ describe('machines.disconnect', () => {
   /** The traversal of the machine's graph, keyed by the state. */
   const traversal = {
     events: (snapshot: machines.disconnect.Snapshot) => [
+      ...events['action.announce'](snapshot),
+      ...events['action.consume'](snapshot),
+      ...events['action.expire'](snapshot),
       ...events['connection.removed'](snapshot),
       ...events['connection.start'](snapshot),
       ...events['listeners.register'](snapshot),
@@ -5633,6 +5655,7 @@ describe('machines.disconnect', () => {
     serializeState: (snapshot: machines.disconnect.Snapshot) =>
       JSON.stringify([
         snapshot.value,
+        !!snapshot.context.announcement,
         snapshot.context.runs > 1,
         snapshot.context.awaiting > 0,
         !!snapshot.context.connect,

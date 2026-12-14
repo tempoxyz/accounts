@@ -1114,13 +1114,10 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     // Wagmi's connect action announces its call synchronously. A direct call also returns
     // accounts, but no config will subscribe on the strength of that result.
-    let connecting = false
-    config.emitter.on('message', ({ type }) => {
-      if (type !== 'connecting') return
-      connecting = true
-      queueMicrotask(() => {
-        connecting = false
-      })
+    config.emitter.on('message', (message) => {
+      if (message.type !== 'connecting') return
+      disconnects.send({ message, type: 'action.announce' })
+      queueMicrotask(() => disconnects.send({ message, type: 'action.expire' }))
     })
 
     /** Returns whether `error` is a user close or denial. */
@@ -2334,8 +2331,10 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     return {
       async connect(parameters = {}) {
         const { chainId, isReconnecting, withCapabilities } = parameters
-        const action = connecting || isReconnecting === true
-        connecting = false
+        const action =
+          disconnects.getSnapshot().context.announcement !== undefined ||
+          isReconnecting === true
+        disconnects.send({ type: 'action.consume' })
         if (
           chainId !== undefined &&
           !config.chains.some((entry) => entry.id === chainId)
@@ -2698,6 +2697,13 @@ export namespace machines {
    */
   export const disconnect = setup({
     actions: {
+      /** Keeps the message until the action calls connect or the turn ends. */
+      announce: assign((args) => {
+        assertEvent(args.event, 'action.announce')
+        return { announcement: args.event.message }
+      }),
+      /** Forgets the consumed or expired announcement. */
+      clear: assign({ announcement: undefined }),
       /** Counts a sign-out that settled. */
       finish: assign((args) => ({ runs: args.context.runs - 1 })),
       /** Records possible handlers until the owning config claims its connector result. */
@@ -2741,6 +2747,11 @@ export namespace machines {
         assertEvent(args.event, 'session.change')
         return args.event.addressed
       },
+      /** An older message's expiration cannot clear a newer announcement. */
+      current: (args) => {
+        assertEvent(args.event, 'action.expire')
+        return args.context.announcement === args.event.message
+      },
       /** Whether the sign-out that settles is the last one in progress. */
       last: (args) => args.context.runs === 1,
     },
@@ -2750,6 +2761,7 @@ export namespace machines {
     },
   }).createMachine({
     context: {
+      announcement: undefined,
       awaiting: 0,
       connect: undefined,
       handlers: [],
@@ -2759,6 +2771,9 @@ export namespace machines {
     id: 'disconnect',
     initial: 'idle',
     on: {
+      'action.announce': { actions: 'announce' },
+      'action.consume': { actions: 'clear' },
+      'action.expire': { actions: 'clear', guard: 'current' },
       'connection.removed': { actions: 'remove' },
       'connection.start': { actions: 'reset' },
       'listeners.register': { actions: 'register' },
@@ -2876,6 +2891,8 @@ export namespace machines {
   export declare namespace disconnect {
     /** The machine's context. */
     type Context = {
+      /** The unconsumed connecting message in this turn, if any. */
+      announcement: object | undefined
       /** Connector results not claimed by the owning config. A shared config exposes no action identity. */
       awaiting: number
       /** Wagmi's initial connect handler, if setup observed it. */
@@ -2890,6 +2907,16 @@ export namespace machines {
 
     /** An event of a connector. */
     type Event =
+      | {
+          /** The message that announced the action. */
+          message: object
+          /** Wagmi announces its call or the message reaches the end of its turn. */
+          type: 'action.announce' | 'action.expire'
+        }
+      | {
+          /** A connector call consumed any announcement of its turn. */
+          type: 'action.consume'
+        }
       | {
           /** Whether an action of the owning config claimed a connector result. */
           action: boolean
