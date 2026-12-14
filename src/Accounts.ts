@@ -1450,7 +1450,8 @@ export type Accounts<
        * audience, later calls to that URL's origin and path with that access token return the
        * refusal with no refresh, until the API accepts the token.
        *
-       * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
+       * New tokens send the request again if its body reads twice. Examples include a string,
+       * a `Blob` from the current realm, and an `ArrayBuffer` from the page or an iframe.
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *

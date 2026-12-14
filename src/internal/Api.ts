@@ -1090,7 +1090,7 @@ async function readBody(response: Response): Promise<unknown> {
  * once.
  */
 export function resendable(body: RequestInit['body']) {
-  return (
+  if (
     body === undefined ||
     body === null ||
     typeof body === 'string' ||
@@ -1100,6 +1100,16 @@ export function resendable(body: RequestInit['body']) {
     body instanceof FormData ||
     body instanceof URLSearchParams
   )
+    return true
+
+  // An iframe has its own ArrayBuffer constructor. The getter checks the buffer itself, unlike
+  // a string tag, which a stream can also supply.
+  try {
+    Reflect.get(ArrayBuffer.prototype, 'byteLength', body)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
