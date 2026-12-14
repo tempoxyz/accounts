@@ -487,11 +487,11 @@ export function permissions(
       const { address } = item.scope
       if (!Address.validate(address, { strict: false })) return false
       const key = address.toLowerCase()
-      const call =
+      const parsed =
         item.scope.selector === undefined
           ? undefined
           : selector(item.scope.selector)
-      if (call === null)
+      if (parsed === null && !options.metadata)
         throw new RequestError({
           code: 'invalid_authorization_details',
           field: `accessKey.scopes.${item.index}.selector`,
@@ -500,6 +500,7 @@ export function permissions(
           reason: 'unsupported_call',
           status: 0,
         })
+      const call = parsed ?? item.scope.selector
       const named = rules.get(key)
       if (
         named &&
@@ -587,6 +588,8 @@ export declare namespace permissions {
   type Options = {
     /** What the access key may do. */
     accessKey: Permissions.Permissions
+    /** A resource document preserves each selector as written, including an empty string. */
+    metadata?: boolean | undefined
   }
 }
 

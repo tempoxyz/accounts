@@ -69,9 +69,12 @@ export function create(options: create.Options): create.ReturnType {
       : [`/.well-known/oauth-protected-resource${url.pathname}`]),
   ]
 
-  // The checks of a sign-in's request apply, so a policy that Tempo ID refuses fails here, at the
+  // The document keeps selectors as written. The other checks of a sign-in apply at the
   // first request of the handler, not at a user's sign-in.
-  const resolved = Request.permissions({ chainId }, { accessKey })
+  const resolved = Request.permissions(
+    { chainId },
+    { accessKey, metadata: true },
+  )
   // Tempo charges an access key's fees to its limit of the fee token, so the fee allowance follows
   // the policy's own limits, as in an app's key authorization request.
   const limits = [...(resolved.limits ?? []), ...(resolved.fees ?? [])].map(
