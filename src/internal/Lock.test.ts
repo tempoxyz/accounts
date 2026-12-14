@@ -51,7 +51,7 @@ describe('create', () => {
 
   test('keeps one timer per waiting request across registration handoffs', async () => {
     const lock = Lock.create()
-    const timers = await countTimers(() =>
+    const timers = await countResources('Timeout', () =>
       Promise.all(
         Array.from({ length: 32 }, () =>
           lock('key', () => Promise.resolve(), { lease: 60_000 }),
@@ -61,6 +61,19 @@ describe('create', () => {
 
     // The owner needs no timer. Each queued request arms one for recovery.
     expect(timers).toMatchInlineSnapshot(`31`)
+  })
+
+  test('does not schedule follower checks when a handoff cannot shorten the lease', async () => {
+    const lock = Lock.create()
+    const checks = await countResources('Microtask', () =>
+      Promise.all(
+        Array.from({ length: 16 }, () =>
+          lock('key', () => Promise.resolve(), { lease: 50 }),
+        ),
+      ),
+    )
+
+    expect(checks).toMatchInlineSnapshot(`0`)
   })
 
   test('arms a new timer for a shorter lease even when its absolute deadline moves forward', async () => {
@@ -75,7 +88,9 @@ describe('create', () => {
       { lease: 60_000 },
     )
     const second = lock('key', () => Promise.resolve(), { lease: 59_999 })
-    const third = countTimers(() => lock('key', () => Promise.resolve()))
+    const third = countResources('Timeout', () =>
+      lock('key', () => Promise.resolve()),
+    )
 
     const [, , timers] = await Promise.all([first, second, third])
 
@@ -183,13 +198,16 @@ describe('create', () => {
   })
 })
 
-/** Counts the native timers of one request, not the test runner's or the other requests' timers. */
-async function countTimers(fn: () => Promise<unknown>) {
+/** Counts native resources allocated by one request, excluding the runner and other requests. */
+async function countResources(
+  kind: 'Microtask' | 'Timeout',
+  fn: () => Promise<unknown>,
+) {
   const scope = new AsyncHooks.AsyncLocalStorage<boolean>()
   let count = 0
   const hook = AsyncHooks.createHook({
     init(_id, type) {
-      if (type === 'Timeout' && scope.getStore()) count++
+      if (type === kind && scope.getStore()) count++
     },
   }).enable()
   try {

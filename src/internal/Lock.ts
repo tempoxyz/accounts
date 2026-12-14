@@ -22,16 +22,20 @@ import type * as Store from '../Store.js'
  * ```
  */
 export function create(): NonNullable<Store.Store['lock']> {
-  const queues = new Map<string, Set<Turn>>()
+  const queues = new Map<string, Queue>()
   return async function lock(name, fn, options) {
     const signal = options?.signal
     if (signal?.aborted) throw signal.reason
 
-    const queue = queues.get(name) ?? new Set<Turn>()
+    const queue = queues.get(name) ?? {
+      longest: 0,
+      turns: new Set<Turn>(),
+      waiters: new Set<Turn>(),
+    }
     queues.set(name, queue)
     const turn: Turn = { lease: options?.lease }
-    queue.add(turn)
-    if (queue.size === 1) grant(turn)
+    queue.turns.add(turn)
+    if (queue.turns.size === 1) grant(turn)
 
     try {
       // Reserve the place synchronously, but allow cancellation before the callback starts.
@@ -39,8 +43,8 @@ export function create(): NonNullable<Store.Store['lock']> {
       while (true) {
         if (signal?.aborted) throw signal.reason
         // This request might resume after its own grant expired without running its callback.
-        if (!queue.has(turn)) return lock(name, fn, options)
-        const owner = queue.values().next().value!
+        if (!queue.turns.has(turn)) return lock(name, fn, options)
+        const owner = queue.turns.values().next().value!
         if (owner === turn) {
           turn.claimed = true
           grant(turn)
@@ -54,10 +58,13 @@ export function create(): NonNullable<Store.Store['lock']> {
             : Math.min(duration, owner.expiresAt! - performance.now())
         if (left !== undefined && left <= 0) release(owner)
         else {
+          queue.longest = Math.max(queue.longest, duration ?? Infinity)
+          queue.waiters.add(turn)
           const waiting = wait(turn, { left, signal })
           try {
             await waiting.promise
           } finally {
+            queue.waiters.delete(turn)
             waiting.dispose()
           }
         }
@@ -67,30 +74,43 @@ export function create(): NonNullable<Store.Store['lock']> {
     }
 
     function release(held: Turn) {
-      const owner = queue.values().next().value
-      if (!queue.delete(held)) return
-      const next = queue.values().next().value
+      const owner = queue.turns.values().next().value
+      if (!queue.turns.delete(held)) return
+      queue.waiters.delete(held)
+      const next = queue.turns.values().next().value
       if (!next) queues.delete(name)
       else if (held === owner) {
         grant(next)
+        queue.waiters.delete(next)
         next.wake?.()
-        if (next.lease === undefined) return
-        if (held.lease === undefined || next.lease < held.lease) wakeFollowers()
+        if (next.lease === undefined || lease(next)! >= queue.longest) return
+        if (next.lease < queue.longest) wakeFollowers()
         else {
           // A live successor claims its turn in the microtask scheduled by wake(). If it
           // did not resume, let the followers observe the shorter handoff deadline.
           queueMicrotask(() => {
-            if (!next.claimed && queue.values().next().value === next)
+            if (!next.claimed && queue.turns.values().next().value === next)
               wakeFollowers()
           })
         }
 
         function wakeFollowers() {
-          for (const pending of queue) if (pending !== next) pending.wake?.()
+          // Only a request that resumes and waits again needs another notification.
+          queue.longest = 0
+          for (const pending of queue.waiters) pending.wake?.()
+          queue.waiters.clear()
         }
       }
     }
   }
+}
+
+/** The FIFO and the requests still waiting for a deadline change. */
+type Queue = {
+  /** Upper bound on the lease durations observed since the last notification. */
+  longest: number
+  turns: Set<Turn>
+  waiters: Set<Turn>
 }
 
 /** A queued or granted call. Only a granted call with a lease has a deadline. */
