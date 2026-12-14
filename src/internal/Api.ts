@@ -508,9 +508,22 @@ export async function tokenFetch(
   fn: typeof globalThis.fetch,
   options: tokenFetch.Options,
 ): Promise<Response> {
-  const { init, sign, url } = options
-  if ((init.redirect ?? 'follow') !== 'follow' || page() !== undefined)
-    return fn(url, init)
+  const { init, redirects: targets, sign, url } = options
+  if ((init.redirect ?? 'follow') !== 'follow' || page() !== undefined) {
+    const response = await fn(url, init)
+    // The browser hides intermediate hops. Restart only a read, from its original URL, so a
+    // cross-origin hop still strips credentials and the browser applies each referrer policy.
+    if (
+      targets &&
+      response.status === 401 &&
+      response.redirected &&
+      (init.method === 'GET' || init.method === 'HEAD') &&
+      response.url &&
+      new URL(response.url).origin === url.origin
+    )
+      targets.set(response, { init, url })
+    return response
+  }
 
   // A redirect response never matches the metadata of the final response.
   const { integrity, ...rest } = init
@@ -569,8 +582,28 @@ export async function tokenFetch(
       !redirectStatuses.has(response.status) ||
       location === null ||
       (!changes && !resendable(body))
-    )
-      return final(response, { integrity, redirected: redirects > 0 })
+    ) {
+      const authenticated = !response.redirected && headers.has('authorization')
+      const result = await final(response, {
+        integrity,
+        redirected: redirects > 0,
+      })
+      // A token refusal belongs to the hop that actually sent it. Once a redirect strips the
+      // token, even a later hop back to the first origin cannot challenge it.
+      if (targets && redirects > 0 && result.status === 401 && authenticated)
+        targets.set(result, {
+          init: {
+            ...init,
+            body,
+            headers,
+            method,
+            ...(referrer !== undefined ? { referrer } : {}),
+            ...(referrerPolicy !== undefined ? { referrerPolicy } : {}),
+          },
+          url: current,
+        })
+      return result
+    }
     void response.body?.cancel().catch(() => undefined)
     // The message never names the URL: its userinfo, query, or fragment can hold a token.
     const next = (() => {
@@ -661,9 +694,14 @@ export declare namespace tokenFetch {
     method: string
   }
 
+  /** The authenticated hop whose token a redirected request can renew. */
+  type Redirects = WeakMap<Response, { init: Init; url: URL }>
+
   type Options = {
     /** The request's options, with the headers of the access token. */
     init: Init
+    /** Records the target of a redirected 401 for the session's token recovery. */
+    redirects?: Redirects | undefined
     /**
      * Returns the headers of the access token for a request that follows a redirect to the same
      * origin, such as a new DPoP proof for its method and URL. Absent, the request keeps the headers.
@@ -679,6 +717,11 @@ export declare namespace tokenFetch {
     /** The URL of the request. */
     url: URL
   }
+}
+
+/** Preserves a redirect in the response after a session retries only its final hop. */
+export function afterRedirect(response: Response): Response {
+  return response.redirected ? response : keep(response, { redirected: true })
 }
 
 /**

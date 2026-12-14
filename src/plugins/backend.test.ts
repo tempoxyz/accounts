@@ -1913,6 +1913,176 @@ describe('backend', () => {
     }
   })
 
+  test.for(['session', 'backend'] as const)(
+    '%s.fetch renews only the refused redirect hop without repeating the write',
+    async (kind) => {
+      const requests: string[] = []
+      const api = await listen((request, response) => {
+        requests.push(`${request.method} ${request.url}`)
+        if (request.url === '/notes')
+          return response.writeHead(303, { location: '/final' }).end()
+        if (request.url === '/oauth2/token')
+          return response
+            .writeHead(200, { 'content-type': 'application/json' })
+            .end(
+              JSON.stringify({
+                access_token: 'renewed',
+                expires_in: 3600,
+                refresh_token: 'refresh-2',
+                token_type: 'Bearer',
+              }),
+            )
+        if (request.headers.authorization !== 'Bearer renewed')
+          return response
+            .writeHead(401, {
+              'www-authenticate': 'Bearer error="invalid_token"',
+            })
+            .end()
+        response.end('ok')
+      })
+      const store = Store.memory()
+      const clientId = 'https://app.example.com'
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId,
+        plugins: [backend({ store })],
+        store,
+        url: api,
+      })
+      const saved = session({ expiry: 3600, refreshToken: 'refresh-1' })
+      const parameters = {
+        init: { body: 'note', method: 'POST' },
+        url: `${api}/notes`,
+      }
+      if (kind === 'session') {
+        await store.setItem(
+          `tempo-id:session:${JSON.stringify([api, clientId, 42431])}`,
+          {
+            state: { session: saved },
+            version: 0,
+          },
+        )
+        await accounts.session.get()
+      }
+      const response =
+        kind === 'backend'
+          ? await accounts.backend.fetch({
+              ...parameters,
+              ...(await accounts.backend.save({ session: saved })),
+            })
+          : await accounts.session.fetch(parameters)
+
+      expect({
+        body: await response?.text(),
+        redirected: response?.redirected,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "body": "ok",
+          "redirected": true,
+          "requests": [
+            "POST /notes",
+            "GET /final",
+            "POST /oauth2/token",
+            "GET /final",
+          ],
+        }
+      `)
+    },
+  )
+
+  test('does not renew a refused token after a redirect strips it and returns to the original origin', async () => {
+    const requests: string[] = []
+    const other = await listen((request, response) => {
+      requests.push(`${request.url} ${request.headers.authorization ?? '-'}`)
+      response.writeHead(302, { location: `${api}/final` }).end()
+    })
+    const api = await listen((request, response) => {
+      requests.push(`${request.url} ${request.headers.authorization ?? '-'}`)
+      if (request.url === '/start')
+        return response.writeHead(302, { location: `${other}/other` }).end()
+      response
+        .writeHead(401, { 'www-authenticate': 'Bearer error="invalid_token"' })
+        .end()
+    })
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store: Store.memory() })],
+      url: api,
+    })
+    const { id } = await accounts.backend.save({
+      session: session({ expiry: 3600, refreshToken: 'refresh-token' }),
+    })
+
+    const response = await accounts.backend.fetch({ id, url: `${api}/start` })
+
+    expect({ requests, status: response?.status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/start Bearer access-token",
+          "/other -",
+          "/final -",
+        ],
+        "status": 401,
+      }
+    `)
+  })
+
+  test('rejects at abort while the redirected session headers are pending', async () => {
+    const requests: string[] = []
+    const api = await listen((request, response) => {
+      requests.push(String(request.url))
+      response.writeHead(303, { location: '/final' }).end()
+    })
+    const dpop = await Dpop.create()
+    const controller = new AbortController()
+    const store = Store.memory()
+    let release = () => {}
+    const cancelled = new Error('cancelled')
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    onTestFinished(release)
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop,
+      plugins: [
+        backend({
+          sessions(config) {
+            const sessions = BackendSessions.create(Accounts.from(config), {
+              store,
+            })
+            return {
+              ...sessions,
+              async headers(options) {
+                if (options.url === `${api}/final`) {
+                  controller.abort(cancelled)
+                  await gate
+                }
+                return sessions.headers(options)
+              },
+            }
+          },
+        }),
+      ],
+    })
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 3600 }), accessToken: boundToken(dpop) },
+    })
+
+    const result = accounts.backend.fetch({
+      id,
+      init: { signal: controller.signal },
+      url: `${api}/notes`,
+    })
+    await expect(result).rejects.toBe(cancelled)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "/notes",
+      ]
+    `)
+  })
+
   test('rejects fetch at the abort while it reads the JSON body of a 401 without a challenge', async () => {
     const requests: string[] = []
     const controller = new AbortController()

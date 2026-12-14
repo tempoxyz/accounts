@@ -36,6 +36,15 @@ export async function fetch(
   auth: Config,
   options: fetch.Options,
 ): Promise<Response> {
+  return send(auth, options)
+}
+
+/** Sends a token request and records the authenticated redirect hop for session recovery. */
+export async function send(
+  auth: Config,
+  options: fetch.Options,
+  redirects?: Api.tokenFetch.Redirects,
+): Promise<Response> {
   const { accessToken, init = {}, nonces } = options
   // A relative URL resolves against the page, as `fetch` resolves it, so the proof names the URL
   // that the request reaches. Only a relative URL reads `location`, whose getter throws in Deno
@@ -84,6 +93,7 @@ export async function fetch(
     const proved = 'dpop' in tokenHeaders
     const response = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
       init: { ...init, headers, method },
+      redirects,
       // A request after a redirect to the same origin needs a proof of its own method and URL.
       sign: proved
         ? (request) => {

@@ -1450,6 +1450,10 @@ export type Accounts<
        * audience, later calls to that URL's origin and path with that access token return the
        * refusal with no refresh, until the API accepts the token.
        *
+       * After a redirect outside a page, only the hop that sent the token retries. In a page,
+       * the browser hides the hops. Only a GET or HEAD that ends at the original origin can retry,
+       * and it starts at the original URL.
+       *
        * A readable challenge still applies if the response body fails to decode.
        * New tokens send the request again if its body reads twice. Examples include a string,
        * a `Blob` from the current realm, and an `ArrayBuffer` from the page or an iframe.
@@ -3885,7 +3889,8 @@ export function create<
         const subject = Session.subject(initial.session)
         // A relative URL resolves against the page once, so the request, its resend and the key of
         // its API name one URL, also when the page changes its path during the call.
-        const request = { ...parameters, url: pinned(parameters.url) }
+        let request = { ...parameters, url: pinned(parameters.url) }
+        const redirects: Api.tokenFetch.Redirects = new WeakMap()
         const key = apiOf(request.url)
         /**
          * Refreshes after the API refused `options.token`, which the request read at
@@ -3978,6 +3983,7 @@ export function create<
           else adopted = current.accessToken === adoption
           // A stream body reads once, so the call returns the response. The refresh still ran, so
           // the next call sends the new token, and a refused refresh token ends the session.
+          request = redirects.get(response) ?? request
           if (!Api.resendable(request.init?.body)) return response
           // The resend takes the token of the session that the subject and audience checks read, so
           // a sign-in of another user or for another resource during the call never authenticates
@@ -4001,11 +4007,15 @@ export function create<
             refreshed && context.session.get()?.accessToken === renewed
               ? refused.check(key, renewed)
               : undefined
-          const resent = await Fetch.fetch(config, {
-            ...request,
-            accessToken: renewed,
-            nonces,
-          }).catch((error) => {
+          const resent = await Fetch.send(
+            config,
+            {
+              ...request,
+              accessToken: renewed,
+              nonces,
+            },
+            redirects,
+          ).catch((error) => {
             finish?.(false)
             throw error
           })
@@ -4014,13 +4024,17 @@ export function create<
           if (resent.ok && reached(resent, key)) refused.accepted(key, renewed)
           if (adopted && !options.last) {
             finish?.(false)
-            if (resent.redirected || !(await until(Api.refusesToken(resent))))
+            if (
+              (resent.redirected && !redirects.has(resent)) ||
+              !(await until(Api.refusesToken(resent)))
+            )
               return resent
-            return await resend(resent, {
+            const result = await resend(resent, {
               last: true,
               requestedAt: renewedAt,
               token: renewed,
             })
+            return resent.redirected ? Api.afterRedirect(result) : result
           }
           // A resend that followed a redirect names the refusal of another API, so only the API of
           // the URL records it, and a resend whose token another call replaced records nothing, so
@@ -4045,13 +4059,18 @@ export function create<
           return resent
         }
 
-        const response = await Fetch.fetch(config, {
-          ...request,
-          accessToken: token,
-          nonces,
-        })
+        const response = await Fetch.send(
+          config,
+          {
+            ...request,
+            accessToken: token,
+            nonces,
+          },
+          redirects,
+        )
         // An abort during the read of a slow body rejects at once, as the waits above do.
-        if (response.redirected && !response.ok) return response
+        if (response.redirected && !redirects.has(response) && !response.ok)
+          return response
         if (!(await until(Api.refusesToken(response)))) {
           // An API that accepts the token now refreshes again at its next refusal of it, and a check
           // of an earlier refusal that ends after this success records nothing. Only a success
@@ -4060,7 +4079,8 @@ export function create<
             refused.accepted(key, token)
           return response
         }
-        return await resend(response, { requestedAt, token })
+        const result = await resend(response, { requestedAt, token })
+        return response.redirected ? Api.afterRedirect(result) : result
       },
       get: (parameters: Core.getSession.Parameters | Request = {}) => {
         if (parameters instanceof Request)

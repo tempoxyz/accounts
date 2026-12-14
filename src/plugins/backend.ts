@@ -369,6 +369,11 @@ export function backend(options: backend.Options) {
          * refuses, and a second refusal of the token that such a refresh issued return the first
          * response. A refused refresh token ends the session. An abort of `init.signal` rejects at
          * once with its reason, also during a refresh, which continues for the session's other reads.
+         *
+         * After a redirect outside a page, only the hop that sent the token retries. In a page,
+         * the browser hides the hops. Only a GET or HEAD that ends at the original origin can retry,
+         * and it starts at the original URL.
+         *
          * @throws {Accounts.RequestError} With `invalid_dpop_proof` and status 400, if another DPoP
          *   key, or no key, binds the access token. The call sends no request. Also when a refresh
          *   fails, as `get` describes.
@@ -386,8 +391,8 @@ export function backend(options: backend.Options) {
         async fetch(
           parameters: backend.fetch.Parameters,
         ): Promise<Response | undefined> {
-          const { init = {} } = parameters
-          const url = (() => {
+          let { init = {} } = parameters
+          let url = (() => {
             try {
               return new URL(parameters.url)
             } catch {
@@ -398,7 +403,8 @@ export function backend(options: backend.Options) {
               )
             }
           })()
-          const method = (init.method ?? 'GET').toUpperCase()
+          let method = (init.method ?? 'GET').toUpperCase()
+          const redirects: Api.tokenFetch.Redirects = new WeakMap()
           // The sessions sign the request with the configuration that redeemed the tokens, such as a
           // Durable Object's, whose DPoP key bound them. The proof holds `nonce`, or else the API's
           // last nonce.
@@ -433,6 +439,7 @@ export function backend(options: backend.Options) {
                   headers: Api.requestHeaders(init.headers, { tokenHeaders }),
                   method,
                 },
+                redirects,
                 sign: tokenHeaders.dpop
                   ? async (request) => {
                       current = request.nonce ?? current
@@ -441,11 +448,15 @@ export function backend(options: backend.Options) {
                         (request.refused || nonces.has(request.url.origin))
                       )
                         nonces.set(request.url.origin, request.nonce)
-                      const next = await headers({
-                        method: request.method,
-                        nonce: current,
-                        url: request.url,
-                      })
+                      const next = await abortable(
+                        () =>
+                          headers({
+                            method: request.method,
+                            nonce: current,
+                            url: request.url,
+                          }),
+                        signal,
+                      )
                       if (
                         !next?.dpop ||
                         next.authorization !== tokenHeaders.authorization
@@ -516,7 +527,8 @@ export function backend(options: backend.Options) {
           const tokenHeaders = await abortable(() => headers(), signal)
           if (!tokenHeaders) return undefined
           const { response, sent } = await attempt(tokenHeaders)
-          if (response.redirected && !response.ok) return response
+          const target = redirects.get(response)
+          if (response.redirected && !target && !response.ok) return response
           const refuses = await abortable(
             () => Api.refusesToken(response),
             signal,
@@ -528,6 +540,16 @@ export function backend(options: backend.Options) {
           // ignore `refused` return the same token, and the call returns the first response.
           // The refused token is the one of the last send, which a nonce's resend can read anew.
           const refused = accessTokenOf(sent)
+          if (target) {
+            // The adapter supplies fresh token headers. Carry forward only the caller's headers
+            // that the redirect kept, not other credentials from the adapter's earlier read.
+            const headers = new Headers()
+            for (const [name, value] of new Headers(init.headers))
+              if (target.init.headers.has(name)) headers.set(name, value)
+            init = { ...target.init, headers }
+            method = target.init.method
+            url = target.url
+          }
           const renewed = await abortable(
             () => headers({ refused }).catch(() => undefined),
             signal,
@@ -543,7 +565,8 @@ export function backend(options: backend.Options) {
           )
             return response
           void response.body?.cancel().catch(() => undefined)
-          return (await attempt(renewed)).response
+          const result = (await attempt(renewed)).response
+          return response.redirected ? Api.afterRedirect(result) : result
         },
         /**
          * Returns the session, after a refresh if its access token expires within 30 seconds, or
