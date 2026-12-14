@@ -375,6 +375,17 @@ export function create(
     },
   ) {
     const { matches, next } = options
+    if (!next && store.removeItemIf) {
+      const owned = (value: unknown) => {
+        const stored = parse(id, value)
+        return stored && owns(owner, stored) ? stored : undefined
+      }
+      return owned(
+        await store.removeItemIf(sessionKey(id), (value) =>
+          matches(owned(value)),
+        ),
+      )
+    }
     const update = store.update?.bind(store)
     if (update) {
       const replaced = Symbol('replaced')
@@ -412,14 +423,17 @@ export function create(
    * stays, and one of them that can refresh refreshes under the lock.
    */
   async function expire(id: string) {
-    const stored = await replace(id, {
-      matches: (current) => {
-        if (!current || renewable(current)) return false
-        return !serves(current)
-      },
-    })
-    if (!stored || usable(stored)) return stored
-    return exclusive(id)
+    for (;;) {
+      const stored = await replace(id, {
+        matches: (current) => {
+          if (!current || renewable(current)) return false
+          return !serves(current)
+        },
+      })
+      if (!stored || usable(stored)) return stored
+      if (renewable(stored)) return exclusive(id)
+      // The replacement expired after the comparison. Compare again rather than remove it by ID.
+    }
   }
 
   /**
@@ -427,14 +441,19 @@ export function create(
    * a read before this refresh started can hold a refresh token that an earlier refresh rotated. A
    * session that still holds `refused`, an access token that an API refused, refreshes while fresh.
    */
-  async function refresh(id: string, refused?: string) {
+  async function refresh(
+    id: string,
+    refused?: string,
+  ): Promise<Stored | undefined> {
     const stored = await read(id)
     if (!stored) return stored
     // A SIWE session holds no tokens, so it ends at its expiry.
     if (stored.method === 'siwe') {
       if (stored.expiresAt > Date.now()) return stored
-      await store.removeItem(sessionKey(id))
-      return undefined
+      const current = await replace(id, {
+        matches: (value) => value?.method === 'siwe' && !serves(value),
+      })
+      return current && (usable(current) ? current : refresh(id, refused))
     }
     if (stored.accessKey && AccessKey.expired(stored.accessKey)) {
       // The session can no longer act, so it ends without a refresh. The deletion comes first, so no
@@ -442,7 +461,15 @@ export function create(
       // A failed revocation leaves a token that nothing holds, which rejects nothing. A token that
       // `end` revoked or a refresh may have rotated is never sent, since a second send is a reuse.
       const { refreshToken } = stored
-      await store.removeItem(sessionKey(id))
+      const current = await replace(id, {
+        matches: (value) =>
+          !!value &&
+          value.method !== 'siwe' &&
+          value.refreshToken === refreshToken &&
+          !!value.accessKey &&
+          AccessKey.expired(value.accessKey),
+      })
+      if (current) return usable(current) ? current : refresh(id, refused)
       if (!refreshToken) return undefined
       const sent = unknown.has(refreshToken) || revoked.has(refreshToken)
       revoked.delete(refreshToken)
@@ -458,7 +485,16 @@ export function create(
       unknown.has(refreshToken) ||
       revoked.has(refreshToken)
     ) {
-      await store.removeItem(sessionKey(id))
+      const current = await replace(id, {
+        matches: (value) =>
+          !!value &&
+          value.method !== 'siwe' &&
+          value.refreshToken === refreshToken &&
+          (refreshToken
+            ? !fresh(value) || value.accessToken === refused
+            : !serves(value)),
+      })
+      if (current) return usable(current) ? current : refresh(id, refused)
       if (refreshToken) revoked.delete(refreshToken)
       return undefined
     }

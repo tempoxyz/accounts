@@ -2,6 +2,7 @@
  * A store in Redis, as `Store.redis` returns it.
  * @module
  */
+import { Hex } from 'ox'
 import {
   type ActorRefFrom,
   assign,
@@ -280,6 +281,32 @@ export function create(client: create.Client): Store.Store {
     json: true,
     lock,
     removeItem,
+    async removeItemIf(key, matches) {
+      for (;;) {
+        const text = await send(['GET', key])
+        if (typeof text !== 'string') return undefined
+        const value = StoreValue.parse(text)
+        if (!matches(value)) return value
+        // Redis exposes sha1hex in Lua. A fresh prefix binds the comparison to this read.
+        // The command names only the session key and carries no part of the session.
+        const nonce = crypto.randomUUID()
+        const hash = await crypto.subtle.digest(
+          'SHA-1',
+          new TextEncoder().encode(nonce + text),
+        )
+        const reply = await send([
+          'EVAL',
+          remove,
+          '1',
+          key,
+          nonce,
+          Hex.fromBytes(new Uint8Array(hash)).slice(2),
+        ])
+        if (reply === 'OK') return undefined
+        if (reply !== 'CHANGED')
+          throw new Error('Unexpected conditional deletion reply.')
+      }
+    },
     setItem,
     async takeItem(key) {
       const value = await send(['GETDEL', key])
@@ -323,6 +350,14 @@ const swap = [
   "if ARGV[3] == '' then redis.call('DEL', KEYS[1])",
   "elseif ARGV[4] == '' then redis.call('SET', KEYS[1], ARGV[3])",
   "else redis.call('SET', KEYS[1], ARGV[3], 'PXAT', ARGV[4]) end",
+  "return redis.status_reply('OK')",
+].join(' ')
+
+/** Deletes the entry only if the digest still matches the bytes that the caller read. */
+const remove = [
+  "local value = redis.call('GET', KEYS[1])",
+  "if value and redis.sha1hex(ARGV[1] .. value) ~= ARGV[2] then return redis.status_reply('CHANGED') end",
+  "if value then redis.call('DEL', KEYS[1]) end",
   "return redis.status_reply('OK')",
 ].join(' ')
 

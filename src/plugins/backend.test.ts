@@ -43,6 +43,30 @@ describe('backend', () => {
     )
   })
 
+  test('keeps a fresh save between the refresh read and the expiry of its access key', async () => {
+    const base = Store.memory()
+    const peer = instance({ store: base })
+    const id = 'existing_session'
+    const store = Store.from({
+      ...base,
+      async update(key, fn) {
+        await peer.backend.save({ id, session: session({ expiry: 3600 }) })
+        return base.update!(key, fn)
+      },
+    })
+    const accounts = instance({ store })
+    await accounts.backend.save({
+      id,
+      session: session({ expiry: -60, refreshToken: 'refresh-token' }),
+    })
+
+    const read = await accounts.backend.get({ id })
+    const saved = await peer.backend.get({ id })
+
+    expect(read?.method).toBe('tempo-id')
+    expect(saved?.method).toBe('tempo-id')
+  })
+
   test('returns undefined for a session whose access key expired, and deletes it', async () => {
     const store = Store.memory()
     const accounts = instance({ store })

@@ -42,7 +42,7 @@ A call of an action outside any trace opens a trace. A call inside another actio
 
 Each call holds its start, duration, and position in the trace's sequence of opens and settles. A call that settles after its action did is a background call, such as a refresh beside a request. A call with the same label and arguments as an earlier call of the trace names that call in `same`. The arguments and results stay in the test process. A trace holds only labels, positions, and indexes.
 
-For example, when `backend.get` reads an expired session in a memory store, the trace shows a store read followed by a conditional update. It does not record the session or its ID.
+For example, when `backend.get` reads an expired session in a memory store, the trace shows a store read followed by a conditional update. It does not record the session or its ID. On Redis and Redis Cluster, expiry takes three commands: the first `GET`, a second `GET` to check the current entry, and a single-key `EVAL` to delete it only if the value still matches. Neither store takes a lock for this deletion.
 
 ## Dependencies
 

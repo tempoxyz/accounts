@@ -76,6 +76,13 @@ export type Store = {
   /** Deletes the value at `key`. */
   removeItem: (key: string) => Promise<void>
   /**
+   * Deletes the value at `key` only if it still matches. Resolves with the value it kept, or
+   * `undefined` if none remains. A concurrent write can run `matches` again.
+   */
+  removeItemIf?:
+    | ((key: string, matches: (value: unknown) => boolean) => Promise<unknown>)
+    | undefined
+  /**
    * Writes `value` at `key`, without serializing it. A store that expires entries deletes it after
    * `options.expiresAt`, such as with a Durable Object's alarm.
    */
