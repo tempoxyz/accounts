@@ -159,7 +159,7 @@ The device page shows the code, the CLI's name, the access key's limits, and the
 
 ### Wait for the approval
 
-<SourceLink name="signIn" path="src/plugins/device.ts">`device.signIn`</SourceLink> polls until the user decides, and returns the session.
+<SourceLink name="signIn" path="src/plugins/device.ts">`device.signIn`</SourceLink> polls until the user decides or the code expires. If the code expires during <SourceLink name="onCode" path="src/plugins/device.ts">`onCode`</SourceLink>, the CLI sends no poll.
 
 :::code-group
 
