@@ -53,6 +53,7 @@ import * as Callback from '../internal/Callback.js'
 import * as ClientId from '../internal/ClientId.js'
 import * as DefaultDialog from '../internal/DefaultDialog.js'
 import * as InternalSession from '../internal/Session.js'
+import * as Signer from '../internal/Signer.js'
 import type * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import { pluginOptions, settings, viem } from '../plugins/viem.js'
@@ -1155,7 +1156,10 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       for (const [entry, accountsOf] of named)
         void accountsOf()
           .then((own) => {
-            if (!own[0]) return
+            if (!own[0] || !Address.validate(own[0], { strict: false })) {
+              reported.delete(entry)
+              return
+            }
             const previous = reported.get(entry)
             if (previous && Address.isEqual(own[0], previous)) return
             reported.set(entry, own[0])
@@ -1520,14 +1524,22 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         named.set(listeners, accountsOf)
         // A provider created after connect missed the session's first account notification.
         const session = context?.session.get()
-        if (session && !Session.expired(session)) {
-          // Read the chain's address without creating a client or starting its background work.
-          const key = [session.accessKey, ...(session.accessKeys ?? [])].find(
-            (entry) => Number(entry?.chainId) === chainId,
-          )
-          const address = key?.account ?? addressOf(session)
-          if (address && Address.validate(address, { strict: false }))
-            reported.set(listeners, address)
+        if (session) {
+          // Resolve the same signer as the client, without starting a client or its background work.
+          try {
+            if (!Session.expired(session)) {
+              const address = Session.guest(session)
+                ? session.address
+                : Signer.fromSession(getInstance().config, session, {
+                    chainId,
+                    signer: 'fallback',
+                  })?.address
+              if (address && Address.validate(address, { strict: false }))
+                reported.set(listeners, address)
+            }
+          } catch {
+            // An unreadable saved signer reports no account until a valid session replaces it.
+          }
         }
       }
       const provider = {
