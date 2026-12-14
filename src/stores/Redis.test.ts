@@ -301,6 +301,47 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: bounds conditional deletion when reads stay behind the primary', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const options = {
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    }
+    const primary = new IORedis(options)
+    const replica = new IORedis({ ...options, db: 1 })
+    try {
+      const key = 'session'
+      await Promise.all([
+        primary.set(key, '"replacement"'),
+        replica.set(key, '"expired"'),
+      ])
+      let comparisons = 0
+      const store = Redis.create({
+        sendCommand(args) {
+          // Separate databases keep reads stale without a race against replication.
+          if (args[0] === 'GET') return replica.get(key)
+          if (++comparisons > 3) throw new Error('Unexpected extra comparison.')
+          return primary.call(...(args as [string, ...string[]]))
+        },
+      })
+
+      await expect(
+        store.removeItemIf!(key, (value) => value === 'expired'),
+      ).rejects.toThrowErrorMatchingInlineSnapshot(
+        `[Error: Refused deletion: the store found another value three times.]`,
+      )
+      expect(comparisons).toMatchInlineSnapshot(`3`)
+      expect(await primary.get(key)).toMatchInlineSnapshot(`""replacement""`)
+    } finally {
+      primary.disconnect()
+      replica.disconnect()
+      await container.stop()
+    }
+  }, 120_000)
+
   test('behavior: keeps a save that Redis Cluster receives just before the conditional deletion', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withCommand(['redis-server', '--cluster-enabled', 'yes'])

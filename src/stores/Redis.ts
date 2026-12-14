@@ -282,7 +282,8 @@ export function create(client: create.Client): Store.Store {
     lock,
     removeItem,
     async removeItemIf(key, matches) {
-      for (;;) {
+      // A replica may keep returning an old value after the primary receives a replacement.
+      for (let attempt = 0; attempt < 3; attempt++) {
         const text = await send(['GET', key])
         if (typeof text !== 'string') return undefined
         const value = StoreValue.parse(text)
@@ -306,6 +307,9 @@ export function create(client: create.Client): Store.Store {
         if (reply !== 'CHANGED')
           throw new Error('Unexpected conditional deletion reply.')
       }
+      throw new Error(
+        'Refused deletion: the store found another value three times.',
+      )
     },
     setItem,
     async takeItem(key) {
