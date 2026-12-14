@@ -197,6 +197,37 @@ describe('authorization', () => {
 })
 
 describe('withoutAccessKey', () => {
+  test('throws server_error for a non-string ID token in a headless response', () => {
+    const body = {
+      tokens: {
+        access_token: 'access-token',
+        expires_in: 300,
+        id_token: {},
+        refresh_token: 'refresh-token',
+      },
+    } as unknown as Parameters<typeof Api.withoutAccessKey>[0]
+
+    const error = (() => {
+      try {
+        return Api.withoutAccessKey(body, {
+          clientId: 'app',
+          issuer: 'https://id.example.com',
+        })
+      } catch (error) {
+        const { code, name, status } = error as RequestError
+        return { code, name, status }
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "name": "Accounts.RequestError",
+        "status": 200,
+      }
+    `)
+  })
+
   test('throws server_error with status 200 for a response without tokens', () => {
     const body = {} as unknown as Parameters<typeof Api.withoutAccessKey>[0]
 
@@ -1163,6 +1194,23 @@ describe('user', () => {
 })
 
 describe('tokens', () => {
+  test('keeps the rotated refresh token and omits a non-string ID token', () => {
+    const response = {
+      access_token: 'access-token',
+      expires_in: 300,
+      id_token: {},
+      refresh_token: 'rotated',
+    } as unknown as Api.TokenResponse
+    const { idToken, refreshToken } = Api.tokens(response)
+
+    expect({ idToken, refreshToken }).toMatchInlineSnapshot(`
+      {
+        "idToken": undefined,
+        "refreshToken": "rotated",
+      }
+    `)
+  })
+
   test('counts expires_in from sentAt, the start of the request that issued the tokens', () => {
     const sentAt = Date.now() - 1_000
 

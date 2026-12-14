@@ -1480,7 +1480,8 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
           'Invalid ID token: the response holds no ID token whose claims parse. Sign in again.',
         status: 200,
       })
-    const payload = tokens.idToken?.split('.')[1] ?? ''
+    if (typeof tokens.idToken !== 'string') throw refusal()
+    const payload = tokens.idToken.split('.')[1] ?? ''
     if (!segment.test(payload)) throw refusal()
     const parsed = (() => {
       try {
@@ -1621,7 +1622,9 @@ export function tokens(
   return {
     accessToken: response.access_token,
     expiresAt: start + response.expires_in * 1000,
-    idToken: response.id_token,
+    // A refresh can omit the ID token. Only a string can replace the session's earlier token.
+    idToken:
+      typeof response.id_token === 'string' ? response.id_token : undefined,
     receivedAt,
     refreshToken: response.refresh_token,
   }
