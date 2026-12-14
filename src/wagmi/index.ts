@@ -1112,12 +1112,11 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // earlier chain again.
     const connects = createActor(machines.connect).start()
 
-    // An action can delegate through an async wrapper. Its registration is still due after
-    // the message's turn. Direct calls do not announce a registration.
+    // A wrapper may delay its delegate. The announcement alone does not mean that wagmi
+    // will install handlers: only a successful delegate produces a result to register.
     config.emitter.on('message', (message) => {
-      if (message.type !== 'connecting') return
-      disconnects.send({ message, type: 'action.announce' })
-      queueMicrotask(() => disconnects.send({ message, type: 'action.expire' }))
+      if (message.type === 'connecting')
+        disconnects.send({ type: 'action.announce' })
     })
 
     /** Returns whether `error` is a user close or denial. */
@@ -1795,17 +1794,35 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
      * Wagmi passes the connector an emitter, not its config. Its connect and reconnect actions
      * synchronously detach the setup handler and register their change and disconnect handlers
      * after connector.connect returns. A new shared config removes a setup callback that never
-     * followed this emitter. A returning config removes one of the callbacks already on record.
+     * followed this emitter. A config that disconnected first reinstalls its own callback pair.
      */
     function trackActions(connect: () => void) {
       const emitter = config.emitter
       const off = emitter.off.bind(emitter)
       const on = emitter.on.bind(emitter)
-      type Registration = { connect: object; event: 'change' | 'disconnect' }
+      // A disconnect action reveals its callback pair in reverse. It does not register an
+      // active connection. Confirm both identities when a later connect installs the pair.
+      const detached = new WeakMap<object, object>()
+      type Registration =
+        | {
+            connect: object
+            event: 'change' | 'disconnect'
+            expected?: object | undefined
+          }
+        | { event: 'detach' }
+        | { disconnect: object; event: 'setup' }
       let next: Registration | undefined
       emitter.off = (event, listener) => {
+        const registration = next
         next = undefined
-        if (event === 'connect') {
+        if (event === 'change') {
+          next = { event: 'detach' }
+          queueMicrotask(() => {
+            next = undefined
+          })
+        } else if (event === 'disconnect' && registration?.event === 'detach') {
+          next = { disconnect: listener, event: 'setup' }
+        } else if (event === 'connect') {
           const known =
             listener === connect ||
             disconnects
@@ -1813,12 +1830,18 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
               .context.handlers.some((entry) => entry.connect === listener)
           // An app can move its own active observer through the same three emitter calls.
           const discovering = disconnects.getSnapshot().context.awaiting > 0
+          const expected = detached.get(listener)
           if (
             known ||
             (discovering &&
-              !emitter._emitter.listeners('connect').includes(listener))
+              (expected ||
+                !emitter._emitter.listeners('connect').includes(listener)))
           ) {
-            next = { connect: listener, event: 'change' }
+            next = {
+              connect: listener,
+              event: 'change',
+              expected: known ? undefined : expected,
+            }
             queueMicrotask(() => {
               next = undefined
             })
@@ -1830,12 +1853,17 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         on(event, listener)
         const registration = next
         next = undefined
+        // Even a config without a connection installs its setup callback at disconnect.
+        if (event === 'connect' && registration?.event === 'setup') {
+          detached.set(listener, registration.disconnect)
+          return
+        }
         if (event !== registration?.event) return
         if (event === 'change') {
           // The setup callback can reattach change itself. Only an action switches callbacks.
           if (listener !== registration.connect)
-            next = { connect: registration.connect, event: 'disconnect' }
-        } else
+            next = { ...registration, event: 'disconnect' }
+        } else if (!registration.expected || listener === registration.expected)
           register(
             { connect: registration.connect, disconnect: listener },
             true,
@@ -2358,7 +2386,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       async connect(parameters = {}) {
         const { chainId, isReconnecting, withCapabilities } = parameters
         const action =
-          disconnects.getSnapshot().context.announcement !== undefined ||
+          disconnects.getSnapshot().context.announced > 0 ||
           isReconnecting === true
         disconnects.send({ type: 'action.consume' })
         if (
@@ -2723,22 +2751,11 @@ export namespace machines {
    */
   export const disconnect = setup({
     actions: {
-      /** Keeps the latest announcement. An earlier unconsumed action can still delegate. */
-      announce: assign((args) => {
-        assertEvent(args.event, 'action.announce')
-        return {
-          announcement: args.event.message,
-          awaiting:
-            args.context.awaiting +
-            Number(args.context.announcement !== undefined),
-        }
-      }),
-      /** A synchronous delegate reserves its registration only if it succeeds. */
-      consume: assign({ announcement: undefined }),
-      /** Preserve the registration, not the identity, of a call that may delegate later. */
-      expire: assign((args) => ({
-        announcement: undefined,
-        awaiting: args.context.awaiting + 1,
+      /** Counts actions that have not yet entered the connector. */
+      announce: assign((args) => ({ announced: args.context.announced + 1 })),
+      /** Claims the announcement before any validation or async work that can reject. */
+      consume: assign((args) => ({
+        announced: Math.max(0, args.context.announced - 1),
       })),
       /** Counts a sign-out that settled. */
       finish: assign((args) => ({ runs: args.context.runs - 1 })),
@@ -2787,11 +2804,6 @@ export namespace machines {
         assertEvent(args.event, 'session.change')
         return args.event.addressed
       },
-      /** An older message's expiration cannot clear a newer announcement. */
-      current: (args) => {
-        assertEvent(args.event, 'action.expire')
-        return args.context.announcement === args.event.message
-      },
       /** Whether the sign-out that settles is the last one in progress. */
       last: (args) => args.context.runs === 1,
     },
@@ -2801,7 +2813,7 @@ export namespace machines {
     },
   }).createMachine({
     context: {
-      announcement: undefined,
+      announced: 0,
       awaiting: 0,
       connect: undefined,
       handlers: [],
@@ -2813,7 +2825,6 @@ export namespace machines {
     on: {
       'action.announce': { actions: 'announce' },
       'action.consume': { actions: 'consume' },
-      'action.expire': { actions: 'expire', guard: 'current' },
       'connection.removed': { actions: 'remove' },
       'connection.start': { actions: 'reset' },
       'listeners.register': { actions: 'register' },
@@ -2931,9 +2942,9 @@ export namespace machines {
   export declare namespace disconnect {
     /** The machine's context. */
     type Context = {
-      /** The unconsumed connecting message in this turn, if any. */
-      announcement: object | undefined
-      /** Announced or reconnected config actions that can still register their handlers. */
+      /** Announced actions whose delegates have not entered the connector. */
+      announced: number
+      /** Successful config delegates whose results can still install handlers. */
       awaiting: number
       /** Wagmi's initial connect handler, if setup observed it. */
       connect: (() => void) | undefined
@@ -2948,14 +2959,8 @@ export namespace machines {
     /** An event of a connector. */
     type Event =
       | {
-          /** The message that announced the action. */
-          message: object
-          /** Wagmi announces its call or the message reaches the end of its turn. */
-          type: 'action.announce' | 'action.expire'
-        }
-      | {
-          /** A connector call consumed any announcement of its turn. */
-          type: 'action.consume'
+          /** Wagmi announced an action, or its delegate entered the connector. */
+          type: 'action.announce' | 'action.consume'
         }
       | {
           /** Whether a config action registered this pair, rather than its setup callback. */

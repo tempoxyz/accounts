@@ -1668,6 +1668,7 @@ describe('tempoId', () => {
     ['before', 'wrapped'],
     ['after', 'direct'],
     ['after', 'wrapped'],
+    ['after', 'subscribed'],
   ] as const)(
     'clears a shared config that registers %s the config whose row ends first (%s connector)',
     async (order, method) => {
@@ -1676,6 +1677,7 @@ describe('tempoId', () => {
         connectors: [
           tempoId({
             clientId: 'https://app.example.com',
+            plugins: [Test.dialog()],
             store: await sessionStore(),
             url: 'http://127.0.0.1:9',
           }),
@@ -1685,7 +1687,6 @@ describe('tempoId', () => {
       const connector = owner.connectors[0]!
       const first =
         order === 'after' ? owner : createConfig({ chains, transports })
-      if (order === 'after') await connect(first, { connector })
       const writing = Promise.withResolvers<void>()
       const release = Promise.withResolvers<void>()
       const second = createConfig({
@@ -1703,9 +1704,12 @@ describe('tempoId', () => {
         }),
         transports,
       })
+      if (method === 'subscribed') await disconnect(second, { connector })
+      if (order === 'after')
+        await connect(first, { connector, signIn } as never)
       const connecting = connect(second, {
         connector:
-          method === 'direct'
+          method !== 'wrapped'
             ? connector
             : {
                 ...connector,
@@ -1749,6 +1753,38 @@ describe('tempoId', () => {
     connector.emitter.on('disconnect', () => events.push('disconnect'))
 
     await (await connector.getInstance()).signOut()
+    await connector.disconnect()
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "disconnect",
+      ]
+    `)
+  })
+
+  test('ignores app registrations after a delayed connector rejects', async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    await connect(config, { connector, signIn } as never)
+    const other = createConfig({ chains, transports })
+    await expect(
+      connect(other, {
+        connector: {
+          ...connector,
+          async connect(options) {
+            await Promise.resolve()
+            return connector.connect({ ...options, chainId: 1 })
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ name: 'wagmi.ChainNotConfiguredError' })
+
+    const events: string[] = []
+    connector.emitter.off('connect', () => {})
+    connector.emitter.on('change', () => {})
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+    await (await connector.getInstance()).signOut()
+    await connector.disconnect()
     await connector.disconnect()
 
     expect(events).toMatchInlineSnapshot(`
@@ -5383,18 +5419,18 @@ describe('machines.connect', () => {
 })
 
 describe('machines.disconnect', () => {
-  test('keeps a registration for an action that delegates after its turn', () => {
+  test('reserves registrations only for delegates that return a result', () => {
     const actor = createActor(machines.disconnect).start()
-    const first = {}
-    const second = {}
-    actor.send({ message: first, type: 'action.announce' })
-    actor.send({ message: second, type: 'action.announce' })
-    actor.send({ message: first, type: 'action.expire' })
-    expect(actor.getSnapshot().context.announcement).toBe(second)
+    actor.send({ type: 'action.announce' })
+    actor.send({ type: 'action.announce' })
     actor.send({ type: 'action.consume' })
-    actor.send({ message: second, type: 'action.expire' })
-    expect(actor.getSnapshot().context.announcement).toBeUndefined()
-    expect(actor.getSnapshot().context.awaiting).toBe(1)
+    expect(actor.getSnapshot().context.awaiting).toMatchInlineSnapshot(`0`)
+    expect(actor.getSnapshot().context.announced).toMatchInlineSnapshot(`1`)
+
+    actor.send({ type: 'action.consume' })
+    actor.send({ action: true, type: 'connection.start' })
+    expect(actor.getSnapshot().context.announced).toMatchInlineSnapshot(`0`)
+    expect(actor.getSnapshot().context.awaiting).toMatchInlineSnapshot(`1`)
 
     actor.send({
       action: true,
@@ -5642,9 +5678,8 @@ describe('machines.disconnect', () => {
       snapshot: machines.disconnect.Snapshot,
     ) => readonly machines.disconnect.Event[]
   } = {
-    'action.announce': () => [{ message: listener, type: 'action.announce' }],
+    'action.announce': () => [{ type: 'action.announce' }],
     'action.consume': () => [{ type: 'action.consume' }],
-    'action.expire': () => [{ message: listener, type: 'action.expire' }],
     'connection.removed': () => [{ type: 'connection.removed' }],
     'connection.start': () => [
       { type: 'connection.start' },
@@ -5682,7 +5717,6 @@ describe('machines.disconnect', () => {
     events: (snapshot: machines.disconnect.Snapshot) => [
       ...events['action.announce'](snapshot),
       ...events['action.consume'](snapshot),
-      ...events['action.expire'](snapshot),
       ...events['connection.removed'](snapshot),
       ...events['connection.start'](snapshot),
       ...events['listeners.register'](snapshot),
@@ -5699,7 +5733,7 @@ describe('machines.disconnect', () => {
     serializeState: (snapshot: machines.disconnect.Snapshot) =>
       JSON.stringify([
         snapshot.value,
-        !!snapshot.context.announcement,
+        snapshot.context.announced > 0,
         snapshot.context.runs > 1,
         snapshot.context.awaiting > 0,
         !!snapshot.context.connect,
