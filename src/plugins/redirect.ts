@@ -113,7 +113,6 @@ export function redirect(options: redirect.Options = {}) {
     chainId: Promise<number>
     /** The instance's configuration that shapes the request, at the call. */
     defaults: {
-      accessKey: unknown
       clientId: unknown
       redirectUri: unknown
       resource: unknown
@@ -297,7 +296,8 @@ export function redirect(options: redirect.Options = {}) {
          * Tempo Account. A sign-in with `open` that starts while another of the same parameters is
          * pending, such as at a double tap, joins it, so the browser opens once. One after a
          * sign-out or a `switchChain` joins none, nor does one with other parameters, such as a
-         * new `challenge`, or with a function as `accessKey`.
+         * new `challenge`, or with a function as `accessKey`. With `open`, each interactive call
+         * that uses the instance’s `accessKey` reads it once, even if the call joins another.
          *
          * With `guest: true`, the request adds `guest=offer`. A return with `guest=1`, after the
          * user selects "Continue as guest", sets a guest session in place of a redemption: with
@@ -425,33 +425,28 @@ export function redirect(options: redirect.Options = {}) {
           // object once, and a later change of it never changes the request. An object other than a
           // plain one gets no snapshot, so it stays as it is.
           const prototype = Object.getPrototypeOf(parameters)
-          const copy =
-            prototype === Object.prototype || prototype === null
-              ? { ...parameters }
-              : parameters
-          // The instance's default access key, client, redirect URI, resource and URL also shape the
-          // request, and an app may change them while the browser shows. A function of the
-          // default access key returns its permissions at each call, so they compare as returned.
-          // Only a sign-in that takes the default reads it, and a read that throws joins none, so
-          // the request reports the error.
+          if (prototype !== Object.prototype && prototype !== null)
+            return signIn_(parameters)
+          const copy = { ...parameters }
+          // The snapshot and the request must use the same permissions. A silent sign-in
+          // requests no access key, so it never reads the instance's permissions.
+          if (copy.accessKey === undefined && copy.prompt !== 'none') {
+            try {
+              copy.accessKey =
+                SignIn.accessKey(context, undefined, {
+                  challenge: copy.challenge !== undefined,
+                }) ?? false
+            } catch (error) {
+              return Promise.reject(error)
+            }
+          }
           const defaults = {
-            accessKey: (() => {
-              if (copy.accessKey !== undefined) return undefined
-              try {
-                return context.accessKey()
-              } catch {
-                return unreadable
-              }
-            })(),
             clientId: context.config.clientId,
             redirectUri: context.config.redirectUri,
             resource: context.config.resource,
             url: context.config.url,
           }
-          const snapshot =
-            defaults.accessKey === unreadable
-              ? undefined
-              : snapshotOf(copy, defaults)
+          const snapshot = snapshotOf(copy, defaults)
           const started = signOuts.get(context.config) ?? 0
           const joined = signingIn.get(context.config)
           if (
@@ -1020,9 +1015,6 @@ const silentRetryInterval = 60 * 1000
  * a second. A double tap lands within it, before the browser covers the app.
  */
 const joinInterval = 1000
-
-/** Marks a default access key whose read threw, so the sign-in joins none. */
-const unreadable = Symbol('unreadable')
 
 /**
  * Returns a snapshot of a sign-in's parameters and the instance's defaults as JSON, with the keys of

@@ -220,6 +220,38 @@ describe('redirect', () => {
     `)
   })
 
+  test('reads the access key once for a system browser sign-in', async () => {
+    let reads = 0
+    let opens = 0
+    const accounts = Accounts.create({
+      accessKey: () => {
+        reads++
+        return { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] }
+      },
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await accounts.redirect.signIn()
+    expect({ opens, reads }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "reads": 1,
+      }
+    `)
+  })
+
   test('joins a second sign-in that starts while open shows the first, such as a double tap, so the system browser opens once', async () => {
     const dismissed = Promise.withResolvers<undefined>()
     let opens = 0
