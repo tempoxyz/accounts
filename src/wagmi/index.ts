@@ -1525,7 +1525,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           const key = [session.accessKey, ...(session.accessKeys ?? [])].find(
             (entry) => Number(entry?.chainId) === chainId,
           )
-          reported.set(listeners, key?.account ?? addressOf(session))
+          const address = key?.account ?? addressOf(session)
+          if (address && Address.validate(address, { strict: false }))
+            reported.set(listeners, address)
         }
       }
       const provider = {

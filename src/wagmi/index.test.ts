@@ -62,6 +62,58 @@ describe('tempoId', () => {
     [tempoModerato.id]: http(),
   }
 
+  test('reports the account of a named chain after its saved address is corrected', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const store = await sessionStore({ owner })
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const saved = (await store.getItem(key)) as {
+      state: { session: Session.Session }
+      version: number
+    }
+    const other = createAccessKey({ chainId: tempoModerato.id, owner })
+    await store.setItem(key, {
+      ...saved,
+      state: {
+        session: {
+          ...saved.state.session,
+          accessKeys: [{ ...other, account: '0xdead' }],
+        },
+      },
+    })
+    let context: Plugin.Context
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          plugins: [
+            Plugin.from({
+              id: 'capture',
+              setup(value) {
+                context = value
+              },
+            }),
+          ],
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await reconnect(config)
+    const provider = await connector.getProvider({ chainId: tempoModerato.id })
+    const changes: string[] = []
+    provider.on('accountsChanged', (accounts) => changes.push(...accounts))
+
+    await context!.session
+      .change()
+      .commit(Session.from({ ...saved.state.session, accessKeys: [other] }))
+
+    await expect.poll(() => changes).toEqual([Address.checksum(other.account)])
+  })
+
   test("keeps a named provider's account when a new access key raises its limit", async () => {
     const config = createConfig({
       chains,
