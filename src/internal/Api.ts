@@ -421,14 +421,48 @@ export async function tokenHeaders(
 }
 
 /**
+ * Reads an error parameter (RFC 9110 §11.2). A comma in a quoted value never
+ * starts another parameter. Without an error, the caller can inspect the body.
+ */
+function challengeError(response: Response, expected: string) {
+  const header = response.headers.get('www-authenticate') ?? ''
+  const delimiters = /[,"\\]/g
+  let found = false
+  let quoted = false
+  let start = 0
+  for (;;) {
+    const delimiter = delimiters.exec(header)
+    const char = delimiter?.[0]
+    if (char === '"') quoted = !quoted
+    if (quoted && char === '\\') delimiters.lastIndex++
+    if (delimiter && (quoted || char !== ',')) continue
+    if (quoted) break
+    const index = delimiter?.index ?? header.length
+    const part = header.slice(start, index).trim()
+    start = index + 1
+    // A challenge's first parameter follows its scheme. Later parameters stand alone.
+    const match =
+      /^(?:[!#$%&'*+.^_\x60|~\w-]+[ \t]+)?error[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_\x60|~\w-]+))$/i.exec(
+        part,
+      )
+    if (match) {
+      found = true
+      const value = match[2] ?? match[1]!.replace(/\\(.)/g, '$1')
+      if (value.toLowerCase() === expected) return true
+    }
+    if (!delimiter) break
+  }
+  return found ? false : undefined
+}
+
+/**
  * Returns the nonce that the response requires in the next DPoP proof: the `DPoP-Nonce` header of
  * a status 401 with a `WWW-Authenticate` challenge that names `use_dpop_nonce` (RFC 9449 §9).
  * Returns `undefined` for any other response.
  */
 export function dpopNonce(response: Response) {
   if (response.status !== 401) return undefined
-  const challenge = response.headers.get('www-authenticate') ?? ''
-  if (!/\berror="?use_dpop_nonce"?/i.test(challenge)) return undefined
+  if (!challengeError(response, 'use_dpop_nonce')) return undefined
   return response.headers.get('dpop-nonce') || undefined
 }
 
@@ -1002,9 +1036,8 @@ export async function refusesToken(response: Response) {
   // A page reads no header of a cross-origin response that the API does not expose, but it reads
   // the body. A challenge without `error`, such as `Bearer resource_metadata="…"`, leaves the
   // decision to the body.
-  const challenge = response.headers.get('www-authenticate') ?? ''
-  if (/\berror=/i.test(challenge))
-    return /\berror="?invalid_token"?/i.test(challenge)
+  const challenge = challengeError(response, 'invalid_token')
+  if (challenge !== undefined) return challenge
   if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
     return false
   const body = await readBody(response)
