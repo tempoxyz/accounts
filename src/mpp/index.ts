@@ -48,10 +48,10 @@ import * as AccountActions from '../actions/account.js'
 import * as Guest from '../actions/guest.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
-import * as DefaultStore from '../internal/DefaultStore.js'
 import * as FeeAllowance from '../internal/FeeAllowance.js'
 import * as Charge from '../internal/mpp/Charge.js'
 import * as Payer from '../internal/mpp/Payer.js'
+import * as PaymentSession from '../internal/mpp/PaymentSession.js'
 import * as SessionManager from '../internal/mpp/SessionManager.js'
 import * as Retry from '../internal/viem/Retry.js'
 import * as Token from '../internal/viem/Token.js'
@@ -1107,10 +1107,7 @@ export function mpp(options: mpp.Options = {}) {
         }
 
         const current = overrides.session ?? context.session.get()
-        if (!current)
-          throw new Accounts.SignedOutError({
-            stateless: DefaultStore.none(context.config.store),
-          })
+        if (!current) throw PaymentSession.signedOut(context)
         // A guest session's key pair signs each charge as the root account, with no access key and
         // no identity, since Tempo ID issued it no tokens.
         const guest = overrides.session ? undefined : context.session.get()
@@ -1471,9 +1468,8 @@ export function mpp(options: mpp.Options = {}) {
        * for the second read. A session that the read adopts runs the sign-in hooks of plugins.
        */
       async function load(options: { signal?: AbortSignal | undefined } = {}) {
-        const loaded = context.session.status.get().status !== 'pending'
-        await context.session.load()
-        if (!loaded || context.session.get()) return
+        if ((await PaymentSession.empty(context)) || context.session.get())
+          return
         if (messaged(instance.config.store)) return
         await Retry.abortable(
           context.session.reload({ hooks: true }).catch(() => undefined),
@@ -2136,9 +2132,9 @@ export declare namespace mpp {
      * each charge offer on another chain, and pays the first offer on the access key's chain. A 402
      * response without such an offer rejects before the access key signs. Without a fixed
      * `session`, it loads the instance's stored session first, and, outside a browser, reads the
-     * store again before the access key signs a charge. An instance without a session there reads
-     * the store again before it refuses, so it pays with another process's later sign-in. A
-     * browser's tabs, and the instances on a `local` store with `connect`, such as
+     * store again before the access key signs a charge. If the first load finds no usable session,
+     * the payer refuses without another load. Outside a browser, later calls check the store for
+     * another process's sign-in. A browser's tabs and instances on a `local` store with `connect`, such as
      * `Store.durableObject`, receive each sign-out and sign-in as a message, and read nothing. If
      * the session ends while the request waits for its 402 challenge, the access key
      * signs nothing, also if this instance signs the same user in again. If another instance signs
