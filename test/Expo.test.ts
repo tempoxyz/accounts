@@ -678,8 +678,10 @@ describe('expo', () => {
     20_000,
   )
 
-  test('recovers an opened successor when the process stops before revocation dispatch', async () => {
-    const boot = `
+  test.each(['writable', 'refused'] as const)(
+    'recovers an opened successor when the process stops before revocation dispatch with journal writes %s',
+    async (writes) => {
+      const boot = `
       import * as Accounts from './Accounts.ts'
       import * as Session from './Session.ts'
       import * as SecureStore from 'expo-secure-store'
@@ -693,9 +695,9 @@ describe('expo', () => {
         plugins:[expo({redirectUri:'app:/return'}), {id:'observer',setup(current){context=current}}],
       })
     `
-    const saved = await run(
-      boot +
-        `
+      const saved = await run(
+        boot +
+          `
       const accounts = create(async () => {
         // Stop before the issuer receives anything. Only the keychain crosses the process boundary.
         await new Promise(resolve => process.stdout.write(JSON.stringify(SecureStore.snapshot()), resolve))
@@ -710,15 +712,19 @@ describe('expo', () => {
         {at:Date.now(),from:digest('other'),to:'other-terminal',deferred:digest('other-owner')},
       ])
       await accounts.session.get()
+      if (${JSON.stringify(writes)} === 'refused')
+        globalThis.beforeWrite = key => { if (key.endsWith('rotated__journal')) throw new Error('journal unavailable') }
       await accounts.signOut()
       throw new Error('No revocation attempted')
     `,
-    )
-    const result = await run(
-      boot +
-        `
+      )
+      const result = await run(
+        boot +
+          `
       import { createServer } from 'node:http'
       SecureStore.restore(${JSON.stringify(saved)})
+      if (${JSON.stringify(writes)} === 'refused')
+        globalThis.beforeWrite = key => { if (key.endsWith('rotated__journal')) throw new Error('journal unavailable') }
       const requests = []
       const issuer = createServer(async (request, response) => {
         let body = ''
@@ -733,12 +739,14 @@ describe('expo', () => {
       console.log(JSON.stringify({empty: !await accounts.session.get(), requests}))
       issuer.close()
     `,
-    )
-    expect(result).toEqual({
-      empty: true,
-      requests: [['/oauth2/revoke', 'successor']],
-    })
-  }, 20_000)
+      )
+      expect(result).toEqual({
+        empty: true,
+        requests: [['/oauth2/revoke', 'successor']],
+      })
+    },
+    20_000,
+  )
 
   test('recovers independent queued tokens while the retry queue refuses writes', async () => {
     const result = await run(`
@@ -942,6 +950,8 @@ describe('expo', () => {
     'unread-rotated',
     'expired-unread',
     'owner-write-refused',
+    'sealed-link-write-refused',
+    'open-link-write-refused',
     'successor-owned',
     'logout-refused',
     'logout-confirmed',
@@ -982,7 +992,7 @@ describe('expo', () => {
       }
       await accounts.session.get()
       if(mode === 'refusal') await accounts.session.refresh().catch(() => {})
-      if (mode === 'unread-rotated' || mode.startsWith('logout')) {
+      if (mode === 'unread-rotated' || mode.startsWith('logout') || mode.endsWith('link-write-refused')) {
         await store.setItem(journal,[
           {at:Date.now(),from:digest('original'),to:'terminal'},
           ...(mode.startsWith('logout') ? [{at:Date.now(),from:digest('previous'),to:'prior-terminal',deferred:digest('original')}] : []),
@@ -1001,7 +1011,11 @@ describe('expo', () => {
         await store.setItem(name+':unanswered',['unrelated'])
         globalThis.onRead = key => {if(key.endsWith('rotated__journal')) throw new Error('journal unavailable')}
       }
-      if (mode.startsWith('logout')) globalThis.locked=true
+      if (mode.endsWith('link-write-refused')) {
+        if (mode.startsWith('open')) await store.setItem(name + ':unanswered',['unrelated'])
+        globalThis.beforeWrite = key => {if(key.endsWith('rotated__journal')) throw new Error('journal write refused')}
+      }
+      if (mode.startsWith('logout') || mode.startsWith('sealed')) globalThis.locked=true
       if(mode === 'expired-unread') { await context.session.load(); await context.session.exclusive(async()=>{}) }
       else await accounts.signOut({everywhere:mode.startsWith('logout')}).catch(() => {})
       const before = requests.slice()
@@ -1035,6 +1049,17 @@ describe('expo', () => {
           ],
           after: [[revoke, 'prior-terminal']],
         })
+      else if (mode === 'open-link-write-refused') {
+        expect(result.before).toHaveLength(2)
+        expect(result).toEqual({
+          before: expect.arrayContaining([
+            [revoke, 'terminal'],
+            [revoke, 'unrelated'],
+          ]),
+          after: [],
+        })
+      } else if (mode === 'sealed-link-write-refused')
+        expect(result).toEqual({ before: [], after: [[revoke, 'terminal']] })
       else if (mode === 'expired-unread')
         expect(result).toEqual({ before: [], after: [[revoke, 'original']] })
       else if (mode.startsWith('unread'))

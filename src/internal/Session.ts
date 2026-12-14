@@ -1764,6 +1764,7 @@ export function create(options: create.Options): create.ReturnType {
 
   function checkKey(row: Rotation) {
     if (pendingCheck(row)) return 'send:' + row.from
+    if (row.deferred && row.deferred !== 'signedOut') return 'link:' + row.from
     return (row.deferred ? 'owner:' : 'token:') + row.from
   }
 
@@ -1844,6 +1845,7 @@ export function create(options: create.Options): create.ReturnType {
           if (replaced) shadowed.add(checkKey(replaced))
         const queued = persisted.filter((row) => !shadowed.has(checkKey(row)))
         let entries = known
+        const linked = new Set<string>()
         const active = stored?.refreshToken && digest(stored.refreshToken)
         if (!active) {
           const released = new Set(
@@ -1875,8 +1877,17 @@ export function create(options: create.Options): create.ReturnType {
           for (const check of queued) {
             const { from, to: token } = check
             const pending = pendingCheck(check)
-            if (!token && !pending) continue
-            const last = lastRotation(entries, from)
+            // A queued completed link names its successor by digest. It never permits sending
+            // the predecessor, even when the journal no longer holds the link.
+            const successor = check.deferred !== 'signedOut' && check.deferred
+            if (!token && !pending && !successor) continue
+            const last = successor
+              ? (lastRotation(entries, successor) ??
+                entries.find(
+                  (row) => row.from === from && row.toDigest === successor,
+                ))
+              : lastRotation(entries, from)
+            if (successor && !last && !digests.includes(successor)) continue
             // The send ID lives on this device, not at the issuer. Until a completed link
             // identifies the current token, neither loss of history nor expiry proves anything.
             if (last && pendingCheck(last)) {
@@ -1888,11 +1899,21 @@ export function create(options: create.Options): create.ReturnType {
             // An incomplete history cannot establish that the predecessor is still live.
             if (
               !last &&
+              !successor &&
               (entries.length >= rotationLimit ||
                 entries.some((row) => row.truncated))
             )
               continue
-            if (!last || (last.toDigest && !digests.includes(last.toDigest))) {
+            if (
+              (!last && token) ||
+              (last?.toDigest && !digests.includes(last.toDigest))
+            ) {
+              // The independent queue already holds this intent. Keep it through dispatch,
+              // even when the journal still refuses writes after a restart.
+              if (successor && last?.toDigest) {
+                linked.add(last.toDigest)
+                continue
+              }
               const next = last
                 ? entries.map((row) =>
                     row === last ? { ...row, deferred: 'signedOut' } : row,
@@ -1910,7 +1931,7 @@ export function create(options: create.Options): create.ReturnType {
               if (await settle(store.setItem(`${name}:rotated`, next))) continue
               entries = next
             }
-            if (last && !last.toDigest) continue
+            if (last && !last.toDigest && !successor) continue
             await store
               .update?.(key, (value) => ({
                 result: undefined,
@@ -1925,12 +1946,16 @@ export function create(options: create.Options): create.ReturnType {
         }
         const handled = new Set(digests)
         for (const entry of entries) {
-          if (!entry.deferred || !entry.to || !entry.toDigest) continue
+          if (!entry.to || !entry.toDigest) continue
+          const deferred = linked.has(entry.toDigest)
+            ? 'signedOut'
+            : entry.deferred
+          if (!deferred) continue
           const target = entry.to
-          const replacement = lastRotation(entries, entry.deferred)
-          const owner = replacement ? replacement.toDigest : entry.deferred
+          const replacement = lastRotation(entries, deferred)
+          const owner = replacement ? replacement.toDigest : deferred
           if (
-            (entry.deferred === 'signedOut'
+            (deferred === 'signedOut'
               ? !!active
               : !active || active !== owner) ||
             active === entry.toDigest ||
@@ -3985,16 +4010,33 @@ export function create(options: create.Options): create.ReturnType {
             revoking = undefined
           else {
             // Record the intent before dispatch. A process that stops here cannot record an answer.
-            if (!erased && !ending.kept)
-              await store.setItem(
-                `${name}:rotated`,
-                entries.map((row) =>
-                  row === last ? { ...row, deferred: 'signedOut' } : row,
-                ),
+            let target = last.to
+            if (!erased && !ending.kept) {
+              const successor = last.toDigest
+              pendingWrite = await settle(
+                store
+                  .setItem(
+                    `${name}:rotated`,
+                    entries.map((row) =>
+                      row === last ? { ...row, deferred: 'signedOut' } : row,
+                    ),
+                  )
+                  .catch(() =>
+                    queueCheck({
+                      at: last.at,
+                      deferred: successor,
+                      from: last.from,
+                    }),
+                  ),
               )
-            else if (last.to) await rotations.write(entries, { from: last.to })
-            revoking = last.to
-              ? { ...revoking, refreshToken: last.to }
+            } else if (target) {
+              pendingWrite = await settle(
+                rotations.write(entries, { from: target }),
+              )
+              if (pendingWrite) target = undefined
+            }
+            revoking = target
+              ? { ...revoking, refreshToken: target }
               : undefined
           }
         }
