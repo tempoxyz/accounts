@@ -4,6 +4,8 @@ The end-to-end suite runs the package in Chromium, in small apps that use it as 
 
 The redirect spec checks that cleanup removes an unsolicited code without adding absent query parameters from the registered redirect URI.
 
+The session suite sends a `Blob` from an iframe with a DPoP proof. If the API refuses the access token, the app refreshes once and sends the same bytes with a new proof.
+
 The session suite also checks how long a page keeps each instance alive. It drops 20 instances on one memory store and asks Chromium to collect them. No session channel should keep a dropped instance alive.
 
 ## Model
