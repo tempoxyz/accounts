@@ -1047,6 +1047,68 @@ describe('redirect', () => {
     },
   )
 
+  test.each(['before', 'during'] as const)(
+    'drops the saved hint when sign-out starts %s the sign-in reads',
+    async (when) => {
+      const memory = Store.memory()
+      const key = 'tempo-id:login-hint:["http://127.0.0.1:9","example-mobile"]'
+      await memory.setItem(key, 'previous@example.com')
+      const read = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const hook = Promise.withResolvers<void>()
+      const hints: (string | null)[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({ ended: context.session.ended }),
+            hooks: { beforeSignOut: () => hook.promise },
+            id: 'preset',
+          }),
+          redirect({
+            async open(url) {
+              hints.push(new URL(url).searchParams.get('login_hint'))
+              return undefined
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store: Store.from({
+          ...memory,
+          async getItem(name) {
+            const value = await memory.getItem(name)
+            if (name === key) {
+              read.resolve()
+              await resume.promise
+            }
+            return value
+          },
+        }),
+        url: 'http://127.0.0.1:9',
+      })
+
+      const before = when === 'before' ? accounts.signOut() : undefined
+      if (before) await accounts.preset.ended()
+      const signIn = accounts.redirect.signIn({ accessKey: false })
+      await read.promise
+      const signOut = before ?? accounts.signOut()
+      resume.resolve()
+      try {
+        await signIn
+      } finally {
+        hook.resolve()
+        await signOut
+      }
+
+      expect(hints).toMatchInlineSnapshot(`
+        [
+          null,
+        ]
+      `)
+    },
+  )
+
   test('requests prompt=login for a sign-in that starts in the same tick as a sign-out, after a preset', async () => {
     const prompts: (string | null)[] = []
     const accounts = Accounts.create({
