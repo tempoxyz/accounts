@@ -40,6 +40,9 @@ export async function start() {
                 ? { par: App.query.get('par') === '1' }
                 : {}),
               ...(App.query.get('preload') === '0' ? { preload: false } : {}),
+              ...(App.query.get('preload') === 'visible'
+                ? { preload: 'visible' as const }
+                : {}),
             }),
           ]),
       ...App.plugins(),

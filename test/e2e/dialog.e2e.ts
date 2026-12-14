@@ -363,6 +363,31 @@ test.describe('dialog', () => {
     })
   })
 
+  test('preloads on a hidden page unless the app chooses to wait for visibility', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'hidden',
+      })
+    })
+    await page.goto(url)
+    await expect(Playwright.frame(page)).toHaveCount(1)
+    await capture('default preload')
+
+    await page.goto(`${url}?preload=visible`)
+    await expect(page.locator('#status')).toHaveText('signedOut')
+    await expect(Playwright.frame(page)).toHaveCount(0)
+    await page.evaluate(() => {
+      Reflect.deleteProperty(document, 'visibilityState')
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await expect(Playwright.frame(page)).toHaveCount(1)
+    await capture('visible preload')
+  })
+
   test('loads the frame before a sign-in, and signs in without it with `preload: false`', async ({
     capture,
     code,

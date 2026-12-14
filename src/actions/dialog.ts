@@ -154,8 +154,7 @@ export async function callback(auth: Config): Promise<boolean> {
  * ID on `https:`, and for an instance that pushes its requests with `par`, it loads nothing, since
  * `signIn` then opens a popup. An instance with a `resource` loads the frame, since the frame
  * reports whether its sign-in takes the resource, and `signMessage` signs in it. On a page that is not on the redirect URI's origin it loads nothing
- * either, since `signIn` then throws. A hidden page, such as a background tab, loads the frame once
- * it shows, unless the instance has a `resource` or the browser has no IntersectionObserver v2.
+ * either, since `signIn` then throws.
  *
  * @example
  * ```ts
@@ -188,11 +187,10 @@ export function preload(auth: Config, options: preload.Options = {}): void {
     )
     return
   }
-  // A hidden page, such as a background tab, shows no sign-in until the user shows it, so it loads
-  // the frame then. A sign-out in another tab then loads no frame in each hidden tab. A sign-in that
-  // starts before the frame reports opens a popup if its mode needs the report: in a browser without
-  // IntersectionObserver v2, or for an instance with a `resource`. Those pages load the frame at once.
+  // A resource supplied only at sign-in can need the frame’s report too. Load eagerly unless
+  // the caller opts into waiting for the page to show.
   if (
+    options.whenVisible &&
     document.visibilityState === 'hidden' &&
     visibility() &&
     resources(auth).length === 0
@@ -218,7 +216,10 @@ export function preload(auth: Config, options: preload.Options = {}): void {
 }
 
 export declare namespace preload {
-  type Options = Pick<signIn.Options, 'redirectUri'>
+  type Options = Pick<signIn.Options, 'redirectUri'> & {
+    /** Whether the frame can wait until the page shows if no instance resource needs its report. */
+    whenVisible?: boolean | undefined
+  }
 }
 
 /**
@@ -1738,10 +1739,7 @@ export namespace machines {
     /** A frame that the instance preloaded, which the next sign-in of the same redirect URI takes. */
     export type Entry = {
       /** The options of the preload, which the next one reuses. */
-      options: {
-        /** The redirect URI that the preload named, if any. */
-        redirectUri?: string | undefined
-      }
+      options: preload.Options
       /** The redirect URI of the frame, with the default filled. */
       redirectUri: string
       /** The hidden dialog that frames the sign-in. */
