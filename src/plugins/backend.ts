@@ -942,6 +942,7 @@ export function backend(options: backend.Options) {
           ? localSessions.complete({
               id,
               pending: opened.pending,
+              tag,
               url: parsed,
             })
           : sessions.complete({

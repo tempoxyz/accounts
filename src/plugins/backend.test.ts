@@ -2080,6 +2080,7 @@ describe('backend', () => {
 
   test.for([
     'same',
+    'sealed callback',
     'sid',
     'sub',
     'aud',
@@ -2143,6 +2144,37 @@ describe('backend', () => {
       const api = await listen((request, response) => {
         const handle = async () => {
           if (request.url === '/oauth2/token') {
+            if (kind === 'sealed callback') {
+              let body = ''
+              for await (const chunk of request) body += chunk
+              if (
+                new URLSearchParams(body).get('grant_type') ===
+                'authorization_code'
+              ) {
+                const payload = Base64.fromString(
+                  JSON.stringify({
+                    aud: 'app',
+                    email: 'user@example.com',
+                    exp: Math.floor(Date.now() / 1000) + 3600,
+                    iss: api,
+                    sid: claims.sid,
+                    sub: claims.sub,
+                  }),
+                  { pad: false, url: true },
+                )
+                return response
+                  .writeHead(200, { 'content-type': 'application/json' })
+                  .end(
+                    JSON.stringify({
+                      access_token: original,
+                      expires_in: 3600,
+                      id_token: `e30.${payload}.signature`,
+                      refresh_token: 'refresh',
+                      token_type: 'DPoP',
+                    }),
+                  )
+              }
+            }
             if (kind === 'saved during refresh') {
               // A second replica saves under the same ID, even with the same refresh token.
               const replica = Accounts.create({
@@ -2266,17 +2298,39 @@ describe('backend', () => {
                     }
                   },
                 }
-              : { store },
+              : {
+                  secret:
+                    kind === 'sealed callback'
+                      ? 'a-secret-of-at-least-32-characters!'
+                      : undefined,
+                  store,
+                },
           ),
         ],
         url: api,
       })
-      const { id } = await accounts.backend.save({
-        session: {
-          ...session({ expiry: 3600, refreshToken: 'refresh' }),
-          accessToken: original,
-        },
-      })
+      const { id } = await (async () => {
+        if (kind === 'sealed callback') {
+          const started = await accounts.backend.start({
+            accessKey: false,
+            par: false,
+            redirectUri,
+          })
+          expect(typeof started.sealed).toMatchInlineSnapshot(`"string"`)
+          const state = new URL(started.url).searchParams.get('state')
+          return accounts.backend.complete({
+            id: started.id,
+            sealed: started.sealed,
+            url: `${redirectUri}?code=code&state=${state}`,
+          })
+        }
+        return accounts.backend.save({
+          session: {
+            ...session({ expiry: 3600, refreshToken: 'refresh' }),
+            accessToken: original,
+          },
+        })
+      })()
       const key = `tempo-id:session:${id}`
       const result = accounts.backend.fetch({
         id,
@@ -2284,7 +2338,7 @@ describe('backend', () => {
         url: `${api}/start`,
       })
 
-      if (kind === 'same') {
+      if (kind === 'same' || kind === 'sealed callback') {
         expect((await result)?.status).toMatchInlineSnapshot(`200`)
         expect(requests).toMatchInlineSnapshot(`
           [
