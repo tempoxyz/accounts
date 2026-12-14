@@ -74,6 +74,7 @@ const preparedLifetime = 4 * 60 * 1000
  * A sign-in uses the options once. They expire after 4 minutes or when the access key expires,
  * whichever comes first. A duration starts again with new options. A past Unix time throws
  * `Accounts.RequestError` with `expiry_passed` without a prompt.
+ *
  * A ceremony that the user cancels leaves them unspent for the next sign-in. A sign-in that sends
  * its assertion spends their challenge, so after a refusal the handle prepares new options.
  *

@@ -183,6 +183,79 @@ describe('register', () => {
 })
 
 describe('prepare', () => {
+  for (const kind of ['duration', 'timestamp'] as const)
+    test(`discards prepared options after the access key's ${kind} expires`, async () => {
+      const { accessKey, auth } = await setup()
+      const requests: string[] = []
+      const expiries: number[] = []
+      const options = Authentication.serializeOptions(
+        Authentication.getOptions({ challenge: '0x03', rpId: 'example.com' }),
+      )
+      const prepared = Passkey.prepare(
+        {
+          ...auth,
+          fetch: (input, init) => {
+            const path = new URL(String(input)).pathname
+            requests.push(path)
+            if (path !== '/v1/auth/passkey/options')
+              throw new Error(`Unexpected request to ${path}.`)
+            const body = JSON.parse(String(init?.body))
+            expiries.push(
+              Number(body.continue.authorize.key_authorization.expiry),
+            )
+            return Promise.resolve(Response.json({ options }))
+          },
+        },
+        {
+          accessKey: {
+            account: accessKey,
+            expiry:
+              kind === 'timestamp' ? Math.floor(Date.now() / 1000) + 2 : '2s',
+          },
+          available: true,
+        },
+      )
+      await expect.poll(() => expiries.length).toBe(1)
+      await expect
+        .poll(() => Date.now() >= expiries[0]! * 1000, { timeout: 5000 })
+        .toBe(true)
+
+      let prompts = 0
+      const error = await prepared
+        .signIn({
+          getFn: () => {
+            prompts++
+            return Promise.reject(
+              new DOMException('Closed.', 'NotAllowedError'),
+            )
+          },
+        })
+        .catch((error: unknown) => error)
+      if (!(error instanceof Error)) throw new Error('Expected a refusal.')
+
+      if (kind === 'timestamp') {
+        expect((error as RequestError).reason).toMatchInlineSnapshot(
+          `"expiry_passed"`,
+        )
+        expect(prompts).toMatchInlineSnapshot(`0`)
+        expect(requests).toMatchInlineSnapshot(`
+          [
+            "/v1/auth/passkey/options",
+          ]
+        `)
+      } else {
+        expect(error.name).toMatchInlineSnapshot(`"AbortError"`)
+        expect(prompts).toMatchInlineSnapshot(`1`)
+        expect(expiries[1]! > expiries[0]!).toMatchInlineSnapshot(`true`)
+        expect(requests).toMatchInlineSnapshot(`
+          [
+            "/v1/auth/passkey/options",
+            "/v1/auth/passkey/options",
+          ]
+        `)
+      }
+    })
+
   test('throws a refusal of its options at each sign-in within 4 minutes, and requests them once', async () => {
     const requests: string[] = []
     const auth = {
