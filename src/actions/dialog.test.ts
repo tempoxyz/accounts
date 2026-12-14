@@ -16,6 +16,13 @@ describe('machines.dialog', () => {
     test('reaches each pair of states along its shortest paths, and holds an entry only while preloaded', () => {
       const paths = getShortestPaths(machines.dialog, {
         events: (snapshot) => [
+          ...(snapshot.matches({ frame: 'empty' }) &&
+          !machines.running(snapshot)
+            ? [{ options: {}, type: 'defer' as const }]
+            : []),
+          ...(snapshot.matches({ frame: 'deferred' })
+            ? [{ options: {}, type: 'visible' as const }]
+            : []),
           { type: 'discard' as const },
           { entry: entry('a'), type: 'preload' as const },
           ...(machines.running(snapshot)
@@ -54,8 +61,10 @@ describe('machines.dialog', () => {
         [...new Set(ends.map((state) => JSON.stringify(state.value)))].sort(),
       ).toMatchInlineSnapshot(`
         [
+          "{"call":"idle","frame":"deferred"}",
           "{"call":"idle","frame":"empty"}",
           "{"call":"idle","frame":"preloaded"}",
+          "{"call":"running","frame":"deferred"}",
           "{"call":"running","frame":"empty"}",
           "{"call":"running","frame":"preloaded"}",
         ]
@@ -74,6 +83,28 @@ describe('machines.dialog', () => {
             state.matches({ call: 'running' }),
         ),
       ).toBe(true)
+    })
+
+    test('resumes only a visibility wait that no later preload discarded', () => {
+      const actor = createActor(machines.dialog).start()
+      const resumed: string[] = []
+      actor.on('resume', (event) =>
+        resumed.push(event.options.redirectUri ?? ''),
+      )
+      const options = { redirectUri: 'a' }
+
+      actor.send({ options, type: 'defer' })
+      actor.send({ type: 'discard' })
+      actor.send({ options, type: 'visible' })
+      expect(resumed).toEqual([])
+
+      actor.send({ options, type: 'defer' })
+      actor.send({ options, type: 'visible' })
+      expect(resumed).toEqual(['a'])
+      expect(actor.getSnapshot().value).toEqual({
+        call: 'idle',
+        frame: 'empty',
+      })
     })
 
     test('holds a preload that the page asks for during a sign-in, and drops it when the sign-in ends', () => {

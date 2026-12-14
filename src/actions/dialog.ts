@@ -11,9 +11,11 @@
 /* istanbul ignore file -- Each action needs a browser window, for the dialog or the popup. */
 import {
   type Actor as XStateActor,
+  assertEvent,
   assign,
   createActor,
   emit,
+  fromCallback,
   setup,
 } from 'xstate'
 import { type Config, RequestError } from '../Accounts.js'
@@ -163,13 +165,6 @@ export async function callback(auth: Config): Promise<boolean> {
  * ```
  */
 export function preload(auth: Config, options: preload.Options = {}): void {
-  // Even a preload that reuses the current frame supersedes an older deferred callback.
-  const previous = deferred.get(auth)
-  if (previous) {
-    document.removeEventListener('visibilitychange', previous)
-    deferred.delete(auth)
-  }
-
   const redirectUri =
     options.redirectUri ?? auth.redirectUri ?? `${window.location.origin}/`
   // A frame of the same redirect URI that the page still holds, such as one that a sign-in kept,
@@ -201,12 +196,8 @@ export function preload(auth: Config, options: preload.Options = {}): void {
     document.visibilityState === 'hidden' &&
     visibility() &&
     resources(auth).length === 0
-  ) {
-    const resume = () => preload(auth, options)
-    deferred.set(auth, resume)
-    document.addEventListener('visibilitychange', resume, { once: true })
-    return
-  }
+  )
+    return slot(auth).send({ options, type: 'defer' })
   slot(auth).send({
     entry: {
       options,
@@ -1515,9 +1506,6 @@ declare namespace channel {
   }
 }
 
-/** The pending visibility listener of an instance whose latest preload waits for a visible page. */
-const deferred = new WeakMap<Config, () => void>()
-
 /** Each instance's dialog, which only `preload` and `signIn` read and send to. */
 const slots = new WeakMap<Config, machines.dialog.Actor>()
 
@@ -1531,8 +1519,22 @@ function slot(auth: Config) {
   const actor = createActor(
     machines.dialog.provide({
       actions: { close: ({ context }) => context.entry?.sheet.close() },
+      actors: {
+        visibility: fromCallback<{ type: 'visible' }, preload.Options>(
+          (args) => {
+            const resume = () =>
+              args.sendBack({ options: args.input, type: 'visible' })
+            document.addEventListener('visibilitychange', resume, {
+              once: true,
+            })
+            return () =>
+              document.removeEventListener('visibilitychange', resume)
+          },
+        ),
+      },
     }),
   ).start()
+  actor.on('resume', (event) => preload(auth, event.options))
   slots.set(auth, actor)
   // The approval pages, such as the payment's, frame Tempo ID where the preloaded frame does.
   FrameTrust.register(auth, {
@@ -1597,6 +1599,7 @@ export namespace machines {
    *
    * | State               | Meaning                                                              |
    * | ------------------- | -------------------------------------------------------------------- |
+   * | `frame.deferred`    | The preload waits for a visibility change, unless another supersedes it. |
    * | `frame.empty`       | No frame is preloaded. A sign-in that holds one owns it.             |
    * | `frame.preloaded`   | A hidden frame waits for the next sign-in, in `context.entry`.       |
    * | `call.idle`         | No sign-in holds the dialog.                                         |
@@ -1624,6 +1627,11 @@ export namespace machines {
         call: context.call ?? 0,
         type: 'replaced' as const,
       })),
+      /** Resumes the preload whose visibility listener fired. */
+      resume: emit(({ event }) => {
+        assertEvent(event, 'visible')
+        return { options: event.options, type: 'resume' as const }
+      }),
       /** Gives the sign-in that starts the next token. */
       start: assign(({ context }) => ({
         call: context.calls + 1,
@@ -1638,6 +1646,10 @@ export namespace machines {
         reuse: params.reuse,
         type: 'taken' as const,
       })),
+    },
+    actors: {
+      /** The runner listens for a visibility change and removes the listener on exit. */
+      visibility: fromCallback<{ type: 'visible' }, preload.Options>(() => {}),
     },
     guards: {
       /** Whether the sign-in that ended kept its frame loaded for the next one. */
@@ -1695,8 +1707,24 @@ export namespace machines {
       frame: {
         initial: 'empty',
         states: {
+          deferred: {
+            invoke: {
+              input: ({ event }) => {
+                assertEvent(event, 'defer')
+                return event.options
+              },
+              src: 'visibility',
+            },
+            on: {
+              discard: 'empty',
+              end: { actions: 'hold', guard: 'kept', target: 'preloaded' },
+              queue: 'empty',
+              visible: { actions: 'resume', target: 'empty' },
+            },
+          },
           empty: {
             on: {
+              defer: 'deferred',
               end: { actions: 'hold', guard: 'kept', target: 'preloaded' },
               preload: { actions: 'hold', target: 'preloaded' },
             },
@@ -1774,6 +1802,12 @@ export namespace machines {
     /** An event of the machine. */
     export type Event =
       | {
+          /** The options to use once the page shows. */
+          options: preload.Options
+          /** The hidden page requested a deferred preload. */
+          type: 'defer'
+        }
+      | {
           /** The preloaded frame closes, such as for a new preload. */
           type: 'discard'
         }
@@ -1813,6 +1847,12 @@ export namespace machines {
           /** A sign-in takes the preloaded frame, which it then shows and owns, or closes. */
           type: 'take'
         }
+      | {
+          /** The options of the waiting preload. */
+          options: preload.Options
+          /** The page's visibility changed. */
+          type: 'visible'
+        }
 
     /** An event that the machine emits. */
     export type Emitted =
@@ -1821,6 +1861,12 @@ export namespace machines {
           call: number
           /** A later sign-in replaced the sign-in of `call`, which rejects. */
           type: 'replaced'
+        }
+      | {
+          /** The options of the preload to resume. */
+          options: preload.Options
+          /** The deferred preload can check the page again. */
+          type: 'resume'
         }
       | {
           /** Whether the sign-in shows the preloaded frame, or closed it. */
