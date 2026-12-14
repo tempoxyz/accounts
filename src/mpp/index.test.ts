@@ -3904,6 +3904,41 @@ describe('mpp', () => {
     `)
   })
 
+  test('signs once per request after the API supplies a DPoP nonce', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    let reads = 0
+    const accounts = instance({
+      dpop: {
+        ...dpop,
+        get privateKey() {
+          reads++
+          return dpop.privateKey
+        },
+      },
+      fetch: api.fetch,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+    const payer = accounts.mpp()
+    await payer.fetch('https://api.example.com/notes')
+
+    const before = reads
+    const response = await payer.fetch('https://api.example.com/notes')
+
+    expect({
+      privateKeyReads: reads - before,
+      requests: api.requests.length,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "privateKeyReads": 1,
+        "requests": 3,
+        "status": 200,
+      }
+    `)
+  })
+
   test('refreshes the access token and sends the current nonce from `fetch` to an origin of `identity.scope` that refuses the DPoP nonce and the access token in either order, as `session.fetch` does', async () => {
     const dpop = await Dpop.create()
     // Runs a request against Tempo ID's token endpoint and an API that refuses the first access

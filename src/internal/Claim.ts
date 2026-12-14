@@ -11,6 +11,7 @@ import type { LocalAccount } from 'viem'
 import type { Account } from 'viem/tempo'
 import { type Config, RequestError } from '../Accounts.js'
 import type { Permissions } from '../Permissions.js'
+import * as AccessKeyMeta from './AccessKeyMeta.js'
 
 /**
  * The access key of a claim: the account's owner key, which the claim keeps with the access key's
@@ -133,18 +134,18 @@ export async function from(
       'Conflicting options: `accessKey` names an access key, but a claim keeps the account owner key as its access key. Remove `accessKey.account`, `accessKey.address`, or `accessKey.publicKey`.',
     )
 
-  const [{ defaultExpiry }, { keyAuthorization }, { Account: TempoAccount }] =
-    await Promise.all([
-      import('./AccessKeyMeta.js'),
-      import('./Request.js'),
-      import('viem/tempo'),
-    ])
+  // The root entry imports AccessKeyMeta statically, so a dynamic import of it splits nothing, and
+  // a bundler warns about it.
+  const [{ keyAuthorization }, { Account: TempoAccount }] = await Promise.all([
+    import('./Request.js'),
+    import('viem/tempo'),
+  ])
   // A claim's access key needs an expiry, so one without it expires as a sign-in's does. Viem's
   // owner account of a private key names no key type.
   const accessKey = {
     ...options.accessKey,
     account: { ...owner, keyType: 'secp256k1' } as unknown as Account.Account,
-    expiry: options.accessKey.expiry ?? defaultExpiry,
+    expiry: options.accessKey.expiry ?? AccessKeyMeta.defaultExpiry,
   }
   const authorization = keyAuthorization(auth, { accessKey })
   const chainId = Number(authorization.chainId)

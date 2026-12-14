@@ -59,10 +59,14 @@ export async function authorize(
           ? ApiAccount.authorization(body, {
               ...resolved,
               challenged: challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: Api.issuer(auth),
               sentAt,
             })
           : Api.withoutAccessKey(body, {
               challenged: challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: Api.issuer(auth),
               sentAt,
             })
         if (authorization.user.id !== options.userId) throw sessionChanged()
@@ -139,10 +143,14 @@ export async function complete(
           ? ApiAccount.authorization(signed, {
               ...resolved,
               challenged: options.request.challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: Api.issuer(auth),
               sentAt,
             })
           : Api.withoutAccessKey(signed, {
               challenged: options.request.challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: Api.issuer(auth),
               sentAt,
             })
         if (authorization.user.id !== body.user.id) throw sessionChanged()
