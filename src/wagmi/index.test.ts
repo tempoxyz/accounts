@@ -1767,16 +1767,12 @@ describe('tempoId', () => {
   )
 
   test.each([
-    { kind: 'sign-in', requested: false, outcome: 'connected' },
-    { kind: 'sign-in', requested: true, outcome: 'Accounts.SupersededError' },
-    {
-      kind: 'refresh',
-      requested: false,
-      outcome: 'wagmi.SignInIncompleteError',
-    },
+    { kind: 'sign-in', requested: false },
+    { kind: 'sign-in', requested: true },
+    { kind: 'refresh', requested: false },
   ] as const)(
     "checks a second instance's same-account $kind with requested permissions: $requested",
-    async ({ kind, requested, outcome }) => {
+    async ({ kind, requested }) => {
       const requests: string[] = []
       const server = await serve((request, response) => {
         const path = recordRequest(requests, request)
@@ -1838,20 +1834,31 @@ describe('tempoId', () => {
             )
           await expect
             .poll(async () => (await instance.session.get())?.accessToken)
-            .toBe('access-token-1')
+            .toMatch(/^access-token-1$/)
         },
       }).then(
         () => 'connected',
         (error: Error) => error.name,
       )
 
-      expect(
-        requests.filter((entry) => entry.startsWith('POST /oauth2/token')),
-      ).toHaveLength(kind === 'refresh' ? 1 : 0)
-      expect(result).toBe(outcome)
-      expect(getConnection(config).status).toBe(
-        outcome === 'connected' ? 'connected' : 'disconnected',
-      )
+      const refreshes = requests.filter((entry) =>
+        entry.startsWith('POST /oauth2/token'),
+      ).length
+      const status = getConnection(config).status
+      if (kind === 'refresh') {
+        expect(refreshes).toMatchInlineSnapshot(`1`)
+        expect(result).toMatchInlineSnapshot(`"wagmi.SignInIncompleteError"`)
+        expect(status).toMatchInlineSnapshot(`"disconnected"`)
+      } else {
+        expect(refreshes).toMatchInlineSnapshot(`0`)
+        if (requested) {
+          expect(result).toMatchInlineSnapshot(`"Accounts.SupersededError"`)
+          expect(status).toMatchInlineSnapshot(`"disconnected"`)
+        } else {
+          expect(result).toMatchInlineSnapshot(`"connected"`)
+          expect(status).toMatchInlineSnapshot(`"connected"`)
+        }
+      }
     },
   )
 
@@ -1911,14 +1918,19 @@ describe('tempoId', () => {
         })
         await other.switchChain({ chainId: tempoModerato.id })
         const refreshed = await other.session.refresh()
-        expect(refreshed?.accessKey?.account).toBe(keys[1]!.account)
+        expect(
+          refreshed?.accessKey?.account === keys[1]!.account,
+        ).toMatchInlineSnapshot(`true`)
         await expect
           .poll(async () => (await instance.session.get())?.accessToken)
-          .toBe('access-token-1')
+          .toMatch(/^access-token-1$/)
       },
     })
 
-    expect(result.accounts).toEqual([keys[0]!.account])
+    expect(result.accounts.length).toMatchInlineSnapshot(`1`)
+    expect(result.accounts[0] === keys[0]!.account).toMatchInlineSnapshot(
+      `true`,
+    )
   })
 
   test('throws `Accounts.SupersededError` from `connect` when a sign-out ends the session that its sign-in set', async () => {

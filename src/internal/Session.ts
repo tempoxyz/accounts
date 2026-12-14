@@ -2840,7 +2840,8 @@ export function create(options: create.Options): create.ReturnType {
             grant:
               kept && !options.update
                 ? {
-                    id: Bytes.toHex(Bytes.random(16)),
+                    // React Native provides getRandomValues without randomUUID.
+                    id: crypto.randomUUID?.() ?? Bytes.toHex(Bytes.random(16)),
                     source: 'local',
                     version: context().grant.version + 1,
                   }

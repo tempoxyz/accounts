@@ -3575,24 +3575,17 @@ describe('machines.session', () => {
 
   describe('storedGrant', () => {
     const cases = [
-      ['same identifier', 'a', 'a', false, 'local', 1],
-      ['same identifier on another chain', 'a', 'a', true, 'local', 1],
-      ['new identifier for the same account', 'a', 'b', false, 'adopted', 2],
-      ['first identified grant', undefined, 'a', false, 'adopted', 2],
-      ['legacy refresh', undefined, undefined, false, 'local', 1],
-      ['legacy account switch', undefined, undefined, true, 'adopted', 2],
-      ['refresh from an older writer', 'a', undefined, false, 'local', 1],
-      [
-        'account switch from an older writer',
-        'a',
-        undefined,
-        true,
-        'adopted',
-        2,
-      ],
+      ['same identifier', 'a', 'a', false, false],
+      ['same identifier on another chain', 'a', 'a', true, false],
+      ['new identifier for the same account', 'a', 'b', false, true],
+      ['first identified grant', undefined, 'a', false, true],
+      ['legacy refresh', undefined, undefined, false, false],
+      ['legacy account switch', undefined, undefined, true, true],
+      ['refresh from an older writer', 'a', undefined, false, false],
+      ['account switch from an older writer', 'a', undefined, true, true],
     ] as const
 
-    for (const [name, previous, id, switched, source, version] of cases)
+    for (const [name, previous, id, switched, adopted] of cases)
       test(name, () => {
         const grant = machines.storedGrant(
           { id: previous, source: 'local', version: 1 },
@@ -3600,19 +3593,26 @@ describe('machines.session', () => {
           switched,
         )
 
-        expect(grant).toEqual({ id, source, version })
+        expect(grant.id === id).toMatchInlineSnapshot(`true`)
+        if (adopted) {
+          expect(grant.source).toMatchInlineSnapshot(`"adopted"`)
+          expect(grant.version).toMatchInlineSnapshot(`2`)
+        } else {
+          expect(grant.source).toMatchInlineSnapshot(`"local"`)
+          expect(grant.version).toMatchInlineSnapshot(`1`)
+        }
       })
   })
 
   describe('localGrant and granted', () => {
     const cases = [
-      ['unchanged local grant', 'local', 1, true, undefined],
-      ['new local grant', 'local', 2, true, 'local'],
-      ['unchanged adopted grant', 'adopted', 1, false, undefined],
-      ['new adopted grant', 'adopted', 2, false, 'adopted'],
+      ['unchanged local grant', 'local', 1],
+      ['new local grant', 'local', 2],
+      ['unchanged adopted grant', 'adopted', 1],
+      ['new adopted grant', 'adopted', 2],
     ] as const
 
-    for (const [name, source, version, local, completion] of cases)
+    for (const [name, source, version] of cases)
       test(name, () => {
         const actor = createActor(machines.session).start()
         actor.send({
@@ -3627,9 +3627,15 @@ describe('machines.session', () => {
           type: 'set',
         })
         const snapshot = actor.getSnapshot()
+        const local = machines.localGrant(snapshot)
+        const completion = machines.granted(snapshot, started)
 
-        expect(machines.localGrant(snapshot)).toBe(local)
-        expect(machines.granted(snapshot, started)).toBe(completion)
+        if (source === 'local') expect(local).toMatchInlineSnapshot(`true`)
+        else expect(local).toMatchInlineSnapshot(`false`)
+        if (version === 1) expect(completion).toMatchInlineSnapshot(`undefined`)
+        else if (source === 'local')
+          expect(completion).toMatchInlineSnapshot(`"local"`)
+        else expect(completion).toMatchInlineSnapshot(`"adopted"`)
       })
   })
 
