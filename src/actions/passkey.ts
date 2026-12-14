@@ -841,7 +841,7 @@ export async function signInNative(
 
   async function headers() {
     const { attestation, proof } = await attest()
-    if (!attestation || !proof)
+    if (!attestation?.trim() || !proof?.trim())
       throw new Error('Supply the client attestation and a fresh proof.')
     return {
       'OAuth-Client-Attestation': attestation,
@@ -940,9 +940,9 @@ export declare namespace signInNative {
     /** Returns a fresh proof from the same installation at options and verify.
      * The second proof includes the native callback's App Attest assertion as `app_assertion`. */
     attest: () => Promise<{
-      /** The client attestation issued for the app installation. */
+      /** The app installation's client attestation. A blank value stops the request. */
       attestation: string
-      /** A fresh proof of possession signed by that installation. */
+      /** A fresh proof of possession from that installation. A blank value stops the request. */
       proof: string
     }>
     /** Runs the iOS passkey prompt for an associated relying party with user verification. */
