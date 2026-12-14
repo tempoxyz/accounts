@@ -425,6 +425,82 @@ test.describe('custom', () => {
       })
     })
 
+    for (const kind of ['duration', 'timestamp'] as const)
+      test(`discards prepared options when the access key's ${kind} expires`, async ({
+        authenticator,
+        capture,
+        code,
+        email,
+        page,
+      }) => {
+        await Web.enroll(page, { authenticator, capture, code, email })
+        await Playwright.run(page, { name: 'Sign out everywhere' })
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await page.goto(
+          Web.url({
+            accessKey: {
+              expiry:
+                kind === 'duration' ? '5s' : Math.floor(Date.now() / 1000) + 12,
+            },
+            clientId: Apps.web.clientIdSign,
+          }),
+        )
+        const requests = ceremonies(page)
+        const before = await signed(authenticator)
+
+        await test.step('waits for the requested access key to expire', async () => {
+          const [response, prepared] = await Promise.all([
+            page.waitForResponse(
+              (response) =>
+                response.request().method() === 'POST' &&
+                response.url() ===
+                  new URL('/v1/auth/passkey/options', TempoId.url).href,
+            ),
+            Playwright.run(page, { name: 'Prepare a passkey sign-in' }),
+          ])
+          expect(prepared).toEqual({
+            state: 'fulfilled',
+            value: { available: true },
+          })
+          expect(response.ok()).toBe(true)
+          const request = response.request().postDataJSON()
+          const expiry = Number(
+            request.continue.authorize.key_authorization.expiry,
+          )
+          expect(Number.isFinite(expiry)).toBe(true)
+          await expect
+            .poll(() => Date.now(), { timeout: 20_000 })
+            .toBeGreaterThanOrEqual(expiry * 1000)
+          expect(requests.splice(0)).toEqual(['POST /v1/auth/passkey/options'])
+          await capture('prepared access key expired')
+        })
+
+        await test.step('signs in only with a fresh expiry', async () => {
+          const result = await Playwright.run(page, {
+            name: 'Sign in with the prepared passkey',
+          })
+          if (kind === 'duration') {
+            expect(result).toMatchObject({
+              state: 'fulfilled',
+              value: { email },
+            })
+            expect(requests).toEqual([
+              'POST /v1/auth/passkey/options',
+              'POST /v1/auth/passkey/verify',
+            ])
+            expect(await signed(authenticator)).toBeGreaterThan(before!)
+          } else {
+            expect(result).toMatchObject({
+              state: 'rejected',
+              value: { reason: 'expiry_passed' },
+            })
+            expect(requests).toEqual([])
+            expect(await signed(authenticator)).toBe(before)
+          }
+          await capture('sign-in result')
+        })
+      })
+
     test('offers every passkey after a sign-out that keeps the session of Tempo ID, also through a prepared sign-in', async ({
       authenticator,
       capture,
