@@ -612,6 +612,22 @@ describe('audience', () => {
 })
 
 describe('dpopNonce', () => {
+  for (const space of [' ', '\t']) {
+    test(`reads use_dpop_nonce with ${JSON.stringify(space)} around the challenge separator`, () => {
+      const response = new Response(null, {
+        headers: {
+          'dpop-nonce': 'nonce-1',
+          'www-authenticate': `DPoP error${space}=${space}"use_dpop_nonce"`,
+        },
+        status: 401,
+      })
+
+      const nonce = Api.dpopNonce(response)
+
+      expect(nonce).toMatchInlineSnapshot(`"nonce-1"`)
+    })
+  }
+
   test('accepts a mixed-case nonce error', () => {
     const response = new Response(null, {
       headers: {
@@ -679,6 +695,17 @@ describe('refusesToken', () => {
     expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
   })
 
+  test('skips a comma-filled quoted realm before a padded error parameter', async () => {
+    const response = new Response(null, {
+      headers: {
+        'www-authenticate': `Bearer realm="${','.repeat(15_000)}error=insufficient_scope", error =${' '.repeat(1_000)}invalid_token`,
+      },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
   test('reads quoted pairs and ignores error text inside other parameters', async () => {
     const results = []
     for (const challenge of [
@@ -715,6 +742,37 @@ describe('refusesToken', () => {
     )
     expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
   })
+
+  for (const space of [' ', '\t']) {
+    test(`reads invalid_token with ${JSON.stringify(space)} around the challenge separator`, async () => {
+      const response = new Response(null, {
+        headers: {
+          'www-authenticate': `DPoP error${space}=${space}"invalid_token"`,
+        },
+        status: 401,
+      })
+
+      const refused = await Api.refusesToken(response)
+
+      expect(refused).toMatchInlineSnapshot(`true`)
+    })
+
+    test(`keeps another challenge error with ${JSON.stringify(space)} around the separator over the body`, async () => {
+      const response = Response.json(
+        { error: 'invalid_token' },
+        {
+          headers: {
+            'www-authenticate': `DPoP error${space}=${space}"insufficient_scope"`,
+          },
+          status: 401,
+        },
+      )
+
+      const refused = await Api.refusesToken(response)
+
+      expect(refused).toMatchInlineSnapshot(`false`)
+    })
+  }
 
   test('accepts a mixed-case token error', async () => {
     const response = new Response(null, {

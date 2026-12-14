@@ -426,31 +426,39 @@ export async function tokenHeaders(
  */
 function challengeError(response: Response, expected: string) {
   const header = response.headers.get('www-authenticate') ?? ''
-  const delimiters = /[,"\\]/g
+  const delimiters = /[",]/g
+  const quotedDelimiters = /["\\]/g
   let found = false
-  let quoted = false
   let start = 0
-  for (;;) {
-    const delimiter = delimiters.exec(header)
-    const char = delimiter?.[0]
-    if (char === '"') quoted = !quoted
-    if (quoted && char === '\\') delimiters.lastIndex++
-    if (delimiter && (quoted || char !== ',')) continue
-    if (quoted) break
-    const index = delimiter?.index ?? header.length
+  while (start < header.length) {
+    const index = delimiters.test(header)
+      ? delimiters.lastIndex - 1
+      : header.length
+    if (header[index] === '"') {
+      // Skip quoted pairs and commas until the closing quote.
+      quotedDelimiters.lastIndex = index + 1
+      while (quotedDelimiters.test(header)) {
+        if (header[quotedDelimiters.lastIndex - 1] === '"') break
+        quotedDelimiters.lastIndex++
+      }
+      if (!quotedDelimiters.lastIndex) break
+      delimiters.lastIndex = quotedDelimiters.lastIndex
+      continue
+    }
     const part = header.slice(start, index).trim()
     start = index + 1
     // A challenge's first parameter follows its scheme. Later parameters stand alone.
-    const match =
-      /^(?:[!#$%&'*+.^_\x60|~\w-]+[ \t]+)?error[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_\x60|~\w-]+))$/i.exec(
-        part,
-      )
+    const prefix =
+      /^(?:[!#$%&'*+.^_\x60|~\w-]+[ \t]+)?error[ \t]*=[ \t]*/i.exec(part)
+    if (!prefix) continue
+    const match = /^(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_\x60|~\w-]+))$/.exec(
+      part.slice(prefix[0].length),
+    )
     if (match) {
       found = true
       const value = match[2] ?? match[1]!.replace(/\\(.)/g, '$1')
       if (value.toLowerCase() === expected) return true
     }
-    if (!delimiter) break
   }
   return found ? false : undefined
 }
@@ -458,6 +466,7 @@ function challengeError(response: Response, expected: string) {
 /**
  * Returns the nonce that the response requires in the next DPoP proof: the `DPoP-Nonce` header of
  * a status 401 with a `WWW-Authenticate` challenge that names `use_dpop_nonce` (RFC 9449 §9).
+ * Permits spaces and tabs around the challenge separator (RFC 9110 §11.2).
  * Returns `undefined` for any other response.
  */
 export function dpopNonce(response: Response) {
@@ -1024,7 +1033,8 @@ export function expired(token: string) {
 
 /**
  * Returns whether the response refuses its request's access token: status 401, with a
- * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1). Without a readable
+ * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1).
+ * Permits spaces and tabs around the challenge separator (RFC 9110 §11.2). Without a readable
  * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refuses it too,
  * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`, and so does a JSON-RPC
  * error whose `data.reason` is `invalid_token`, as the relay route answers. The read takes a clone, so
