@@ -186,11 +186,18 @@ export function complete(
       const clean = new URL(url)
       for (const name of callback) {
         clean.searchParams.delete(name)
-        // The issuer can replace a registered value on a return. An unsolicited code proves no
-        // return, so keep only the registered values that start this page's list.
-        const present = mine ? undefined : url.searchParams.getAll(name)
-        for (const [index, value] of registered.getAll(name).entries()) {
-          if (present && present[index] !== value) break
+        // An issuer can replace a registered value. On an unsolicited return, keep at most
+        // the number of copies of each registered value that the page actually received.
+        const counts = new Map<string, number>()
+        if (!mine)
+          for (const value of url.searchParams.getAll(name))
+            counts.set(value, (counts.get(value) ?? 0) + 1)
+        for (const value of registered.getAll(name)) {
+          if (!mine) {
+            const count = counts.get(value)
+            if (!count) continue
+            counts.set(value, count - 1)
+          }
           clean.searchParams.append(name, value)
         }
       }
