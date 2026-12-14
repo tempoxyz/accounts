@@ -32,7 +32,7 @@ export { sendCode } from '../internal/EmailCode.js'
  * `Actions.redirect.start`.
  *
  * A third-party `clientId` throws `rejected` with status 400, before the check of `code`. A `code`
- * that holds other than 6 digits throws `invalid_field` with status 0. Neither sends a request.
+ * that is not a string with 6 digits throws `invalid_field` with status 0. Neither sends a request.
  *
  * A new user of an app whose first account is a passkey receives the passkey account's registration in
  * place of the authorization, and the call registers the passkey, whose proof signs the access key,

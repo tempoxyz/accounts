@@ -318,7 +318,7 @@ export function redirect(options: redirect.Options = {}) {
          *     for an `accessKey.limits` `period` that is fractional, negative, or above
          *     `Number.MAX_SAFE_INTEGER` seconds,
          *     [`invalid_field`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_field)
-         *     for a negative `accessKey.limits` entry, or for a `funding` amount, currency, or token
+         *     for an `accessKey.limits` entry outside the uint256 range, or for a `funding` amount, currency, or token
          *     that Tempo ID refuses, with the `field`, such as `funding.amount`,
          *     [`duplicate_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_limit)
          *     for two `accessKey.limits` on one token, such as by its symbol and by its address,
@@ -364,6 +364,7 @@ export function redirect(options: redirect.Options = {}) {
          *   - With `open`, with `invalid_grant`, when the code was already redeemed, expired, or
          *     carried no key authorization. Only the first redemption, within 10 minutes of the
          *     approval, returns the access key. Start the sign-in again.
+         *     For a refused code, the error keeps the issuer's `field`, `meta`, and `uri`.
          *   - With `open`, with `invalid_client`, when the code exchange's client authentication
          *     fails, such as for a rotated `clientSecret`. Check `clientSecret` or
          *     `clientAssertion`.

@@ -878,7 +878,7 @@ export type Accounts<
      *     without a Tempo ID session.
      *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
      *     33658.
-     *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative. The call throws
+     *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits. The call throws
      *     before any request, also without a Tempo ID session.
      *   - `empty_limits` or `empty_scopes` with status 0: `accessKey.limits` or `accessKey.scopes`
      *     is empty. The call throws before any request, also without a Tempo ID session.
@@ -1450,7 +1450,8 @@ export type Accounts<
        * audience, later calls to that URL's origin and path with that access token return the
        * refusal with no refresh, until the API accepts the token.
        *
-       * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
+       * New tokens send the request again if its body reads twice. Examples include a string,
+       * a `Blob` from the current realm, and an `ArrayBuffer` from the page or an iframe.
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *
