@@ -1733,6 +1733,50 @@ describe('fetch', () => {
     ).toMatchInlineSnapshot(`"200 null"`)
   })
 
+  test('POST /logout ends the active session if a pending end throws', async () => {
+    const pending = crypto.randomUUID()
+    const accounts = Accounts.create({
+      clientId: origin,
+      plugins: [
+        backend({
+          sessions: (app) => {
+            const sessions = BackendSessions.create(Accounts.from(app), {
+              store: Store.memory(),
+            })
+            return {
+              ...sessions,
+              end(options) {
+                if (options.id === pending)
+                  throw new Error('Store unavailable.')
+                return sessions.end(options)
+              },
+            }
+          },
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id } = await accounts.backend.save({ session: session() })
+
+    const response = await accounts.handler.fetch(
+      new Request(`${origin}/api/auth/logout`, {
+        headers: {
+          cookie: `__Host-tempo-id.sid=${id}; __Host-tempo-id.pending=${pending}`,
+          origin,
+        },
+        method: 'POST',
+      }),
+    )
+
+    expect(response.status).toMatchInlineSnapshot(`503`)
+    expect(response.headers.getSetCookie()).toContain(
+      '__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0',
+    )
+    expect(await accounts.backend.get({ id })).toMatchInlineSnapshot(
+      `undefined`,
+    )
+  })
+
   test('POST /logout answers 503, and deletes the cookies, when the end of the session that a sign-in in progress stored fails', async () => {
     const accounts = instance()
     const login = await accounts.handler.fetch(

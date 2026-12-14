@@ -118,7 +118,7 @@ export function create(
     throw new Error(
       'Missing `clientIds`: the configuration names no `clientId`. Name the client IDs, or set `clientId`.',
     )
-  const issuer = new URL(options.issuer ?? auth.url).origin
+  const issuer = new URL(options.issuer ?? auth.issuer ?? auth.url).origin
   // Every app can request a token for the issuer's origin, so `'any'` needs a registered resource.
   if (clientIds === 'any' && !options.audience)
     throw new Error(
@@ -256,7 +256,7 @@ export declare namespace create {
    * The configuration of Tempo ID: an instance's `config`, `Accounts.from`'s result, or only its
    * `url`, such as for an API that is no OAuth app and names `clientIds`.
    */
-  type Auth = Pick<Config, 'url'> &
+  type Auth = Pick<Config, 'issuer' | 'url'> &
     Partial<Pick<Config, 'clientId' | 'fetch' | 'keySet'>>
 
   type Options = {

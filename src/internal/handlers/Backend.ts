@@ -1290,12 +1290,14 @@ export function create(options: create.Options): create.ReturnType {
     const ids = new Set(entries.map((entry) => entry.id))
     if (id) ids.add(id)
     const ended = await Promise.all(
-      Array.from(ids, (session) =>
-        backend.end({ id: session }).then(
-          () => true,
-          () => false,
-        ),
-      ),
+      Array.from(ids, async (session) => {
+        try {
+          await backend.end({ id: session })
+          return true
+        } catch {
+          return false
+        }
+      }),
     )
     if (ended.includes(false))
       return Response.json(

@@ -53,6 +53,8 @@ export const accounts = Accounts.create({
 | <SourceLink name="Permissions.limits" path="src/Permissions.ts">`limits`</SourceLink> | The amount of each token that the access key may spend, in total or for each <SourceLink name="Limit.period" path="src/Permissions.ts">`period`</SourceLink> |
 | <SourceLink name="Permissions.scopes" path="src/Permissions.ts">`scopes`</SourceLink> | The calls that the access key may make. Absent, the package fills transfers of each token of the limits                                                      |
 
+Each limit must fit in an unsigned 256-bit integer after conversion to base units. If a limit falls outside that range, the SDK rejects the sign-in with `invalid_field` before it sends the request.
+
 Tempo ID refuses an [access key without bounds](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#access-keys-without-bounds), such as one without <SourceLink name="Permissions.limits" path="src/Permissions.ts">`limits`</SourceLink>.
 
 ### Request the access key at sign-in

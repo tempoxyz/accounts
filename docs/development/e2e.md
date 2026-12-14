@@ -2,6 +2,10 @@
 
 The end-to-end suite runs the package in Chromium, in small apps that use it as an app does. Each app signs a user in at a local Tempo ID, and acts on a local Tempo node. A second node serves a second chain, which an app switches to. The suite covers what a browser alone shows: the dialog's frame, a popup window, a redirect, the storage and the renewal of a session, a transaction that the access key signs, the cookie of a session that an app's backend holds, and a transaction whose fees a relay route pays. Tempo ID's own suite, in `tempoxyz/id`, covers Tempo ID's pages and API.
 
+The redirect spec checks that cleanup removes an unsolicited code without adding absent query parameters from the registered redirect URI.
+
+The session suite also checks how long a page keeps each instance alive. It drops 20 instances on one memory store and asks Chromium to collect them. No session channel should keep a dropped instance alive.
+
 ## Model
 
 | Part                     | Role                                                                         |
@@ -284,6 +288,8 @@ One build serves every page. The server answers each path with the app's entry, 
 | `/mpp/`           | `dialog()`, then `mpp()`: each control pays one route of the MPP app                     |
 | `/wagmi/`         | The `tempoId` connector of a wagmi config: "Connect" signs in through the dialog         |
 
+On `/redirect/`, a callback with pending state but no code, error, or guest selection shows `invalid_request` without a token exchange.
+
 The page's query sets the options that a spec varies. Tempo ID matches a redirect URI exactly, so a page that is its own redirect URI, such as `/redirect/`, returns without its query. Its query thus sets only the request items of "Sign in" and the options of "Deposit".
 
 | Parameter          | Effect                                                                          |
@@ -295,6 +301,7 @@ The page's query sets the options that a spec varies. Tempo ID matches a redirec
 | `default=1`        | On `/`, the instance receives the default dialog, with no sign-in plugin        |
 | `deposit`          | The options of the page's "Deposit" control, as JSON                            |
 | `dpop=1`           | A DPoP key binds the tokens. The page keeps the key in IndexedDB                |
+| `example=1`        | On `/wagmi/`, the page shows the controls of the wagmi example                  |
 | `expiry`           | The expiry of each access key, such as `15s`. Defaults to `1d`                  |
 | `funding`          | The amount that a sign-in needs in the Tempo Account, as JSON                   |
 | `instanceResource` | The registered resource that the instance names for each request                |
@@ -325,6 +332,8 @@ Each page shows the same parts, which a spec reads and drives:
 To cover another option, add a parameter or a control to the page, not a second build.
 
 The wagmi page shows the outcome of each hook of wagmi as the other pages show an action's. Its "Send OUSD" form sends with `Hooks.token.useTransferSync` of `wagmi/tempo`. "Sign out of the instance" calls the instance's own `signOut`, so a spec asserts that wagmi follows the session. With `second=1`, "Switch to the second chain" calls `useSwitchChain`, and `#chain` shows the chain of `useChainId`.
+
+To check a change of spending limit, get the connector's provider with `getProvider({ chainId })` after the connection. Subscribe to `accountsChanged`, then request another access key for the same account with a higher limit. The provider returns the same address from `eth_accounts` and emits no `accountsChanged` event.
 
 ## Specs
 
@@ -362,6 +371,7 @@ The wagmi page shows the outcome of each hook of wagmi as the other pages show a
 - A transfer pays its fee in the token that it sends, and the fee counts against the limit of that token. Assert a remainder within a bound, not as an exact value.
 - A call that is no transfer names a limited token in `feeToken`, since the access key pays no fee in another token.
 - With `retry=0`, a refused transaction rejects with the node's error. Without it, the Viem client opens Tempo ID's page for the refusal, and the spec approves or closes it.
+- For a negative limit period, the dialog sign-in rejects with `invalid_period` and status 0 before the dialog opens.
 - Tempo ID refuses a sign-in of the app's own form with an `Accounts.RequestError`, and the browser logs the response. The spec asserts the log, and removes it from `errors`.
 
 ### Backend sessions and sponsorship
@@ -392,6 +402,7 @@ The wagmi page shows the outcome of each hook of wagmi as the other pages show a
 - `credentials()` returns each passkey with its `signCount`, which rises by one per ceremony. Assert it as the count of ceremonies that ran.
 - `verifies(false)` makes the authenticator refuse the user verification. The sign-in then rejects with an `AbortError`, as it does with no passkey.
 - `passkey.prepare` requests the options before the click. Assert with `page.on('request')` that the prepared sign-in sends the verification alone.
+- If the access key expires before the click, a duration such as `'30s'` starts again with new options. A past Unix expiry returns `expiry_passed` without a prompt or a verification request.
 
 ### Signatures and proofs
 
@@ -422,6 +433,7 @@ A spec verifies each signature in its own process, as an app's backend does, and
 
 Playwright starts Chromium without its popup blocker. The suite keeps the blocker, as a user's browser does, so a popup opens only within a click. The config sets `channel: 'chromium'`, since Playwright's headless shell has no popup blocker.
 
+- The popup spec closes the blank window while the app prepares a challenge. It checks that the call rejects and the challenge signal aborts.
 - `start` clicks, so the call that it starts holds a gesture.
 - Playwright's `evaluate` and `dispatchEvent` hold a gesture too. `call` evaluates through the DevTools protocol, which holds none.
 - A click's gesture lasts a few seconds. `idle` waits for its end, before a call that must open no window by itself.

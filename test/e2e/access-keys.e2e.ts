@@ -267,6 +267,21 @@ test.describe('access keys', () => {
           return key
         })
 
+      await test.step('refuses an empty change without a popup', async () => {
+        const name = 'Update without limits or scopes'
+        const popups: Page[] = []
+        const record = (popup: Page) => popups.push(popup)
+        page.on('popup', record)
+        await Playwright.start(page, { name })
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: { reason: 'invalid_field', status: 0 },
+        })
+        page.off('popup', record)
+        expect(popups).toHaveLength(0)
+        await capture('empty change')
+      })
+
       await test.step('approves a limit of 50 OUSD on the page of a popup', async () => {
         const name = 'Update the access key to a limit of 50'
         const window = await Playwright.popup(page, {
@@ -1820,40 +1835,58 @@ test.describe('access keys', () => {
         })
       })
 
-    test('refuses an expiry in milliseconds from the dialog’s sign-in, before the dialog opens', async ({
-      capture,
-      errors,
-      page,
-    }) => {
-      await page.goto(
-        Web.url({
-          accessKey: {
-            expiry: Date.now() + 3_600_000,
-            limits: [{ limit: '5', token: 'ousd' }],
-          },
-          path: Apps.web.paths.dialog,
-        }),
-      )
+    for (const refusal of [
+      {
+        accessKey: () => ({ ...five, expiry: '-1h' as const }),
+        name: 'a negative expiry duration',
+        reason: 'expiry_passed',
+      },
+      {
+        accessKey: () => ({ ...five, expiry: Date.now() + 3_600_000 }),
+        name: 'an expiry in milliseconds',
+        reason: 'invalid_expiry',
+      },
+      {
+        accessKey: () =>
+          ({
+            expiry: '1d',
+            limits: [{ limit: '5', period: '-1m', token: 'ousd' }],
+          }) as const,
+        name: 'a negative limit period',
+        reason: 'invalid_period',
+      },
+    ])
+      test(`refuses ${refusal.name} from the dialog’s sign-in, before the dialog opens`, async ({
+        capture,
+        errors,
+        page,
+      }) => {
+        await page.goto(
+          Web.url({
+            accessKey: refusal.accessKey(),
+            path: Apps.web.paths.dialog,
+          }),
+        )
 
-      await test.step('rejects the sign-in with invalid_expiry and status 0, and shows no dialog', async () => {
-        await Playwright.start(page, { name: 'Sign in' })
-        const session = await Playwright.outcome(page, { name: 'Sign in' })
+        await test.step(`rejects the sign-in with ${refusal.reason} and status 0, and shows no dialog`, async () => {
+          await Playwright.start(page, { name: 'Sign in' })
+          const session = await Playwright.outcome(page, { name: 'Sign in' })
 
-        expect(session).toMatchObject({
-          state: 'rejected',
-          value: {
-            name: 'Accounts.RequestError',
-            reason: 'invalid_expiry',
-            status: 0,
-          },
+          expect(session).toMatchObject({
+            state: 'rejected',
+            value: {
+              name: 'Accounts.RequestError',
+              reason: refusal.reason,
+              status: 0,
+            },
+          })
+          await expect(Playwright.prompt(page)).toHaveCount(0)
+          await expect(page.locator('#status')).toHaveText('signedOut')
+          // The sign-in sends no request, so the browser logs no refusal.
+          expect(errors).toEqual([])
+          await capture('refused')
         })
-        await expect(Playwright.prompt(page)).toHaveCount(0)
-        await expect(page.locator('#status')).toHaveText('signedOut')
-        // The sign-in sends no request, so the browser logs no refusal.
-        expect(errors).toEqual([])
-        await capture('refused')
       })
-    })
   })
 
   test.describe('refusals of Tempo ID', () => {
