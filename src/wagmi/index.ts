@@ -1112,6 +1112,17 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // earlier chain again.
     const connects = createActor(machines.connect).start()
 
+    // Wagmi's connect action announces its call synchronously. A direct call also returns
+    // accounts, but no config will subscribe on the strength of that result.
+    let connecting = false
+    config.emitter.on('message', ({ type }) => {
+      if (type !== 'connecting') return
+      connecting = true
+      queueMicrotask(() => {
+        connecting = false
+      })
+    })
+
     /** Returns whether `error` is a user close or denial. */
     function isRejection(error: unknown) {
       return (
@@ -2322,7 +2333,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     return {
       async connect(parameters = {}) {
-        const { chainId, withCapabilities } = parameters
+        const { chainId, isReconnecting, withCapabilities } = parameters
+        const action = connecting || isReconnecting === true
+        connecting = false
         if (
           chainId !== undefined &&
           !config.chains.some((entry) => entry.id === chainId)
@@ -2369,7 +2382,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           throw error
         })
         connects.send({ attempt, type: 'connect.end' })
-        disconnects.send({ action: true, type: 'connection.start' })
+        disconnects.send({ action, type: 'connection.start' })
         // wagmi reads `change` only once `connect` returns, so a session that another tab saves
         // during the call, such as at an overlapping sign-in, connects in place of the call's own.
         const held = addressOf(context!.session.get()) ?? address

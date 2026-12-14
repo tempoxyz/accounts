@@ -1738,6 +1738,25 @@ describe('tempoId', () => {
     `)
   })
 
+  test('emits one disconnect after a direct connect reuses the session', async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    const events: string[] = []
+    const observe = () => {}
+    connector.emitter.on('connect', observe)
+    await connect(config, { connector, signIn } as never)
+    await connector.connect()
+    connector.emitter.off('connect', observe)
+    connector.emitter.on('change', observe)
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+
+    await (await connector.getInstance()).signOut()
+    expect(config.state.connections.has(connector.uid)).toBe(false)
+    await connector.disconnect()
+
+    expect(events).toEqual(['disconnect'])
+  })
+
   test('rejects a disconnect listener error after delivering to wagmi', async () => {
     const config = tabs()()
     const connector = config.connectors[0]!
