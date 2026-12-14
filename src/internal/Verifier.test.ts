@@ -41,6 +41,7 @@ describe('Verifier.owns', () => {
     const auth = Accounts.from({
       chain: 42431,
       clientId: 'tempo-example-web',
+      issuer: 'https://public.example',
       url: 'https://id.example',
     })
     const pending = { chainId: 42431, clientId: 'tempo-example-web' }

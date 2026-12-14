@@ -51,6 +51,7 @@ import * as Api from '../internal/Api.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as FeeAllowance from '../internal/FeeAllowance.js'
 import * as Charge from '../internal/mpp/Charge.js'
+import * as Payer from '../internal/mpp/Payer.js'
 import * as SessionManager from '../internal/mpp/SessionManager.js'
 import * as Retry from '../internal/viem/Retry.js'
 import * as Token from '../internal/viem/Token.js'
@@ -721,16 +722,12 @@ export function mpp(options: mpp.Options = {}) {
         return Retry.attempt(
           async () => {
             state = session()
-            // A screen stays open while the session can change, such as through another tab's
-            // sign-in. A session of another user, or one without the Tempo Account that the payment
-            // started with, pays nothing for it. A manager's own access key runs its own check.
+            // A retry rebuilds its payer from the active access key. Only a manager keeps
+            // its own access key across a chain switch and checks it separately.
             if (
               !options.accessKey &&
               started?.accessKey &&
-              !owns(state, {
-                account: started.accessKey.account,
-                session: started,
-              })
+              !Payer.active(state, started)
             )
               throw new Accounts.SignedOutError()
             return send()
@@ -921,10 +918,10 @@ export function mpp(options: mpp.Options = {}) {
         // Only a DPoP token takes the `DPoP` scheme and a proof. A Bearer token, such as one that the
         // store saved before the app set its `dpop` key, goes as `Bearer`, as `session.fetch` sends
         // it, since an API refuses a scheme that does not match the token's binding.
-        const from = (accessToken: string) =>
+        const from = (accessToken: string, dpop?: Accounts.Config['dpop']) =>
           TempoId.Client.prover({
             accessToken: () => accessToken,
-            dpop: Api.bound(accessToken) ? instance.config.dpop : undefined,
+            dpop,
             // A refresh without an ID token keeps the earlier one in the session, for a sign-out's
             // hint, so the request sends it only before its expiry, which names no user to an API.
             idToken: () => {
@@ -958,12 +955,18 @@ export function mpp(options: mpp.Options = {}) {
               throw error
             })
             if (accessToken === undefined) return request
-            const proved = await from(accessToken).prove(request, attempt)
-            if (!proves(proved.headers)) return proved
-            // An API that requires a DPoP nonce refuses a proof without it, so a proof to an origin
-            // that named one holds it. mppx signs proofs without a nonce.
-            const nonce = nonces.get(new URL(request.url).origin)
-            const headers = new Headers(proved.headers)
+            // mppx signs without a nonce. With a nonce, let it attach the ID token but leave
+            // the signature to Api.tokenHeaders, so each request signs only once.
+            const dpop = Api.bound(accessToken)
+              ? instance.config.dpop
+              : undefined
+            const nonce = dpop
+              ? nonces.get(new URL(request.url).origin)
+              : undefined
+            const result = await from(
+              accessToken,
+              nonce === undefined ? dpop : undefined,
+            ).prove(request, attempt)
             if (nonce !== undefined) {
               const tokenHeaders = await Api.tokenHeaders(instance.config, {
                 accessToken,
@@ -972,10 +975,9 @@ export function mpp(options: mpp.Options = {}) {
                 url: request.url,
               })
               for (const [key, value] of Object.entries(tokenHeaders))
-                headers.set(key, value)
+                result.headers.set(key, value)
             }
-            const result =
-              nonce === undefined ? proved : new Request(proved, { headers })
+            if (!proves(result.headers)) return result
             const owner = context.session.get()
             // A paid request never goes again, since its credential can pay once only. mppx also counts
             // an x402 header as a payment.
@@ -1213,10 +1215,9 @@ export function mpp(options: mpp.Options = {}) {
         const { clientId, maxAmount, maxDeposit, mode } = settings
         const accessKey = AccessKey.from(current.accessKey)
         // The store read of the access key's registration runs beside the request, and the access
-        // key's fill waits for it. A connection lists every access key that the API holds in
-        // `accessKeys`, so only the mark of its `accessKey` is read.
+        // key's fill waits for it. A fixed session pays only with its active access key.
         registrations.hydrate(
-          'resource' in current ? { accessKey: current.accessKey } : current,
+          overrides.session ? { accessKey: current.accessKey } : current,
         )
         // Another instance on the store, such as another process of a server, signs out without a
         // message to this one, so a charge of the instance's session reads the store before the
@@ -1853,8 +1854,8 @@ export declare namespace mpp {
      * live access token with `invalid_token`, as `session.fetch` reads it, the tokens refresh once,
      * and an unpaid request goes again with the new access token. If an endpoint refuses a DPoP
      * proof with `use_dpop_nonce`, an unpaid request goes again once with the nonce of its
-     * `DPoP-Nonce` header. Each later proof to the origin holds the nonce of its last `DPoP-Nonce`
-     * header. A paid request to an endpoint
+     * `DPoP-Nonce` header. Each later DPoP request to the origin signs one proof with the nonce
+     * of its last `DPoP-Nonce` header. A paid request to an endpoint
      * without mppx's `requiresAuth`, which takes the credential in `Authorization`, carries no
      * identity. A payer of a fixed `session` or a named `account` sends none. Defaults to no
      * identity.
@@ -2115,8 +2116,8 @@ export declare namespace mpp {
     account?: Address.Address | undefined
     /**
      * A fixed session, such as one that `accounts.backend.get` returns, or an API's connection from
-     * `accounts.connections.connect`, whose access key pays. Defaults to the instance's session, read at
-     * each payment.
+     * `accounts.connections.connect`, whose active access key pays. The payer reads only its registration
+     * mark. Defaults to the instance's session, read at each payment.
      */
     session?: Pick<Session.Any, 'accessKey'> | undefined
     /**

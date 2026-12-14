@@ -264,7 +264,7 @@ export async function clientAuthentication(
   if (auth.clientAssertion)
     return {
       client_assertion: await auth.clientAssertion({
-        audience: auth.url.replace(/\/+$/, ''),
+        audience: auth.issuer ? issuer(auth) : auth.url.replace(/\/+$/, ''),
         clientId: auth.clientId,
       }),
       client_assertion_type: clientAssertionType,
@@ -1090,7 +1090,7 @@ async function readBody(response: Response): Promise<unknown> {
  * once.
  */
 export function resendable(body: RequestInit['body']) {
-  return (
+  if (
     body === undefined ||
     body === null ||
     typeof body === 'string' ||
@@ -1100,6 +1100,16 @@ export function resendable(body: RequestInit['body']) {
     body instanceof FormData ||
     body instanceof URLSearchParams
   )
+    return true
+
+  // An iframe has its own ArrayBuffer constructor. The getter checks the buffer itself, unlike
+  // a string tag, which a stream can also supply.
+  try {
+    Reflect.get(ArrayBuffer.prototype, 'byteLength', body)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -1400,12 +1410,33 @@ export type TokenResponse = {
 }
 
 /**
+ * Pins the client and issuer through issuance, validation and revocation. Keep the
+ * instance's live chain getter, configured chain symbol and redaction hooks.
+ */
+export function grantConfig(instance: Accounts.Config): Accounts.Config {
+  return Object.defineProperties(
+    {},
+    {
+      ...Object.getOwnPropertyDescriptors(instance),
+      clientId: { enumerable: true, value: instance.clientId },
+      issuer: { enumerable: true, value: instance.issuer },
+      url: { enumerable: true, value: instance.url },
+    },
+  ) as Accounts.Config
+}
+
+/** Returns the public issuer origin, which can differ from the instance's transport URL. */
+export function issuer(auth: Pick<Accounts.Config, 'issuer' | 'url'>) {
+  return new URL(auth.issuer ?? auth.url).origin
+}
+
+/**
  * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse, whose
- * `exp` passed more than `expirySkew` ago, or whose `aud` names an app other than
+ * issuer, audience or expiry does not match the sign-in, or whose `aud` names an app other than
  * `options.clientId` throws `server_error` with status 200, since the response arrived.
  */
 export function user(tokens: Tokens, options: user.Options = {}): User {
-  const { clientId } = options
+  const { clientId, issuer } = options
   // The parser's error quotes the claims, which are part of the token, so the refusal quotes none
   // of them and has no `cause`.
   const claims = (() => {
@@ -1429,9 +1460,26 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
     if (
       typeof parsed !== 'object' ||
       parsed === null ||
-      typeof (parsed as { sub?: unknown }).sub !== 'string'
+      typeof (parsed as { sub?: unknown }).sub !== 'string' ||
+      (issuer !== undefined &&
+        (!('exp' in parsed) ||
+          typeof parsed.exp !== 'number' ||
+          !Number.isFinite(parsed.exp) ||
+          !('aud' in parsed) ||
+          !clientId))
     )
       throw refusal()
+    if (issuer !== undefined) {
+      if (!('iss' in parsed) || typeof parsed.iss !== 'string') throw refusal()
+      if (parsed.iss !== issuer)
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            'Invalid ID token: the issuer differs from the expected origin. Check the `issuer` and `url` settings.',
+          status: 200,
+        })
+    }
+
     return parsed as Record<string, unknown> & {
       aud?: unknown
       email: string
@@ -1441,12 +1489,12 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
   })()
 
   // Tempo ID sets `exp` and `aud` in each ID token. A token that names another app, or that
-  // expired, names no user of this sign-in. A device clock that runs fast keeps a fresh token
-  // for `expirySkew`, as in `expired`.
+  // expired, names no user of this sign-in. Only a local read outside sign-in allows clock skew.
   if (
     claims.exp !== undefined &&
     (typeof claims.exp !== 'number' ||
-      claims.exp * 1_000 + expirySkew <= Date.now())
+      claims.exp * 1_000 + (issuer === undefined ? expirySkew : 0) <=
+        Date.now())
   )
     throw new RequestError({
       code: 'server_error',
@@ -1503,6 +1551,8 @@ export declare namespace user {
      * Absent, `user` reads an ID token of any `aud`.
      */
     clientId?: string | undefined
+    /** Expected origin at sign-in. Requires an unexpired token for this issuer and app. */
+    issuer?: string | undefined
   }
 }
 
@@ -1614,13 +1664,13 @@ export declare namespace signedIn {
  */
 export function withoutAccessKey(
   body: Omit<Headless, 'type'>,
-  options: challengeSignature.Options & tokens.Options = {},
+  options: challengeSignature.Options & tokens.Options & user.Options = {},
 ): WithoutAccessKey {
   const tokens_ = headlessTokens(body.tokens, { sentAt: options.sentAt })
   return {
     ...tokens_,
     ...challengeSignature(body, options),
-    user: user(tokens_),
+    user: user(tokens_, options),
   }
 }
 
