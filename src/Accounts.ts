@@ -567,6 +567,8 @@ export type Config = {
    * sets its own `createFn`.
    */
   createFn?: PasskeyActions.register.Options['createFn'] | undefined
+  /** Millisecond clock for the local expiry of device codes. Defaults to `Date.now`. */
+  deviceCodeNow?: (() => number) | undefined
   /**
    * The DPoP key that binds the app's tokens ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)).
    * Each token request sends a proof from it, and Tempo ID issues `DPoP` tokens. Absent, the tokens

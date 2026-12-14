@@ -350,7 +350,7 @@ test.describe('cli', () => {
       cli,
       terminal,
     }) => {
-      await test.step('waits out the code lifetime before the first poll', async () => {
+      await test.step('advances the grant clock by the issued code lifetime before the first poll', async () => {
         const login = cli.start({ args: ['login', '--expire-code', '--polls'] })
         await prompted(login)
         const result = await login.result
@@ -369,7 +369,7 @@ test.describe('cli', () => {
     }) => {
       await test.step('waits with an already-aborted signal', async () => {
         const wait = cli.start({
-          args: ['wait-aborted', '--expire-code', '--polls'],
+          args: ['wait-aborted', '--polls'],
         })
         await prompted(wait)
         const result = await wait.result

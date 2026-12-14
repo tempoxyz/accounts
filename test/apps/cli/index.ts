@@ -32,7 +32,7 @@
  * | `--abort`           | Aborts the sign-in at the first line of the input, before the sign-out       |
  * | `--challenge`       | A message that the sign-in signs                                             |
  * | `--device`          | The name of the sign-in's access key. Defaults to the hostname               |
- * | `--expire-code`     | Reads a short code lifetime and waits it out in `onCode`                     |
+ * | `--expire-code`     | Advances the grant clock by the issued code lifetime in `onCode`             |
  * | `--expiry`          | The expiry of each access key, such as `15s`. Defaults to `1d`               |
  * | `--funding`         | The amount that the sign-in needs in the account, as JSON                    |
  * | `--hooks`           | Prints a line at each `afterSignOut` of an instance of the program           |
@@ -293,8 +293,9 @@ const commands = {
     return { status: receipt.status, transactionHash: receipt.transactionHash }
   },
   async 'wait-aborted'(context) {
+    const clock = deviceClock()
     const grant = await AccountActions.device.authorize(
-      context.accounts.config,
+      { ...context.accounts.config, deviceCodeNow: clock.now },
       {
         accessKey: {
           ...permissions(context.flags),
@@ -305,7 +306,7 @@ const commands = {
     prompt(grant)
     const controller = new AbortController()
     controller.abort(new Error('The app cancelled the wait.'))
-    await expired(grant.expiresIn)
+    clock.advance(grant.expiresIn)
     await grant.wait({ signal: controller.signal })
     return null
   },
@@ -320,33 +321,20 @@ const commands = {
  * names its limits. With `--hooks`, it prints a line at each `afterSignOut`, with `label`.
  */
 function create(flags: Flags, label = 'login') {
+  const clock = deviceClock()
   let polls = 0
   return Accounts.create({
     accessKey: () => permissions(flags),
     chain: tempoLocalnet.id,
     clientId: process.env.CLIENT_ID!,
     ...(flags.resource === undefined ? {} : { resource: flags.resource }),
-    ...(flags.polls || flags['expire-code']
+    ...(flags['expire-code'] ? { deviceCodeNow: clock.now } : {}),
+    ...(flags.polls
       ? {
-          fetch: (async (input, init) => {
-            const request = new Request(input, init)
-            const path = new URL(request.url).pathname
-            if (flags.polls && path === '/oauth2/token')
+          fetch: ((input, init) => {
+            if (new Request(input).url.endsWith('/oauth2/token'))
               console.log(`Poll ${++polls}.`)
-            const response = await fetch(request)
-            if (
-              !flags['expire-code'] ||
-              path !== '/device/code' ||
-              !response.ok
-            )
-              return response
-            // Keep the issued grant but shorten its advertised lifetime. A fresh wait would
-            // have time for a poll, while a wait after onCode has none.
-            const body = (await response.json()) as Record<string, unknown>
-            return Response.json(
-              { ...body, expires_in: 2, interval: 1 },
-              { headers: response.headers, status: response.status },
-            )
+            return fetch(input, init)
           }) satisfies typeof fetch,
         }
       : {}),
@@ -355,7 +343,7 @@ function create(flags: Flags, label = 'login') {
         device: flags['instance-device'],
         onCode(code) {
           prompt(code)
-          if (flags['expire-code']) return expired(code.expiresIn)
+          if (flags['expire-code']) clock.advance(code.expiresIn)
         },
       }),
       ...(flags.hooks
@@ -478,13 +466,15 @@ function permissions(flags: Flags): Permissions.Permissions {
   }
 }
 
-/** Waits until the short lifetime advertised by the CLI has elapsed. */
-async function expired(seconds: number) {
-  const deadline = Date.now() + seconds * 1000
-  const { expect } = await import('@playwright/test')
-  await expect
-    .poll(Date.now, { timeout: 5_000 })
-    .toBeGreaterThanOrEqual(deadline)
+/** A clock for device grants only. Advancing it does not change access key or token expiry. */
+function deviceClock() {
+  let offset = 0
+  return {
+    advance(seconds: number) {
+      offset += seconds * 1000
+    },
+    now: () => performance.now() + offset,
+  }
 }
 
 /** Prints the page that approves a grant's code, and the code. */
