@@ -14,6 +14,7 @@ import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Url from 'node:url'
 import * as Util from 'node:util'
 import {
   afterEach,
@@ -4860,6 +4861,101 @@ describe('RequestError', () => {
 })
 
 describe('session.fetch', () => {
+  test('loads no chunk at the first call, so the request waits for no download', async () => {
+    // The program runs the package split into chunks, as an app's bundler splits it. A resolve hook
+    // records each chunk that the program loads, so the program prints the chunks of the first call.
+    // The real path, as Node reports the URL of each chunk, such as under `/private` on macOS.
+    const directory = Fs.realpathSync(
+      Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      metafile: true,
+      outdir: directory,
+      platform: 'node',
+      splitting: true,
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          'const store = Store.memory()',
+          'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\', {',
+          "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          'const accounts = Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'https://app.example.com',",
+          '  fetch: async () => Response.json({ ok: true }),',
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'await accounts.session.get()',
+          'const before = new Set(globalThis.chunks)',
+          "const response = await accounts.session.fetch({ url: 'https://api.example.com/notes' })",
+          'const loaded = [...new Set(globalThis.chunks)].filter((url) => !before.has(url))',
+          'console.log(JSON.stringify({ loaded, status: response.status }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: true,
+    })
+    const hook = [
+      "import { registerHooks } from 'node:module'",
+      'globalThis.chunks = []',
+      'registerHooks({',
+      '  resolve(specifier, context, next) {',
+      '    const result = next(specifier, context)',
+      '    globalThis.chunks.push(result.url)',
+      '    return result',
+      '  },',
+      '})',
+    ].join('\n')
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      [
+        '--import',
+        `data:text/javascript,${encodeURIComponent(hook)}`,
+        Path.join(directory, 'stdin.js'),
+      ],
+      { encoding: 'utf8' },
+    )
+    const { loaded, status } = JSON.parse(result.stdout) as {
+      loaded: string[]
+      status: number
+    }
+    // The modules of each loaded chunk: the package's own, and the name of each dependency.
+    const modules = new Set<string>()
+    for (const url of loaded) {
+      // A file path, so a directory with a space, such as `%20` in the URL, still matches.
+      const path = Url.fileURLToPath(url)
+      const file = Path.relative(process.cwd(), path)
+      const chunk = output.metafile.outputs[file]
+      // A loaded chunk of the build without an entry would hide its modules, so it fails the test.
+      if (!chunk && path.startsWith(directory + Path.sep))
+        throw new Error(`No metafile entry for ${path}`)
+      for (const input of Object.keys(chunk?.inputs ?? {}))
+        modules.add(
+          /node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?((?:@[^/]+\/)?[^/]+)\//.exec(
+            input,
+          )?.[1] ?? input,
+        )
+    }
+    Fs.rmSync(directory, { force: true, recursive: true })
+
+    expect({ modules: [...modules].sort(), status }).toMatchInlineSnapshot(`
+      {
+        "modules": [],
+        "status": 200,
+      }
+    `)
+  }, 20_000)
+
   test('refreshes once, and sends the request again with the new access token, when the API refuses the live access token', async () => {
     const store = Store.memory()
     const name =
