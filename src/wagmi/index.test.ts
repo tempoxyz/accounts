@@ -48,6 +48,7 @@ import { relay } from '../plugins/relay.js'
 import { viem } from '../plugins/viem.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as InternalSession from '../internal/Session.js'
+import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -128,6 +129,43 @@ describe('tempoId', () => {
         .toEqual([Address.checksum(other.account)])
     },
   )
+
+  test('reports a guest account when its saved public key becomes readable', async () => {
+    let context: Plugin.Context
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          guest: true,
+          plugins: [
+            Plugin.from({
+              id: 'capture',
+              setup(value) {
+                context = value
+              },
+            }),
+          ],
+          store: Store.memory(),
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await connector.getInstance()
+    const guest = await SignIn.guest(context!, {
+      change: context!.session.change(),
+    })
+    await context!.session.change().commit({ ...guest, publicKey: '0x04' })
+    const provider = await connector.getProvider({ chainId: tempoModerato.id })
+    const changes: string[] = []
+    provider.on('accountsChanged', (accounts) => changes.push(...accounts))
+
+    await SignIn.guest(context!, { change: context!.session.change() })
+
+    await expect.poll(() => changes).toEqual([guest.address])
+  })
 
   test.each(['creation', 'account read'])(
     'reports a named account when its chain was unavailable at %s',

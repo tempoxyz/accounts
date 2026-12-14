@@ -52,6 +52,7 @@ import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as ClientId from '../internal/ClientId.js'
 import * as DefaultDialog from '../internal/DefaultDialog.js'
+import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
 import * as Signer from '../internal/Signer.js'
 import type * as SignIn from '../internal/SignIn.js'
@@ -1532,7 +1533,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             const options = instance.viem[settings as never] as viem.Settings
             if (!Session.expired(session) && options.chain(chainId)) {
               const address = Session.guest(session)
-                ? session.address
+                ? GuestKey.account(instance.config, { session }).address
                 : Signer.fromSession(instance.config, session, {
                     chainId,
                     signer: 'fallback',
