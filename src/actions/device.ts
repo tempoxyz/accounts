@@ -22,6 +22,7 @@ import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Claim from '../internal/Claim.js'
 import * as DeviceCode from '../internal/DeviceCode.js'
+import * as DeviceResponse from '../internal/DeviceResponse.js'
 import * as AccountActions from './account.js'
 import {
   fundingParameters,
@@ -53,6 +54,8 @@ import type {
  * key. The signature and its submission end at the code's expiry or an abort of `signal`, as a poll
  * does.
  *
+ * @throws {RequestError} With `server_error` and the HTTP response status, when the code response holds no device
+ *   code, user code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `invalid_claim` and status 0, before any request, for a `claim`
  *   without exactly one local secp256k1 owner that meets its threshold. `wait` throws it for a
  *   claim transaction that does more than the claim asks, or outlives it, and signs nothing.
@@ -156,6 +159,25 @@ export async function authorize<
     Object.assign(new Error('The code request was aborted.'), {
       name: 'AbortError',
     })
+  const response = await (auth.fetch ?? fetch)(
+    new URL('/device/code', auth.url),
+    {
+      body,
+      method: 'POST',
+      // A redirect would post the request to another origin, and each poll refuses it.
+      redirect: 'manual',
+      signal: options.signal ?? null,
+    },
+  ).catch((error: unknown) => {
+    if (options.signal?.aborted) throw aborted()
+    throw new RequestError({
+      cause: error,
+      code: 'server_error',
+      message:
+        'The code request received no response. Check the connection, and request a new code.',
+      status: 0,
+    })
+  })
   const code = await Api.json<{
     device_code: string
     expires_in: number
@@ -163,27 +185,14 @@ export async function authorize<
     user_code: string
     verification_uri: string
     verification_uri_complete: string
-  }>(
-    await (auth.fetch ?? fetch)(new URL('/device/code', auth.url), {
-      body,
-      method: 'POST',
-      // A redirect would post the request to another origin, and each poll refuses it.
-      redirect: 'manual',
-      signal: options.signal ?? null,
-    }).catch((error: unknown) => {
-      if (options.signal?.aborted) throw aborted()
-      throw new RequestError({
-        cause: error,
-        code: 'server_error',
-        message:
-          'The code request received no response. Check the connection, and request a new code.',
-        status: 0,
-      })
-    }),
-  ).catch((error: unknown) => {
+  }>(response).catch((error: unknown) => {
     // An abort while the body arrives fails the read of the body, which is no network failure.
     if (options.signal?.aborted) throw aborted()
     throw error
+  })
+  DeviceResponse.check(code, {
+    fields: ['device_code', 'user_code', 'verification_uri'],
+    status: response.status,
   })
 
   // RFC 8628 §3.2 makes `interval` optional, so a response without it waits 5 seconds
@@ -556,6 +565,8 @@ export declare namespace authorize {
  * @throws {RequestError} When Tempo ID refuses the code request, or with `server_error` and status 0
  *   when it receives no response. A malformed `funding` throws `invalid_field` with status 0, before
  *   any request.
+ * @throws {RequestError} With `server_error` and the HTTP response status, when the code response holds no user
+ *   code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `upstream_unavailable` and status 503 when Tempo ID cannot read the
  *   guest account's balance. The request moves no funds, so a retry later is safe.
  *
@@ -589,33 +600,39 @@ export async function fund(
       : Object.assign(new Error('The funding code request was aborted.'), {
           name: 'AbortError',
         })
+  const response = await (auth.fetch ?? fetch)(
+    new URL('/device/code', auth.url),
+    {
+      body,
+      method: 'POST',
+      // A redirect would post the request to another origin.
+      redirect: 'manual',
+      signal: options.signal ?? null,
+    },
+  ).catch((error: unknown) => {
+    if (options.signal?.aborted) throw aborted()
+    throw new RequestError({
+      cause: error,
+      code: 'server_error',
+      message:
+        'The funding code request received no response. Check the connection, and request a new code.',
+      status: 0,
+    })
+  })
   const code = await Api.json<{
     expires_in: number
     interval?: number | undefined
     user_code: string
     verification_uri: string
     verification_uri_complete: string
-  }>(
-    await (auth.fetch ?? fetch)(new URL('/device/code', auth.url), {
-      body,
-      method: 'POST',
-      // A redirect would post the request to another origin.
-      redirect: 'manual',
-      signal: options.signal ?? null,
-    }).catch((error: unknown) => {
-      if (options.signal?.aborted) throw aborted()
-      throw new RequestError({
-        cause: error,
-        code: 'server_error',
-        message:
-          'The funding code request received no response. Check the connection, and request a new code.',
-        status: 0,
-      })
-    }),
-  ).catch((error: unknown) => {
+  }>(response).catch((error: unknown) => {
     // An abort while the body arrives fails the read of the body, which is no network failure.
     if (options.signal?.aborted) throw aborted()
     throw error
+  })
+  DeviceResponse.check(code, {
+    fields: ['user_code', 'verification_uri'],
+    status: response.status,
   })
   return {
     expiresIn: code.expires_in,
