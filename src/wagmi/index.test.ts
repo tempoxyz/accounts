@@ -1663,6 +1663,81 @@ describe('tempoId', () => {
     },
   )
 
+  test.each(['before', 'after'] as const)(
+    'clears a shared config that registers %s the config whose row ends first',
+    async (order) => {
+      const owner = createConfig({
+        chains,
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            store: await sessionStore(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports,
+      })
+      const connector = owner.connectors[0]!
+      const first =
+        order === 'after' ? owner : createConfig({ chains, transports })
+      if (order === 'after') await connect(first, { connector })
+      const writing = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const second = createConfig({
+        chains,
+        storage: createStorage({
+          storage: {
+            getItem: () => null,
+            removeItem: () => {},
+            async setItem(name) {
+              if (name !== 'wagmi.recentConnectorId') return
+              writing.resolve()
+              await release.promise
+            },
+          },
+        }),
+        transports,
+      })
+      const connecting = connect(second, { connector })
+      await writing.promise
+      try {
+        if (order === 'before') await connect(first, { connector })
+        expect(first.state.connections.size).toMatchInlineSnapshot(`1`)
+        await (await connector.getInstance()).signOut()
+        expect(first.state.connections.size).toMatchInlineSnapshot(`0`)
+      } finally {
+        release.resolve()
+        await connecting
+      }
+      expect(second.state.connections.size).toMatchInlineSnapshot(`1`)
+
+      await connector.disconnect()
+
+      expect(second.state.connections.size).toMatchInlineSnapshot(`0`)
+    },
+  )
+
+  test('does not track an app observer that switches from connect to disconnect', async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    const events: string[] = []
+    const observe = () => {}
+    connector.emitter.on('connect', observe)
+    await connect(config, { connector, signIn } as never)
+    connector.emitter.off('connect', observe)
+    connector.emitter.on('change', observe)
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+
+    await (await connector.getInstance()).signOut()
+    await connector.disconnect()
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "disconnect",
+      ]
+    `)
+  })
+
   test('rejects a disconnect listener error after delivering to wagmi', async () => {
     const config = tabs()()
     const connector = config.connectors[0]!
@@ -5468,9 +5543,17 @@ describe('machines.disconnect', () => {
     ) => readonly machines.disconnect.Event[]
   } = {
     'connection.removed': () => [{ type: 'connection.removed' }],
-    'connection.start': () => [{ type: 'connection.start' }],
-    'listeners.register': () => [
-      { handler: listener, type: 'listeners.register' },
+    'connection.start': () => [
+      { type: 'connection.start' },
+      { action: true, type: 'connection.start' },
+    ],
+    'listeners.register': (snapshot) => [
+      {
+        action: snapshot.context.awaiting > 0,
+        active: [listener],
+        handler: listener,
+        type: 'listeners.register',
+      },
     ],
     'listeners.setup': () => [{ connect: listener, type: 'listeners.setup' }],
     'session.change': () => [
@@ -5511,8 +5594,9 @@ describe('machines.disconnect', () => {
       JSON.stringify([
         snapshot.value,
         snapshot.context.runs > 1,
+        snapshot.context.awaiting > 0,
         !!snapshot.context.connect,
-        !!snapshot.context.handler,
+        snapshot.context.handlers.length > 0,
         snapshot.context.removed,
       ]),
   }

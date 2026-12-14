@@ -975,14 +975,14 @@ type Refusal = {
 }
 
 /**
- * Delivers connector events in registration order. Only the setup callback identifies a wagmi
- * disconnect subscription. Disconnect reaches every listener before surfacing the first error.
+ * Delivers connector events in registration order. Each config has its own disconnect
+ * subscription. Disconnect reaches every listener before surfacing the first error.
  * EventEmitter3's public listener list omits the receiver and one-shot flag.
  */
 function emitConnection(
   emitter: Parameters<CreateConnectorFn>[0]['emitter'],
   options:
-    | { handler: object | undefined; removed: () => void; type: 'disconnect' }
+    | { handlers: readonly object[]; removed: () => void; type: 'disconnect' }
     | {
         data: { accounts: readonly Address.Address[]; chainId: number }
         setup: (() => void) | undefined
@@ -1029,7 +1029,7 @@ function emitConnection(
       // A prior observer can detach wagmi's handler without cancelling this delivery.
       if (
         options.type === 'disconnect' &&
-        listener.fn === options.handler &&
+        options.handlers.includes(listener.fn) &&
         !source.listeners('disconnect').includes(listener.fn)
       )
         options.removed()
@@ -1746,7 +1746,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         setup: disconnects.getSnapshot().context.connect,
         type: 'connect',
       })
-      if (handler) disconnects.send({ handler, type: 'listeners.register' })
+      if (handler) register(handler, false)
     }
 
     /**
@@ -1781,48 +1781,55 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     /**
      * Wagmi passes the connector an emitter, not its config. Its connect and reconnect actions
      * synchronously detach the setup handler and register their change and disconnect handlers
-     * after connector.connect returns. Stop observing once that sequence identifies the handler.
-     * Later app subscriptions never stand in for it.
+     * after connector.connect returns. Each config that connects this object installs its own pair.
      */
-    function trackAction(connect: () => void) {
+    function trackActions() {
       const emitter = config.emitter
       const off = emitter.off.bind(emitter)
-      const watch: typeof off = (event, fn) => {
-        off(event, fn)
-        if (event !== 'connect' || fn !== connect) return
-        const on = emitter.on.bind(emitter)
-        const capture: typeof on = (name, listener) => {
-          on(name, listener)
-          if (emitter.on === capture) emitter.on = on
-          if (name !== 'disconnect') return
-          disconnects.send({ handler: listener, type: 'listeners.register' })
-          if (emitter.off === watch) emitter.off = off
-        }
-        const next: typeof on = (name, listener) => {
-          on(name, listener)
-          if (emitter.on === next) emitter.on = name === 'change' ? capture : on
-        }
-        emitter.on = next
-        // Ignore an isolated removal or a partial registration by an app.
+      const on = emitter.on.bind(emitter)
+      let next: 'change' | 'disconnect' | undefined
+      emitter.off = (event, listener) => {
+        off(event, listener)
+        next = undefined
+        if (event !== 'connect' || !disconnects.getSnapshot().context.awaiting)
+          return
+        next = 'change'
+        // The three operations of a wagmi action run synchronously.
         queueMicrotask(() => {
-          if (emitter.on === next || emitter.on === capture) emitter.on = on
+          next = undefined
         })
       }
-      emitter.off = watch
+      emitter.on = (event, listener) => {
+        on(event, listener)
+        if (event === 'disconnect' && next === 'disconnect')
+          register(listener, true)
+        next =
+          event === 'change' && next === 'change' ? 'disconnect' : undefined
+      }
     }
 
-    /** Returns whether wagmi still listens for this connector's disconnect. */
+    /** Records a config's handler while dropping handlers that no longer follow the connector. */
+    function register(handler: object, action: boolean) {
+      disconnects.send({
+        action,
+        active: config.emitter._emitter.listeners('disconnect'),
+        handler,
+        type: 'listeners.register',
+      })
+    }
+
+    /** Returns whether any config still listens for this connector's disconnect. */
     function subscribed() {
-      const { handler } = disconnects.getSnapshot().context
+      const { handlers } = disconnects.getSnapshot().context
       return config.emitter._emitter
         .listeners('disconnect')
-        .some((fn) => fn === handler)
+        .some((fn) => handlers.includes(fn))
     }
 
     /** Emits the end of wagmi's connection to wagmi. */
     function endConnection() {
       emitConnection(config.emitter, {
-        handler: disconnects.getSnapshot().context.handler,
+        handlers: disconnects.getSnapshot().context.handlers,
         removed: () => disconnects.send({ type: 'connection.removed' }),
         type: 'disconnect',
       })
@@ -2356,7 +2363,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           throw error
         })
         connects.send({ attempt, type: 'connect.end' })
-        disconnects.send({ type: 'connection.start' })
+        disconnects.send({ action: true, type: 'connection.start' })
         // wagmi reads `change` only once `connect` returns, so a session that another tab saves
         // during the call, such as at an overlapping sign-in, connects in place of the call's own.
         const held = addressOf(context!.session.get()) ?? address
@@ -2451,7 +2458,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         const connect = config.emitter._emitter.listeners('connect').at(-1)
         if (connect && !disconnects.getSnapshot().context.connect) {
           disconnects.send({ connect, type: 'listeners.setup' })
-          trackAction(connect)
+          trackActions()
         }
         // In a browser, the instance preloads its sign-in as it is created. A server render creates
         // none, since it has no page origin for the client ID. wagmi does not await `setup`, so a
@@ -2674,15 +2681,32 @@ export namespace machines {
     actions: {
       /** Counts a sign-out that settled. */
       finish: assign((args) => ({ runs: args.context.runs - 1 })),
-      /** Records wagmi's own disconnect handler. */
+      /** Records the active configs' disconnect handlers. */
       register: assign((args) => {
         assertEvent(args.event, 'listeners.register')
-        return { handler: args.event.handler }
+        const { action, active, handler } = args.event
+        return {
+          awaiting: action
+            ? Math.max(0, args.context.awaiting - 1)
+            : args.context.awaiting,
+          handlers: [
+            ...args.context.handlers.filter(
+              (fn) => fn !== handler && active.includes(fn),
+            ),
+            handler,
+          ],
+        }
       }),
       /** Acknowledges that wagmi removed this connection. */
       remove: assign({ removed: true }),
       /** A new connection has not been removed. */
-      reset: assign({ removed: false }),
+      reset: assign((args) => {
+        assertEvent(args.event, 'connection.start')
+        return {
+          awaiting: args.context.awaiting + Number(args.event.action === true),
+          removed: false,
+        }
+      }),
       /** Records wagmi's connect handler before consumers can subscribe. */
       setup: assign((args) => {
         assertEvent(args.event, 'listeners.setup')
@@ -2709,8 +2733,9 @@ export namespace machines {
     },
   }).createMachine({
     context: {
+      awaiting: 0,
       connect: undefined,
-      handler: undefined,
+      handlers: [],
       removed: false,
       runs: 0,
     },
@@ -2834,10 +2859,12 @@ export namespace machines {
   export declare namespace disconnect {
     /** The machine's context. */
     type Context = {
+      /** Connector results whose wagmi actions have not yet registered their handlers. */
+      awaiting: number
       /** Wagmi's initial connect handler, if setup observed it. */
       connect: (() => void) | undefined
-      /** Wagmi's disconnect handler, identified during connect or reconnect. */
-      handler: object | undefined
+      /** The configs' disconnect handlers, identified during connect or reconnect. */
+      handlers: readonly object[]
       /** Whether wagmi received the disconnect and its handler no longer follows it. */
       removed: boolean
       /** The sign-outs of `disconnect` in progress. */
@@ -2847,6 +2874,10 @@ export namespace machines {
     /** An event of a connector. */
     type Event =
       | {
+          /** Whether a wagmi action, rather than the setup callback, installed the handler. */
+          action: boolean
+          /** The current disconnect listeners of the shared emitter. */
+          active: readonly object[]
           /** The disconnect handler installed by wagmi. */
           handler: object
           /** The connector observed wagmi register its disconnect handler. */
@@ -2863,6 +2894,8 @@ export namespace machines {
           type: 'connection.removed'
         }
       | {
+          /** Whether connector.connect returned a result for wagmi to publish. */
+          action?: boolean | undefined
           /** wagmi connected this connector here, at a `connect`, a `reconnect`, or a sign-in. */
           type: 'connection.start'
         }
