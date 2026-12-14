@@ -921,14 +921,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * registered the access key. The hold lasts while its transaction can still register the access key, as
        * `machines.hold` describes, and at most {@link turnLimit}.
        */
-      async function hold(name: string) {
-        // Two processes on one shared store, such as two runs of a CLI on `Store.file` or replicas
-        // on `Store.redis`, hold no actor in common. The node accepts both fills that carry the
-        // authorization before either lands, and drops the second transaction, whose send then
-        // waits until it times out. So the hold of an instance on a shared store also takes the
-        // store's lock of the registration, which ends with the hold.
+      async function hold(name: string, signal?: AbortSignal) {
+        signal?.throwIfAborted()
+        // Two instances on one store, such as two runs of a CLI on `Store.file`, replicas on
+        // `Store.redis`, or the instances of a server's requests on one `Store.memory`, hold no
+        // actor in common. The node accepts both fills that carry the authorization before either
+        // lands, and drops the second transaction, whose send then waits until it times out. So the
+        // hold of an instance on a store with `lock` also takes the store's lock of the
+        // registration, which ends with the hold. The lock of a `local` store runs in memory, so it
+        // adds no round trip.
         const shared = store()
-        const locks = shared?.lock && !shared.local ? shared : undefined
+        const locks = shared?.lock ? shared : undefined
         const actor =
           filling.get(name) ??
           createActor(
@@ -946,19 +949,41 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // Waiting fills of this instance wait for its hold in memory, also while the hold waits for
         // the store's lock, so one fill at a time takes the store's lock. The hold's own timer keeps
         // no process alive, so the timeout of the wait does, and the hold expires before it ends.
+        const wait = { ...(signal && { signal }), timeout: turnLimit }
         while (!machines.free(actor.getSnapshot()))
-          await waitFor(actor, machines.free, { timeout: turnLimit }).catch(
-            () => undefined,
+          await waitFor(actor, machines.free, wait).catch(() =>
+            signal?.throwIfAborted(),
           )
+        signal?.throwIfAborted()
         // The transaction that held the registration registered the access key, so the fill
         // carries no authorization, and takes no hold.
         if (registeredHere.has(name)) return undefined
         actor.send({ type: 'fill.start' })
         // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
         const { holds } = actor.getSnapshot().context
-        // The hold waits for the store's lock until it holds it, and the wait of the store keeps the
-        // process alive. The store ends the lock of a stopped process, and its wait times out.
-        await waitFor(actor, (snapshot) => !snapshot.matches('locking'))
+        // Only an unsigned payment gives up its hold on abort. Once signed, its transaction can land.
+        if (signal)
+          void waitFor(
+            actor,
+            (snapshot) =>
+              machines.free(snapshot) ||
+              snapshot.matches('sending') ||
+              snapshot.context.holds !== holds,
+            { signal },
+          ).catch(() => {
+            if (signal.aborted)
+              actor.send({ hold: holds, type: 'fill.refused' })
+          })
+        // The hold waits for the store's lock until it holds it. The lock of a `local` store waits in
+        // memory, and the hold's own timer keeps no process alive, so the timeout of the wait does.
+        // The store ends the lock of a stopped process, and its wait times out.
+        const ready = (snapshot: machines.hold.Snapshot) =>
+          !snapshot.matches('locking') || snapshot.context.holds !== holds
+        while (!ready(actor.getSnapshot()))
+          await waitFor(actor, ready, wait).catch(() =>
+            signal?.throwIfAborted(),
+          )
+        signal?.throwIfAborted()
         return {
           hold: holds,
           settle: (type: 'fill.done' | 'fill.refused') =>
@@ -1178,7 +1203,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * Returns `value`, the transport of the client of `chainId`, whose landed transactions that
        * attach a key authorization mark their access key as registered.
        */
-      function watch(value: Transport, chainId: number): Transport {
+      function watch(
+        value: Transport,
+        chainId: number,
+        signal?: AbortSignal,
+      ): Transport {
         return (parameters) => {
           const instance = value(parameters)
           return {
@@ -1239,12 +1268,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               })()
               // The fill waits for an earlier transaction that carries the same authorization. Once
               // that one lands, Viem fills it again without the authorization.
-              let held = carried ? await hold(carried) : undefined
+              let held = carried ? await hold(carried, signal) : undefined
               // `hold` returns no hold for a registration it saw marked, but the mark can go before
               // the fill resumes. The fill then waits for the hold again, so no fill sends the
               // authorization without a hold, and none refuses it once the mark went.
               while (carried && !held && !registeredHere.has(carried))
-                held = await hold(carried)
+                held = await hold(carried, signal)
               // A transaction of this instance registered the access key while this fill waited for
               // its hold, so the node would refuse the authorization. The fill refuses it as the node
               // does, without the request, and Viem's recovery fills it again without it.
@@ -1263,6 +1292,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   url: '',
                 })
               }
+              if (carried) signal?.throwIfAborted()
               const result = await instance
                 .request(args, options)
                 // The node holds a sent transaction once the send settles, so a later fill reads the
@@ -1275,6 +1305,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   // refused its authorization as registered. Its signature then takes the hold.
                   if (
                     held &&
+                    !signal?.aborted &&
                     !reverted(error) &&
                     !refusedWith(error, { name: 'KeyAlreadyExists' })
                   ) {
@@ -1322,6 +1353,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   throw error
                 })
               if (held) {
+                signal?.throwIfAborted()
                 const key = nonceName(
                   carried!,
                   (result as { tx?: Nonced } | undefined)?.tx ?? {},
@@ -4475,9 +4507,14 @@ export declare namespace viem {
     ) => Promise<(() => void) | undefined>
     /**
      * Returns `transport` of the chain of `chainId`, whose landed transactions record their
-     * registrations, and whose refused fills drop stale ones.
+     * registrations, and whose refused fills drop stale ones. Aborting `signal` releases an
+     * unsigned fill's hold.
      */
-    watch: (transport: Transport, chainId: number) => Transport
+    watch: (
+      transport: Transport,
+      chainId: number,
+      signal?: AbortSignal,
+    ) => Transport
   }
 
   namespace Registrations {
@@ -5234,6 +5271,7 @@ export namespace machines {
       filled: {
         after: { signLimit: { target: 'free' } },
         on: {
+          'fill.refused': { guard: 'current', target: 'free' },
           registered: { target: 'free' },
           'transaction.signed': { guard: 'current', target: 'sending' },
         },
@@ -5261,6 +5299,7 @@ export namespace machines {
         // of a stopped process, and a failed wait sends `lock.taken` too.
         entry: 'lock',
         on: {
+          'fill.refused': { guard: 'current', target: 'free' },
           'lock.taken': { target: 'filling' },
           registered: { target: 'free' },
         },
@@ -5301,7 +5340,7 @@ export namespace machines {
       | {
           /** The hold that the fill took, as `holds` counted it. */
           hold: number
-          /** The node refused a fill that carries the authorization, so it sent no transaction. */
+          /** The fill was refused or canceled before signing, so it sent no transaction. */
           type: 'fill.refused'
         }
       | {
@@ -5361,7 +5400,12 @@ export namespace machines {
               take()
               await ended
             },
-            { signal: controller.signal },
+            {
+              // The owner can fill, wait for its signature, then send. A waiter retires a
+              // local hold only past all three windows, even if its Worker dropped the timers.
+              ...(store.local && { lease: turnLimit + signLimit + turnLimit }),
+              signal: controller.signal,
+            },
           ),
         )
         .catch(take)
