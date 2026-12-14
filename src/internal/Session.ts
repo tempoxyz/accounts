@@ -1704,8 +1704,8 @@ export function create(options: create.Options): create.ReturnType {
         : overwritten
       // A session whose access key expired cannot act, so a usable `kept` stays.
       if (!next || Session.expired(next)) return 'kept' as const
-      const grant = context().grant
-      set(next, { grant: machines.storedGrant(grant, options.grantId, true) })
+      const current = context()
+      set(next, { grant: machines.storedGrant(current, options.grantId, true) })
       // A failed save rejects its change, so the instance holds `kept` again, as the store does.
       const saved = await (writes?.flush() ?? Promise.resolve()).then(
         () => true,
@@ -1713,7 +1713,7 @@ export function create(options: create.Options): create.ReturnType {
       )
       // A failed save rejects its change, unless a later sign-in replaced it.
       if (!saved) {
-        if (context().session === next) set(kept, { grant })
+        if (context().session === next) set(kept, { grant: current.grant })
         return 'kept' as const
       }
       // A context of an earlier release that holds `kept` can reject `overwritten`, so `kept`
@@ -2843,7 +2843,7 @@ export function create(options: create.Options): create.ReturnType {
                     // React Native provides getRandomValues without randomUUID.
                     id: crypto.randomUUID?.() ?? Bytes.toHex(Bytes.random(16)),
                     source: 'local',
-                    version: context().grant.version + 1,
+                    version: context().version + 1,
                   }
                 : undefined,
             saved: !!options.update && !!options.stored && !writes?.failed(),
@@ -4724,7 +4724,7 @@ export namespace machines {
           adopted: true,
           deferred: false,
           grant: event.session
-            ? storedGrant(context.grant, event.grantId, event.signIn)
+            ? storedGrant(context, event.grantId, event.signIn)
             : context.grant,
           loaded: true,
           // The next authorization renews the expired session that another tab emptied, or keeps
@@ -5310,7 +5310,7 @@ export namespace machines {
         id: string | undefined
         /** Whether this instance committed the grant or adopted it from the store. */
         source: 'adopted' | 'local'
-        /** The grant count. Token updates never advance it. */
+        /** The session version that issued or adopted this grant. A rollback restores the earlier grant and its version. */
         version: number
       }
       /**
@@ -6970,13 +6970,14 @@ export namespace machines {
 
   /** Returns the grant after adoption. For records without an identifier, only an account switch proves a new grant. */
   export function storedGrant(
-    current: session.Context['grant'],
+    context: Pick<session.Context, 'grant' | 'version'>,
     id: string | undefined,
     switched: boolean,
   ): session.Context['grant'] {
+    const current = context.grant
     if (id !== undefined && id === current.id) return current
     if (switched || id !== undefined)
-      return { id, source: 'adopted', version: current.version + 1 }
+      return { id, source: 'adopted', version: context.version + 1 }
     return id === current.id ? current : { ...current, id }
   }
 
@@ -6991,9 +6992,7 @@ export namespace machines {
     started: session.Snapshot,
   ) {
     const grant = snapshot.context.grant
-    return grant.version !== started.context.grant.version
-      ? grant.source
-      : undefined
+    return grant.version > started.context.version ? grant.source : undefined
   }
 
   /**

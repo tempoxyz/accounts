@@ -3588,7 +3588,7 @@ describe('machines.session', () => {
     for (const [name, previous, id, switched, adopted] of cases)
       test(name, () => {
         const grant = machines.storedGrant(
-          { id: previous, source: 'local', version: 1 },
+          { grant: { id: previous, source: 'local', version: 1 }, version: 1 },
           id,
           switched,
         )
@@ -3932,6 +3932,58 @@ describe('machines.session', () => {
 })
 
 describe('create', () => {
+  test('recognizes only a later sign-in after a failed session handoff', async () => {
+    const name = 'tempo-id:session'
+    const backing = Store.memory()
+    const options = {
+      chainId: () => 42431,
+      enabled: true,
+      name,
+      signOut: () => Promise.resolve(),
+      store: backing,
+    }
+    const failure = Promise.withResolvers<void>()
+    const reader = create({
+      ...options,
+      store: Store.from({
+        getItem: (key) => backing.getItem(key),
+        removeItem: (key) => backing.removeItem(key),
+        async setItem(key, value) {
+          const record = value as {
+            state?: { session?: { accessToken?: string } }
+          }
+          if (key === name && record.state?.session?.accessToken === 'other')
+            await failure.promise
+          await backing.setItem(key, value)
+        },
+      }),
+    })
+    const writer = create(options)
+    const issued = Date.now()
+    const session = (token: string, index: number) =>
+      Session.from({
+        accessToken: token,
+        expiresAt: issued + 60000 + index,
+        receivedAt: issued + index,
+        refreshToken: token,
+        user: { email: 'user@example.org', id: 'user_1' },
+      })
+    await reader.load()
+    await writer.change().commit(session('other', 2))
+    await reader.change().commit(session('held', 1))
+    await expect.poll(() => reader.get()?.accessToken).toBe('other')
+    const started = reader.actor!.getSnapshot()
+
+    failure.reject(new Error('store unavailable'))
+    await expect.poll(() => reader.get()?.accessToken).toBe('held')
+    const rolledBack = machines.granted(reader.actor!.getSnapshot(), started)
+    await reader.change().commit(session('next', 3))
+    const completed = machines.granted(reader.actor!.getSnapshot(), started)
+
+    expect(completed).toMatchInlineSnapshot(`"local"`)
+    expect(rolledBack).toMatchInlineSnapshot(`undefined`)
+  })
+
   test('reads the store again at a load after a failed preload with `retry`', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
