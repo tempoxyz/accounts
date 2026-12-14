@@ -167,6 +167,20 @@ describe('Store.postgres', () => {
     `)
   })
 
+  test('behavior: the same store creates its table again after a database reset', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    await store.setItem('session', 'first')
+    await database.exec('drop table tempo_id_store')
+
+    await store.setItem('session', 'second')
+
+    expect(await store.getItem('session')).toMatchInlineSnapshot(`"second"`)
+  })
+
   test('behavior: the first operations of two replicas on a missing table each land, with one creation for each replica', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())

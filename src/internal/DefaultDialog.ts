@@ -538,6 +538,8 @@ export function plugin(): Dialog {
           const canReserve =
             browser &&
             hasTarget(context.config, context.session.get(), parameters) &&
+            (parameters.limits !== undefined ||
+              parameters.scopes !== undefined) &&
             validLimits(parameters.limits)
           const reserved = canReserve
             ? PopupWindow.reserve(context.config, {

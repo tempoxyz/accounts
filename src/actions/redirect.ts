@@ -38,7 +38,9 @@ import type {
  * failed removal rejects. A callback that denies the
  * redirect, such as `error=access_denied`, throws a `RequestError` with that `code` and status 0.
  * For an unsolicited code, cleanup keeps only the registered callback parameters present in the URL.
- * The result carries an access key when `start` received `accessKey`.
+ * A callback with stored state but no code, error, or guest selection throws a `RequestError` with
+ * `invalid_request` and the `field` `code`. The result carries an access key when `start`
+ * received `accessKey`.
  *
  * If the tab redeemed its code and `store` holds no state of the redirect, such as after another
  * tab completed it, it revokes the code's refresh token and throws a `RequestError` with
@@ -223,7 +225,7 @@ export function complete(
       if (silent && SignIn.interactive(error)) SignIn.markSilent(error)
       throw error
     }
-    if (!url.searchParams.has('code') || !stored) {
+    if (!stored) {
       await removed
       // The code of a redirect of an earlier version stays unredeemed, so the app signs in again.
       if (legacy && url.searchParams.has('code')) {
@@ -239,11 +241,7 @@ export function complete(
       // A callback of a redirect that this tab started, whose state the store lost, such as a store
       // in memory that the page load emptied, is a sign-in that no session keeps. A crafted link
       // carries no such mark. The code stays unredeemed, so the session stays as it was.
-      if (
-        started !== undefined &&
-        stored == null &&
-        url.searchParams.has('code')
-      )
+      if (started !== undefined && url.searchParams.has('code'))
         throw new RequestError({
           code: 'invalid_request',
           field: 'state',

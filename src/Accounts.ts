@@ -39,6 +39,8 @@ import * as CliStore from './internal/CliStore.js'
 import type * as Core from './internal/Core.js'
 import * as Refresh from './internal/Refresh.js'
 import * as DefaultStore from './internal/DefaultStore.js'
+// The request of `session.fetch` is small, so its first call loads no chunk.
+import * as Fetch from './internal/Fetch.js'
 import * as Hint from './internal/Hint.js'
 import * as Login from './internal/Login.js'
 import * as InstanceChain from './internal/InstanceChain.js'
@@ -211,14 +213,15 @@ export class LocalSessionError extends Error {
 
 /**
  * A backend's `complete` received a session ID without a redirect in progress, such as a callback
- * that arrived twice, or more than 10 minutes after `start`. Start the sign-in again.
+ * that arrived twice, or more than 10 minutes after `start`, or 20 with `funding`. Start the
+ * sign-in again.
  */
 export class PendingNotFoundError extends Error {
   override readonly name = 'Accounts.PendingNotFoundError'
 
   constructor() {
     super(
-      'No sign-in in progress for this session ID, or it started more than 10 minutes ago. Start the sign-in again.',
+      'No sign-in in progress for this session ID, or it started more than 10 minutes ago, or 20 with a funding hint. Start the sign-in again.',
     )
   }
 }
@@ -3858,17 +3861,10 @@ export function create<
               .finally(() => signal.removeEventListener('abort', abort))
           })
         }
-        // Capture the active or renewing session before loading the fetch action so a renewal or
-        // sign-in that commits during the chunk load cannot supply another user's or audience's
-        // token to this request.
+        // Capture the active or renewing session at the call, so a renewal or sign-in that commits
+        // during the read of the store cannot supply another user's or audience's token to this
+        // request.
         const captured = context.session.renewing() ?? context.session.get()
-        // Load the fetch action before selecting an access token so a slow first chunk load cannot
-        // age a near-expiry token before the request leaves.
-        const Actions = await until(
-          import('./internal/Actions.js').catch((error: unknown) =>
-            Api.unloaded(error, { noun: 'request' }),
-          ),
-        )
         // The refresh beside the request, for an access token that expires within 30 seconds.
         let beside: Promise<Session.Any | undefined> | undefined
         const initial = await until(
@@ -4004,7 +4000,7 @@ export function create<
             refreshed && context.session.get()?.accessToken === renewed
               ? refused.check(key, renewed)
               : undefined
-          const resent = await Actions.fetch(config, {
+          const resent = await Fetch.fetch(config, {
             ...request,
             accessToken: renewed,
             nonces,
@@ -4047,7 +4043,7 @@ export function create<
           return resent
         }
 
-        const response = await Actions.fetch(config, {
+        const response = await Fetch.fetch(config, {
           ...request,
           accessToken: token,
           nonces,

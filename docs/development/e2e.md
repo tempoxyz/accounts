@@ -286,6 +286,8 @@ One build serves every page. The server answers each path with the app's entry, 
 | `/mpp/`           | `dialog()`, then `mpp()`: each control pays one route of the MPP app                     |
 | `/wagmi/`         | The `tempoId` connector of a wagmi config: "Connect" signs in through the dialog         |
 
+On `/redirect/`, a callback with pending state but no code, error, or guest selection shows `invalid_request` without a token exchange.
+
 The page's query sets the options that a spec varies. Tempo ID matches a redirect URI exactly, so a page that is its own redirect URI, such as `/redirect/`, returns without its query. Its query thus sets only the request items of "Sign in" and the options of "Deposit".
 
 | Parameter          | Effect                                                                          |
@@ -297,6 +299,7 @@ The page's query sets the options that a spec varies. Tempo ID matches a redirec
 | `default=1`        | On `/`, the instance receives the default dialog, with no sign-in plugin        |
 | `deposit`          | The options of the page's "Deposit" control, as JSON                            |
 | `dpop=1`           | A DPoP key binds the tokens. The page keeps the key in IndexedDB                |
+| `example=1`        | On `/wagmi/`, the page shows the controls of the wagmi example                  |
 | `expiry`           | The expiry of each access key, such as `15s`. Defaults to `1d`                  |
 | `funding`          | The amount that a sign-in needs in the Tempo Account, as JSON                   |
 | `instanceResource` | The registered resource that the instance names for each request                |
@@ -424,6 +427,7 @@ A spec verifies each signature in its own process, as an app's backend does, and
 
 Playwright starts Chromium without its popup blocker. The suite keeps the blocker, as a user's browser does, so a popup opens only within a click. The config sets `channel: 'chromium'`, since Playwright's headless shell has no popup blocker.
 
+- The popup spec closes the blank window while the app prepares a challenge. It checks that the call rejects and the challenge signal aborts.
 - `start` clicks, so the call that it starts holds a gesture.
 - Playwright's `evaluate` and `dispatchEvent` hold a gesture too. `call` evaluates through the DevTools protocol, which holds none.
 - A click's gesture lasts a few seconds. `idle` waits for its end, before a call that must open no window by itself.
