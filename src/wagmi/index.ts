@@ -973,6 +973,63 @@ type Refusal = {
 }
 
 /**
+ * Returns a disconnect dispatch that calls every listener, then rethrows the first listener error.
+ * wagmi owns the emitter. Keep its registration order, one-shot removal, and callback identity for
+ * `off`, so a failed listener neither skips nor repeats another listener.
+ */
+function disconnectDispatch(
+  emitter: Parameters<CreateConnectorFn>[0]['emitter'],
+) {
+  type Listener = (event: { uid: string }) => void
+  const wrapped = new WeakMap<Listener, Listener>()
+  let errors: unknown[] | undefined
+
+  function wrap(listener: Listener) {
+    const existing = wrapped.get(listener)
+    if (existing) return existing
+    function invoke(this: unknown, event: { uid: string }) {
+      try {
+        listener.call(this, event)
+      } catch (error) {
+        if (!errors) throw error
+        errors.push(error)
+      }
+    }
+    wrapped.set(listener, invoke)
+    return invoke
+  }
+
+  for (const method of ['on', 'once'] as const) {
+    const register = emitter[method].bind(emitter)
+    emitter[method] = (event, listener) => {
+      if (event === 'disconnect')
+        register('disconnect', wrap(listener as Listener))
+      else register(event, listener)
+    }
+  }
+  const off = emitter.off.bind(emitter)
+  emitter.off = (event, listener) => {
+    if (event === 'disconnect')
+      off(
+        'disconnect',
+        wrapped.get(listener as Listener) ?? (listener as Listener),
+      )
+    else off(event, listener)
+  }
+
+  return () => {
+    const previous = errors
+    errors = []
+    try {
+      emitter.emit('disconnect')
+      if (errors.length) throw errors[0]
+    } finally {
+      errors = previous
+    }
+  }
+}
+
+/**
  * Returns a connector over the instance that `source.create` returns. The connector calls it once,
  * at the first use of the instance.
  */
@@ -1038,6 +1095,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // next `disconnect` calls the connector again, whose sign-out then revokes the refresh token. The
     // next sign-out or sign-in of the instance itself ends that connection too.
     const disconnects = createActor(machines.disconnect).start()
+    const endConnection = disconnectDispatch(config.emitter)
     // The `connect` calls with `chainId` that switched the chain, so a failed one selects the
     // earlier chain again.
     const connects = createActor(machines.connect).start()
@@ -1676,11 +1734,6 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       onSignOut()
     }
 
-    /** Emits the end of wagmi's connection to wagmi. */
-    function endConnection() {
-      config.emitter.emit('disconnect')
-    }
-
     /** Emits the end of the session to the providers' listeners. */
     function onSignOut() {
       const error = new Provider.DisconnectedError({
@@ -2244,15 +2297,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         if (!context!.session.get()) {
           const ended = disconnects.getSnapshot().matches('settled')
           disconnects.send({ type: 'signOut.end' })
-          if (!ended) {
-            try {
-              endConnection()
-            } catch (error) {
-              // A listener can throw before wagmi receives the event. Let the next call retry.
-              disconnects.send({ type: 'dispatch.fail' })
-              throw error
-            }
-          }
+          if (!ended) endConnection()
           return
         }
         // A sign-in that commits during the sign-out holds a new session, which stays connected.
@@ -2614,7 +2659,6 @@ export namespace machines {
       },
       settled: {
         on: {
-          'dispatch.fail': { target: 'signingOut' },
           'connection.start': { target: 'signingOut' },
           'signOut.end': [
             { actions: 'finish', guard: 'last', target: 'idle' },
@@ -2666,10 +2710,6 @@ export namespace machines {
 
     /** An event of a connector. */
     type Event =
-      | {
-          /** A listener threw before disconnect dispatch finished. */
-          type: 'dispatch.fail'
-        }
       | {
           /** wagmi connected this connector here, at a `connect`, a `reconnect`, or a sign-in. */
           type: 'connection.start'

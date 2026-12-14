@@ -1443,7 +1443,7 @@ describe('tempoId', () => {
     expect(getConnection(config).connector?.id).toMatchInlineSnapshot(`"mock"`)
   })
 
-  test('retries interrupted delivery on the second overlapping disconnect', async () => {
+  test('delivers one disconnect when a listener before wagmi throws', async () => {
     const tab = tabs()
     const first = tab()
     await connect(first, { connector: first.connectors[0]!, signIn })
@@ -1467,6 +1467,33 @@ describe('tempoId', () => {
       ]
     `)
     expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
+  test('does not replay a disconnect when a listener after wagmi throws', async () => {
+    const tab = tabs()
+    const first = tab()
+    await connect(first, { connector: first.connectors[0]!, signIn })
+    const config = tab()
+    const connector = config.connectors[0]!
+    await reconnect(config)
+    const events: string[] = []
+    connector.emitter.on('disconnect', () => events.push('first'))
+    connector.emitter.once('disconnect', () => {
+      throw new Error('Interrupted.')
+    })
+    connector.emitter.on('disconnect', () => events.push('last'))
+
+    const results = await Promise.allSettled([
+      connector.disconnect(),
+      connector.disconnect(),
+    ])
+
+    expect(events).toEqual(['first', 'last'])
+    expect(results.map((result) => result.status).sort()).toEqual([
+      'fulfilled',
+      'rejected',
+    ])
+    expect(getConnection(config).status).toBe('disconnected')
   })
 
   test('disconnects again after an app disconnect listener throws', async () => {
@@ -4904,8 +4931,6 @@ describe('machines.disconnect', () => {
       snapshot: machines.disconnect.Snapshot,
     ) => readonly machines.disconnect.Event[]
   } = {
-    'dispatch.fail': (snapshot) =>
-      snapshot.matches('settled') ? [{ type: 'dispatch.fail' }] : [],
     'connection.start': () => [{ type: 'connection.start' }],
     'session.change': () => [
       { addressed: false, type: 'session.change' },
@@ -4929,7 +4954,6 @@ describe('machines.disconnect', () => {
   const traversal = {
     events: (snapshot: machines.disconnect.Snapshot) => [
       ...events['connection.start'](snapshot),
-      ...events['dispatch.fail'](snapshot),
       ...events['session.change'](snapshot),
       ...events['session.clear'](snapshot),
       ...events['session.end'](snapshot),
