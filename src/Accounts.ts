@@ -211,14 +211,15 @@ export class LocalSessionError extends Error {
 
 /**
  * A backend's `complete` received a session ID without a redirect in progress, such as a callback
- * that arrived twice, or more than 10 minutes after `start`. Start the sign-in again.
+ * that arrived twice, or more than 10 minutes after `start`, or 20 with `funding`. Start the
+ * sign-in again.
  */
 export class PendingNotFoundError extends Error {
   override readonly name = 'Accounts.PendingNotFoundError'
 
   constructor() {
     super(
-      'No sign-in in progress for this session ID, or it started more than 10 minutes ago. Start the sign-in again.',
+      'No sign-in in progress for this session ID, or it started more than 10 minutes ago, or 20 with a funding hint. Start the sign-in again.',
     )
   }
 }
