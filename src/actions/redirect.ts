@@ -242,7 +242,9 @@ export function complete(
               const removed = new Map<string, number>()
               for (const value of url.searchParams.getAll(name))
                 removed.set(value, (removed.get(value) ?? 0) + 1)
+              const kept = new Map<string, number>()
               for (const value of clean.searchParams.getAll(name)) {
+                kept.set(value, (kept.get(value) ?? 0) + 1)
                 const n = removed.get(value)
                 if (n === 1) removed.delete(value)
                 else if (n) removed.set(value, n - 1)
@@ -251,9 +253,13 @@ export function complete(
               const values = route.searchParams.getAll(name)
               route.searchParams.delete(name)
               for (const value of values) {
-                const n = removed.get(value)
-                if (n) removed.set(value, n - 1)
-                else route.searchParams.append(name, value)
+                // A rewrite can repeat a callback value. Keep only its registered copies.
+                if (removed.has(value)) {
+                  const n = kept.get(value)
+                  if (!n) continue
+                  kept.set(value, n - 1)
+                }
+                route.searchParams.append(name, value)
               }
             }
           }

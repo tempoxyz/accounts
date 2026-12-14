@@ -606,7 +606,7 @@ test.describe('redirect', () => {
           __N: true,
           as: location.pathname + location.search + location.hash,
           key: 'checkout',
-          url: '/[tab]?tab=send&guest=preview&guest=preview&code=forged&iss=id&state=app&state=forged#amount',
+          url: '/[tab]?tab=send&guest=preview&guest=preview&code=forged&code=forged&iss=id&state=app&state=forged#amount',
         },
         '',
       )
