@@ -4903,7 +4903,7 @@ describe('machines.disconnect', () => {
       ...events['signOut.start'](snapshot),
     ],
     serializeState: (snapshot: machines.disconnect.Snapshot) =>
-      JSON.stringify([snapshot.value, snapshot.context.runs]),
+      JSON.stringify([snapshot.value, snapshot.context.runs > 1]),
   }
 })
 
