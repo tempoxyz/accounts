@@ -273,6 +273,12 @@ export function authenticators(context: BrowserContext) {
           signCount: credential.signCount,
         }))
       },
+      async presence(enabled) {
+        await session.send('WebAuthn.setAutomaticPresenceSimulation', {
+          authenticatorId,
+          enabled,
+        })
+      },
       async verifies(isUserVerified) {
         await session.send('WebAuthn.setUserVerified', {
           authenticatorId,
@@ -320,6 +326,8 @@ export declare namespace authenticator {
   type ReturnType = {
     /** Returns each passkey that the authenticator holds. */
     credentials: () => Promise<readonly Credential[]>
+    /** Sets whether the authenticator answers a pending request without user input. */
+    presence: (enabled: boolean) => Promise<void>
     /**
      * Sets whether the authenticator verifies the user. An authenticator that does not rejects each
      * ceremony with `NotAllowedError`, as a user who dismisses the prompt does.
