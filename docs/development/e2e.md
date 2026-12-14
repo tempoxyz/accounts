@@ -331,6 +331,8 @@ Each page shows the same parts, which a spec reads and drives:
 
 To cover another option, add a parameter or a control to the page, not a second build.
 
+If two `connect` calls start together, the second can select the original chain while the first switch waits. If both fail, the connector keeps the original chain. The connector tests in [`src/wagmi/index.test.ts`](../../src/wagmi/index.test.ts) cover this case.
+
 The wagmi page shows the outcome of each hook of wagmi as the other pages show an action's. Its "Send OUSD" form sends with `Hooks.token.useTransferSync` of `wagmi/tempo`. "Sign out of the instance" calls the instance's own `signOut`, so a spec asserts that wagmi follows the session. With `second=1`, "Switch to the second chain" calls `useSwitchChain`, and `#chain` shows the chain of `useChainId`.
 
 To check a change of spending limit, get the connector's provider with `getProvider({ chainId })` after the connection. Subscribe to `accountsChanged`, then request another access key for the same account with a higher limit. The provider returns the same address from `eth_accounts` and emits no `accountsChanged` event.
