@@ -174,10 +174,11 @@ export function preload(auth: Config, options: preload.Options = {}): void {
   // A sign-in that holds the dialog keeps its own frame for the next one, so the preload waits for
   // it to end, and loads only if it kept none.
   // Check the URI at the call site, not in the event that later resumes the preload.
+  const request = { redirectUri, whenVisible: options.whenVisible }
   const eligible = framed(auth, { redirectUri }) && !pushes(auth)
   if (machines.running(slot(auth).getSnapshot()))
     return slot(auth).send({
-      options: { ...options, redirectUri },
+      options: request,
       type: 'queue',
     })
   slot(auth).send({ type: 'discard' })
@@ -187,7 +188,7 @@ export function preload(auth: Config, options: preload.Options = {}): void {
   if (!document.body) {
     document.addEventListener(
       'DOMContentLoaded',
-      () => preload(auth, options),
+      () => preload(auth, request),
       {
         once: true,
       },
@@ -197,15 +198,15 @@ export function preload(auth: Config, options: preload.Options = {}): void {
   // A resource supplied only at sign-in can need the frame’s report too. Load eagerly unless
   // the caller opts into waiting for the page to show.
   if (
-    options.whenVisible &&
+    request.whenVisible &&
     document.visibilityState === 'hidden' &&
     visibility() &&
     resources(auth).length === 0
   )
-    return slot(auth).send({ options, type: 'defer' })
+    return slot(auth).send({ options: request, type: 'defer' })
   slot(auth).send({
     entry: {
-      options,
+      options: request,
       redirectUri,
       sheet: Sheet.create({
         onDropped: (callback) => revokeDropped(auth, callback),

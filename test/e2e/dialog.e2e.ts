@@ -405,6 +405,18 @@ test.describe('dialog', () => {
     await expect(Playwright.frame(page)).toHaveCount(1)
     await capture('visible preload')
 
+    await test.step('keeps the callback from the call even if the app reuses its options', async () => {
+      await hidden()
+      await Playwright.start(page, { name: 'Defer the isolated callback' })
+      await expect(Playwright.frame(page)).toHaveCount(0)
+      await show()
+      await expect(Playwright.frame(page)).toHaveAttribute(
+        'src',
+        /redirect_uri=.*isolated/,
+      )
+      await capture('original callback')
+    })
+
     await hidden()
     await Playwright.start(page, { name: 'Preload the isolated callback' })
     const frame = Playwright.frame(page)

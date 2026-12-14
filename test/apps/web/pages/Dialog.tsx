@@ -74,6 +74,15 @@ export async function start() {
     actions: {
       'Count live readers': () =>
         Promise.resolve(readers.filter((reader) => reader.deref()).length),
+      'Defer the isolated callback': () => {
+        const options = {
+          redirectUri: new URL('/isolated/', location.origin).href,
+          whenVisible: true,
+        }
+        Actions.dialog.preload(accounts.config, options)
+        options.redirectUri = '/callback'
+        return Promise.resolve()
+      },
       'Drop instances': async () => {
         const options = await App.options()
         for (let i = 0; i < 20; i++) {
