@@ -1473,9 +1473,10 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
        * the instance chain's. Empty while signed out.
        */
       async function accountsOf(): Promise<readonly Address.Address[]> {
-        if (!(await restoredSession())) return []
-        const address = currentAddress()
-        return address ? [address] : []
+        const address = (await restoredSession()) && currentAddress()
+        if (address) return [address]
+        reported.delete(listeners)
+        return []
       }
 
       /** Returns the account of the held session on the provider's chain, without a restore. */
@@ -1527,10 +1528,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         if (session) {
           // Resolve the same signer as the client, without starting a client or its background work.
           try {
-            if (!Session.expired(session)) {
+            const instance = getInstance()
+            const options = instance.viem[settings as never] as viem.Settings
+            if (!Session.expired(session) && options.chain(chainId)) {
               const address = Session.guest(session)
                 ? session.address
-                : Signer.fromSession(getInstance().config, session, {
+                : Signer.fromSession(instance.config, session, {
                     chainId,
                     signer: 'fallback',
                   })?.address

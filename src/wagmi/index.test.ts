@@ -129,6 +129,54 @@ describe('tempoId', () => {
     },
   )
 
+  test.each(['creation', 'account read'])(
+    'reports a named account when its chain was unavailable at %s',
+    async (phase) => {
+      const chain = { ...tempo, id: 123456 }
+      let available = phase === 'account read'
+      let context: Plugin.Context
+      const config = createConfig({
+        chains,
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              viem((id) => (available && id === chain.id ? { chain } : {})),
+              Plugin.from({
+                id: 'capture',
+                setup(value) {
+                  context = value
+                },
+              }),
+            ],
+            store: await sessionStore(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports,
+      })
+      const connector = config.connectors[0]!
+      await reconnect(config)
+      const provider = await connector.getProvider({ chainId: chain.id })
+      const changes: string[] = []
+      provider.on('accountsChanged', (accounts) => changes.push(...accounts))
+      if (phase === 'account read') {
+        available = false
+        expect(
+          await provider.request({ method: 'eth_accounts' }),
+        ).toMatchInlineSnapshot(`[]`)
+      }
+
+      available = true
+      const session = context!.session.get()!
+      await context!.session.change().commit(Session.from({ ...session }))
+      const accounts = await provider.request({ method: 'eth_accounts' })
+
+      expect(accounts.length).toMatchInlineSnapshot(`1`)
+      await expect.poll(() => changes).toEqual(accounts)
+    },
+  )
+
   test("keeps a named provider's account when a new access key raises its limit", async () => {
     const config = createConfig({
       chains,
