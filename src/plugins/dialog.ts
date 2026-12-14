@@ -859,7 +859,8 @@ export function create<const options extends dialog.Options = {}>(
          * session's access key. The page shows the change, and the account's owner signs on it, a
          * passkey included, so any app changes its own access key without `tempo-id:sign`. It takes
          * the parameters of `revokeAccessKey`, with `limits` and `scopes` as `viem.accessKey` names
-         * them, and throws the errors of `revokeAccessKey`.
+         * them, and throws the errors of `revokeAccessKey`. Without either option, it throws
+         * `Accounts.RequestError` with `invalid_field` before the dialog opens.
          *
          * @example
          * ```ts
@@ -892,7 +893,9 @@ export function create<const options extends dialog.Options = {}>(
             const redirectUri =
               parameters.redirectUri ?? backendRedirectUri(config)
             const limits = parameters.limits ?? []
-            const validLimits =
+            const validChange =
+              (parameters.limits !== undefined ||
+                parameters.scopes !== undefined) &&
               limits.every((entry) => entry.limit >= 0n) &&
               limits.every(
                 (entry, index) =>
@@ -904,7 +907,7 @@ export function create<const options extends dialog.Options = {}>(
                         entry.token.toLowerCase(),
                     ),
               )
-            if (validLimits)
+            if (validChange)
               reserved ??= PopupWindow.reserve(config, {
                 mode,
                 redirectUri,

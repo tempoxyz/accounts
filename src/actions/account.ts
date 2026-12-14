@@ -1446,9 +1446,9 @@ export declare namespace revokeAccessKeys {
  *     names.
  *   - `invalid_field`: The access key is revoked, with `field: "address"`. Or a token of `limits`
  *     is one that the access key has no limit of, or appears twice, with `field` on that token. Or
- *     the request names neither `limits` nor `scopes`, or a field is malformed. A negative limit,
- *     with `field` on that limit, and a token that appears twice throw before any request in every
- *     `mode`, so a dialog opens no window.
+ *     a field is malformed. If the request names neither `limits` nor `scopes`, the error names
+ *     `field: "update"`. This omission, a negative limit, and a token that appears twice throw
+ *     before any request in every `mode`, so a dialog opens no window.
  *   - An [access key rule](https://github.com/tempoxyz/id/blob/main/docs/errors.md#access-key-rules),
  *     such as `invalid_recipients`, with `field` on the scope, such as `scopes.0.recipients`.
  *   - `access_key_changing`: Another request changes the same limit or the scopes of the access
@@ -1494,6 +1494,15 @@ export async function updateAccessKey<const mode extends updateAccessKey.Mode>(
     const { accessKey, account, chainId } = options
     // The type parameter follows the caller's `mode`. The union of every mode narrows on it.
     const delivery: updateAccessKey.Options = options
+
+    if (options.limits === undefined && options.scopes === undefined)
+      throw new RequestError({
+        code: 'invalid_request',
+        field: 'update',
+        message: 'Missing access key change. Pass `limits`, `scopes`, or both.',
+        reason: 'invalid_field',
+        status: 0,
+      })
 
     // Tempo ID refuses a negative limit and two limits on one token, so they are refused before any
     // request, and a dialog opens no window, as a sign-in refuses them.

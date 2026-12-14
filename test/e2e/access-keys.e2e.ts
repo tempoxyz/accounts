@@ -267,6 +267,21 @@ test.describe('access keys', () => {
           return key
         })
 
+      await test.step('refuses an empty change without a popup', async () => {
+        const name = 'Update without limits or scopes'
+        const popups: Page[] = []
+        const record = (popup: Page) => popups.push(popup)
+        page.on('popup', record)
+        await Playwright.start(page, { name })
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: { reason: 'invalid_field', status: 0 },
+        })
+        page.off('popup', record)
+        expect(popups).toHaveLength(0)
+        await capture('empty change')
+      })
+
       await test.step('approves a limit of 50 OUSD on the page of a popup', async () => {
         const name = 'Update the access key to a limit of 50'
         const window = await Playwright.popup(page, {

@@ -64,6 +64,8 @@ export async function start(options: start.Options = {}) {
         ),
       'Update the access key to a limit of 50': () =>
         accounts.dialog.updateAccessKey({ ...mode, limits: [App.limit] }),
+      'Update without limits or scopes': () =>
+        accounts.dialog.updateAccessKey(mode),
     },
   })
 }
