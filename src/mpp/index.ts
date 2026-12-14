@@ -1215,10 +1215,9 @@ export function mpp(options: mpp.Options = {}) {
         const { clientId, maxAmount, maxDeposit, mode } = settings
         const accessKey = AccessKey.from(current.accessKey)
         // The store read of the access key's registration runs beside the request, and the access
-        // key's fill waits for it. A connection lists every access key that the API holds in
-        // `accessKeys`, so only the mark of its `accessKey` is read.
+        // key's fill waits for it. A fixed session pays only with its active access key.
         registrations.hydrate(
-          'resource' in current ? { accessKey: current.accessKey } : current,
+          overrides.session ? { accessKey: current.accessKey } : current,
         )
         // Another instance on the store, such as another process of a server, signs out without a
         // message to this one, so a charge of the instance's session reads the store before the
@@ -2117,8 +2116,8 @@ export declare namespace mpp {
     account?: Address.Address | undefined
     /**
      * A fixed session, such as one that `accounts.backend.get` returns, or an API's connection from
-     * `accounts.connections.connect`, whose access key pays. Defaults to the instance's session, read at
-     * each payment.
+     * `accounts.connections.connect`, whose active access key pays. The payer reads only its registration
+     * mark. Defaults to the instance's session, read at each payment.
      */
     session?: Pick<Session.Any, 'accessKey'> | undefined
     /**
