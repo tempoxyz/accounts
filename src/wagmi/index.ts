@@ -1096,9 +1096,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         if (!signIn && !fallback) throw new SignInRequiredError()
         // The session machine counts each sign-in, so a count that grew shows a sign-in that set a
         // session, which a sign-out can end before the read below.
-        const signIns = InternalSession.machines.signIns(
-          instance.session.actor.getSnapshot(),
-        )
+        const started = instance.session.actor.getSnapshot().context
         try {
           if (signIn)
             await signIn(instance as tempoId.Instance<plugins>, { accessKey })
@@ -1115,13 +1113,13 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           return next
         }
 
-        // A refresh replaces the held session without a sign-in. Only a sign-in advances the count.
+        // A headless authorization commits a grant without an interactive sign-in. A refresh does neither.
         const next = await instance.session.get()
         if (!current && next) return next
+        const settled = instance.session.actor.getSnapshot().context
         if (
-          InternalSession.machines.signIns(
-            instance.session.actor.getSnapshot(),
-          ) === signIns
+          settled.signIns === started.signIns &&
+          settled.grants === started.grants
         )
           return undefined
         if (!next || next === current) throw new Accounts.SupersededError()
@@ -2207,10 +2205,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           throw error
         })
         connects.send({ attempt, type: 'connect.end' })
+        // wagmi reads `change` only once `connect` returns. Honor a replacement or sign-out
+        // that landed while the account read or a superseded sign-in settled.
+        const session = context!.session.get()
+        if (!session) throw new Accounts.SupersededError()
+        const held = addressOf(session) ?? address
         disconnects.send({ type: 'connection.start' })
-        // wagmi reads `change` only once `connect` returns, so a session that another tab saves
-        // during the call, such as at an overlapping sign-in, connects in place of the call's own.
-        const held = addressOf(context!.session.get()) ?? address
         return {
           accounts: withCapabilities
             ? [{ address: held, capabilities: {} }]

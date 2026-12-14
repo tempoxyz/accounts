@@ -4694,7 +4694,10 @@ export namespace machines {
         authorizations: args.context.authorizations + 1,
       })),
       /** Clears the signed-out mark after a change committed a session that is no update. */
-      commit: assign({ marked: false }),
+      commit: assign((args) => ({
+        grants: args.context.grants + 1,
+        marked: false,
+      })),
       /** Counts an authorization's `before` that started. */
       preflight: assign((args) => ({
         preflights: args.context.preflights + 1,
@@ -5085,6 +5088,7 @@ export namespace machines {
       delegations: 0,
       exclusives: 0,
       expired: undefined,
+      grants: 0,
       lapsed: undefined,
       loaded: false,
       logouts: {
@@ -5247,6 +5251,8 @@ export namespace machines {
        * Another session in `session` leaves it stale.
        */
       expired: Session.Any | undefined
+      /** The number of locally committed sign-ins or authorizations, excluding token updates. */
+      grants: number
       /**
        * The saved session that a status subscription's load found expired. The instance never held
        * it with a valid access key, so `session.subscribe` listeners never receive it. Another

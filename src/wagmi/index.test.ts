@@ -1719,45 +1719,52 @@ describe('tempoId', () => {
     `)
   })
 
-  test('rejects an incomplete sign-in when a refresh replaces the held tokens', async () => {
-    let context: Plugin.Context
-    const config = createConfig({
-      chains,
-      connectors: [
-        tempoId({
-          clientId: 'https://app.example.com',
-          plugins: [
-            email(),
-            Plugin.from({
-              id: 'capture',
-              setup(value) {
-                context = value
-              },
-            }),
-          ],
-          store: await sessionStore(),
-          url: 'http://127.0.0.1:9',
-        }),
-      ],
-      transports,
-    })
-    const connector = config.connectors[0]!
+  test.each([
+    { kind: 'refresh', succeeds: false },
+    { kind: 'authorize', succeeds: true },
+  ] as const)(
+    'checks a $kind commit during sign-in over a held session',
+    async ({ kind, succeeds }) => {
+      let context: Plugin.Context
+      const config = createConfig({
+        chains,
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              email(),
+              Plugin.from({
+                id: 'capture',
+                setup(value) {
+                  context = value
+                },
+              }),
+            ],
+            store: await sessionStore(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports,
+      })
+      const connector = config.connectors[0]!
 
-    const result = await connect(config, {
-      accessKey: false,
-      connector,
-      signIn: async () => {
-        const held = context.session.get()!
-        if (!Session.tempoId(held))
-          throw new Error('Expected a Tempo ID session.')
-        await context.session
-          .change({ update: true })
-          .commit(Session.from({ ...held, accessToken: 'next-token' }))
-      },
-    }).catch((error: Error) => error.name)
+      const result = await connect(config, {
+        accessKey: false,
+        connector,
+        signIn: async () => {
+          const held = context.session.get()!
+          if (!Session.tempoId(held))
+            throw new Error('Expected a Tempo ID session.')
+          await context.session
+            .change(kind === 'refresh' ? { update: true } : { restore: true })
+            .commit(Session.from({ ...held, accessToken: 'next-token' }))
+        },
+      }).catch((error: Error) => error.name)
 
-    expect(result).toMatchInlineSnapshot(`"wagmi.SignInIncompleteError"`)
-  })
+      if (succeeds) expect(typeof result).toMatchInlineSnapshot(`"object"`)
+      else expect(result).toMatchInlineSnapshot(`"wagmi.SignInIncompleteError"`)
+    },
+  )
 
   test('throws `Accounts.SupersededError` from `connect` when a sign-out ends the session that its sign-in set', async () => {
     const holder: { context?: Plugin.Context } = {}
