@@ -85,8 +85,11 @@ export class NodeRequiredError extends Error {
  * write renames a temporary file beside the file, `<path>.<uuid>.tmp`, over it, and a failed write
  * removes that file. If a process ends before its rename, such as at a crash, the next write removes
  * its temporary file once it is older than 10 seconds, since it holds the tokens. Each value is
- * stored as ox's `Json`, so a `bigint` survives. A read skips an expired entry, and a
- * write deletes the expired entries. A removal of an absent entry, and a write of the value and
+ * stored as ox's `Json`, so a `bigint` survives. Every string can name an entry, including
+ * `constructor` and `__proto__`.
+ *
+ * A read skips an expired entry, and a write deletes the expired entries.
+ * A removal of an absent entry, and a write of the value and
  * expiry that an entry holds, such as a second sign-out's, write nothing, and create no file or
  * folder. `takeItem` reads and deletes an entry under the lock, so of several processes on
  * the file, one takes each value. `lock` holds a lock file of its key beside the file,
@@ -151,9 +154,8 @@ export function create(path?: string): Store.Store {
       if ((error as { code?: unknown }).code === 'ENOENT') return undefined
       throw error
     })
-    if (text === undefined) return {}
-
     const entries = (() => {
+      if (text === undefined) return {}
       try {
         return StoreValue.decode(text)
       } catch {
@@ -167,6 +169,8 @@ export function create(path?: string): Store.Store {
       Array.isArray(entries)
     )
       throw new InvalidFileError({ path: target })
+    // Only stored keys count as entries, and a write to `__proto__` must create an entry.
+    Object.setPrototypeOf(entries, null)
     return entries as Record<string, Expiry.Entry<unknown>>
   }
 
