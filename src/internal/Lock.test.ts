@@ -48,6 +48,43 @@ describe('create', () => {
     `)
   })
 
+  test('retires only the expired owner and ignores its late release', async () => {
+    const lock = Lock.create()
+    const endFirst = Promise.withResolvers<void>()
+    const secondStarted = Promise.withResolvers<void>()
+    const endSecond = Promise.withResolvers<void>()
+    const calls: string[] = []
+    const first = lock('key', () => endFirst.promise, { lease: 20 })
+    const second = lock(
+      'key',
+      async () => {
+        calls.push('second')
+        secondStarted.resolve()
+        await endSecond.promise
+        calls.push('second ended')
+      },
+      { lease: 10_000 },
+    )
+    const third = lock('key', () => Promise.resolve(calls.push('third')))
+
+    await secondStarted.promise
+    endFirst.resolve()
+    await first
+    // A new arrival after the old callback's cleanup still queues behind the live owner.
+    const fourth = lock('key', () => Promise.resolve(calls.push('fourth')))
+    endSecond.resolve()
+    await Promise.all([second, third, fourth])
+
+    expect(calls).toMatchInlineSnapshot(`
+      [
+        "second",
+        "second ended",
+        "third",
+        "fourth",
+      ]
+    `)
+  })
+
   test('rejects without a wait for a signal that already aborted', async () => {
     const lock = Lock.create()
     const controller = new AbortController()

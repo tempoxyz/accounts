@@ -117,6 +117,13 @@ export type Store = {
 export declare namespace lock {
   type Options = {
     /**
+     * How long the call may hold an in-memory lock, in milliseconds from acquisition. A waiter
+     * can retire an expired owner even when its Worker request no longer runs. Omit for an
+     * operation that must finish before the next call starts. Other lock implementations may
+     * ignore this option.
+     */
+    lease?: number | undefined
+    /**
      * Ends the wait for the lock once it aborts. The `viem` plugin aborts its wait for the lock of a
      * registration once the chain registered its access key.
      */

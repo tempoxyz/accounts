@@ -5371,7 +5371,12 @@ export namespace machines {
               take()
               await ended
             },
-            { signal: controller.signal },
+            {
+              // The owner can fill, wait for its signature, then send. A waiter retires a
+              // local hold only past all three windows, even if its Worker dropped the timers.
+              ...(store.local && { lease: turnLimit + signLimit + turnLimit }),
+              signal: controller.signal,
+            },
           ),
         )
         .catch(take)
