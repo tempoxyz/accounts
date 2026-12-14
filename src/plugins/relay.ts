@@ -324,7 +324,9 @@ export declare namespace relay {
     /**
      * The handler of the app's relay route. Its `fetch` serves a request to the route, and returns
      * its JSON-RPC response. A method other than `POST` returns 405. A `POST` without a valid
-     * access token returns 401 with the reason `invalid_token`. A `POST` with the DPoP scheme
+     * access token returns 401 with the reason `invalid_token`. Without `verify: false`,
+     * one or more spaces separate `Bearer` or `DPoP` from the token in `Authorization`.
+     * A `POST` with the DPoP scheme
      * whose proof is missing or does not verify returns 401 with the reason `invalid_dpop_proof`,
      * so the caller sends a new proof and no refresh. A `POST` with a DPoP proof that the
      * route accepted before returns 401 with the reason `invalid_dpop_proof`, since a proof signs

@@ -9,6 +9,7 @@ import * as OauthActions from '../actions/oauth.js'
 import * as AccessToken from '../AccessToken.js'
 import type * as Accounts from '../Accounts.js'
 import * as Challenge from '../Challenge.js'
+import * as Handler from '../internal/Handler.js'
 import * as IdToken from '../internal/IdToken.js'
 import type { User } from '../internal/User.js'
 import * as Plugin from '../Plugin.js'
@@ -157,9 +158,7 @@ export function tokens(options: tokens.Options = {}) {
           if (!token) return undefined
 
           // The header of a verified request holds the access token after its scheme.
-          const [, accessToken] = (
-            request.headers.get('authorization') ?? ''
-          ).split(' ')
+          const [, accessToken] = Handler.credentials(request)
           if (accessToken) verified.set(token, accessToken)
           return token
         },

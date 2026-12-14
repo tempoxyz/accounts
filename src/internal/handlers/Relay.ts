@@ -156,9 +156,7 @@ export function create(options: create.Options): Handler.Handler {
       // Only a `POST` relays, so the route answers every other method, such as a CORS preflight.
       if (request.method !== 'POST') return route.fetch(request)
 
-      const [scheme, accessToken] = (
-        request.headers.get('authorization') ?? ''
-      ).split(' ')
+      const [scheme, accessToken] = Handler.credentials(request)
       if (
         !scheme ||
         !accessToken ||

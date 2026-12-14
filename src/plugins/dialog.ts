@@ -953,7 +953,10 @@ export function create<const options extends dialog.Options = {}>(
       const load = () => {
         const config = configOf(context)
         const redirectUri = backendRedirectUri(config)
-        DialogActions.preload(config, redirectUri ? { redirectUri } : {})
+        DialogActions.preload(config, {
+          redirectUri,
+          whenVisible: preload === 'visible',
+        })
       }
       // Each end of the session shows a sign-in: a sign-out here or in another tab, a refused
       // token, an expired access key that no authorization renews, or an end during an
@@ -1152,9 +1155,11 @@ export declare namespace dialog {
        * `backend`, a page loads it only if `GET {backend}/auth/session` returns no session, and a
        * sign-in after a sign-out without a reload loads it at the click. A page
        * that holds a frame that has not failed, such as one that a sign-in kept, loads no other.
-       * Defaults to `true`.
+       * Defaults to `true`, so a hidden page can learn which resources the frame accepts before a click.
+       * With `'visible'`, an app that signs in without per-call resources can wait until the page shows.
+       * An instance resource or a browser without IntersectionObserver v2 still loads the frame at once.
        */
-      preload?: boolean | undefined
+      preload?: boolean | 'visible' | undefined
     }
 
     /** The options of a plugin whose sign-ins show in a popup window, which loads no frame. */

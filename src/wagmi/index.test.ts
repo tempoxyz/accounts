@@ -1664,6 +1664,182 @@ describe('tempoId', () => {
     expect(getConnection(config).connector?.id).toMatchInlineSnapshot(`"mock"`)
   })
 
+  test('delivers one disconnect when a listener before wagmi throws', async () => {
+    const tab = tabs()
+    const first = tab()
+    await connect(first, { connector: first.connectors[0]!, signIn })
+    const config = tab()
+    const connector = config.connectors[0]!
+    connector.emitter.once('disconnect', () => {
+      throw new Error('Interrupted.')
+    })
+    await reconnect(config)
+
+    const results = await Promise.allSettled([
+      connector.disconnect(),
+      connector.disconnect(),
+    ])
+
+    expect(results.map((result) => result.status).sort())
+      .toMatchInlineSnapshot(`
+      [
+        "fulfilled",
+        "rejected",
+      ]
+    `)
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
+  test('delivers disconnect to listeners registered before the connector factory', async () => {
+    const events: string[] = []
+    const factory = tempoId({
+      clientId: 'https://app.example.com',
+      plugins: [Test.dialog()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const config = createConfig({
+      chains,
+      connectors: [
+        (options) => {
+          const record = () => {
+            events.push('record')
+          }
+          options.emitter.on('disconnect', record)
+          options.emitter.once('disconnect', () => {
+            events.push('once')
+            throw new Error('Interrupted.')
+          })
+          options.emitter.once('disconnect', record)
+          return factory(options)
+        },
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await connect(config, { connector, signIn })
+
+    const results = await Promise.allSettled([
+      connector.disconnect(),
+      connector.disconnect(),
+    ])
+
+    expect(results.map((result) => result.status).sort()).toEqual([
+      'fulfilled',
+      'rejected',
+    ])
+    expect(events).toEqual(['record', 'once', 'record'])
+    expect(getConnection(config).status).toBe('disconnected')
+
+    await connect(config, { connector, signIn })
+    await connector.disconnect()
+    expect(events).toEqual(['record', 'once', 'record', 'record'])
+    expect(getConnection(config).status).toBe('disconnected')
+  })
+
+  test('does not replay a disconnect when a listener after wagmi throws', async () => {
+    const tab = tabs()
+    const first = tab()
+    await connect(first, { connector: first.connectors[0]!, signIn })
+    const config = tab()
+    const connector = config.connectors[0]!
+    await reconnect(config)
+    const events: string[] = []
+    connector.emitter.on('disconnect', () => events.push('first'))
+    connector.emitter.once('disconnect', () => {
+      throw new Error('Interrupted.')
+    })
+    connector.emitter.on('disconnect', () => events.push('last'))
+
+    const results = await Promise.allSettled([
+      connector.disconnect(),
+      connector.disconnect(),
+    ])
+
+    expect(events).toEqual(['first', 'last'])
+    expect(results.map((result) => result.status).sort()).toEqual([
+      'fulfilled',
+      'rejected',
+    ])
+    expect(getConnection(config).status).toBe('disconnected')
+  })
+
+  test('disconnects again after an app disconnect listener throws', async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    await connect(config, { connector, signIn })
+    connector.emitter.once('disconnect', () => {
+      throw new Error('Listener failed.')
+    })
+
+    await expect(connector.disconnect()).rejects.toThrow('Listener failed.')
+    await connect(config, { connector, signIn })
+    await connector.disconnect()
+
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
+  test('ends the connection when a later overlapping sign-out hook rejects', async () => {
+    const last = Promise.withResolvers<void>()
+    let calls = 0
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          plugins: [
+            Plugin.from({
+              hooks: {
+                beforeSignOut: () => (++calls === 2 ? last.promise : undefined),
+              },
+              id: 'hold',
+            }),
+          ],
+          store: await sessionStore(),
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports,
+    })
+    await reconnect(config)
+    const connector = config.connectors[0]!
+    const events: string[] = []
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+
+    const first = connector.disconnect()
+    const second = connector.disconnect().catch((error: Error) => error.message)
+    await first
+    last.reject(new Error('Hook failed.'))
+
+    expect(await second).toMatchInlineSnapshot(`"Hook failed."`)
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "disconnect",
+      ]
+    `)
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
+  test('emits one disconnect when two calls end the restored connection', async () => {
+    const tab = tabs()
+    const first = tab()
+    await connect(first, { connector: first.connectors[0]!, signIn })
+    const config = tab()
+    await reconnect(config)
+    const connector = config.connectors[0]!
+    const events: string[] = []
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+
+    await Promise.all([disconnect(config), disconnect(config)])
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "disconnect",
+      ]
+    `)
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
   test("disconnects at `reconnect` once another process's sign-out empties the shared `Store.file`", async () => {
     const key =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
@@ -4887,12 +5063,7 @@ describe('machines.disconnect', () => {
   })
 
   test("ends a connected session once at its access keys' expiry, until a change of the session", () => {
-    const ended: string[] = []
-    const actor = createActor(
-      machines.disconnect.provide({
-        actions: { end: () => ended.push('end') },
-      }),
-    ).start()
+    const actor = createActor(machines.disconnect).start()
 
     actor.send({ type: 'connection.start' })
     actor.send({ type: 'session.expire' })
@@ -4907,11 +5078,9 @@ describe('machines.disconnect', () => {
     expect(machines.stale(expired)).toMatchInlineSnapshot(`false`)
     expect(changed.value).toMatchInlineSnapshot(`"idle"`)
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
-    expect(ended).toMatchInlineSnapshot(`
-      [
-        "end",
-      ]
-    `)
+    expect(expired.can({ type: 'session.expire' })).toMatchInlineSnapshot(
+      `false`,
+    )
   })
 
   test('resumes the connection that an expiry ended, also after a read empties the expired session, until a change of the session', () => {
@@ -5003,6 +5172,7 @@ describe('machines.disconnect', () => {
         "held",
         "idle",
         "lapsed",
+        "settled",
         "signingOut",
       ]
     `)
@@ -5044,6 +5214,8 @@ describe('machines.disconnect', () => {
       machines.expired(snapshot) ? [{ type: 'session.clear' }] : [],
     'session.end': () => [{ type: 'session.end' }],
     'session.expire': () => [{ type: 'session.expire' }],
+    'signOut.end': (snapshot) =>
+      snapshot.context.runs > 0 ? [{ type: 'signOut.end' }] : [],
     'signOut.fail': (snapshot) =>
       snapshot.context.runs > 0 ? [{ type: 'signOut.fail' }] : [],
     'signOut.finish': (snapshot) =>
@@ -5060,12 +5232,13 @@ describe('machines.disconnect', () => {
       ...events['session.clear'](snapshot),
       ...events['session.end'](snapshot),
       ...events['session.expire'](snapshot),
+      ...events['signOut.end'](snapshot),
       ...events['signOut.fail'](snapshot),
       ...events['signOut.finish'](snapshot),
       ...events['signOut.start'](snapshot),
     ],
     serializeState: (snapshot: machines.disconnect.Snapshot) =>
-      JSON.stringify(snapshot.value),
+      JSON.stringify([snapshot.value, snapshot.context.runs > 1]),
   }
 })
 

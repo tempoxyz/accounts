@@ -350,17 +350,71 @@ export function create(
    * runs without it.
    */
   async function exclusive(id: string, refused?: string) {
-    if (!store.lock) return refresh(id, refused)
+    if (!store.lock) return refresh(id, { refused })
     let started = false
     return await store
       .lock(refreshKey(id), () => {
         started = true
-        return refresh(id, refused)
+        return refresh(id, { refused })
       })
       .catch((error: unknown) => {
         if (started) throw error
-        return refresh(id, refused)
+        return refresh(id, { refused })
       })
+  }
+
+  /**
+   * Replaces or deletes a matching session. With `update`, the check and the write form one step.
+   * A replacement by another instance returns as it is, without a write that could change its expiry.
+   */
+  async function replace(
+    id: string,
+    options: {
+      matches: (current: Stored | undefined) => boolean
+      next?: Stored | undefined
+    },
+  ) {
+    const { matches, next } = options
+    if (!next && store.removeItemIf) {
+      const owned = (value: unknown) => {
+        const stored = parse(id, value)
+        return stored && owns(owner, stored) ? stored : undefined
+      }
+      return owned(
+        await store.removeItemIf(sessionKey(id), (value) =>
+          matches(owned(value)),
+        ),
+      )
+    }
+    const update = store.update?.bind(store)
+    if (update) {
+      const replaced = Symbol('replaced')
+      // A custom store's `update` can run `fn` and throw before it returns a promise, so the
+      // call runs in one, and the `catch` below also receives that throw.
+      return await Promise.resolve()
+        .then(() =>
+          update(sessionKey(id), (value) => {
+            const parsed = parse(id, value)
+            // A session of another owner reads as absent, as `read` reads it.
+            const current = parsed && owns(owner, parsed) ? parsed : undefined
+            if (!matches(current)) throw { current, tag: replaced }
+            return {
+              ...(next ? lifetime(next) : {}),
+              result: next,
+              value: next,
+            }
+          }),
+        )
+        .catch((error: unknown) => {
+          if ((error as { tag?: unknown } | null)?.tag !== replaced) throw error
+          return (error as { current: Stored | undefined }).current
+        })
+    }
+    const current = await read(id)
+    if (!matches(current)) return current
+    if (next) await store.setItem(sessionKey(id), next, lifetime(next))
+    else await store.removeItem(sessionKey(id))
+    return next
   }
 
   /**
@@ -369,12 +423,18 @@ export function create(
    * stays, and one of them that can refresh refreshes under the lock.
    */
   async function expire(id: string) {
-    const stored = await read(id)
-    if (!stored) return stored
-    if (renewable(stored)) return usable(stored) ? stored : exclusive(id)
-    if (serves(stored)) return stored
-    await store.removeItem(sessionKey(id))
-    return undefined
+    for (let attempt = 0; attempt < expiryAttempts; attempt++) {
+      const stored = await replace(id, {
+        matches: (current) => {
+          if (!current || renewable(current)) return false
+          return !serves(current)
+        },
+      })
+      if (!stored || usable(stored)) return stored
+      if (renewable(stored)) return exclusive(id)
+      // The replacement expired after the comparison. Compare again rather than remove it by ID.
+    }
+    throw new Error('Session expiry could not confirm the stored session.')
   }
 
   /**
@@ -382,14 +442,28 @@ export function create(
    * a read before this refresh started can hold a refresh token that an earlier refresh rotated. A
    * session that still holds `refused`, an access token that an API refused, refreshes while fresh.
    */
-  async function refresh(id: string, refused?: string) {
+  async function refresh(
+    id: string,
+    options: { attempt?: number | undefined; refused?: string | undefined },
+  ): Promise<Stored | undefined> {
+    const { attempt = 1, refused } = options
+    // Replicas may disagree on every read. Release the refresh lock rather than retry forever.
+    function replacement(current: Stored | undefined) {
+      if (!current || usable(current)) return current
+      if (attempt >= expiryAttempts)
+        throw new Error('Session expiry could not confirm the stored session.')
+      return refresh(id, { attempt: attempt + 1, refused })
+    }
+
     const stored = await read(id)
     if (!stored) return stored
     // A SIWE session holds no tokens, so it ends at its expiry.
     if (stored.method === 'siwe') {
       if (stored.expiresAt > Date.now()) return stored
-      await store.removeItem(sessionKey(id))
-      return undefined
+      const current = await replace(id, {
+        matches: (value) => value?.method === 'siwe' && !serves(value),
+      })
+      return replacement(current)
     }
     if (stored.accessKey && AccessKey.expired(stored.accessKey)) {
       // The session can no longer act, so it ends without a refresh. The deletion comes first, so no
@@ -397,7 +471,15 @@ export function create(
       // A failed revocation leaves a token that nothing holds, which rejects nothing. A token that
       // `end` revoked or a refresh may have rotated is never sent, since a second send is a reuse.
       const { refreshToken } = stored
-      await store.removeItem(sessionKey(id))
+      const current = await replace(id, {
+        matches: (value) =>
+          !!value &&
+          value.method !== 'siwe' &&
+          value.refreshToken === refreshToken &&
+          !!value.accessKey &&
+          AccessKey.expired(value.accessKey),
+      })
+      if (current) return replacement(current)
       if (!refreshToken) return undefined
       const sent = unknown.has(refreshToken) || revoked.has(refreshToken)
       revoked.delete(refreshToken)
@@ -413,7 +495,16 @@ export function create(
       unknown.has(refreshToken) ||
       revoked.has(refreshToken)
     ) {
-      await store.removeItem(sessionKey(id))
+      const current = await replace(id, {
+        matches: (value) =>
+          !!value &&
+          value.method !== 'siwe' &&
+          value.refreshToken === refreshToken &&
+          (refreshToken
+            ? !fresh(value) || value.accessToken === refused
+            : !serves(value)),
+      })
+      if (current) return replacement(current)
       if (refreshToken) revoked.delete(refreshToken)
       return undefined
     }
@@ -431,36 +522,7 @@ export function create(
      * are one step, so an `end` of another process between them keeps the session ended.
      */
     async function settle(next: Stored | undefined) {
-      const update = store.update?.bind(store)
-      if (update) {
-        const replaced = Symbol('replaced')
-        // A custom store's `update` can run `fn` and throw before it returns a promise, so the
-        // call runs in one, and the `catch` below also receives that throw.
-        return await Promise.resolve()
-          .then(() =>
-            update(sessionKey(id), (value) => {
-              const parsed = parse(id, value)
-              // A session of another owner reads as absent, as `read` reads it.
-              const current = parsed && owns(owner, parsed) ? parsed : undefined
-              if (!stillCurrent(current)) throw { current, tag: replaced }
-              return {
-                ...(next ? lifetime(next) : {}),
-                result: next,
-                value: next,
-              }
-            }),
-          )
-          .catch((error: unknown) => {
-            if ((error as { tag?: unknown } | null)?.tag !== replaced)
-              throw error
-            return (error as { current: Stored | undefined }).current
-          })
-      }
-      const current = await read(id)
-      if (!stillCurrent(current)) return current
-      if (next) await store.setItem(sessionKey(id), next, lifetime(next))
-      else await store.removeItem(sessionKey(id))
-      return next
+      return replace(id, { matches: stillCurrent, next })
     }
 
     // Tokens that another DPoP key binds, such as a key that the backend created at an earlier start,
@@ -1576,6 +1638,9 @@ export declare namespace start {
 
 /** Unpadded URL-safe Base64 for session IDs. */
 const base64url = { pad: false, url: true } as const
+
+/** Maximum comparisons before a session expiry defers to a later request. */
+const expiryAttempts = 3
 
 /**
  * A session ID: 1 to 128 characters of URL-safe Base64's alphabet. The name of an instance's own

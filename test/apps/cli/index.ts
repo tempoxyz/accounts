@@ -24,6 +24,7 @@
  * | `proof`              | Prints the session's access token and key authorization, for a verifier    |
  * | `refresh`            | Refreshes the session's tokens                                             |
  * | `send <to> <amount>` | Sends OUSD with the session's access key                                   |
+ * | `wait-aborted`       | Waits on a grant with an already-aborted signal after its code expires      |
  * | `whoami`             | Prints the session                                                         |
  *
  * | Flag                | Effect                                                                       |
@@ -31,6 +32,7 @@
  * | `--abort`           | Aborts the sign-in at the first line of the input, before the sign-out       |
  * | `--challenge`       | A message that the sign-in signs                                             |
  * | `--device`          | The name of the sign-in's access key. Defaults to the hostname               |
+ * | `--expire-code`     | Advances the grant clock by the issued code lifetime in `onCode`             |
  * | `--expiry`          | The expiry of each access key, such as `15s`. Defaults to `1d`               |
  * | `--funding`         | The amount that the sign-in needs in the account, as JSON                    |
  * | `--hooks`           | Prints a line at each `afterSignOut` of an instance of the program           |
@@ -52,7 +54,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { Accounts, type Permissions, Plugin, type Session } from 'accounts'
-import { Funding } from 'accounts/internal'
+import { Actions as AccountActions, Funding } from 'accounts/internal'
 import { mpp } from 'accounts/mpp'
 import { device, viem } from 'accounts/plugins'
 import { Receipt } from 'mppx'
@@ -290,6 +292,24 @@ const commands = {
     })
     return { status: receipt.status, transactionHash: receipt.transactionHash }
   },
+  async 'wait-aborted'(context) {
+    const clock = deviceClock()
+    const grant = await AccountActions.device.authorize(
+      { ...context.accounts.config, deviceCodeNow: clock.now },
+      {
+        accessKey: {
+          ...permissions(context.flags),
+          account: Account.fromSecp256k1(generatePrivateKey()),
+        },
+      },
+    )
+    prompt(grant)
+    const controller = new AbortController()
+    controller.abort(new Error('The app cancelled the wait.'))
+    clock.advance(grant.expiresIn)
+    await grant.wait({ signal: controller.signal })
+    return null
+  },
   async whoami(context) {
     return describe(await signedIn(context.accounts))
   },
@@ -301,12 +321,14 @@ const commands = {
  * names its limits. With `--hooks`, it prints a line at each `afterSignOut`, with `label`.
  */
 function create(flags: Flags, label = 'login') {
+  const clock = deviceClock()
   let polls = 0
   return Accounts.create({
     accessKey: () => permissions(flags),
     chain: tempoLocalnet.id,
     clientId: process.env.CLIENT_ID!,
     ...(flags.resource === undefined ? {} : { resource: flags.resource }),
+    ...(flags['expire-code'] ? { deviceCodeNow: clock.now } : {}),
     ...(flags.polls
       ? {
           fetch: ((input, init) => {
@@ -317,7 +339,13 @@ function create(flags: Flags, label = 'login') {
         }
       : {}),
     plugins: [
-      device({ device: flags['instance-device'], onCode: prompt }),
+      device({
+        device: flags['instance-device'],
+        onCode(code) {
+          prompt(code)
+          if (flags['expire-code']) clock.advance(code.expiresIn)
+        },
+      }),
       ...(flags.hooks
         ? [
             Plugin.from({
@@ -414,6 +442,7 @@ function parse() {
       abort: { type: 'boolean' },
       challenge: { type: 'string' },
       device: { type: 'string' },
+      'expire-code': { type: 'boolean' },
       expiry: { default: '1d', type: 'string' },
       funding: { type: 'string' },
       hooks: { type: 'boolean' },
@@ -434,6 +463,17 @@ function permissions(flags: Flags): Permissions.Permissions {
   return {
     expiry: flags.expiry as Permissions.Duration,
     limits: [{ limit: flags.limit as `${number}`, token: 'ousd' }],
+  }
+}
+
+/** A clock for device grants only. Advancing it does not change access key or token expiry. */
+function deviceClock() {
+  let offset = 0
+  return {
+    advance(seconds: number) {
+      offset += seconds * 1000
+    },
+    now: () => performance.now() + offset,
   }
 }
 

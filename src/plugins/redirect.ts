@@ -550,6 +550,16 @@ export function redirect(options: redirect.Options = {}) {
         // that the server refuses erases the session, so the stored email of the last sign-in
         // follows it. A failed read only drops the hint. The app's `loginHint` comes first.
         // The store reads both in one round.
+        const versionOf = context.session.signOutVersion ?? (() => 0)
+        const version = versionOf()
+        const requestHint = (email: string | undefined) => {
+          const explicit = parameters.loginHint
+          if (!email || email === explicit || version === undefined)
+            return { loginHint: explicit }
+          return {
+            readLoginHint: () => (version === versionOf() ? email : explicit),
+          }
+        }
         const hint = async () => {
           if (parameters.loginHint) return parameters.loginHint
           const current = context.session.get() ?? context.session.renewing()
@@ -627,7 +637,10 @@ export function redirect(options: redirect.Options = {}) {
           // A sign-out that started during the reads keeps the Tempo ID session too.
           if (silent && (await context.session.signedOut())) return undefined
           if (!silent) {
-            await RedirectActions.start(config, { ...request(), loginHint })
+            await RedirectActions.start(config, {
+              ...request(),
+              ...requestHint(loginHint),
+            })
             return undefined
           }
           // The copy and the mark read the configuration in one tick, after the last await, so an
@@ -691,7 +704,7 @@ export function redirect(options: redirect.Options = {}) {
           try {
             await RedirectActions.start(startConfig, {
               ...request(),
-              loginHint,
+              ...requestHint(loginHint),
             })
             return undefined
           } catch (error) {
@@ -781,12 +794,19 @@ export function redirect(options: redirect.Options = {}) {
           return undefined
         }
         const RedirectActions = await (actions ?? load())
-        const { pending, url } = await RedirectActions.createUrl(config, {
-          ...request(),
-          loginHint,
-          ...(signedOut ? { prompt: 'login' as const } : {}),
-        })
-        const callback = await open(url, {
+        const { pending, refresh, url } = await RedirectActions.createUrl(
+          config,
+          {
+            ...request(),
+            // A preset can delay the removal of the stored email until after the read.
+            ...requestHint(
+              ending || unread !== undefined ? parameters.loginHint : loginHint,
+            ),
+            ...(signedOut ? { prompt: 'login' as const } : {}),
+          },
+        )
+        const refreshed = refresh?.()
+        const callback = await open(refreshed ? await refreshed : url, {
           redirectUri: pending.redirectUri,
         }).finally(shown)
         if (!callback) return undefined
@@ -1235,7 +1255,8 @@ export declare namespace redirect {
       /**
        * The address that Tempo ID's sign-in page fills in its email field, as OpenID Connect's
        * `login_hint`, such as the email of a session whose refresh Tempo ID refused. The field stays
-       * editable. Defaults to the saved session's email.
+       * editable. Defaults to the saved session's email. A sign-in that overlaps a
+       * sign-out uses only an explicit `loginHint`.
        */
       loginHint?: string | undefined
       /**
