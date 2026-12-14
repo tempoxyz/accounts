@@ -3,7 +3,7 @@
  * chunk, so an app that names its sign-in plugins bundles none of the dialog's code.
  * @module
  */
-import { Address, Solidity } from 'ox'
+import { Address, Solidity, Value } from 'ox'
 import {
   assertEvent,
   assign,
@@ -927,6 +927,8 @@ function validPermissions(accessKey: Permissions) {
         if (entry.limit < 0n || entry.limit > Solidity.maxUint256) return false
       } else if (typeof entry.limit === 'string') {
         if (!/^(\d+\.?\d*|\.\d+)$/.test(entry.limit)) return false
+        // TIP-20 tokens use six decimals, so check the same base units as the loaded plugin.
+        if (Value.from(entry.limit, 6) > Solidity.maxUint256) return false
       } else {
         return false
       }
