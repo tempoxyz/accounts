@@ -11,6 +11,7 @@
  * @module
  */
 import { Accounts } from 'accounts'
+import { Actions } from 'accounts/internal'
 import { dialog } from 'accounts/plugins'
 import { Addresses } from 'viem/tempo'
 import * as App from '../App.js'
@@ -87,6 +88,11 @@ export async function start() {
       // The payment page of 150 OUSD, in a hidden frame.
       'Preload the payment of 150 OUSD': async () => {
         preloaded = await accounts.pay.preload({ ...payment, amount: '150' })
+      },
+      'Preload the isolated callback': async () => {
+        Actions.dialog.preload(accounts.config, {
+          redirectUri: new URL('/isolated/', location.origin).href,
+        })
       },
       'Revoke the access key': () => accounts.dialog.revokeAccessKey(),
       // Second transfers, which a spec starts while the sign-in of a first one shows.

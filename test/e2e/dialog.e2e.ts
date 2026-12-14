@@ -377,15 +377,45 @@ test.describe('dialog', () => {
     await expect(Playwright.frame(page)).toHaveCount(1)
     await capture('default preload')
 
-    await page.goto(`${url}?preload=visible`)
-    await expect(page.locator('#status')).toHaveText('signedOut')
-    await expect(Playwright.frame(page)).toHaveCount(0)
-    await page.evaluate(() => {
-      Reflect.deleteProperty(document, 'visibilityState')
-      document.dispatchEvent(new Event('visibilitychange'))
-    })
+    // The session can show signedOut before the plugin has made its preload decision.
+    // Wait for the one-shot visibility listener itself before inspecting or showing the page.
+    const session = await page.context().newCDPSession(page)
+    const hidden = async () => {
+      await page.goto(`${url}?preload=visible`)
+      await expect
+        .poll(async () => {
+          const { result } = await session.send('Runtime.evaluate', {
+            expression:
+              'getEventListeners(document).visibilitychange?.some(listener => listener.once) === true',
+            includeCommandLineAPI: true,
+          })
+          return result.value
+        })
+        .toBe(true)
+      await expect(Playwright.frame(page)).toHaveCount(0)
+    }
+    const show = () =>
+      page.evaluate(() => {
+        Reflect.deleteProperty(document, 'visibilityState')
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+
+    await hidden()
+    await show()
     await expect(Playwright.frame(page)).toHaveCount(1)
     await capture('visible preload')
+
+    await hidden()
+    await Playwright.start(page, { name: 'Preload the isolated callback' })
+    const frame = Playwright.frame(page)
+    const src = (await frame.getAttribute('src')) ?? ''
+    expect(new URL(src).searchParams.get('redirect_uri')).toBe(
+      new URL('/isolated/', url).href,
+    )
+    await show()
+    await expect(frame).toHaveAttribute('src', src)
+    await session.detach()
+    await capture('newer preload')
   })
 
   test('loads the frame before a sign-in, and signs in without it with `preload: false`', async ({

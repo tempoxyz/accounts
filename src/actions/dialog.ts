@@ -163,6 +163,13 @@ export async function callback(auth: Config): Promise<boolean> {
  * ```
  */
 export function preload(auth: Config, options: preload.Options = {}): void {
+  // Even a preload that reuses the current frame supersedes an older deferred callback.
+  const previous = deferred.get(auth)
+  if (previous) {
+    document.removeEventListener('visibilitychange', previous)
+    deferred.delete(auth)
+  }
+
   const redirectUri =
     options.redirectUri ?? auth.redirectUri ?? `${window.location.origin}/`
   // A frame of the same redirect URI that the page still holds, such as one that a sign-in kept,
@@ -195,11 +202,9 @@ export function preload(auth: Config, options: preload.Options = {}): void {
     visibility() &&
     resources(auth).length === 0
   ) {
-    document.addEventListener(
-      'visibilitychange',
-      () => preload(auth, options),
-      { once: true },
-    )
+    const resume = () => preload(auth, options)
+    deferred.set(auth, resume)
+    document.addEventListener('visibilitychange', resume, { once: true })
     return
   }
   slot(auth).send({
@@ -1509,6 +1514,9 @@ declare namespace channel {
     state: string
   }
 }
+
+/** The pending visibility listener of an instance whose latest preload waits for a visible page. */
+const deferred = new WeakMap<Config, () => void>()
 
 /** Each instance's dialog, which only `preload` and `signIn` read and send to. */
 const slots = new WeakMap<Config, machines.dialog.Actor>()
