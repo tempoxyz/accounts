@@ -507,6 +507,93 @@ describe('expo', () => {
     20_000,
   )
 
+  test.each(['sign-out', 'expired key'] as const)(
+    'retains an unanswered refresh through %s and restarts until a completed rotation proves its target',
+    async (mode) => {
+      const result = await run(`
+      import * as Accounts from './Accounts.ts'
+      import * as Session from './Session.ts'
+      import * as Store from './Store.ts'
+      import { Bytes, Hash } from 'ox'
+      import { expo } from './plugins/expo.ts'
+      const mode = ${JSON.stringify(mode)}
+      const name = 'tempo-id:session:' + JSON.stringify(['https://id.example', 'client', 1337])
+      const journal = name + ':rotated'
+      const queue = name + ':unchecked'
+      const digest = token => Hash.sha256(Bytes.fromString(token), {as:'Hex'})
+      const store = expo({redirectUri:'app:/return'})[0].config().store
+      let context, sent, online = false, familyLive = true
+      const requests = []
+      const config = {
+        chain:1337, clientId:'client', url:'https://id.example',
+        async fetch(input, init) {
+          const path = new URL(input).pathname
+          const form = new URLSearchParams(init.body)
+          const token = form.get('refresh_token') ?? form.get('token')
+          requests.push([path,token])
+          if (path === '/oauth2/token') {
+            if (token === 'other-device')
+              return familyLive ? Response.json({access_token:'other-access',expires_in:3600,refresh_token:'other-successor',token_type:'Bearer'}) : Response.json({error:'invalid_grant'},{status:400})
+            if (sent) familyLive = false
+            sent = await store.getItem(journal)
+            return Response.json({access_token:'issued',expires_in:3600,refresh_token:'successor',token_type:'Bearer'})
+          }
+          if (online && token !== 'successor') familyLive = false
+          return new Response(null,{status:online?200:503})
+        },
+      }
+      const create = () => Accounts.create({...config, plugins:[expo({redirectUri:'app:/return'}), {id:'observer',setup(current){context=current}}]})
+      const saved = {version:0,state:{session:Session.from({accessToken:'access',expiresAt:Date.now()+3600000,refreshToken:'predecessor',user:{id:'old'}})}}
+      await store.setItem(name,saved)
+      await create().session.refresh()
+      const completed = await store.getItem(journal)
+      // Restore the on-disk state at dispatch, as if the response never reached the device.
+      if (mode === 'expired key') {
+        saved.state.session.accessKey = {account:'0x0000000000000000000000000000000000000002',chainId:1337,keyAuthorization:{keyId:'0x0000000000000000000000000000000000000001',expiry:1,chainId:'0x539',signature:{type:'secp256k1'}},privateKey:'0x01'}
+        sent[0].sentAt -= 60000
+      }
+      await store.setItem(name,saved)
+      await store.setItem(journal,sent)
+      const accounts = create()
+      if (mode === 'expired key') { await context.session.load(); await context.session.exclusive(async()=>{}) }
+      else await accounts.signOut()
+      const erased = !(await store.getItem(name))?.state?.session
+      const [pending] = await store.getItem(queue) ?? []
+      const keptSend = !!sent[0].id && pending?.id === sent[0].id && pending?.sentAt === sent[0].sentAt &&
+        pending.from === digest('predecessor') && !pending.to && !pending.toDigest
+      await store.setItem(journal,[{at:Date.now(),from:digest('unrelated'),to:'other-device'}])
+      create()
+      await context.session.resumeRevocations()
+      const outstanding = (await store.getItem(queue))?.some(row => row.id === sent[0].id)
+      const beforeProof = requests.slice()
+      await store.setItem(journal,completed)
+      await context.session.resumeRevocations()
+      create()
+      online=true
+      await context.session.resumeRevocations()
+      await context.session.resumeRevocations()
+      const afterProof = requests.slice(beforeProof.length)
+      const sibling = Store.memory()
+      await sibling.setItem(name,{version:0,state:{session:Session.from({accessToken:'other-access',expiresAt:Date.now()+3600000,refreshToken:'other-device',user:{id:'old'}})}})
+      const other = await Accounts.create({...config,store:sibling}).session.refresh()
+      console.log(JSON.stringify({beforeProof,erased,keptSend,outstanding,afterProof,other:other.refreshToken,remaining:(await store.getItem(queue))?.length}))
+    `)
+      expect(result).toEqual({
+        afterProof: [
+          ['/oauth2/revoke', 'successor'],
+          ['/oauth2/revoke', 'successor'],
+        ],
+        beforeProof: [['/oauth2/token', 'predecessor']],
+        erased: true,
+        keptSend: true,
+        other: 'other-successor',
+        outstanding: true,
+        remaining: 0,
+      })
+    },
+    20_000,
+  )
+
   test('keeps the revocation queued through dispatch and finishes it from the saved state on restart', async () => {
     const result = await run(`
       import * as Accounts from './Accounts.ts'

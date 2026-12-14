@@ -1496,6 +1496,7 @@ export function create(options: create.Options): create.ReturnType {
           if (!entries) return deferCheck(refreshToken)
           const last = lastRotation(entries, digest(refreshToken))
           if (last) {
+            if (pendingCheck(last)) return queueCheck(last)
             if (!last.toDigest || digests.includes(last.toDigest)) return
             if (!last.to) {
               await store.setItem(
@@ -1743,9 +1744,21 @@ export function create(options: create.Options): create.ReturnType {
 
   // This queue has its own sealed entry, independent of a rotation journal that refuses a read.
   // An unverified predecessor never enters the unanswered queue: it might already be spent.
-  const unchecked = new Map<string, Rotation>()
+  const unchecked = new Map<
+    string,
+    { row: Rotation; replaced?: Rotation | undefined }
+  >()
+
+  function pendingCheck(row: Rotation) {
+    return (
+      !row.to &&
+      !row.toDigest &&
+      (row.id !== undefined || row.sentAt !== undefined)
+    )
+  }
 
   function checkKey(row: Rotation) {
+    if (pendingCheck(row)) return 'send:' + row.from
     return (row.deferred ? 'owner:' : 'token:') + row.from
   }
 
@@ -1760,15 +1773,19 @@ export function create(options: create.Options): create.ReturnType {
     )
   }
 
-  async function queueCheck(row: Rotation) {
+  async function queueCheck(row: Rotation, replaced?: Rotation) {
     const key = checkKey(row)
-    unchecked.set(key, row)
+    unchecked.set(key, { row, replaced })
     await store
       ?.update?.(`${name}:unchecked`, (value) => ({
         result: undefined,
         value: [
           ...(Array.isArray(value)
-            ? value.filter((entry: Rotation) => checkKey(entry) !== key)
+            ? value.filter(
+                (entry: Rotation) =>
+                  checkKey(entry) !== key &&
+                  (!replaced || checkKey(entry) !== checkKey(replaced)),
+              )
             : []),
           row,
         ],
@@ -1797,14 +1814,15 @@ export function create(options: create.Options): create.ReturnType {
     if (
       !readAhead ||
       (!readAhead.some((row) => row.deferred && row.to) &&
-        !queue.some((row) => row.deferred || row.to) &&
+        !queue.some((row) => row.deferred || row.to || pendingCheck(row)) &&
         !unchecked.size)
     )
       return
     await exclusive(
       async () => {
         let unread = false
-        for (const row of unchecked.values()) await queueCheck(row)
+        for (const { row, replaced } of unchecked.values())
+          await queueCheck(row, replaced)
         const [known, stored, digests, queued] = await Promise.all([
           rotations.read(),
           read({
@@ -1837,10 +1855,18 @@ export function create(options: create.Options): create.ReturnType {
                 : value,
             }))
           }
-          for (const { to: token } of queued) {
-            if (!token) continue
-            const from = digest(token)
+          for (const check of queued) {
+            const { from, to: token } = check
+            const pending = pendingCheck(check)
+            if (!token && !pending) continue
             const last = lastRotation(entries, from)
+            // The send ID lives on this device, not at the issuer. Until a completed link
+            // identifies the current token, neither loss of history nor expiry proves anything.
+            if (last && pendingCheck(last)) {
+              if (!pending || last.from !== from) await queueCheck(last, check)
+              continue
+            }
+            if (pending && !last?.toDigest) continue
             // An incomplete history cannot establish that the predecessor is still live.
             if (
               !last &&
@@ -1870,7 +1896,7 @@ export function create(options: create.Options): create.ReturnType {
               result: undefined,
               value: Array.isArray(value)
                 ? value.filter(
-                    (row: Rotation) => row.deferred || row.from !== from,
+                    (row: Rotation) => checkKey(row) !== checkKey(check),
                   )
                 : value,
             }))
@@ -3898,6 +3924,7 @@ export function create(options: create.Options): create.ReturnType {
           ? undefined
           : ended
       const owner = ended?.refreshToken && digest(ended.refreshToken)
+      let pendingWrite: { error: unknown } | undefined
       const terminal =
         store?.protectedRotations && entries && owner
           ? lastRotation(entries, owner)
@@ -3911,7 +3938,11 @@ export function create(options: create.Options): create.ReturnType {
         }
         const last = terminal
         if (last && entries && revoking) {
-          if (!last.toDigest || digests.includes(last.toDigest))
+          if (pendingCheck(last)) {
+            if (!erased && !ending.kept)
+              pendingWrite = await settle(queueCheck(last))
+            revoking = undefined
+          } else if (!last.toDigest || digests.includes(last.toDigest))
             revoking = undefined
           else if (
             last.toDigest ===
@@ -4227,6 +4258,7 @@ export function create(options: create.Options): create.ReturnType {
         marked.delete(token)
       if (erased) throw erased.error
       if (signedOut) throw signedOut.error
+      if (pendingWrite) throw pendingWrite.error
       if (housekeeping) throw housekeeping.error
       // The revocation of an unsaved session's token, or of a retained one, is the only end of that
       // token, so one without an answer rejects, as the sign-out's own does. So is the revocation of
