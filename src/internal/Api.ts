@@ -1048,7 +1048,11 @@ export async function refusesToken(response: Response) {
   // decision to the body.
   const challenge = challengeError(response, 'invalid_token')
   if (challenge !== undefined) return challenge
-  if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
+  const type = response.headers.get('content-type')?.split(';', 1)[0]?.trim()
+  if (
+    !type ||
+    !/^(?:(?:application|text)\/json|[^/\s]+\/[^/\s]+\+json)$/i.test(type)
+  )
     return false
   const body = await readBody(response)
   if (typeof body !== 'object' || body === null) return false

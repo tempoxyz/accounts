@@ -684,6 +684,34 @@ describe('resendable', () => {
 })
 
 describe('refusesToken', () => {
+  test('ignores json in a media type parameter or a subtype prefix on a 401', async () => {
+    const results = []
+    for (const type of ['application/json-seq', 'text/plain; profile="json"']) {
+      const response = new Response('{"error":"invalid_token"}', {
+        headers: { 'content-type': type },
+        status: 401,
+      })
+
+      results.push(await Api.refusesToken(response))
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        false,
+        false,
+      ]
+    `)
+  })
+
+  test('reads the JSON suffix of a 401 with media type parameters', async () => {
+    const response = new Response('{"error":"invalid_token"}', {
+      headers: { 'content-type': 'application/problem+json; charset=utf-8' },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
   test('ignores a padded error and an unterminated parameter with escaped quotes', async () => {
     const response = new Response(null, {
       headers: {
