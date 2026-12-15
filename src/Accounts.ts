@@ -1280,6 +1280,9 @@ export type Accounts<
      * plugin sent, throws {@link RequestError} with the reason `invalid_field` and the field `token`.
      * With `challenge`, the call ignores `session`.
      *
+     * If the signal already aborted, the call rejects with its reason before it reads the session
+     * or starts a transfer.
+     *
      * @example
      * ```ts
      * import { Accounts } from 'accounts'
@@ -3389,6 +3392,8 @@ export function create<
     pay: async (
       options: AccountActions.pay.Parameters & Pick<Payment.Payment, 'session'>,
     ) => {
+      if (options.signal?.aborted) throw aborted(options.signal)
+
       const { session: fixed, ...parameters } = options
       // The payment shows the preloaded frame, or loads its own, so a preload that waits loads none.
       payPreloadGeneration += 1

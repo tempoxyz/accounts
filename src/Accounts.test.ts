@@ -3610,18 +3610,23 @@ describe('pay', () => {
       user: { email: 'user@example.com', id: 'user_1' },
     })
 
-    const error = await accounts
-      .pay({
-        amount: '5',
-        session,
-        to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
-        token: '0x20c0000000000000000000000000000000000000',
-      })
-      .then(
-        () => undefined,
-        (error: Error) => error,
-      )
+    const payment = {
+      amount: '5',
+      session,
+      to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+      token: '0x20c0000000000000000000000000000000000000',
+    } as const
+    const signal = AbortSignal.abort(new Error('Payment cancelled.'))
 
+    const cancelled = await accounts
+      .pay({ ...payment, signal })
+      .catch((error: unknown) => error)
+    const error = await accounts.pay(payment).then(
+      () => undefined,
+      (error: Error) => error,
+    )
+
+    expect(cancelled).toMatchInlineSnapshot(`[Error: Payment cancelled.]`)
     expect({ message: error?.message, name: error?.name })
       .toMatchInlineSnapshot(`
       {
