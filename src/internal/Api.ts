@@ -1095,7 +1095,8 @@ async function readBody(response: Response): Promise<unknown> {
     if (new TextEncoder().encode(text).byteLength > refusalBodyLimit)
       return undefined
     try {
-      return JSON.parse(text) as unknown
+      // React Native can keep the byte order mark that TextDecoder strips from a stream.
+      return JSON.parse(text.replace(/^\uFEFF/, '')) as unknown
     } catch {
       return undefined
     }
