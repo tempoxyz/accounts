@@ -3206,6 +3206,26 @@ describe('mpp', () => {
     `)
   })
 
+  test('keeps the charge refusal when a null signal detaches the request from an abort', async () => {
+    const endpoint = server({ amount: '2' })
+    const payer = instance({ fetch: endpoint.fetch }).mpp({
+      maxAmount: '1',
+      session: session({ expiry: 3600 }),
+    })
+    const request = new Request('http://mpp.test/charge', {
+      signal: AbortSignal.abort(new Error('Cancelled.')),
+    })
+
+    const result = payer.fetch(request, { signal: null })
+
+    await expect(result).rejects.toHaveProperty('name', 'mpp.MaxAmountError')
+    expect(endpoint.credentials).toMatchInlineSnapshot(`
+      [
+        false,
+      ]
+    `)
+  })
+
   test('rejects with the reason of an abort while `resolveAccount` waits, aborts its `signal`, and sends no credential', async () => {
     const endpoint = server()
     const controller = new AbortController()

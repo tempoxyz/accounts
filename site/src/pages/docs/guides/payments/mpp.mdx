@@ -254,6 +254,8 @@ export const accounts = Accounts.create({
 
 With the <SourceLink name="backend" path="src/plugins/backend.ts">`backend`</SourceLink> plugin, a server holds the session, and <SourceLink name="mpp.session" path="src/mpp/index.ts">`accounts.mpp({ session })`</SourceLink> pays with its access key. The payer reads only the registration of the active access key.
 
+By default, the payment follows the signal of the input `Request`. To let the payment finish independently, pass `{ signal: null }` as the second argument to <SourceLink name="mpp.fetch" path="src/mpp/index.ts">`fetch`</SourceLink>.
+
 ```ts [server.ts]
 import { Accounts, Store } from 'accounts'
 import { mpp } from 'accounts/mpp'

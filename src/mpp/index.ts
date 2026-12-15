@@ -2170,6 +2170,9 @@ export declare namespace mpp {
      * `fetch` of a named `account` pays only a subscription, in a browser, for that account on the
      * instance's chain.
      *
+     * As with Fetch, `signal: null` detaches the call from the input `Request`'s signal. Without
+     * an override, the payment follows the request's signal.
+     *
      * @throws {Accounts.SignedOutError} Without a session, or for a session whose every access key
      *   expired, before any request. Before the access key signs a charge, when the access key of a
      *   fixed `session`, or the last access key of the session, expires while the request waits for
@@ -3916,7 +3919,9 @@ function signalOf(
   input: RequestInfo | URL | undefined,
   init?: { signal?: AbortSignal | null | undefined },
 ) {
-  return init?.signal ?? (input instanceof Request ? input.signal : undefined)
+  const signal = init?.signal
+  if (signal !== undefined) return signal ?? undefined
+  return input instanceof Request ? input.signal : undefined
 }
 
 /**
