@@ -1412,6 +1412,43 @@ describe('tokenHeaders', () => {
       ]
     `)
   })
+
+  test('names the path at the issuer in the proof of a request to Tempo ID that `url` reaches at another address, and the URL itself for an API', async () => {
+    const dpop = await Dpop.create()
+    const auth = Accounts.from({
+      clientId: 'https://app.example.com',
+      dpop,
+      issuer: 'https://id.example.com',
+      url: 'http://127.0.0.1:8787',
+    })
+    const accessToken = [
+      Base64.fromString(JSON.stringify({ alg: 'RS256' }), base64url),
+      Base64.fromString(
+        JSON.stringify({ cnf: { jkt: Dpop.thumbprint(dpop) } }),
+        base64url,
+      ),
+      'signature',
+    ].join('.')
+
+    const proofs = await Promise.all([
+      Api.dpop(auth, { method: 'POST', path: '/oauth2/token' }),
+      ...[
+        'http://127.0.0.1:8787/v1/connection/disconnect?client_id=app',
+        'https://api.example.com/me',
+      ].map((url) =>
+        Api.tokenHeaders(auth, { accessToken, method: 'POST', url }),
+      ),
+    ])
+
+    expect(proofs.map((headers) => decodeJwt(headers.dpop!).htu))
+      .toMatchInlineSnapshot(`
+        [
+          "https://id.example.com/oauth2/token",
+          "https://id.example.com/v1/connection/disconnect",
+          "https://api.example.com/me",
+        ]
+      `)
+  })
 })
 
 describe('machines.refusal', () => {
