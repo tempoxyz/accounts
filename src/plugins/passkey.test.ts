@@ -953,6 +953,42 @@ describe('passkey', () => {
     `)
   })
 
+  test('register without an access key checks the sign-out of another instance without reading its chain', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        reads.push(key.slice(key.lastIndexOf(':') + 1))
+        return memory.getItem(key)
+      },
+    })
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [passkey()],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await create().signOut()
+    reads.length = 0
+
+    const error = await create()
+      .passkey.register()
+      .catch((error: unknown) => error)
+
+    expect((error as Accounts.RequestError).reason).toMatchInlineSnapshot(
+      `"session_required"`,
+    )
+    expect(reads).toMatchInlineSnapshot(`
+      [
+        "signed-out",
+        "logout",
+      ]
+    `)
+  })
+
   test('register throws session_required, and sends no request, after the instance signs out, also in a new instance on the same store', async () => {
     const paths: string[] = []
     const store = Store.memory()
