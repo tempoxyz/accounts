@@ -43,8 +43,9 @@ import * as Session from '../Session.js'
  *
  * Without `open`, the plugin's `restore` hook completes the redirect at the first `session.get()`
  * of a page load. It checks the callback's state, redeems its code once, and removes `code`, `iss`,
- * and `state` from the address bar. An app calls `session.get()` before any routing that reads the
- * URL. Without `code` or `state`, the app’s `error` and `guest` parameters load no redirect actions.
+ * and `state` from the address bar. The first `session.get()` of each instance of the app on the
+ * page and its store returns the session. An app calls `session.get()` before any routing that
+ * reads the URL. Without `code` or `state`, the app’s `error` and `guest` parameters load no redirect actions.
  *
  * @example
  * ```ts
@@ -982,7 +983,7 @@ export function redirect(options: redirect.Options = {}) {
                 }).catch((error: unknown) => {
                   if (typeof error === 'object' && error !== null) {
                     if (applied.has(error)) return undefined
-                    applied.add(error)
+                    applied.set(error, Promise.resolve())
                   }
                   // The user selected "Continue as guest", which issues no tokens.
                   if (SignIn.guestSelected(context, error))
@@ -995,26 +996,43 @@ export function redirect(options: redirect.Options = {}) {
                   await SignIn.guest(context, { change })
                   return
                 }
-                // `undefined` means the page is not a callback. The page holds one result for each app and
-                // chain, which applies once, so an instance created after a sign-out restores no session.
-                if (!result || applied.has(result)) return
-                applied.add(result)
-                // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
-                // redirect that started before it restores no session, as a silent sign-in after it
-                // starts none. No session holds the refresh token, so the session revokes it under
-                // the lock, unless a logout can have ended it, and keeps one without an answer.
-                // An earlier call of `complete` without `signedOut`, such as the app's own, ran no
-                // read, so the plugin reads the sign-out itself.
-                const silent = SignIn.silentResult(result)
-                const signedOut =
-                  silent !== undefined &&
-                  (silent.signedOut ??
-                    (await context.session.signedOut().catch(() => false)))
-                if (signedOut) {
-                  context.session.discard(SignIn.toSession(result))
+                // `undefined` means the page is not a callback.
+                if (!result) return
+                // The page holds one result for each app and chain, which applies once. Another
+                // instance of the page that receives it, such as a second instance of the app on the
+                // same store, reads the session that the application saves, so its `session.get`
+                // returns it too. An instance created after a sign-out restores no session.
+                const application = applied.get(result)
+                if (application) {
+                  await application
+                  await context.session.reload({ hooks: true })
                   return
                 }
-                await change.commit(SignIn.toSession(result))
+                const applying = (async () => {
+                  // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
+                  // redirect that started before it restores no session, as a silent sign-in after it
+                  // starts none. No session holds the refresh token, so the session revokes it under
+                  // the lock, unless a logout can have ended it, and keeps one without an answer.
+                  // An earlier call of `complete` without `signedOut`, such as the app's own, ran no
+                  // read, so the plugin reads the sign-out itself.
+                  const silent = SignIn.silentResult(result)
+                  const signedOut =
+                    silent !== undefined &&
+                    (silent.signedOut ??
+                      (await context.session.signedOut().catch(() => false)))
+                  if (signedOut) {
+                    context.session.discard(SignIn.toSession(result))
+                    return
+                  }
+                  await change.commit(SignIn.toSession(result))
+                })()
+                // The other instances read the store once the application settles, also after it
+                // rejects, which only this instance reports.
+                applied.set(
+                  result,
+                  applying.catch(() => undefined),
+                )
+                await applying
               })().finally(() => {
                 completing.set(context.config, Promise.resolve())
               })
@@ -1316,8 +1334,11 @@ function answeredKey(config: Plugin.Context['config']) {
   return `tempo-id:signed-out-answered:${JSON.stringify([new URL(config.url).origin, config.clientId])}`
 }
 
-/** The results and failures of `Actions.redirect.complete` that an instance applied, of every instance on the page. */
-const applied = new WeakSet<object>()
+/**
+ * The results and failures of `Actions.redirect.complete` that an instance applied, of every
+ * instance on the page, each with its application, which settles once the session is saved.
+ */
+const applied = new WeakMap<object, Promise<void>>()
 
 /** Stores that started completing a redirect callback on this page. */
 const completedStores = new WeakSet<object>()

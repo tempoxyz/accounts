@@ -2625,6 +2625,110 @@ describe('redirect', () => {
     }
   }, 20_000)
 
+  test('session.get of each instance on the callback page of a redirect without open returns the session that the page completes, from one code exchange', async () => {
+    const directory = Fs.mkdtempSync(
+      Path.join(Os.tmpdir(), 'accounts-redirect-'),
+    )
+    // The program runs in a process of its own, with the globals of a page that Node lacks. Two
+    // instances of one app share the page and its store, such as an app's own and a library's.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Http from 'node:http'",
+          "import * as Path from 'node:path'",
+          "import { Base64 } from 'ox'",
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { redirect } from './index.ts'",
+          'const storage = new Map()',
+          'let assigned',
+          "globalThis.document = { cookie: '' }",
+          'globalThis.window = globalThis',
+          'globalThis.history = { replaceState() {} }',
+          'globalThis.sessionStorage = {',
+          '  getItem: (key) => storage.get(key) ?? null,',
+          '  removeItem: (key) => { storage.delete(key) },',
+          '  setItem: (key, value) => { storage.set(key, String(value)) },',
+          '}',
+          'function load(href) {',
+          '  const url = new URL(href)',
+          '  globalThis.location = {',
+          '    assign: (target) => { assigned = String(target) },',
+          '    href: url.href,',
+          '    origin: url.origin,',
+          '    pathname: url.pathname,',
+          '    search: url.search,',
+          '  }',
+          '}',
+          'const requests = []',
+          'const server = Http.createServer((request, response) => {',
+          '  requests.push(request.url)',
+          "  response.writeHead(200, { connection: 'close', 'content-type': 'application/json' })",
+          "  if (request.url !== '/oauth2/token') return response.end('{}')",
+          "  const claims = Base64.fromString(JSON.stringify({ aud: 'example-web', email: 'user@example.com', exp: Math.floor(Date.now()/1000) + 600, iss: url, sub: 'user_1' }), { pad: false, url: true })",
+          '  response.end(JSON.stringify({',
+          "    access_token: 'access-token',",
+          '    expires_in: 3600,',
+          '    id_token: `header.${claims}.signature`,',
+          "    refresh_token: 'refresh-token',",
+          "    token_type: 'Bearer',",
+          '  }))',
+          '})',
+          "await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))",
+          'const url = `http://127.0.0.1:${server.address().port}`',
+          `const store = Store.file(Path.join(${JSON.stringify(directory)}, 'store.json'))`,
+          'const create = () => Accounts.create({',
+          '  chain: 42431,',
+          "  clientId: 'example-web',",
+          '  plugins: [redirect()],',
+          "  redirectUri: 'https://app.example/callback',",
+          '  store,',
+          '  url,',
+          '})',
+          "load('https://app.example/')",
+          'await create().redirect.signIn({ accessKey: false })',
+          "const state = new URL(assigned).searchParams.get('state')",
+          'load(`https://app.example/callback?code=code&state=${state}`)',
+          'const instances = [create(), create()]',
+          'const sessions = await Promise.all(instances.map((accounts) => accounts.session.get()))',
+          'server.closeAllConnections()',
+          'server.close()',
+          'console.log(JSON.stringify({ requests, sessions: sessions.map((session) => session?.user?.email ?? null) }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    try {
+      const result = ChildProcess.spawnSync(
+        process.execPath,
+        ['--input-type=module'],
+        { encoding: 'utf8', input: output.outputFiles[0]!.text },
+      )
+
+      expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "/oauth2/token",
+          ],
+          "sessions": [
+            "user@example.com",
+            "user@example.com",
+          ],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  }, 20_000)
+
   test('loads the stored session on `session.status.subscribe` when `open` is provided, and leaves it pending without `open`', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'session.json')
