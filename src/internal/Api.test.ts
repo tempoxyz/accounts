@@ -699,6 +699,24 @@ describe('resendable', () => {
 })
 
 describe('refusesToken', () => {
+  test('ignores a JSON refusal that the app already read', async () => {
+    const response = Response.json({ error: 'invalid_token' }, { status: 401 })
+    await response.text()
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('leaves a locked JSON refusal to its reader', async () => {
+    const response = Response.json({ error: 'invalid_token' }, { status: 401 })
+    const reader = response.body!.getReader()
+
+    try {
+      expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+    } finally {
+      reader.releaseLock()
+    }
+  })
+
   test('ignores a padded error and an unterminated parameter with escaped quotes', async () => {
     const response = new Response(null, {
       headers: {

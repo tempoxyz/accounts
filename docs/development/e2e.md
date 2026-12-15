@@ -391,6 +391,7 @@ To check a change of spending limit, get the connector's provider with `getProvi
 
 ### Connections and APIs
 
+- If the app reads or locks a JSON 401 body, `session.fetch` checks only the challenge for `invalid_token`. The tests in `src/internal/Api.test.ts` cover both cases.
 - A sign-in with `resource` returns an access token for the API alone. `connection.get` then needs a second sign-in without `resource`, which a consented user passes with no page.
 - `Playwright.grant` reads what the approval page grants to the API: its name, its limit, and its expiry.
 - The API's access key pays its fee in OUSD, and the fee counts against the policy's limit. Assert `Chain.remaining` within a bound.

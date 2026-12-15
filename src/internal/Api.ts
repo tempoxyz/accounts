@@ -1048,8 +1048,8 @@ export function expired(token: string) {
  * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refuses it too,
  * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`, and so does a JSON-RPC
  * error whose `data.reason` is `invalid_token`, as the relay route answers. The read takes a clone, so
- * the caller still reads the body. A body larger than 64 KiB, or one that does not end in 2 seconds,
- * does not refuse the access token, so a slow body never holds the caller.
+ * the caller still reads the body. A locked or consumed body cannot signal a refusal. Neither can
+ * a body larger than 64 KiB or one that does not end in 2 seconds.
  */
 export async function refusesToken(response: Response) {
   if (response.status !== 401) return false
@@ -1060,6 +1060,7 @@ export async function refusesToken(response: Response) {
   if (challenge !== undefined) return challenge
   if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
     return false
+  if (response.bodyUsed || response.body?.locked) return false
   const body = await readBody(response)
   if (typeof body !== 'object' || body === null) return false
   const { error } = body as { error?: unknown }
