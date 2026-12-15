@@ -705,6 +705,8 @@ export function create<const options extends dialog.Options = {}>(
          * `POST /auth/siwe/challenge`. The account signs it as `signMessage` does, and
          * `POST /auth/siwe/verify` sets the session cookie.
          * @throws {Accounts.RequestError} For a refused sign-in:
+         *   - With `invalid_authorization_details` for a violation of an access key rule, such as
+         *     two limits on one token. A malformed field has `invalid_request` instead.
          *   - Before the popup or the dialog opens, with status 0 and the `reason`
          *     [`expiry_passed`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#expiry_passed)
          *     for an `accessKey.expiry` in Unix seconds that has passed,
