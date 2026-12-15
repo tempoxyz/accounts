@@ -352,7 +352,7 @@ export function create<const options extends dialog.Options = {}>(
 
         // Without `backend`, the parameters are the page's own.
         const page: dialog.signIn.WithPage = parameters
-        const change = context.session.change()
+        const change = context.session.change({ signIn: true })
         // The sign-in registers before its first await, so a sign-out here or in another tab closes
         // its dialog once that sign-out completes, before the user approves a sign-in that the commit
         // would discard.
@@ -501,6 +501,7 @@ export function create<const options extends dialog.Options = {}>(
           return auth ? { ...session, auth } : session
         } finally {
           if (!handed) reserved?.popup.close()
+          change.release()
           entries.delete(entry)
         }
       }
@@ -778,7 +779,7 @@ export function create<const options extends dialog.Options = {}>(
          *   React Native, before any request or store write.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending. A sign-out here or in another tab rejects the sign-in once
-         *   the sign-out completes, after its revocation and logout requests, and closes its dialog
+         *   the sign-out completes, even when the store holds no session. It closes the dialog
          *   or its popup. A sign-in in another tab, or another sign-in of the instance, that sets a
          *   session while the dialog waits for the user closes the dialog too, and the instance
          *   keeps that session. A page that sends `Cross-Origin-Opener-Policy: same-origin` cannot

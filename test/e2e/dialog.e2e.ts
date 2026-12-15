@@ -691,6 +691,37 @@ test.describe('dialog', () => {
     })
   })
 
+  test('closes the default dialog when another tab signs out without a stored session', async ({
+    capture,
+    context,
+    page,
+  }) => {
+    const other = await context.newPage()
+    const target = `${url}?default=1`
+
+    await test.step('opens the dialog with both tabs signed out', async () => {
+      await Promise.all([page.goto(target), other.goto(target)])
+      await expect(other.locator('#status')).toHaveText('signedOut')
+      await Playwright.start(page, { name: 'Sign in' })
+      await expect(Playwright.frame(page)).toBeVisible()
+      await capture('sign-in pending')
+    })
+
+    await test.step('signs out in the other tab and closes the dialog', async () => {
+      expect(await Playwright.run(other, { name: 'Sign out' })).toMatchObject({
+        state: 'fulfilled',
+      })
+      await Playwright.uncovered(page)
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        {
+          state: 'rejected',
+          value: { name: 'Accounts.SupersededError' },
+        },
+      )
+      await capture('dialog closed')
+    })
+  })
+
   test('closes a pending sign-in when another tab signs out', async ({
     capture,
     code,
