@@ -220,6 +220,82 @@ describe('Actions.device.authorize', () => {
   })
 })
 
+describe('Actions.device.authorize.wait', () => {
+  test('names no transaction in `expired_token` after a handover that Tempo ID recovered without one', async () => {
+    const claim = {
+      accessKey: { address: owner.address, expiry: 4102444800 },
+      account: account.address,
+      chain: 4217,
+      config: {
+        owners: [{ owner: owner.address, weight: 1 }],
+        salt: '0x0000000000000000000000000000000000000000000000000000000000000001',
+        threshold: 1,
+      },
+    } as const satisfies Claim.Claim
+    // The recorded `authorizeKey`, with the claim's expiry in place of its own.
+    const pending = transaction(claim, {
+      authorization: authorizeKey.replace(
+        (1767225600).toString(16),
+        (4102444800).toString(16),
+      ) as Hex.Hex,
+    })
+    // Tempo ID answers the first poll with the pending claim, accepts its signature with
+    // `transaction_hash: null`, such as for a sponsored claim, and answers the next poll once the
+    // code expired.
+    const polls = [
+      {
+        claim: { ...pending, expires_at: 4102444800, id: 'claim_1' },
+        error: 'invalid_request',
+        reason: 'claim_pending',
+      },
+      { error: 'expired_token' },
+    ]
+    const responses: Record<string, () => Response> = {
+      '/device/code': () =>
+        Response.json({
+          device_code: 'device_1',
+          expires_in: 60,
+          interval: 0,
+          user_code: 'ABCD-EFGH',
+          verification_uri: 'https://id.tempo.xyz/device',
+          verification_uri_complete:
+            'https://id.tempo.xyz/device?code=ABCD-EFGH',
+        }),
+      '/oauth2/token': () => Response.json(polls.shift(), { status: 400 }),
+      '/v1/account/claim': () =>
+        Response.json({
+          access_key: null,
+          account: account.address,
+          chain_id: 4217,
+          transaction_hash: null,
+        }),
+    }
+    const instance = Accounts.from({
+      clientId: 'cli:acme-example',
+      fetch: (input) =>
+        Promise.resolve(responses[new URL(String(input)).pathname]!()),
+      url: 'https://id.tempo.xyz',
+    })
+
+    const device = await DeviceActions.authorize(instance, {
+      accessKey: { expiry: 4102444800 } as never,
+      claim: account,
+    })
+    const error = (await device
+      .wait()
+      .catch((error: unknown) => error)) as Accounts.RequestError
+
+    expect({ message: error.message, meta: error.meta }).toMatchInlineSnapshot(`
+      {
+        "message": "Device code expired after the claim handed the account 0x5B281df0DB7d8b032038C9946c150dAa3dEC2BC8 to the user's passkey. The grant issued no tokens. Request a new code.",
+        "meta": {
+          "account": "0x5B281df0DB7d8b032038C9946c150dAa3dEC2BC8",
+        },
+      }
+    `)
+  })
+})
+
 describe('Claim.fromResponse', () => {
   test('returns the pending claim, with its expiry in Unix seconds', () => {
     expect(
