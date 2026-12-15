@@ -10814,6 +10814,94 @@ describe('session.fetch', () => {
     }
   })
 
+  test('signs a new DPoP proof for each same-origin redirect, so the API at the final URL accepts the request', async () => {
+    const dpop = await Dpop.create()
+    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
+    const jkt = Dpop.thumbprint(dpop)
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const requests: string[] = []
+    const jtis = new Set<string>()
+    // The API moved `/notes` to `/v2/notes`. It verifies each proof: its signature, the key that
+    // the token binds, its method, its URL, and a `jti` that it did not accept before.
+    const server = Http.createServer((request, response) => {
+      const url = `http://${request.headers.host}${request.url}`
+      if (request.url === '/notes') {
+        requests.push(`${request.method} ${request.url}`)
+        response.writeHead(308, { location: '/v2/notes' })
+        return response.end()
+      }
+      const proof = String(request.headers.dpop ?? '')
+      jwtVerify(proof, EmbeddedJWK, { typ: 'dpop+jwt' })
+        .then(async ({ payload, protectedHeader }) => {
+          const fresh = !jtis.has(String(payload.jti))
+          jtis.add(String(payload.jti))
+          const bound =
+            request.headers.authorization === `DPoP ${accessToken}` &&
+            (await calculateJwkThumbprint(protectedHeader.jwk!)) === jkt &&
+            payload.htm === request.method &&
+            payload.htu === url &&
+            fresh
+          requests.push(`${request.method} ${request.url} bound=${bound}`)
+          response.writeHead(bound ? 200 : 401).end()
+        })
+        .catch(() => {
+          requests.push(`${request.method} ${request.url} invalid proof`)
+          response.writeHead(401).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      dpop,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const response = await accounts.session.fetch({
+        init: { body: 'note', method: 'POST' },
+        url: `http://127.0.0.1:${port}/notes`,
+      })
+
+      expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /notes",
+            "POST /v2/notes bound=true",
+          ],
+          "status": 200,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('returns the refusal, and does not resend, when a shared session switches to another resource for the same user before retry', async () => {
     const jwt = (aud: readonly string[], jti: string) =>
       [

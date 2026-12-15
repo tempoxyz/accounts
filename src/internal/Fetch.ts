@@ -12,6 +12,9 @@ import * as Api from './Api.js'
  * token goes as a Bearer token. Calls the instance's `fetch`. Throws `invalid_dpop_proof`, and
  * sends no request, for a DPoP token that the instance's key does not bind, or without a key.
  * A redirect to another origin drops the access token, also in a runtime whose `fetch` keeps it.
+ * Outside a page, a redirect to the same origin sends a new proof for its URL and method. In a page,
+ * the browser follows each redirect with the first proof, which an API at another URL refuses, so
+ * send the request to the final URL.
  *
  * If a 401 response has a `DPoP` challenge with `use_dpop_nonce` and a `DPoP-Nonce` header
  * (RFC 9449 §9), the call sends the request once more with a proof of that nonce.
@@ -76,11 +79,16 @@ export async function fetch(
       url,
     })
     const headers = Api.requestHeaders(init.headers, { tokenHeaders })
+    const proved = 'dpop' in tokenHeaders
     const response = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
       init: { ...init, headers, method },
+      // A redirect to the same origin names another URL, and can change the method, so its request
+      // sends a new proof. The nonce of the origin still applies.
+      sign: proved
+        ? (next) => Api.tokenHeaders(auth, { accessToken, nonce, ...next })
+        : undefined,
       url,
     })
-    const proved = 'dpop' in tokenHeaders
     // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. An API that sends
     // `DPoP-Nonce` without that refusal can refuse the nonce once it expires, so the proofs to it
     // hold none. After the refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2).
