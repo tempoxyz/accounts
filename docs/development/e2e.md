@@ -401,6 +401,7 @@ To check a change of spending limit, get the connector's provider with `getProvi
 - A passkey owns a Tempo Account of its own, which differs from the account of the email's sign-in. Fund it before a transfer.
 - `credentials()` returns each passkey with its `signCount`, which rises by one per ceremony. Assert it as the count of ceremonies that ran.
 - `verifies(false)` makes the authenticator refuse the user verification. The sign-in then rejects with an `AbortError`, as it does with no passkey.
+- If the app's `fetch` throws or rejects the options request, sign-in and registration throw `Accounts.RequestError` with status 0. Neither opens a prompt.
 - `passkey.prepare` requests the options before the click. Assert with `page.on('request')` that the prepared sign-in sends the verification alone.
 - If the access key expires before the click, a duration such as `'30s'` starts again with new options. A past Unix expiry returns `expiry_passed` without a prompt or a verification request.
 

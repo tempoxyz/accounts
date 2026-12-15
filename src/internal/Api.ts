@@ -225,8 +225,8 @@ export function post(
 
 /**
  * Returns `auth` with a `fetch` that throws {@link RequestError} with status 0 and `message`
- * when the request receives no response, such as offline. The original error is its `cause`. A caller
- * after the user signs in, such as the code exchange, marks the error `signedIn` itself.
+ * when `fetch` throws synchronously or rejects. The original error is its `cause`. A caller after
+ * the user signs in, such as the code exchange, marks the error `signedIn` itself.
  */
 export function answered(
   auth: Accounts.Config,
@@ -234,15 +234,18 @@ export function answered(
 ): Accounts.Config {
   return {
     ...auth,
-    fetch: ((input, init) =>
-      (auth.fetch ?? globalThis.fetch)(input, init).catch((error: unknown) => {
+    fetch: (async (input, init) => {
+      try {
+        return await (auth.fetch ?? globalThis.fetch)(input, init)
+      } catch (error) {
         throw new RequestError({
           cause: error,
           code: 'server_error',
           message: options.message,
           status: 0,
         })
-      })) satisfies typeof globalThis.fetch,
+      }
+    }) satisfies typeof globalThis.fetch,
   }
 }
 
