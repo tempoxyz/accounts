@@ -1381,6 +1381,57 @@ describe('fetch', () => {
     `)
   })
 
+  test('GET /session answers 503 and keeps the cookie while the store is unavailable', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    await database.exec(
+      'create table tempo_id_store (key text primary key, value text not null, expires_at bigint);',
+    )
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const accounts = instance({ store })
+    const { id } = await accounts.backend.save({ session: session() })
+    const read = () =>
+      accounts.handler.fetch(
+        new Request(`${origin}/accounts/auth/session`, {
+          headers: { cookie: `__Host-tempo-id.sid=${id}` },
+        }),
+      )
+
+    await database.exec(
+      'alter table tempo_id_store rename column value to unavailable',
+    )
+    const failed = await read()
+    await database.exec(
+      'alter table tempo_id_store rename column unavailable to value',
+    )
+    const restored = await read()
+
+    expect(failed.status).toMatchInlineSnapshot(`503`)
+    expect(failed.headers.get('cache-control')).toMatchInlineSnapshot(
+      `"no-store"`,
+    )
+    expect(failed.headers.get('set-cookie')).toMatchInlineSnapshot(`null`)
+    expect(await failed.json()).toMatchInlineSnapshot(`
+      {
+        "error": "temporarily_unavailable",
+      }
+    `)
+    expect(await restored.json()).toMatchInlineSnapshot(`
+      {
+        "session": {
+          "account": null,
+          "method": "tempo-id",
+          "user": {
+            "email": "user@example.com",
+            "id": "user_1",
+          },
+        },
+      }
+    `)
+  })
+
   test('GET /session returns the user and Tempo Account, without tokens', async () => {
     const accounts = instance()
     const { id } = await accounts.backend.save({ session: session() })

@@ -157,7 +157,7 @@ const relayScript = `(() => {
  * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo`. A silent sign-in of the user of the cookie's session keeps that session, and ends the new one. Answers 503 `temporarily_unavailable`, and keeps the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
  * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB, and 503 `temporarily_unavailable`, keeping the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
  * | `POST /logout` | Ends the session and each sign-in in progress, deletes their cookies, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
- * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended |
+ * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended. If the session store fails, answers 503 `temporarily_unavailable` and keeps the cookie |
  * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` for 10 minutes, and returns `{ message }` |
  * | `POST /siwe`, `POST /siwe/verify` | With `siwe`, verifies `{ address, message, signature }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method } }` |
  *
@@ -1377,9 +1377,11 @@ export function create(options: create.Options): create.ReturnType {
     const read = id
       ? await backend.get({ id }).catch((error: unknown) => {
           if (error instanceof RequestError) return error
-          throw error
+          return unavailable()
         })
       : undefined
+    if (read instanceof Response) return read
+
     // A bearer token names only a SIWE session, as `session.get(request)` reads it.
     const current =
       held && (read instanceof RequestError || read?.method !== 'siwe')
@@ -1390,11 +1392,7 @@ export function create(options: create.Options): create.ReturnType {
     // request to read, so only a refusal that keeps the session answers 503.
     const kept =
       current instanceof RequestError && BackendSessions.keeps(current)
-    if (kept && transient(current))
-      return Response.json(
-        { error: 'temporarily_unavailable' },
-        { headers, status: 503 },
-      )
+    if (kept && transient(current)) return unavailable()
     // The store keeps a session that Tempo ID refused, so the route ends it, which revokes its refresh
     // token. The cookie goes either way, so the page signs in again. A failed end leaves a session
     // that no cookie names, as `/logout` does.
