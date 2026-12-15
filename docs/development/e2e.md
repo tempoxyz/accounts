@@ -8,6 +8,8 @@ The redirect spec checks that cleanup removes an unsolicited code without adding
 
 The session suite also checks how long a page keeps each instance alive. It drops 20 instances on one memory store and asks Chromium to collect them. No session channel should keep a dropped instance alive.
 
+Chromium provides `WeakRef`. The test in `src/stores/Memory.test.ts` runs workerd without it and checks that an instance can restore a session without a listener.
+
 ## Model
 
 | Part                     | Role                                                                         |
