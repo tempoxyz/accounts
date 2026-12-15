@@ -314,6 +314,29 @@ describe('tempoId', () => {
     expect(instance.config.account).toMatchInlineSnapshot(`undefined`)
   })
 
+  test('uses the stored chain on the first getClient call unless the call names a chain', async () => {
+    const store = Store.memory()
+    function create() {
+      return createConfig({
+        chains: [tempo, tempoLocalnet],
+        connectors: [tempoId({ clientId: 'client_test', store })],
+        transports: {
+          [tempo.id]: http(),
+          [tempoLocalnet.id]: http(),
+        },
+      }).connectors[0]!
+    }
+    await create().switchChain!({ chainId: tempoLocalnet.id })
+
+    const connector = create()
+    const client = await connector.getClient!()
+    const named = await connector.getClient!({ chainId: tempo.id })
+
+    expect(await connector.getChainId()).toMatchInlineSnapshot(`1337`)
+    expect(client.chain?.id).toMatchInlineSnapshot(`1337`)
+    expect(named.chain?.id).toMatchInlineSnapshot(`4217`)
+  })
+
   test('switchChain selects another chain of the config, and refuses one outside it', async () => {
     const config = createConfig({
       chains,

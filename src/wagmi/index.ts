@@ -152,7 +152,8 @@ export class StoreRequiredError extends Error {
  * plugin over the config's `chains` and `transports`. A `viem` plugin in `plugins`, such as
  * `viem({ feeToken })`, gives its other options to that plugin. In a browser, the instance is
  * created as the config is, so the dialog's frame preloads on a page without a session. The
- * connector's chain is the config's chain of `chainId`, or the config's first chain.
+ * connector starts on the config's chain of `chainId`, or the config's first chain. Without an
+ * explicit `chainId`, `getClient` waits for the stored chain selection, as `getChainId` does.
  *
  * With a session and without `accessKey`, `connect` returns the session's account, with no sign-in.
  * Otherwise it runs `signIn`, or the `signIn` of the first plugin of `plugins` that signs in without
@@ -2317,14 +2318,10 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       },
       getAccounts,
       getChainId,
-      getClient: (parameters = {}) =>
-        settle(() =>
-          ownAccount(
-            getInstance().viem({
-              chainId: parameters.chainId ?? getInstance().chain.get(),
-            }),
-          ),
-        ),
+      async getClient(parameters = {}) {
+        const chainId = parameters.chainId ?? (await getChainId())
+        return ownAccount(getInstance().viem({ chainId }))
+      },
       getInstance: () =>
         settle(() => getInstance() as tempoId.Instance<plugins>),
       /**
