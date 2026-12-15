@@ -384,6 +384,7 @@ To check a change of spending limit, get the connector's provider with `getProvi
 - Assert the session's cookie through `context.cookies`: its name, `httpOnly`, and that a second context holds none.
 - The backend's transfer pays its fee in OUSD, as the page's does. Assert the remainder of the limit from the node's balance.
 - A sponsored transfer costs the sender the amount alone. Assert the sender's balance as an exact value, and the receipt's payer with `Chain.feePayer`.
+- To inspect a relay request in middleware, read a clone. The relay needs the original body.
 - If a relay refuses a sponsorship, the Viem transport sends the transaction with the sender's own fees. Assert the payer, not a rejection.
 - Viem retries a 403 response three times, so a relay whose `authorize` refuses logs four console errors.
 - A test that reads the Tempo API takes the `tempoApi` fixture, and its `describe` carries `TempoApi.tag` and the mode `default`. The API serves on one port, so its tests share one worker.
