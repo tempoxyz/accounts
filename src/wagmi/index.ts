@@ -795,7 +795,7 @@ type SignInFn = {
  * and Viem reads only `data`, so `input` applies when `data` is absent.
  */
 function transactionOf(request: TransactionRequest.Rpc) {
-  const { from: _, input, ...transaction } = TransactionRequest.fromRpc(request)
+  const { from: _, input, ...transaction } = Connector.fromRpc(request)
   return { ...transaction, data: transaction.data ?? input }
 }
 

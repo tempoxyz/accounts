@@ -13,6 +13,7 @@
  * ```
  * @module
  */
+import { TransactionRequest } from 'ox/tempo'
 import {
   type ActorRefFrom,
   assertEvent,
@@ -88,6 +89,16 @@ export function create(
 /** Returns whether `error` is the user's denial at Tempo ID. */
 export function denied(error: unknown): boolean {
   return Callback.denied(error)
+}
+
+/**
+ * Returns the Tempo transaction request of a JSON-RPC transaction request, such as the parameter of
+ * `eth_sendTransaction`, with its quantities as `bigint`s.
+ */
+export function fromRpc(
+  request: TransactionRequest.Rpc,
+): TransactionRequest.TransactionRequest {
+  return TransactionRequest.fromRpc(request)
 }
 
 /** Returns the account of a guest session, whose key pair the store holds. */
