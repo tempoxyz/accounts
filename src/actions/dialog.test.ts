@@ -114,8 +114,10 @@ describe('machines.dialog', () => {
       actor.send({ type: 'start' })
 
       const { keep } = machines.ending(actor.getSnapshot(), {
+        authorized: false,
         call: 1,
         framed: true,
+        visible: true,
       })
       actor.send({
         call: 1,
@@ -153,12 +155,16 @@ describe('machines.dialog', () => {
 
       actor.send({ options: { redirectUri: 'a' }, type: 'queue' })
       const kept = machines.ending(actor.getSnapshot(), {
+        authorized: false,
         call: 1,
         framed: true,
+        visible: true,
       })
       const replaced = machines.ending(actor.getSnapshot(), {
+        authorized: false,
         call: 0,
         framed: true,
+        visible: true,
       })
       actor.send({ call: 1, kept: entry('kept'), type: 'end' })
 
@@ -166,6 +172,7 @@ describe('machines.dialog', () => {
         {
           "keep": true,
           "owned": true,
+          "preloads": true,
           "queued": {
             "redirectUri": "a",
           },
@@ -175,6 +182,7 @@ describe('machines.dialog', () => {
         {
           "keep": false,
           "owned": false,
+          "preloads": false,
           "queued": undefined,
         }
       `)
@@ -195,15 +203,17 @@ describe('machines.dialog', () => {
       actor.send({ type: 'replace' })
       actor.send({ type: 'start' })
       const ended = machines.ending(actor.getSnapshot(), {
+        authorized: false,
         call: 1,
         framed: true,
+        visible: true,
       })
       actor.send({ call: 1, kept: undefined, type: 'end' })
       const running = actor.getSnapshot().context.call
       actor.send({ call: 2, kept: undefined, type: 'end' })
 
       expect(replaced).toEqual([1])
-      expect(ended).toEqual({ keep: false, owned: false })
+      expect(ended).toEqual({ keep: false, owned: false, preloads: false })
       expect(running).toBe(2)
       expect(actor.getSnapshot().value).toEqual({
         call: 'idle',
@@ -219,8 +229,13 @@ describe('machines.dialog', () => {
       actor.send({ type: 'replace' })
 
       expect(
-        machines.ending(actor.getSnapshot(), { call: 1, framed: true }),
-      ).toEqual({ keep: true, owned: true })
+        machines.ending(actor.getSnapshot(), {
+          authorized: false,
+          call: 1,
+          framed: true,
+          visible: true,
+        }),
+      ).toEqual({ keep: true, owned: true, preloads: true })
     })
 
     test('closes the preloaded frame that a sign-in does not show, and at a discard or a new preload', () => {
@@ -252,18 +267,22 @@ describe('machines.dialog', () => {
       actor.send({ entry: entry('preload'), type: 'preload' })
 
       const during = machines.ending(actor.getSnapshot(), {
+        authorized: false,
         call: 1,
         framed: true,
+        visible: true,
       })
       actor.send({ type: 'discard' })
       const after = machines.ending(actor.getSnapshot(), {
+        authorized: false,
         call: 1,
         framed: true,
+        visible: true,
       })
       actor.send({ call: 1, kept: entry('kept'), type: 'end' })
 
-      expect(during).toEqual({ keep: false, owned: true })
-      expect(after).toEqual({ keep: true, owned: true })
+      expect(during).toEqual({ keep: false, owned: true, preloads: true })
+      expect(after).toEqual({ keep: true, owned: true, preloads: true })
       expect(machines.entry(actor.getSnapshot())?.redirectUri).toBe('kept')
       expect(actor.getSnapshot().value).toEqual({
         call: 'idle',
@@ -345,22 +364,52 @@ describe('machines.dialog', () => {
   describe('ending', () => {
     const rows = [
       {
+        authorized: false,
         call: 1,
-        expected: { keep: true, owned: true },
+        expected: { keep: true, owned: true, preloads: true },
         framed: true,
         name: 'keeps the frame of the latest sign-in',
+        visible: true,
       },
       {
+        authorized: false,
         call: 1,
-        expected: { keep: false, owned: true },
+        expected: { keep: false, owned: true, preloads: true },
         framed: false,
-        name: 'keeps no frame of a sign-in in a popup',
+        name: 'keeps no frame of a sign-in in a popup, and preloads one for the next sign-in',
+        visible: true,
       },
       {
+        authorized: true,
+        call: 1,
+        expected: { keep: false, owned: true, preloads: false },
+        framed: false,
+        name: 'preloads no frame after a sign-in in a popup that returned a session',
+        visible: true,
+      },
+      {
+        authorized: true,
+        call: 1,
+        expected: { keep: true, owned: true, preloads: false },
+        framed: true,
+        name: 'keeps the frame of a sign-in that returned a session, and preloads no other',
+        visible: true,
+      },
+      {
+        authorized: true,
+        call: 1,
+        expected: { keep: false, owned: true, preloads: true },
+        framed: false,
+        name: 'preloads a frame after a sign-in that returned a session in a browser without IntersectionObserver v2',
+        visible: false,
+      },
+      {
+        authorized: false,
         call: 0,
-        expected: { keep: false, owned: false },
+        expected: { keep: false, owned: false, preloads: false },
         framed: true,
         name: 'keeps no frame of a replaced sign-in',
+        visible: true,
       },
     ] as const
 
@@ -370,8 +419,10 @@ describe('machines.dialog', () => {
         actor.send({ type: 'start' })
 
         const result = machines.ending(actor.getSnapshot(), {
+          authorized: row.authorized,
           call: row.call,
           framed: row.framed,
+          visible: row.visible,
         })
 
         expect(result).toEqual(row.expected)

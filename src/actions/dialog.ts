@@ -814,6 +814,8 @@ async function authorize<
     (redirectModule ?? import('./redirect.js')).catch(
       () => import('./redirect.js'),
     )
+  // Whether the call signed the user in, so the page shows the session and preloads no frame.
+  let authorized = false
   try {
     // Tempo ID's pages in a popup window show their compact screens, as OpenID Connect's
     // `display=popup` asks. Better Auth signs it into the query of each page, and a pushed request
@@ -996,6 +998,7 @@ async function authorize<
           replaced,
         ])
       dropped(auth, { authorization, signal })
+      authorized = true
       return { authorization, funding }
     }
     const callbackUrl = new URL(callback.url)
@@ -1033,6 +1036,7 @@ async function authorize<
       ])
     // A signal that aborts as the redemption settles still rejects the call.
     dropped(auth, { authorization, signal })
+    authorized = true
     return { authorization, funding }
   } finally {
     ending.abort()
@@ -1045,9 +1049,11 @@ async function authorize<
     // signs in, so this one keeps no frame and preloads none. The frame takes the next sign-in's
     // request too, whether it preloaded or not, unless it failed and the dialog offers a popup in
     // its place, or another preload replaced it.
-    const { keep, owned, queued } = machines.ending(actor.getSnapshot(), {
+    const { keep, preloads, queued } = machines.ending(actor.getSnapshot(), {
+      authorized,
       call,
       framed: sheet !== undefined,
+      visible: visibility(),
     })
     const kept = keep && sheet !== undefined && sheet.hide()
     actor.send({
@@ -1066,10 +1072,10 @@ async function authorize<
       sheet?.close()
       // A browser without IntersectionObserver v2 signs in to an app that Tempo ID does not trust
       // through a popup, so it preloads no frame for that app again. A preload that the page asked
-      // for during the sign-in loads now.
+      // for during the sign-in loads now, unless the sign-in returned a session.
       const usable = visibility() || trusted !== false
       const next = queued ?? entry?.options
-      if (owned && next && usable && !machines.entry(actor.getSnapshot()))
+      if (preloads && next && usable && !machines.entry(actor.getSnapshot()))
         preload(auth, next)
     }
     unblock?.()
@@ -1924,6 +1930,9 @@ export namespace machines {
    * - `keep`: whether it hides its frame and keeps it for the next sign-in, which it does while it
    *   holds the dialog and no other preload took the instance's place. `dialog.ts` then hides the
    *   frame, which a failed frame refuses.
+   * - `preloads`: whether it loads a new frame if it keeps none. It still holds the dialog, and
+   *   returned no session, since the page then shows that session and loads the frame once it ends.
+   *   A browser without IntersectionObserver v2 loads the frame also with a session.
    * - `queued`: the options of the preload that waited for it, which loads if it keeps no frame.
    */
   export function ending(
@@ -1935,16 +1944,21 @@ export namespace machines {
       keep:
         owned && options.framed && !snapshot.matches({ frame: 'preloaded' }),
       owned,
+      preloads: owned && !(options.authorized && options.visible),
       queued: owned ? snapshot.context.queued : undefined,
     }
   }
 
   export declare namespace ending {
     type Options = {
+      /** Whether the sign-in returned a session. */
+      authorized: boolean
       /** The token of the sign-in that ends. */
       call: number
       /** Whether the sign-in holds a frame. */
       framed: boolean
+      /** Whether the browser reports IntersectionObserver v2's visibility. */
+      visible: boolean
     }
 
     type ReturnType = {
@@ -1952,6 +1966,8 @@ export namespace machines {
       keep: boolean
       /** Whether the sign-in still holds the dialog. */
       owned: boolean
+      /** Whether the sign-in loads a new frame if it keeps none. */
+      preloads: boolean
       /** The options of the preload that waited for the sign-in, if it still holds the dialog. */
       queued: machines.dialog.Entry['options'] | undefined
     }
