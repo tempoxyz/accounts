@@ -12,7 +12,8 @@ import * as Session from '../Session.js'
 
 /**
  * How long concurrent calls of `passkey.available` share one read, in milliseconds. A call after it
- * sends a new request, so a read without a response holds no later call.
+ * sends a new request, so a read without a response holds no later call. A read that returns `true`
+ * answers each later call.
  */
 const sharedReadLifetime = 5_000
 
@@ -49,9 +50,14 @@ export function passkey(options: passkey.Options = {}) {
       // The read that runs, which concurrent calls of `available` and `prepare` share. A settled read
       // clears it, so a later call reads the realms again.
       let reading: { promise: Promise<boolean>; startedAt: number } | undefined
+      // The read that returned `true`. The page's origin and the app's realms stay for the
+      // instance, so a later call, such as the prepared sign-in of the form after a sign-out, sends no
+      // read before its options. `false` also follows a failed read, so each later call reads again.
+      let confirmed: Promise<boolean> | undefined
 
-      // Returns the read of `GET /v1/realms` that runs, or starts one.
+      // Returns the read of `GET /v1/realms` that returned `true`, the read that runs, or starts one.
       function read(): Promise<boolean> {
+        if (confirmed) return confirmed
         // A request without a response never settles, so a call after `sharedReadLifetime`
         // sends its own request, and a stalled read holds no later call.
         const startedAt = Date.now()
@@ -70,7 +76,10 @@ export function passkey(options: passkey.Options = {}) {
         const clear = () => {
           if (reading === entry) reading = undefined
         }
-        void entry.promise.then(clear, clear)
+        void entry.promise.then((passkeys) => {
+          if (passkeys) confirmed = entry.promise
+          clear()
+        }, clear)
         return entry.promise
       }
 
@@ -183,7 +192,9 @@ export function passkey(options: passkey.Options = {}) {
         /**
          * Returns whether a passkey sign-in runs on this page, from `GET /v1/realms`. Never rejects.
          * Concurrent calls, such as the two effects of a React StrictMode mount, share one request
-         * for up to 5 seconds after it starts, also with `passkey.prepare`.
+         * for up to 5 seconds after it starts, also with `passkey.prepare`. After a read returns
+         * `true`, each later call returns `true` with no request, so the sign-in form that shows
+         * after a `signOut` prepares its options in one round. After `false`, a later call reads again.
          *
          * @example
          * ```ts
@@ -917,7 +928,8 @@ export declare namespace passkey {
        * Whether a passkey sign-in runs on this page, if the app knows it, such as a first-party app
        * on its own origin. The handle then sends no `GET /v1/realms`. With `true`, it requests the
        * options at once. With `false`, it requests no options until its `signIn`. Absent, the
-       * handle shares the read of `passkey.available`, also one that runs.
+       * handle shares the read of `passkey.available`, also one that runs, and after a read that
+       * returned `true` requests the options at once.
        */
       available?: boolean | undefined
     }

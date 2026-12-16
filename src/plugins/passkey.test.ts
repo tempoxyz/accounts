@@ -5,6 +5,8 @@
  * @module
  */
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { P256, PublicKey, Secp256k1 } from 'ox'
@@ -527,6 +529,48 @@ describe('passkey', () => {
     expect(paths).toMatchInlineSnapshot(`
       [
         "/v1/realms",
+      ]
+    `)
+  })
+
+  test('available and prepare send no second GET /v1/realms once a read answered true, such as for the sign-in form that shows after a signOut', async () => {
+    const paths: string[] = []
+    const server = Http.createServer((request, response) => {
+      paths.push(new URL(request.url!, 'http://localhost').pathname)
+      response.writeHead(request.url!.startsWith('/v1/realms') ? 200 : 503, {
+        'content-type': 'application/json',
+      })
+      response.end(JSON.stringify({ passkeys: true }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    const first = await accounts.passkey.available()
+    const later = await accounts.passkey.available()
+    const prepared = accounts.passkey.prepare({ accessKey: false })
+    const available = await prepared.available
+    await expect.poll(() => paths.at(-1)).toBe('/v1/auth/passkey/options')
+    server.close()
+
+    expect({ available, first, later }).toMatchInlineSnapshot(`
+      {
+        "available": true,
+        "first": true,
+        "later": true,
+      }
+    `)
+    expect(paths).toMatchInlineSnapshot(`
+      [
+        "/v1/realms",
+        "/v1/auth/passkey/options",
       ]
     `)
   })
