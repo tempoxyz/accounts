@@ -656,10 +656,21 @@ async function proof(options: {
     pad: false,
     url: true,
   })
+  // Another client can name the same URL in another form, such as with the default port or an
+  // upper-case host, so the check compares both URLs after normalization (RFC 9449 §4.3).
+  const htu = (() => {
+    if (typeof payload.htu !== 'string') return undefined
+    try {
+      const parsed = new URL(payload.htu)
+      return `${parsed.origin}${parsed.pathname}`
+    } catch {
+      return undefined
+    }
+  })()
   if (
     payload.ath !== ath ||
     payload.htm !== dpop.method ||
-    payload.htu !== `${url.origin}${url.pathname}` ||
+    htu !== `${url.origin}${url.pathname}` ||
     (await calculateJwkThumbprint(protectedHeader.jwk!)) !== boundTo
   )
     throw new InvalidError({
