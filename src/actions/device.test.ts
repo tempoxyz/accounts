@@ -53,7 +53,7 @@ function transaction(
     envelope?: Partial<TxEnvelopeTempo.TxEnvelopeTempo> | undefined
   } = {},
 ) {
-  const config = AccountConfig.from(claim.config)
+  const config = AccountConfig.from(claim.config!)
   const calls: Call[] = [
     {
       data: options.authorization ?? authorizeKey,
@@ -162,6 +162,9 @@ describe('Claim.from', () => {
           "salt": "0x0000000000000000000000000000000000000000000000000000000000000001",
           "threshold": 1,
         },
+        "key": {
+          "type": "secp256k1",
+        },
       }
     `)
     expect({
@@ -231,6 +234,7 @@ describe('Actions.device.authorize.wait', () => {
         salt: '0x0000000000000000000000000000000000000000000000000000000000000001',
         threshold: 1,
       },
+      key: { type: 'secp256k1' },
     } as const satisfies Claim.Claim
     // The recorded `authorizeKey`, with the claim's expiry in place of its own.
     const pending = transaction(claim, {
@@ -364,6 +368,7 @@ describe('Claim.verify', () => {
       salt: '0x0000000000000000000000000000000000000000000000000000000000000001',
       threshold: 1,
     },
+    key: { type: 'secp256k1' },
   } as const satisfies Claim.Claim
 
   test('returns the digest of the claim transaction', async () => {
@@ -407,23 +412,23 @@ describe('Claim.verify', () => {
     ).toMatchInlineSnapshot(`
       [
         {
-          "message": "Invalid claim: Tempo ID sent a claim transaction that authorizes another key than the owner key. Nothing was signed, and the owner key keeps the account. Start a new grant.",
+          "message": "Invalid claim: Tempo ID sent a claim transaction that authorizes another key than the owner key. Nothing was signed, and the owner key keeps the account. Start the claim again.",
           "reason": "invalid_claim",
         },
         {
-          "message": "Invalid claim: Tempo ID sent a claim transaction that moves value. Nothing was signed, and the owner key keeps the account. Start a new grant.",
+          "message": "Invalid claim: Tempo ID sent a claim transaction that moves value. Nothing was signed, and the owner key keeps the account. Start the claim again.",
           "reason": "invalid_claim",
         },
         {
-          "message": "Invalid claim: Tempo ID sent a claim transaction that makes other calls than the authorization of the access key and the update of the owners. Nothing was signed, and the owner key keeps the account. Start a new grant.",
+          "message": "Invalid claim: Tempo ID sent a claim transaction that makes other calls than the authorization of the access key and the update of the owners. Nothing was signed, and the owner key keeps the account. Start the claim again.",
           "reason": "invalid_claim",
         },
         {
-          "message": "Invalid claim: Tempo ID sent a claim transaction that derives another digest than the one it sent. Nothing was signed, and the owner key keeps the account. Start a new grant.",
+          "message": "Invalid claim: Tempo ID sent a claim transaction that derives another digest than the one it sent. Nothing was signed, and the owner key keeps the account. Start the claim again.",
           "reason": "invalid_claim",
         },
         {
-          "message": "Invalid claim: Tempo ID sent a claim transaction that is for chain 1, not 42431. Nothing was signed, and the owner key keeps the account. Start a new grant.",
+          "message": "Invalid claim: Tempo ID sent a claim transaction that is for chain 1, not 42431. Nothing was signed, and the owner key keeps the account. Start the claim again.",
           "reason": "invalid_claim",
         },
       ]
@@ -455,23 +460,23 @@ describe('Claim.verify', () => {
     ).toMatchInlineSnapshot(`
       [
         {
-          "message": "Invalid claim: Tempo ID sent a claim transaction that stays valid without an end. Nothing was signed, and the owner key keeps the account. Start a new grant.",
+          "message": "Invalid claim: Tempo ID sent a claim transaction that stays valid without an end. Nothing was signed, and the owner key keeps the account. Start the claim again.",
           "reason": "invalid_claim",
         },
         {
-          "message": "Invalid claim: Tempo ID sent a claim transaction that stays valid for more than 360 seconds. Nothing was signed, and the owner key keeps the account. Start a new grant.",
+          "message": "Invalid claim: Tempo ID sent a claim transaction that stays valid for more than 360 seconds. Nothing was signed, and the owner key keeps the account. Start the claim again.",
           "reason": "invalid_claim",
         },
         {
-          "message": "Invalid claim: Tempo ID sent a claim transaction that becomes valid only later. Nothing was signed, and the owner key keeps the account. Start a new grant.",
+          "message": "Invalid claim: Tempo ID sent a claim transaction that becomes valid only later. Nothing was signed, and the owner key keeps the account. Start the claim again.",
           "reason": "invalid_claim",
         },
         {
-          "message": "Invalid claim: Tempo ID sent a claim transaction that can cost the account more than 1 USD in fees. Nothing was signed, and the owner key keeps the account. Start a new grant.",
+          "message": "Invalid claim: Tempo ID sent a claim transaction that can cost the account more than 1 USD in fees. Nothing was signed, and the owner key keeps the account. Start the claim again.",
           "reason": "invalid_claim",
         },
         {
-          "message": "Invalid claim: Tempo ID sent a claim transaction that pays its fee in no TIP-20 token. Nothing was signed, and the owner key keeps the account. Start a new grant.",
+          "message": "Invalid claim: Tempo ID sent a claim transaction that pays its fee in no TIP-20 token. Nothing was signed, and the owner key keeps the account. Start the claim again.",
           "reason": "invalid_claim",
         },
       ]

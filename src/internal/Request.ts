@@ -10,6 +10,7 @@ import {
   RedirectUriRequiredError,
   RequestError,
 } from '../Accounts.js'
+import type * as Claim from './Claim.js'
 import type * as Funding from './Funding.js'
 import * as Pending from './Pending.js'
 import * as Permissions from './Permissions.js'
@@ -41,7 +42,10 @@ export async function authorizeUrl(
   auth: Config,
   options: authorizeUrl.Options,
 ): Promise<authorizeUrl.ReturnType> {
-  const { accessKey, readLoginHint } = options
+  const { claim, readLoginHint } = options
+  // A claim keeps the account's key as its access key, if any, which the claim's transaction
+  // authorizes, so the request sends no key authorization.
+  const accessKey = claim ? claim.accessKey : options.accessKey
   const redirectUri = (() => {
     const named = options.redirectUri ?? auth.redirectUri
     if (named !== undefined) return named
@@ -68,6 +72,16 @@ export async function authorizeUrl(
       : { accessKey: accessKey ? ('address' as const) : false }),
     chainId: auth.chainId,
     ...(options.challenge !== undefined ? { challenge: true as const } : {}),
+    ...(claim
+      ? {
+          claim: {
+            ...claim.claim,
+            ...(claim.keyAuthorization
+              ? { keyAuthorization: claim.keyAuthorization }
+              : {}),
+          },
+        }
+      : {}),
     clientId: auth.clientId,
     issuer: new URL(auth.url).origin,
     // A posted result has no instance at completion. Keep the expected token claim
@@ -100,6 +114,7 @@ export async function authorizeUrl(
       accessKey: Boolean(accessKey),
       challenge: options.challenge,
     }),
+    ...(claim ? { claim: claim.encoded } : {}),
     client_id: auth.clientId,
     // In the web message mode, Tempo ID sets the challenge and redeems the code itself.
     ...(options.responseMode === 'web_message'
@@ -117,7 +132,7 @@ export async function authorizeUrl(
       challenge: options.challenge,
       guest: options.guest,
     }),
-    ...(authorization
+    ...(authorization && !claim
       ? {
           key_authorization: Base64.fromString(
             JSON.stringify(authorization),
@@ -188,6 +203,17 @@ export declare namespace authorizeUrl {
      * Tempo ID's page shows the message, from any app, with or without an access key.
      */
     challenge?: string | undefined
+    /**
+     * The claim of an account whose key the app holds, from `Claim.from`, which the user's passkey
+     * takes over at the approval. Its access key, if any, replaces `accessKey`, and the request
+     * sends no key authorization. `pending` keeps the claim. Absent, the request claims no account.
+     */
+    claim?:
+      | (Claim.from.ReturnType & {
+          /** The claim as base64url JSON, from `Claim.encode`, the `claim` parameter. */
+          encoded: string
+        })
+      | undefined
     /**
      * `popup` requests the compact screens of a popup, as OpenID Connect's `display=popup` does. The
      * last page then posts the callback to `window.opener` in place of the redirect, so only

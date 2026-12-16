@@ -2,7 +2,9 @@
  * A sign-in redirect in progress, which an app keeps until Tempo ID redirects back.
  * @module
  */
+import type { KeyAuthorization } from 'ox/tempo'
 import type * as AccessKey from './AccessKey.js'
+import type * as Claim from './Claim.js'
 
 /**
  * A redirect that authorizes a new access key, with its material. {@link WithoutAccessKey}
@@ -26,6 +28,17 @@ type Base = {
   chainId?: number | undefined
   /** `true` when the request sent a challenge, whose signature the token response must carry. */
   challenge?: true | undefined
+  /**
+   * The claim that the request sent, with the key authorization of its access key, if any, which
+   * the authorization keeps. The callback signs the claim's transaction with the key. Absent
+   * without a claim. It holds no secret.
+   */
+  claim?:
+    | (Claim.Claim & {
+        /** The key authorization of the claim's access key, which the account signed. */
+        keyAuthorization?: KeyAuthorization.Rpc | undefined
+      })
+    | undefined
   /** The app that started the redirect. Absent in a redirect of an earlier version. */
   clientId?: string | undefined
   /**

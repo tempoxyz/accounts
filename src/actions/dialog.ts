@@ -25,6 +25,7 @@ import type { Authorization } from '../internal/Authorization.js'
 import type {
   Addressed,
   HasAccessKey,
+  Permissions,
   WithAccount,
   WithAddress,
 } from '../Permissions.js'
@@ -527,7 +528,8 @@ async function authorize<
         const pushed = !backend && pushes(auth)
         const responseMode = (() => {
           if (backend || crossOriginOpenerPolicy || auth.dpop) return undefined
-          if (pushed || rest.funding) return undefined
+          // A claimed account's code redeems on the page, whose key signs the claim first.
+          if (pushed || rest.funding || rest.claim) return undefined
           return 'web_message' as const
         })()
 
@@ -828,6 +830,17 @@ async function authorize<
         : (async () =>
             authorizeUrl(auth, {
               ...rest,
+              // A claim keeps the account's key as its access key, with the permissions of
+              // `accessKey`. Only a claim loads the claim's module.
+              claim: await (async () => {
+                if (!rest.claim) return undefined
+                const Claim = await import('../internal/Claim.js')
+                const claimed = await Claim.from(auth, {
+                  accessKey: rest.accessKey as Permissions | undefined,
+                  account: rest.claim,
+                })
+                return { ...claimed, encoded: Claim.encode(claimed.claim) }
+              })(),
               challenge: await (() => {
                 if (deferred) return undefined
                 if (typeof rest.challenge === 'function')
@@ -1010,6 +1023,7 @@ async function authorize<
       : loadRedirect().then((redirect) =>
           redirect.handleCallback(auth, {
             accessKey: rest.accessKey,
+            claim: rest.claim,
             pending: pending!,
             url: callbackUrl,
           }),

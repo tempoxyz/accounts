@@ -4,7 +4,6 @@
  */
 import { Base64 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
-import type { Account } from 'viem/tempo'
 import {
   type ActorRefFrom,
   assertEvent,
@@ -46,7 +45,8 @@ import type {
  * signs `challenge` as the user's Tempo Account, which the device page shows, and `wait` resolves
  * with the tokens, the user, and `challengeSignature`.
  *
- * With `claim`, a configurable account whose one owner is a local secp256k1 key, the owner key is
+ * With `claim`, an account whose key the CLI holds, a local secp256k1 or P256 key that is the one
+ * owner of a configurable account or the root key of its own account, the owner key is
  * the access key: the grant requests it with `accessKey`'s permissions, or the instance's default
  * access key, and the user's approval hands the account to the user's passkey. `wait` checks the
  * claim's transaction with `Claim.verify`, signs its digest with the owner key, submits it with
@@ -57,7 +57,8 @@ import type {
  * @throws {RequestError} With `server_error` and the HTTP response status, when the code response holds no device
  *   code, user code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `invalid_claim` and status 0, before any request, for a `claim`
- *   without exactly one local secp256k1 owner that meets its threshold. `wait` throws it for a
+ *   whose key is no local secp256k1 or P256 key, or whose configuration holds other owners than
+ *   the key. `wait` throws it for a
  *   claim transaction that does more than the claim asks, or outlives it, and signs nothing.
  * @throws {RequestError} From `wait` of a grant with `claim`, when Tempo ID refuses the owner
  *   key's signature, with one of these `reason` values:
@@ -470,12 +471,13 @@ export declare namespace authorize {
            */
           accessKey?: Permissions | undefined
           /**
-           * An account that the program configured for the user, from `Account.fromConfig` with one
-           * local secp256k1 owner. The approval hands it to the user's passkey, and its owner key
-           * becomes the access key of the authorization. `wait` checks the claim's transaction,
-           * signs its digest with the owner key, and submits it.
+           * An account whose key the program holds: a configurable account from
+           * `Account.fromConfig` whose one owner is the key, or the key's own root account. The key
+           * is a local secp256k1 or P256 account. The approval hands the account to the user's
+           * passkey, and the key becomes the access key of the authorization. `wait` checks the
+           * claim's transaction, signs its digest with the key, and submits it.
            */
-          claim: Account.ConfigurableAccount
+          claim: Claim.Claimable
         }
     )
 
