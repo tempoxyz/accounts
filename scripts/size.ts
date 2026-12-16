@@ -74,6 +74,11 @@ const cases = {
     import { react } from 'accounts/react'
     export const accounts = Accounts.create({ plugins: [react()] })
   `,
+  'accounts/wagmi': `
+    import { Accounts } from 'accounts'
+    import { wagmi } from 'accounts/wagmi'
+    export const accounts = Accounts.create({ plugins: [wagmi()] })
+  `,
 } as const
 
 /** A case's name. */
