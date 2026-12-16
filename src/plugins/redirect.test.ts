@@ -958,7 +958,7 @@ describe('redirect', () => {
     `)
   })
 
-  test('reads the stored chain selection, the saved session, the login hint, the sign-out flag, and its answer on a store without update in one store round before open', async () => {
+  test("reads the stored chain selection, the saved session, the login hint, the sign-out flag, its answer on a store without update, and the session's sign-out marks in one store round before open", async () => {
     const memory = Store.memory()
     // Each read records the reads in flight when it starts, so sequential reads record 0.
     const reads: string[] = []
@@ -966,7 +966,7 @@ describe('redirect', () => {
     const store = Store.from({
       async getItem(key) {
         reads.push(
-          `${key.split(':')[1]}${key.endsWith(':chain') ? ':chain' : ''} ${inFlight}`,
+          `${key.split(':')[1]}${key.slice(key.lastIndexOf(']') + 1)} ${inFlight}`,
         )
         inFlight++
         try {
@@ -996,6 +996,8 @@ describe('redirect', () => {
         "login-hint 2",
         "signed-out 3",
         "signed-out-answered 4",
+        "session:signed-out 5",
+        "session:signed-out:logout 6",
       ]
     `)
   })
@@ -1700,6 +1702,74 @@ describe('redirect', () => {
         "login",
         null,
       ]
+    `)
+  })
+
+  test('opens no silent sign-in, and requests prompt=login, after a sign-out of an instance without the plugin on the same store', async () => {
+    const claims = {
+      aud: 'https://app.example.com',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    const prompts: (string | null)[] = []
+    // Two instances of one page share the store. Only one holds the plugin.
+    const store = Store.memory()
+    const options = {
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+        const { pathname } = new URL(new Request(input, init).url)
+        if (pathname !== '/oauth2/token')
+          return Promise.resolve(new Response(null, { status: 404 }))
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token',
+            expires_in: 3600,
+            id_token: idToken,
+            refresh_token: crypto.randomUUID(),
+            token_type: 'Bearer',
+          }),
+        )
+      },
+      redirectUri: 'https://app.example.com/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } as const
+    const accounts = Accounts.create({
+      ...options,
+      plugins: [
+        redirect({
+          // The system browser keeps the Tempo ID session, so each request returns a code.
+          open(url, options) {
+            const params = new URL(url).searchParams
+            prompts.push(params.get('prompt'))
+            return Promise.resolve(
+              `${options.redirectUri}?code=code&state=${params.get('state')}`,
+            )
+          },
+        }),
+      ],
+    })
+    const other = Accounts.create({ ...options, plugins: [] })
+    await Promise.all([accounts.session.get(), other.session.get()])
+
+    await accounts.redirect.signIn({ accessKey: false })
+    await other.session.get()
+    await other.signOut().catch(() => undefined)
+    const silent = await accounts.redirect.signIn({ prompt: 'none' })
+    await accounts.redirect.signIn({ accessKey: false })
+
+    expect({ prompts, user: silent?.user }).toMatchInlineSnapshot(`
+      {
+        "prompts": [
+          null,
+          "login",
+        ],
+        "user": undefined,
+      }
     `)
   })
 
