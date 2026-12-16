@@ -40,8 +40,8 @@ export function App() {
 ```
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({
@@ -69,9 +69,11 @@ The [`mobile`](https://github.com/tempoxyz/accounts/tree/main/examples/mobile) e
 
 <SourceLink name="expo" path="src/plugins/expo.ts">`expo`</SourceLink> returns two plugins. The first sets the instance's store to the secure store, and its <SourceLink name="expo.redirectUri" path="src/plugins/expo.ts">`redirectUri`</SourceLink> on the app's scheme. The second is the <SourceLink name="redirect" path="src/plugins/redirect.ts">`redirect`</SourceLink> plugin, whose sign-in opens the sheet.
 
+`Accounts` comes from `accounts/lite`, whose <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> adds no default plugin. Metro puts each dynamic import in the one bundle of the app, so the default plugins of `accounts` add about 400 kB of minified code.
+
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({
@@ -126,8 +128,8 @@ export function SignIn() {
 ```
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({
@@ -182,8 +184,8 @@ export function App() {
 ```
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({
@@ -219,8 +221,8 @@ export function SignOut() {
 ```
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({
@@ -255,7 +257,7 @@ Associate the relying party with the app through `webcredentials`. Supply a nati
 React Native's default `fetch` can follow redirects even with `redirect: 'manual'`.
 
 ```ts
-import { Accounts } from 'accounts'
+import { Accounts } from 'accounts/lite'
 import { passkey } from 'accounts/plugins'
 import { attest, getFn, store, transport } from './ios.js'
 
@@ -318,8 +320,8 @@ export function SignIn() {
 ```
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({
@@ -362,8 +364,8 @@ export function SignIn() {
 ```
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({
@@ -406,8 +408,8 @@ export function SignIn() {
 ```
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({
@@ -450,8 +452,8 @@ export function SignIn() {
 ```
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({
@@ -474,8 +476,8 @@ export const accounts = Accounts.create({
 On iOS, the sheet shares no cookies with the system browser, so each sign-in shows Tempo ID's sign-in page. With <SourceLink name="ephemeral" path="src/plugins/expo.ts">`ephemeral`</SourceLink> set to `false`, it shares them, and a user signed in to Tempo ID there only approves the request.
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({
@@ -503,7 +505,7 @@ An app without Expo passes <SourceLink name="redirect" path="src/plugins/redirec
 :::code-group
 
 ```ts [tempo.config.ts]
-import { Accounts, Store } from 'accounts'
+import { Accounts, Store } from 'accounts/lite'
 import { redirect } from 'accounts/plugins'
 import { keychain, openAuthSession } from './native.js'
 
