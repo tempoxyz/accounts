@@ -147,9 +147,9 @@ export class RetryAccountError extends Error {
 /**
  * The user closed the screen that a failed transaction showed, so the transaction did not send. A
  * transaction whose retry the user ended throws it: a close of the deposit page before a deposit,
- * **Continue to** the app without one, a close of the sign-in for a new access key, or, outside a
- * page, a denial of the retry's device code. Its `cause` is the transaction's error. The same
- * transaction, sent again, retries. Match it by `name`.
+ * **Continue to** the app without one, a close or a denial of the sign-in for a new access key, or,
+ * outside a page, a denial of the retry's device code. Its `cause` is the transaction's error. The
+ * same transaction, sent again, retries. Match it by `name`.
  */
 export class RetryClosedError extends Error {
   override readonly name = 'Plugins.viem.RetryClosedError'
@@ -157,7 +157,9 @@ export class RetryClosedError extends Error {
   readonly kind: Retry.Kind
 
   constructor(options: RetryClosedError.Options) {
-    const messages = options.denied ? deniedMessages : closedMessages
+    const messages = options.denied
+      ? deniedMessages[options.denied]
+      : closedMessages
     super(
       `${messages[options.kind]} The transaction did not send. Send it again to retry.`,
       { cause: options.cause },
@@ -171,10 +173,10 @@ export declare namespace RetryClosedError {
     /** The transaction's error. */
     cause: unknown
     /**
-     * Whether the user denied the device code of the retry outside a page, in place of a close of
-     * its screen. Defaults to `false`.
+     * Where the user denied the retry, in place of a close of its screen: `device` for its device
+     * code outside a page, and `page` for Tempo ID's page in the dialog. Absent for a close.
      */
-    denied?: boolean | undefined
+    denied?: 'device' | 'page' | undefined
     /** The failure that the screen resolves. */
     kind: Retry.Kind
   }
@@ -2482,7 +2484,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     return change.fail(
                       new RetryClosedError({
                         cause: error,
-                        denied: true,
+                        denied: 'device',
                         kind: failure.kind,
                       }),
                     )
@@ -2531,6 +2533,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   return change.fail(
                     new RetryClosedError({
                       cause: error,
+                      kind: failure.kind,
+                    }),
+                  )
+                // Only the user's denial on the page closes the retry. A refusal of Tempo ID with a
+                // `reason` keeps its error.
+                if (
+                  reason instanceof RequestError &&
+                  reason.code === 'access_denied' &&
+                  reason.reason === undefined
+                )
+                  return change.fail(
+                    new RetryClosedError({
+                      cause: error,
+                      denied: 'page',
                       kind: failure.kind,
                     }),
                   )
@@ -4638,15 +4654,25 @@ const closedMessages = {
 } as const satisfies Record<Retry.Kind, string>
 
 /**
- * What the user denied outside a page, for each kind of failure, in the message of
- * {@link RetryClosedError}.
+ * What the user denied, outside a page (`device`) or on Tempo ID's page (`page`), for each kind of
+ * failure, in the message of {@link RetryClosedError}.
  */
 const deniedMessages = {
-  accessKey: 'The user denied the device code for a new access key.',
-  balance: 'The user denied the device code for a deposit.',
-  limit:
-    'The user denied the device code for a new access key with a new limit.',
-} as const satisfies Record<Retry.Kind, string>
+  device: {
+    accessKey: 'The user denied the device code for a new access key.',
+    balance: 'The user denied the device code for a deposit.',
+    limit:
+      'The user denied the device code for a new access key with a new limit.',
+  },
+  page: {
+    accessKey: 'The user denied the new access key.',
+    balance: 'The user denied the deposit.',
+    limit: 'The user denied the new access key with a new limit.',
+  },
+} as const satisfies Record<
+  NonNullable<RetryClosedError.Options['denied']>,
+  Record<Retry.Kind, string>
+>
 
 /** Tempo's chains, which a chain ID without a `chain` in its options uses. */
 const defaultChains = [tempo, tempoTestnet, tempoDevnet, tempoLocalnet] as const

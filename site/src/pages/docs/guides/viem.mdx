@@ -362,7 +362,7 @@ On a page, the client retries a transaction that the node refuses for these reas
 | `balance`   | The Tempo Account holds too little of the token or of the fee token | Deposit page |
 | `limit`     | The access key spent its limit                                      | Sign-in      |
 
-If the user closes the screen, the action rejects with <SourceLink name="RetryClosedError" path="src/plugins/viem.ts">`Plugins.viem.RetryClosedError`</SourceLink>, and sends nothing.
+If the user closes the screen, or denies the sign-in for a new access key, the action rejects with <SourceLink name="RetryClosedError" path="src/plugins/viem.ts">`Plugins.viem.RetryClosedError`</SourceLink>, and sends nothing.
 
 :::code-group
 
