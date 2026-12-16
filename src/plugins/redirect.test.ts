@@ -1706,34 +1706,26 @@ describe('redirect', () => {
   })
 
   test('opens no silent sign-in, and requests prompt=login, after a sign-out of an instance without the plugin on the same store', async () => {
-    const claims = {
-      aud: 'https://app.example.com',
-      email: 'user@example.com',
-      exp: Math.floor(Date.now() / 1000) + 600,
-      iss: 'http://127.0.0.1:9',
-      sub: 'user_1',
-    }
-    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
-    const prompts: (string | null)[] = []
-    // Two instances of one page share the store. Only one holds the plugin.
+    // Two instances of one page share the store, which holds the user's session. Only one holds
+    // the plugin.
     const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const prompts: (string | null)[] = []
     const options = {
       chain: 42431,
       clientId: 'https://app.example.com',
-      fetch: (input: RequestInfo | URL, init?: RequestInit) => {
-        const { pathname } = new URL(new Request(input, init).url)
-        if (pathname !== '/oauth2/token')
-          return Promise.resolve(new Response(null, { status: 404 }))
-        return Promise.resolve(
-          Response.json({
-            access_token: 'access-token',
-            expires_in: 3600,
-            id_token: idToken,
-            refresh_token: crypto.randomUUID(),
-            token_type: 'Bearer',
-          }),
-        )
-      },
       redirectUri: 'https://app.example.com/callback',
       store,
       url: 'http://127.0.0.1:9',
@@ -1742,13 +1734,10 @@ describe('redirect', () => {
       ...options,
       plugins: [
         redirect({
-          // The system browser keeps the Tempo ID session, so each request returns a code.
-          open(url, options) {
-            const params = new URL(url).searchParams
-            prompts.push(params.get('prompt'))
-            return Promise.resolve(
-              `${options.redirectUri}?code=code&state=${params.get('state')}`,
-            )
+          // The user closes the system browser, so no code reaches the app.
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
           },
         }),
       ],
@@ -1756,19 +1745,17 @@ describe('redirect', () => {
     const other = Accounts.create({ ...options, plugins: [] })
     await Promise.all([accounts.session.get(), other.session.get()])
 
-    await accounts.redirect.signIn({ accessKey: false })
-    await other.session.get()
+    // No Tempo ID listens at the URL, so the revocation fails, and the sign-out still ends the session.
     await other.signOut().catch(() => undefined)
     const silent = await accounts.redirect.signIn({ prompt: 'none' })
     await accounts.redirect.signIn({ accessKey: false })
 
-    expect({ prompts, user: silent?.user }).toMatchInlineSnapshot(`
+    expect({ prompts, silent }).toMatchInlineSnapshot(`
       {
         "prompts": [
-          null,
           "login",
         ],
-        "user": undefined,
+        "silent": undefined,
       }
     `)
   })
