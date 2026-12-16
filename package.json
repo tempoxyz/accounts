@@ -93,6 +93,11 @@
       "types": "./dist/cloudflare/index.d.ts",
       "default": "./dist/cloudflare/index.js"
     },
+    "./connector": {
+      "src": "./src/connector/index.ts",
+      "types": "./dist/connector/index.d.ts",
+      "default": "./dist/connector/index.js"
+    },
     "./expo": {
       "src": "./src/expo/index.ts",
       "types": "./dist/expo/index.d.ts",
