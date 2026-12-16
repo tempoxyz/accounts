@@ -4143,6 +4143,73 @@ describe('mpp', () => {
     `)
   })
 
+  test('rejects `fetch` with the reason of an abort while the access token for an origin of `identity.scope` waits for its refresh', async () => {
+    const controller = new AbortController()
+    const requests: string[] = []
+    // Tempo ID answers no refresh until the test ends, and the request aborts once the refresh
+    // reaches it.
+    const stalled: Http.ServerResponse[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      controller.abort(new Error('The request timed out.'))
+      stalled.push(response)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const response of stalled) response.destroy()
+          server.close(() => resolve())
+        }),
+    )
+    const store = Store.memory()
+    // The access token expires within 5 seconds, so its read waits for the refresh.
+    await store.setItem(
+      `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: {
+            ...session({ chainId: 1337, expiry: 3600 }),
+            expiresAt: Date.now() + 1_000,
+            refreshToken: 'refresh-token-1',
+          },
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: ['https://api.example.com'] } }),
+      ],
+      store,
+      url: origin,
+    })
+    let result: unknown = 'pending'
+
+    const settled = accounts
+      .mpp()
+      .fetch('https://api.example.com/notes', { signal: controller.signal })
+      .then(
+        (response) => (result = response.status),
+        (error: Error) => (result = error.message),
+      )
+    await expect.poll(() => result).not.toBe('pending')
+    await settled
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /oauth2/token",
+        ],
+        "result": "The request timed out.",
+      }
+    `)
+  })
+
   test('throws Accounts.SignedOutError from `fetch` at a `use_dpop_nonce` refusal of an origin of `identity.scope` once the session signed out during the request, and sends no access token again', async () => {
     const { dpop, store } = await dpopSession()
     const api = nonceApi()
