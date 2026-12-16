@@ -175,7 +175,6 @@
   },
   "peerDependencies": {
     "@playwright/test": ">=1.43",
-    "@wagmi/core": "^3.6.7",
     "expo-secure-store": ">=14",
     "expo-web-browser": ">=14",
     "mppx": ">=0.19.0",
@@ -185,9 +184,6 @@
   },
   "peerDependenciesMeta": {
     "@playwright/test": {
-      "optional": true
-    },
-    "@wagmi/core": {
       "optional": true
     },
     "expo-secure-store": {
