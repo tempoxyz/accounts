@@ -2365,3 +2365,6 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     }
   }
 }
+
+/** @deprecated Use `Connector.machines` of `accounts/internal`. */
+export const machines: typeof Connector.machines = Connector.machines
