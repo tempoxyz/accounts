@@ -47,13 +47,14 @@ import { email } from '../plugins/email.js'
 import { relay } from '../plugins/relay.js'
 import { viem } from '../plugins/viem.js'
 import * as Dpop from '../internal/Dpop.js'
+import { machines } from '../internal/Connector.js'
 import * as InternalSession from '../internal/Session.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as Test from '../test/index.js'
-import { machines, tempoId, wagmi } from './index.js'
+import { tempoId, wagmi } from './index.js'
 
 describe('tempoId', () => {
   const chains = [tempo, tempoModerato, tempoDevnet] as const
