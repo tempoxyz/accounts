@@ -518,6 +518,41 @@ test.describe('dialog', () => {
     })
   })
 
+  for (const [variant, pageUrl] of [
+    ['dialog()', url],
+    ['the default dialog', `${url}?default=1`],
+  ] as const)
+    test(`sends the request of a sign-in with no script load after the click, with ${variant}`, async ({
+      capture,
+      page,
+    }) => {
+      await page.goto(pageUrl)
+      await expect(Playwright.frame(page)).toHaveAttribute(
+        'src',
+        new RegExp(`^${TempoId.url}/embed`),
+      )
+      await page.waitForLoadState('networkidle')
+      // Each script that loads after the click delays the request by a round trip.
+      const scripts: string[] = []
+      page.on('request', (request) => {
+        if (
+          request.resourceType() === 'script' &&
+          request.url().startsWith(Apps.web.url)
+        )
+          scripts.push(new URL(request.url()).pathname)
+      })
+      const posted = page.waitForRequest((request) =>
+        request.url().startsWith(`${TempoId.url}/i/embed/request`),
+      )
+
+      await Playwright.start(page, { name: 'Sign in' })
+      await posted
+
+      expect(scripts).toEqual([])
+      await Playwright.dialog(page)
+      await capture('dialog')
+    })
+
   test('signs a message in the frame for an instance with `resource`', async ({
     capture,
     code,

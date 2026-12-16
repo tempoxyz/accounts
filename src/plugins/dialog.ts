@@ -51,8 +51,9 @@ const heldFor = 10_000
  * [headless ceiling](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#headless-ceiling).
  *
  * A browser page without a session, or with an expired one, loads the dialog's frame, hidden, as
- * the instance is created, so the first sign-in shows at once. Every page without `backend` loads it
- * once its session ends. A page without a saved session that an authorization in progress restores
+ * the instance is created, so the first sign-in shows at once. Without `backend`, the page also
+ * loads the code of the sign-in's request then, so the click sends the request without a script
+ * load. Every page without `backend` loads the frame once its session ends. A page without a saved session that an authorization in progress restores
  * loads none, nor does one whose expired session that authorization renews, such as at the mount
  * of `react`, since the renewal shows no sign-in. With `backend`, the page reads `GET {backend}/auth/session` once, and loads the frame
  * only if the backend holds no session for its cookie, or the read fails. The plugin sees no end of
@@ -951,6 +952,14 @@ export function create<const options extends dialog.Options = {}>(
       // The instance can be created outside a browser, such as on a server that renders the page.
       if (!preloads()) return {}
       const load = () => {
+        // The request of the next sign-in needs these modules. They load beside the frame, so the
+        // request waits for no script after the click. A failed load, such as offline, loads again
+        // at the click, so the error needs no handler here.
+        if (backend === undefined)
+          void Promise.all([
+            import('../actions/redirect.js'),
+            import('../internal/AccessKey.js').then(({ resolve }) => resolve),
+          ]).catch(() => {})
         const config = configOf(context)
         const redirectUri = backendRedirectUri(config)
         DialogActions.preload(config, {
