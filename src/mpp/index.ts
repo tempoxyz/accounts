@@ -1502,12 +1502,12 @@ export function mpp(options: mpp.Options = {}) {
             // `init`, so a getter that answers another body later decides nothing.
             const init = request && membersOf(request)
             if (!overrides.session && !overrides.account)
-              await load({ signal: signalOf(input, init) })
+              await load({ signal: SessionManager.signalOf(input, init) })
             // A fixed session signs for a backend, which shows no screen.
             if (overrides.session)
               return payer(overrides, {
                 resend: copyable(input, init),
-                signal: signalOf(input, init),
+                signal: SessionManager.signalOf(input, init),
               })
                 .fetch(input, init)
                 .catch((error: unknown) => {
@@ -1534,7 +1534,7 @@ export function mpp(options: mpp.Options = {}) {
                   balance,
                   page: true,
                   resend: copyable(input, init),
-                  signal: signalOf(input, init),
+                  signal: SessionManager.signalOf(input, init),
                 }).fetch(input, tracked)
               } catch (error) {
                 if (shortfall(error)) balance = false
@@ -1550,7 +1550,7 @@ export function mpp(options: mpp.Options = {}) {
                 : ['accessKey', 'balance', 'limit'],
               overrides,
               replayable: () => !sent && resendable(input, init),
-              signal: signalOf(input, init),
+              signal: SessionManager.signalOf(input, init),
             }).catch((error: unknown) => {
               throw revoked(error)
             })
@@ -1728,13 +1728,13 @@ export function mpp(options: mpp.Options = {}) {
         // tabs, and the instances on a `local` store with `connect`, receive each sign-out as a
         // message, whose handler also runs the plugins' hooks, so they read nothing.
         const checkStored = async (signal: AbortSignal | undefined) => {
+          // A call that aborts still spends the exemption, so the next call reads the store.
+          const exempt = fresh
+          fresh = false
           if (signal?.aborted) throw Retry.aborted(signal)
           check()
           if (messaged(instance.config.store)) return
-          if (fresh) {
-            fresh = false
-            return
-          }
+          if (exempt) return
           await Retry.abortable(
             context.session.reload().catch(() => undefined),
             { signal },
@@ -1792,14 +1792,14 @@ export function mpp(options: mpp.Options = {}) {
             value: (...args: Parameters<mpp.SessionManager['fetch']>) =>
               funded(() => manager.fetch(...args), {
                 replayable: () => resendable(...args),
-                signal: signalOf(...args),
+                signal: SessionManager.signalOf(...args),
               }).catch(rethrow),
           },
           sse: {
             value: (...args: Parameters<mpp.SessionManager['sse']>) =>
               funded(() => manager.sse(...args), {
                 replayable: () => resendable(...args),
-                signal: signalOf(...args),
+                signal: SessionManager.signalOf(...args),
               }).catch(rethrow),
           },
           topUp: {
@@ -3143,7 +3143,7 @@ function create(options: {
     const call = (
       payload.init as { [turnOf]?: Turn | undefined } | undefined
     )?.[turnOf]
-    const signal = signalOf(payload.input, payload.init)
+    const signal = SessionManager.signalOf(payload.input, payload.init)
     // A selected offer's failure keeps its own error, so the request reads no other chain.
     if (call) call.offers = undefined
     if (call) {
@@ -3168,7 +3168,7 @@ function create(options: {
       },
       {
         keyAuthorizationManager: keyed.keyAuthorizationManager,
-        signal: signalOf(payload.input, payload.init),
+        signal: SessionManager.signalOf(payload.input, payload.init),
       },
     )
     return undefined
@@ -3484,7 +3484,7 @@ function create(options: {
         .catch(async (error: unknown) => {
           if (!call.sent) call.end?.()
           // Viem wraps the reason of an abort before a signature in its own error.
-          const signal = signalOf(input, init)
+          const signal = SessionManager.signalOf(input, init)
           if (signal?.aborted && !call.sent) throw signal.reason
           throw (
             elsewhere(call) ??
@@ -3902,14 +3902,6 @@ function resendable(input: RequestInfo | URL, init?: { body?: unknown }) {
     !(init?.body instanceof ReadableStream) &&
     !(input instanceof Request && input.bodyUsed)
   )
-}
-
-/** Returns the abort signal of a request: the one of its `init`, or else of its `Request`. */
-function signalOf(
-  input: RequestInfo | URL | undefined,
-  init?: { signal?: AbortSignal | null | undefined },
-) {
-  return init?.signal ?? (input instanceof Request ? input.signal : undefined)
 }
 
 /**

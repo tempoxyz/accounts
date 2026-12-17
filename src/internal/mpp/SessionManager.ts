@@ -12,7 +12,8 @@ export type Manager = ReturnType<typeof tempo.session.manager>
  * Returns a session manager that creates its manager with `start` at its first request, stream, or
  * top-up, and forwards each call to it. Before then, it reads as a manager without a channel, and
  * `close` settles nothing. A failed `start`, such as without a session, rejects that call, and the
- * next call starts again.
+ * next call starts again. An abort of the `signal` of a request or stream rejects its wait for
+ * `start` with the signal's reason. The start continues for the other calls.
  */
 export function deferred(start: () => Promise<Manager>): Manager {
   // One value of three cases: no start yet, the start in progress, or the manager that it created.
@@ -39,6 +40,18 @@ export function deferred(start: () => Promise<Manager>): Manager {
     current = { promise, status: 'starting' }
     return promise
   }
+  // A request's `init` can clear the signal of its `Request` with `null`, as `fetch` reads it.
+  const resolveFor = (signal: AbortSignal | null | undefined) => {
+    if (!signal) return resolve()
+    if (signal.aborted) return Promise.reject(signal.reason)
+    return new Promise<Manager>((settle, reject) => {
+      const abort = () => reject(signal.reason)
+      signal.addEventListener('abort', abort, { once: true })
+      resolve()
+        .then(settle, reject)
+        .finally(() => signal.removeEventListener('abort', abort))
+    })
+  }
   return {
     get channelId() {
       return manager()?.channelId
@@ -52,13 +65,13 @@ export function deferred(start: () => Promise<Manager>): Manager {
       return manager()?.cumulative ?? 0n
     },
     async fetch(...args) {
-      return (await resolve()).fetch(...args)
+      return (await resolveFor(signalOf(...args))).fetch(...args)
     },
     get opened() {
       return manager()?.opened ?? false
     },
     async sse(...args) {
-      return (await resolve()).sse(...args)
+      return (await resolveFor(signalOf(...args))).sse(...args)
     },
     get state() {
       return manager()?.state ?? { status: 'idle' }
@@ -67,7 +80,19 @@ export function deferred(start: () => Promise<Manager>): Manager {
       return (await resolve()).topUp(...args)
     },
     async ws(...args) {
-      return (await resolve()).ws(...args)
+      return (await resolveFor(args[1]?.signal)).ws(...args)
     },
   }
+}
+
+/**
+ * Returns the abort signal of a request: the one of its `init`, or else of its `Request`. A `null`
+ * signal of `init` clears the one of the `Request`, as `fetch` reads it.
+ */
+export function signalOf(
+  input: RequestInfo | URL | undefined,
+  init?: { signal?: AbortSignal | null | undefined },
+) {
+  if (init?.signal !== undefined) return init.signal ?? undefined
+  return input instanceof Request ? input.signal : undefined
 }
