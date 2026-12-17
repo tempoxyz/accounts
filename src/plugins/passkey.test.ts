@@ -643,6 +643,137 @@ describe('passkey', () => {
     `)
   })
 
+  test('available and prepare send no second GET /v1/realms once a read answered true, such as for the sign-in form that shows after a signOut', async () => {
+    const paths: string[] = []
+    const server = Http.createServer((request, response) => {
+      paths.push(new URL(request.url!, 'http://localhost').pathname)
+      response.writeHead(request.url!.startsWith('/v1/realms') ? 200 : 503, {
+        'content-type': 'application/json',
+      })
+      response.end(JSON.stringify({ passkeys: true }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    const result = await (async () => {
+      try {
+        const first = await accounts.passkey.available()
+        const later = await accounts.passkey.available()
+        const prepared = accounts.passkey.prepare({ accessKey: false })
+        const available = await prepared.available
+        await expect.poll(() => paths.at(-1)).toBe('/v1/auth/passkey/options')
+        // Another Tempo ID has realms of its own, so its first call reads them. The closed port
+        // answers nothing, so the read returns `false`.
+        accounts.config.url = 'http://127.0.0.1:9'
+        const moved = await accounts.passkey.available()
+        return { available, first, later, moved }
+      } finally {
+        server.close()
+      }
+    })()
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "available": true,
+        "first": true,
+        "later": true,
+        "moved": false,
+      }
+    `)
+    expect(paths).toMatchInlineSnapshot(`
+      [
+        "/v1/realms",
+        "/v1/auth/passkey/options",
+      ]
+    `)
+  })
+
+  test('available reads the realms of the url and clientId at its call, also after a change during its read', async () => {
+    const clientIds: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      const clientId = new URL(
+        request.url!,
+        'http://localhost',
+      ).searchParams.get('client_id')
+      clientIds.push(clientId)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({ passkeys: clientId === 'https://b.example' }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://a.example',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    const result = await (async () => {
+      try {
+        // The app of the read offers no passkey, though the app of the change does.
+        const pending = accounts.passkey.available()
+        accounts.config.clientId = 'https://b.example'
+        return await pending
+      } finally {
+        server.close()
+      }
+    })()
+
+    expect({ clientIds, result }).toMatchInlineSnapshot(`
+      {
+        "clientIds": [
+          "https://a.example",
+        ],
+        "result": false,
+      }
+    `)
+  })
+
+  test('prepare requests the options from the url of its call, whose realms read decides them, also after a change during the read', async () => {
+    const paths: string[] = []
+    const server = Http.createServer((request, response) => {
+      paths.push(new URL(request.url!, 'http://localhost').pathname)
+      response.writeHead(request.url!.startsWith('/v1/realms') ? 200 : 503, {
+        'content-type': 'application/json',
+      })
+      response.end(JSON.stringify({ passkeys: true }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      const prepared = accounts.passkey.prepare({ accessKey: false })
+      // The closed port answers nothing, so an options request there never reaches the server.
+      accounts.config.url = 'http://127.0.0.1:9'
+      expect(await prepared.available).toBe(true)
+      await expect
+        .poll(() => paths)
+        .toEqual(['/v1/realms', '/v1/auth/passkey/options'])
+    } finally {
+      server.close()
+    }
+  })
+
   test('prepare with available sends no GET /v1/realms, and with true requests the options at once', async () => {
     const paths: string[] = []
     const accounts = Accounts.create({
