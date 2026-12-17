@@ -525,22 +525,26 @@ export function create(options: create.Options): create.ReturnType {
 
     // A request that the handler leaves signed out reaches the route, where `session.get(request)`
     // reads the cookie's session. A session of another organization ends first, and the request
-    // repeats without its cookie, so the route never reads a session that `organization` refuses.
+    // repeats at its own URL without its cookie, so the route never reads a refused session.
     const leaveSignedOut = async (): Promise<authenticate.ReturnType> => {
       if (!id || read === undefined || read instanceof RequestError || member)
         return { type: 'signedOut' }
       await backend.end({ id }).catch(() => undefined)
-      // A 307 repeats the request with its method and body, such as a bearer POST.
+      // A 307 repeats the request with its method and body, such as a bearer POST. Its own URL is
+      // same-origin, also for a path that starts with `//`.
       const response = new Response(null, {
-        headers: {
-          'cache-control': 'no-store',
-          location: returnTo(page, { origin: url.origin }),
-        },
+        headers: { 'cache-control': 'no-store', location: url.href },
         status: 307,
       })
       response.headers.append(
         'set-cookie',
         BackendCookie.serialize({ name: BackendCookie.names.session, scope }),
+      )
+      // The mark of a refused silent sign-in of this organization would also skip the silent
+      // sign-in of the user's own organization, which now has no session.
+      response.headers.append(
+        'set-cookie',
+        BackendCookie.serialize({ name: BackendCookie.names.checked, scope }),
       )
       return { response, type: 'response' }
     }
@@ -1580,14 +1584,19 @@ export declare namespace authenticate {
     /**
      * The organization ID, `org_` and 24 base62 characters, whose member signs in. The session grant
      * exchange, the redirect, and each `prompt=none` sign-in name it, as `backend.start` describes.
-     * A refused exchange, such as with `sso_required`, falls back to the redirect. A session that
-     * the cookie names returns only if it names `organization`. A session of another organization,
-     * or of none, signs in again as a browser without a session does, and the new session replaces
-     * it. Where the handler would leave such a request signed out, such as a bearer request or a
-     * fetch on a silent page, the session ends, and a redirect repeats the request without its
-     * cookie, so `session.get` never reads it. The check that follows a switch of the Tempo ID session names no organization. A store of an
-     * earlier release, such as a Durable Object not yet deployed, drops `organization` from the
-     * redirect, so deploy the store before a page passes it. Absent, the sign-in names no organization.
+     * A refused exchange, such as with `sso_required`, falls back to the redirect. Absent, the
+     * sign-in names no organization.
+     *
+     * A session that the cookie names returns only if it names `organization`. Otherwise it signs
+     * in again, and the new session replaces it. The check after a switch of the Tempo ID session
+     * names no organization.
+     *
+     * A bearer request or a fetch on a silent page would otherwise reach the route signed out. For
+     * these, the session ends, and a 307 repeats the request without its cookie. `session.get`
+     * then never reads the refused session.
+     *
+     * A store of an earlier release, such as a Durable Object not yet deployed, drops
+     * `organization` from the redirect. Deploy the store before a page passes it.
      */
     organization?: string | undefined
     /**

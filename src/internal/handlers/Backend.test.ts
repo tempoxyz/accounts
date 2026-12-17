@@ -3305,7 +3305,11 @@ describe('authenticate', () => {
         [
           ['bearer', `__Host-tempo-id.sid=${member.id}`, {}],
           ['bearer', '', {}],
-          ['silent', `__Host-tempo-id.sid=${member.id}`, { mode: 'silent' }],
+          [
+            'silent',
+            `__Host-tempo-id.sid=${member.id}; __Host-tempo-id.checked=1`,
+            { mode: 'silent' },
+          ],
         ] as const
       ).map(async ([kind, cookie, options]) => {
         const result = await accounts.handler.authenticate(
@@ -3336,7 +3340,7 @@ describe('authenticate', () => {
         "/oauth2/authorize organization=null prompt=none",
       ]
     `)
-    // A path that names another origin repeats on the app's root instead.
+    // A path that starts with `//` repeats at its own URL, on the app's origin.
     const stray = await accounts.backend.save({ session: session() })
     const doubleSlash = await accounts.handler.authenticate(
       new Request(`${origin}//evil.example/path`, {
@@ -3347,16 +3351,16 @@ describe('authenticate', () => {
 
     expect(leftSignedOut).toMatchInlineSnapshot(`
       [
-        "307 /notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "307 https://app.example.com/notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0,__Host-tempo-id.checked=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "signedOut",
-        "307 /notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "307 https://app.example.com/notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0,__Host-tempo-id.checked=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
       ]
     `)
     expect(
       doubleSlash.type === 'response'
         ? doubleSlash.response.headers.get('location')
         : doubleSlash,
-    ).toMatchInlineSnapshot(`"/"`)
+    ).toMatchInlineSnapshot(`"https://app.example.com//evil.example/path"`)
   })
 
   test('pushes the request with par, or with an access key of an app that pushes, and without both does not', async () => {
