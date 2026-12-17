@@ -30,7 +30,7 @@ export function deferred(
   const resolve = () => {
     if (current?.status === 'ready') return Promise.resolve(current.manager)
     if (current?.status === 'starting') return current.promise
-    const promise = start(() => waiting > 0).then(
+    const promise = start(() => waiters.size > 0).then(
       (value) => {
         current = { manager: value, status: 'ready' }
         return value
@@ -43,28 +43,23 @@ export function deferred(
     current = { promise, status: 'starting' }
     return promise
   }
-  // The calls that wait on `start`. A call leaves at its abort or once `start` settles.
-  let waiting = 0
+  // The calls that wait on `start`. A call leaves at its abort, or once `start` settles.
+  const waiters = new Set<object>()
   // A request's `init` can clear the signal of its `Request` with `null`, as `fetch` reads it.
   const resolveFor = (signal: AbortSignal | null | undefined) => {
     if (signal?.aborted) return Promise.reject(aborted(signal))
-    waiting++
-    let left = false
-    const leave = () => {
-      if (left) return
-      left = true
-      waiting--
-    }
+    const waiter = {}
+    waiters.add(waiter)
     return new Promise<Manager>((settle, reject) => {
       const abort = () => {
-        leave()
+        waiters.delete(waiter)
         reject(aborted(signal!))
       }
       signal?.addEventListener('abort', abort, { once: true })
       resolve()
         .then(settle, reject)
         .finally(() => {
-          leave()
+          waiters.delete(waiter)
           signal?.removeEventListener('abort', abort)
         })
     })

@@ -2001,7 +2001,9 @@ describe('mpp', () => {
       .fetch('http://127.0.0.1:9', { signal: controller.signal })
       .catch((error: unknown) => error)
 
-    expect(error).toMatchInlineSnapshot(`[AbortError: The operation was aborted.]`)
+    expect(error).toMatchInlineSnapshot(
+      `[AbortError: The operation was aborted.]`,
+    )
   })
 
   test('reads the store at the next request of a session manager after its first request aborts', async () => {
