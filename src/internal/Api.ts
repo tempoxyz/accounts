@@ -225,8 +225,8 @@ export function post(
 
 /**
  * Returns `auth` with a `fetch` that throws {@link RequestError} with status 0 and `message`
- * when the request receives no response, such as offline. The original error is its `cause`. A caller
- * after the user signs in, such as the code exchange, marks the error `signedIn` itself.
+ * when `fetch` throws synchronously or rejects. The original error is its `cause`. A caller after
+ * the user signs in, such as the code exchange, marks the error `signedIn` itself.
  */
 export function answered(
   auth: Accounts.Config,
@@ -234,15 +234,18 @@ export function answered(
 ): Accounts.Config {
   return {
     ...auth,
-    fetch: ((input, init) =>
-      (auth.fetch ?? globalThis.fetch)(input, init).catch((error: unknown) => {
+    fetch: (async (input, init) => {
+      try {
+        return await (auth.fetch ?? globalThis.fetch)(input, init)
+      } catch (error) {
         throw new RequestError({
           cause: error,
           code: 'server_error',
           message: options.message,
           status: 0,
         })
-      })) satisfies typeof globalThis.fetch,
+      }
+    }) satisfies typeof globalThis.fetch,
   }
 }
 
@@ -426,38 +429,54 @@ export async function tokenHeaders(
  */
 function challengeError(response: Response, expected: string) {
   const header = response.headers.get('www-authenticate') ?? ''
-  const delimiters = /[,"\\]/g
+  const delimiters = /[",]/g
+  const quotedDelimiters = /["\\]/g
   let found = false
-  let quoted = false
+  let scheme: string | undefined
   let start = 0
-  for (;;) {
-    const delimiter = delimiters.exec(header)
-    const char = delimiter?.[0]
-    if (char === '"') quoted = !quoted
-    if (quoted && char === '\\') delimiters.lastIndex++
-    if (delimiter && (quoted || char !== ',')) continue
-    if (quoted) break
-    const index = delimiter?.index ?? header.length
+  while (start < header.length) {
+    const index = delimiters.test(header)
+      ? delimiters.lastIndex - 1
+      : header.length
+    if (header[index] === '"') {
+      // Skip quoted pairs and commas until the closing quote.
+      quotedDelimiters.lastIndex = index + 1
+      while (quotedDelimiters.test(header)) {
+        if (header[quotedDelimiters.lastIndex - 1] === '"') break
+        quotedDelimiters.lastIndex++
+      }
+      if (!quotedDelimiters.lastIndex) break
+      delimiters.lastIndex = quotedDelimiters.lastIndex
+      continue
+    }
     const part = header.slice(start, index).trim()
     start = index + 1
-    // A challenge's first parameter follows its scheme. Later parameters stand alone.
-    const match =
-      /^(?:[!#$%&'*+.^_\x60|~\w-]+[ \t]+)?error[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_\x60|~\w-]+))$/i.exec(
-        part,
-      )
+    // A parameter continues the last challenge. Only a scheme starts a new one, even
+    // when the parameter has spaces before its equals sign.
+    const challenge = /^([!#$%&'*+.^_\x60|~\w-]+)(?:[ \t]+(?=[^= \t])|$)/.exec(
+      part,
+    )
+    if (challenge) scheme = challenge[1]!.toLowerCase()
+    if (expected === 'use_dpop_nonce' && scheme !== 'dpop') continue
+    const parameter = part.slice(challenge?.[0].length ?? 0)
+    const prefix = /^error[ \t]*=[ \t]*/i.exec(parameter)
+    if (!prefix) continue
+    const match = /^(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_\x60|~\w-]+))$/.exec(
+      parameter.slice(prefix[0].length),
+    )
     if (match) {
       found = true
       const value = match[2] ?? match[1]!.replace(/\\(.)/g, '$1')
       if (value.toLowerCase() === expected) return true
     }
-    if (!delimiter) break
   }
   return found ? false : undefined
 }
 
 /**
  * Returns the nonce that the response requires in the next DPoP proof: the `DPoP-Nonce` header of
- * a status 401 with a `WWW-Authenticate` challenge that names `use_dpop_nonce` (RFC 9449 §9).
+ * a status 401 with a `DPoP` challenge that names `use_dpop_nonce` (RFC 9449 §9).
+ * Permits spaces and tabs around the challenge separator (RFC 9110 §11.2).
  * Returns `undefined` for any other response.
  */
 export function dpopNonce(response: Response) {
@@ -1024,7 +1043,8 @@ export function expired(token: string) {
 
 /**
  * Returns whether the response refuses its request's access token: status 401, with a
- * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1). Without a readable
+ * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1).
+ * Permits spaces and tabs around the challenge separator (RFC 9110 §11.2). Without a readable
  * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refuses it too,
  * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`, and so does a JSON-RPC
  * error whose `data.reason` is `invalid_token`, as the relay route answers. The read takes a clone, so
@@ -1202,9 +1222,13 @@ export async function dpop(
  * authentication, and returns the `request_uri` that `/oauth2/authorize` takes in their place. A push
  * without a response, such as offline, throws `Accounts.RequestError` with status 0.
  */
-export async function par(auth: Accounts.Config, parameters: URLSearchParams) {
-  const body = new URLSearchParams(parameters)
-  for (const [name, value] of Object.entries(await clientAuthentication(auth)))
+export async function par(
+  auth: Accounts.Config,
+  parameters: () => URLSearchParams,
+) {
+  const authentication = await clientAuthentication(auth)
+  const body = new URLSearchParams(parameters())
+  for (const [name, value] of Object.entries(authentication))
     body.set(name, value)
 
   // Only a fetch that rejects is a push without a response. A fault in the client assertion keeps
@@ -1480,7 +1504,8 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
           'Invalid ID token: the response holds no ID token whose claims parse. Sign in again.',
         status: 200,
       })
-    const payload = tokens.idToken?.split('.')[1] ?? ''
+    if (typeof tokens.idToken !== 'string') throw refusal()
+    const payload = tokens.idToken.split('.')[1] ?? ''
     if (!segment.test(payload)) throw refusal()
     const parsed = (() => {
       try {
@@ -1621,7 +1646,9 @@ export function tokens(
   return {
     accessToken: response.access_token,
     expiresAt: start + response.expires_in * 1000,
-    idToken: response.id_token,
+    // A refresh can omit the ID token. Only a string can replace the session's earlier token.
+    idToken:
+      typeof response.id_token === 'string' ? response.id_token : undefined,
     receivedAt,
     refreshToken: response.refresh_token,
   }

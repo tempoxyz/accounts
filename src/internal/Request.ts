@@ -41,7 +41,7 @@ export async function authorizeUrl(
   auth: Config,
   options: authorizeUrl.Options,
 ): Promise<authorizeUrl.ReturnType> {
-  const { accessKey } = options
+  const { accessKey, readLoginHint } = options
   const redirectUri = (() => {
     const named = options.redirectUri ?? auth.redirectUri
     if (named !== undefined) return named
@@ -138,17 +138,39 @@ export async function authorizeUrl(
     parameters.append('resource', resource)
   // The issuer reads a pushed request from its push alone, but Tempo ID serves a popup's
   // `/oauth2/authorize` by the URL's `display` and `redirect_uri`, so a popup's URL repeats them.
-  url.search =
-    (options.par ?? pushes(auth))
+  const push = options.par ?? pushes(auth)
+  const form = () => {
+    if (readLoginHint) {
+      const email = readLoginHint()
+      if (email) parameters.set('login_hint', email)
+      else parameters.delete('login_hint')
+    }
+    return parameters
+  }
+  const build = async () => {
+    url.search = push
       ? new URLSearchParams({
           client_id: auth.clientId,
           ...(options.display
             ? { display: options.display, redirect_uri: redirectUri }
             : {}),
-          request_uri: (await Api.par(auth, parameters)).request_uri,
+          request_uri: (await Api.par(auth, form)).request_uri,
         }).toString()
-      : parameters.toString()
-  return { pending, url: url.href }
+      : form().toString()
+    return url.href
+  }
+  return {
+    pending,
+    // A push may already have reached the issuer before sign-out. Replace only its URL,
+    // keeping the same state, verifier, and access key for the callback.
+    ...(readLoginHint && {
+      refresh: () =>
+        parameters.get('login_hint') === (readLoginHint() || null)
+          ? undefined
+          : build(),
+    }),
+    url: await build(),
+  }
 }
 
 export declare namespace authorizeUrl {
@@ -198,6 +220,8 @@ export declare namespace authorizeUrl {
      * and returns `login_required` without a Tempo ID session.
      */
     prompt?: 'login' | 'none' | undefined
+    /** Reads the hint at dispatch when a sign-out can invalidate the saved email. */
+    readLoginHint?: (() => string | undefined) | undefined
     /** Defaults to the instance's `redirectUri`, or the page's origin. */
     redirectUri?: string | undefined
     /** The registered resources that the tokens are for. Defaults to the instance's `resource`. */
@@ -216,6 +240,8 @@ export declare namespace authorizeUrl {
   type ReturnType = {
     /** What to keep until the callback. */
     pending: Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey
+    /** Rebuilds the URL if its saved hint expired since dispatch. */
+    refresh?: (() => Promise<string> | undefined) | undefined
     /** Where to send the browser. */
     url: string
   }

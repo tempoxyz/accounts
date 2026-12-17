@@ -22,6 +22,11 @@ export type Handler = {
   fetch: (request: Request) => Promise<Response>
 }
 
+/** Reads the scheme and token with one or more spaces between them (RFC 9110 §11.4). */
+export function credentials(request: Request) {
+  return (request.headers.get('authorization') ?? '').split(/ +/u, 2)
+}
+
 /** Instantiates a {@link Handler}. */
 export function from(value: Handler): Handler {
   return value

@@ -346,6 +346,43 @@ test.describe('cli', () => {
       })
     })
 
+    test('sends no poll when the device code expires during onCode', async ({
+      cli,
+      terminal,
+    }) => {
+      await test.step('advances the grant clock by the issued code lifetime before the first poll', async () => {
+        const login = cli.start({ args: ['login', '--expire-code', '--polls'] })
+        await prompted(login)
+        const result = await login.result
+        expect(result.outcome).toMatchObject({
+          state: 'rejected',
+          value: { code: 'expired_token', name: 'Accounts.RequestError' },
+        })
+        expect(polls(login)).toBe(0)
+        await terminal('expired without a poll')
+      })
+    })
+
+    test('preserves an earlier abort when a wait starts after the code expires', async ({
+      cli,
+      terminal,
+    }) => {
+      await test.step('waits with an already-aborted signal', async () => {
+        const wait = cli.start({
+          args: ['wait-aborted', '--polls'],
+        })
+        await prompted(wait)
+        const result = await wait.result
+
+        expect(result.outcome).toMatchObject({
+          state: 'rejected',
+          value: { message: 'The app cancelled the wait.', name: 'Error' },
+        })
+        expect(polls(wait)).toBe(0)
+        await terminal('cancelled without a poll')
+      })
+    })
+
     test('stops the polls of a sign-in that a sign-out ends', async ({
       cli,
       terminal,

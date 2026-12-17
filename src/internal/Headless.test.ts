@@ -8,6 +8,7 @@ import { Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
+import { RequestError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
 import * as Headless from './Headless.js'
 
@@ -111,6 +112,62 @@ describe('closed', () => {
         "rethrown": true,
       }
     `)
+  })
+})
+
+describe('closedStep', () => {
+  const closed = new RequestError({
+    cause: new Error('The ceremony failed.', {
+      cause: new DOMException(
+        'The operation was not allowed.',
+        'NotAllowedError',
+      ),
+    }),
+    code: 'interaction_required',
+    message: 'The credential did not sign.',
+    reason: 'webauthn_required',
+    status: 0,
+  })
+  const held = { held: true, verified: 'user-1' }
+
+  test('keeps the refusal if another user replaced the verified user', async () => {
+    const same = await Headless.closedStep(closed, { ...held, user: 'user-1' })
+    const other = await Headless.closedStep(closed, { ...held, user: 'user-2' })
+
+    expect(same?.name).toMatchInlineSnapshot(`"AbortError"`)
+    expect(other).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('allows cancellation with no session but not with an unknown user', async () => {
+    const empty = await Headless.closedStep(closed, { ...held, user: null })
+    const unknown = await Headless.closedStep(closed, held)
+
+    expect(empty?.name).toMatchInlineSnapshot(`"AbortError"`)
+    expect(unknown).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('keeps the refusal when the current user cannot be read', async () => {
+    const cancellation = await Headless.closedStep(closed, {
+      ...held,
+      user: () => Promise.reject(new Error('Session read failed.')),
+    })
+
+    expect(cancellation).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('keeps the refusal when the step did not allow the sign-in credential', async () => {
+    expect(
+      await Headless.closedStep(closed, { ...held, held: false }),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('keeps a transport abort rather than treating it as a dismissed prompt', async () => {
+    expect(
+      await Headless.closedStep(
+        new DOMException('Aborted', 'AbortError'),
+        held,
+      ),
+    ).toMatchInlineSnapshot(`undefined`)
   })
 })
 

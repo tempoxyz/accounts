@@ -35,7 +35,8 @@ import type {
  * otherwise. It redeems the code once, however often the page calls it. With the default store,
  * it sends the code exchange at once, from the tab's copy of the verifier, before IndexedDB returns
  * the rest of the redirect's state. It removes the redirect's state beside the code exchange, and a
- * failed removal rejects. A callback that denies the
+ * failed removal rejects. It removes the callback parameters from the URL and keeps the app’s
+ * `history.state`. A callback that denies the
  * redirect, such as `error=access_denied`, throws a `RequestError` with that `code` and status 0.
  * For an unsolicited code, cleanup keeps only the registered callback parameters present in the URL.
  * A callback with stored state but no code, error, or guest selection throws a `RequestError` with
@@ -217,11 +218,82 @@ export function complete(
           clean.searchParams.append(name, value)
         }
       }
-      window.history.replaceState(
-        null,
-        '',
-        clean.pathname + clean.search + clean.hash,
-      )
+      const path = clean.pathname + clean.search + clean.hash
+      try {
+        let state: unknown = window.history.state
+        // The Pages Router replays both URLs on Back. Its internal route can differ from the visible path.
+        if (
+          state &&
+          typeof state === 'object' &&
+          '__N' in state &&
+          state.__N === true
+        ) {
+          let route = clean
+          if ('url' in state && typeof state.url === 'string') {
+            try {
+              route = new URL(state.url, url)
+            } catch {
+              // An unusable internal route falls back to the clean visible URL.
+            }
+          }
+          if (route !== clean) {
+            for (const name of callback) {
+              // Only remove values the visible URL lost. Rewrites can add their own route parameters.
+              const removed = new Map<string, number>()
+              for (const value of url.searchParams.getAll(name))
+                removed.set(value, (removed.get(value) ?? 0) + 1)
+              const kept = new Map<string, number>()
+              for (const value of clean.searchParams.getAll(name)) {
+                kept.set(value, (kept.get(value) ?? 0) + 1)
+                const n = removed.get(value)
+                if (n === 1) removed.delete(value)
+                else if (n) removed.set(value, n - 1)
+              }
+              if (!removed.size) continue
+              const values = route.searchParams.getAll(name)
+              route.searchParams.delete(name)
+              for (const value of values) {
+                // A rewrite can repeat a callback value. Keep only its registered copies.
+                if (removed.has(value)) {
+                  const n = kept.get(value)
+                  if (!n) continue
+                  kept.set(value, n - 1)
+                }
+                route.searchParams.append(name, value)
+              }
+            }
+          }
+          state = {
+            ...state,
+            as: path,
+            url: route.pathname + route.search + route.hash,
+          }
+        }
+        // The App Router treats its own state as an internal update. Let it adopt the URL first.
+        const appRouter =
+          state &&
+          typeof state === 'object' &&
+          '__NA' in state &&
+          state.__NA === true
+        if (appRouter) window.history.replaceState(null, '', path)
+        try {
+          window.history.replaceState(state, '', path)
+        } catch (error) {
+          // Once the URL is clean, restoring custom fields is best effort.
+          if (!appRouter) {
+            // Same-origin code can mutate the in-memory state after the browser stored its copy.
+            if (
+              !(error instanceof DOMException) ||
+              error.name !== 'DataCloneError'
+            )
+              throw error
+            window.history.replaceState(null, '', path)
+          }
+        }
+      } catch (error) {
+        await discard(auth, early)
+        throw error
+      }
     }
 
     // A denial of this page's redirect throws, so the app never mistakes it for a page load
@@ -447,6 +519,8 @@ export declare namespace createUrl {
       : addressed extends true
         ? Pending.Addressed
         : Pending.Pending
+    /** @internal Rebuilds a request whose saved login hint expired before navigation. */
+    refresh?: (() => Promise<string> | undefined) | undefined
     /** Where to send the browser. */
     url: string
   }
@@ -1075,7 +1149,7 @@ export async function start(
   // Each redirect has its own entry, so the index of pending redirects removes the expired ones that
   // no callback completed. The URL's request runs before the lock, so a stalled request in one tab
   // never holds the lock that every other tab's start waits for.
-  const { pending, url } = await createUrl(auth, options)
+  const { pending, refresh, url } = await createUrl(auth, options)
   // The default store never expires an entry, so an entry without its index row stays. Tabs that
   // start at once each rewrite the index, so the browser's lock runs the rewrites of the default
   // store one at a time. A custom store, which may expire entries, takes no lock, so a stalled
@@ -1123,8 +1197,10 @@ export async function start(
     const failed = results.find((result) => result.status === 'rejected')
     if (failed) throw failed.reason
   })
+  const refreshed = refresh?.()
+  const target = refreshed ? await refreshed : url
   Verifier.save(auth, pending)
-  window.location.assign(url)
+  window.location.assign(target)
 }
 
 export declare namespace start {

@@ -279,6 +279,8 @@ export type Context = {
      * holds `exclusive`, so the empty write of an expired session takes no lock again.
      */
     load: (options?: {
+      /** Leaves an expired session in the store instead of taking the lock to empty it. */
+      expired?: 'keep' | undefined
       locked?: boolean | undefined
       /** Runs only when this load starts the initial store read. */
       onRead?: (() => void) | undefined
@@ -382,6 +384,8 @@ export type Context = {
      * instance's later sign-in, which runs `afterSignIn`. Never rejects.
      */
     signedOut: () => Promise<boolean>
+    /** Returns the number of sign-outs started, or no version while a sign-out or its hooks run. */
+    signOutVersion?: (() => number | undefined) | undefined
     /**
      * The session's status, as `accounts.session.status` returns it: `pending` before the instance
      * reads its saved session, and while a sign-in runs.

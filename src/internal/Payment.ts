@@ -2,8 +2,10 @@
  * A payment that `accounts.pay` requests: its shape for a plugin that sends it, and its memo.
  * @module
  */
+import { Address } from 'ox'
 import { RequestError } from '../Accounts.js'
 import type * as Session from '../Session.js'
+import type { AccessKey } from './AccessKey.js'
 import * as Permissions from './Permissions.js'
 export { amount, memo, to } from './PaymentFields.js'
 
@@ -30,6 +32,45 @@ export type Payment = {
   to: `0x${string}`
   /** The token that the recipient receives: its symbol in any case, such as `ousd`, or its address. */
   token: string
+}
+
+/**
+ * Returns whether the payer's access key lists `token` in its limits. A key with no limits can
+ * spend any token.
+ *
+ * @example
+ * ```ts
+ * if (!Payment.limited(accessKey, { chainId: tempo.id, token: 'ousd' })) await signInAgain()
+ * ```
+ */
+export function limited(
+  accessKey: AccessKey,
+  options: limited.Options,
+): boolean {
+  const { chainId, token } = options
+  const { limits } = accessKey.keyAuthorization
+  if (!limits) return true
+
+  const resolved = Permissions.resolve(
+    {
+      limits: [{ limit: '1', token: token as Permissions.Token }],
+      scopes: 'any',
+    },
+    { chainId },
+  ).limits?.[0]
+  return (
+    resolved !== undefined &&
+    limits.some((entry) => Address.isEqual(entry.token, resolved.token))
+  )
+}
+
+export declare namespace limited {
+  type Options = {
+    /** The payment's chain. */
+    chainId: number
+    /** The symbol or address of the payment token. */
+    token: string
+  }
 }
 
 /**

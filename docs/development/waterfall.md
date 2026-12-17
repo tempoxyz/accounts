@@ -44,6 +44,8 @@ A call of an action outside any trace opens a trace. A call inside another actio
 
 Each call holds its start, duration, and position in the trace's sequence of opens and settles. A call that settles after its action did is a background call, such as a refresh beside a request. A call with the same label and arguments as an earlier call of the trace names that call in `same`. The arguments and results stay in the test process. A trace holds only labels, positions, and indexes.
 
+For example, when `backend.get` reads an expired session in a memory store, the trace shows a store read followed by a conditional update. It does not record the session or its ID. On Redis and Redis Cluster, expiry takes three commands: the first `GET`, a second `GET` to check the current entry, and a single-key `EVAL` to delete it only if the value still matches. Neither store takes a lock for this deletion.
+
 ## Dependencies
 
 The recorder derives each call's `dependsOn` from the values that the calls pass on:
@@ -82,6 +84,8 @@ A pair is a write if either call is a store's `setItem` or `removeItem`, a trans
 > [!WARNING]
 > A control dependency looks independent, such as a call that runs only when an earlier one found nothing, or a write after a check that refuses. A value that a call derives, such as a hash or a signature, also hides its source. Each pair is a lead, not a proof. Read the action's code before it runs in `Promise.all`.
 
+On a new instance, `accounts.passkey.register()` reads the two sign-out markers in parallel. Without `accessKey`, it does not wait for the stored chain that a page loads at startup.
+
 If the first MPP payment finds an expired access key, the session load reads the session again under the lock. This check protects a newer session that another process saved after the first read.
 
 ## Commands
@@ -105,3 +109,11 @@ pnpm waterfall:report --base base.json --json head.json   # each action's change
 - A fetch through a `Request` with a body records no body values.
 - A server that runs in the test's process, such as an MPP endpoint's `fetch`, runs inside the action's async context, so its calls record on the action's trace.
 - A dependency through a decision, such as a read whose result selects the next request's fields, links no value, so its pair lists as one without a dependency.
+
+## Recovery comparisons
+
+Compare each recovered flow with a successful equivalent on the base commit. Record early refusals separately, because a failed flow can make fewer calls than a successful recovery.
+
+## Email sign-in
+
+The code form waits for the response to `email.sendCode`, not for the store reads that `email.signIn` needs. To check that distinction, hold the reads open until the form accepts the code. A count of rounds alone cannot show which calls the form waits for.

@@ -573,6 +573,42 @@ describe('fetch', () => {
       }
     `)
   })
+  test('returns a Bearer nonce challenge without another DPoP request', async () => {
+    const dpop = await Dpop.create()
+    const payload = Base64.fromString(
+      JSON.stringify({ cnf: { jkt: Dpop.thumbprint(dpop) } }),
+      { pad: false, url: true },
+    )
+    const auth = Accounts.from({ clientId: 'client_test', dpop })
+    const nonces = new Map<string, string>()
+    let requests = 0
+    const server = Http.createServer((_request, response) => {
+      requests++
+      response.writeHead(401, {
+        'dpop-nonce': 'next',
+        'www-authenticate':
+          'DPoP realm="api", Bearer realm="other", error=use_dpop_nonce',
+      })
+      response.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+
+    try {
+      const response = await Actions.fetch(auth, {
+        accessToken: `e30.${payload}.signature`,
+        nonces,
+        url: `http://127.0.0.1:${port}/notes`,
+      })
+
+      expect(response.status).toMatchInlineSnapshot(`401`)
+      expect(requests).toMatchInlineSnapshot(`1`)
+      expect(nonces.size).toMatchInlineSnapshot(`0`)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('sends no nonce to an API that names one in `DPoP-Nonce` without a `use_dpop_nonce` refusal', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.

@@ -15,9 +15,10 @@ import type { Page } from '@playwright/test'
 import { Accounts, Session, Store } from 'accounts'
 import { mpp } from 'accounts/mpp'
 import { viem } from 'accounts/plugins'
+import { Credential } from 'mppx'
 import { Mppx, Store as MppxStore, tempo } from 'mppx/server'
 import { Address, Secp256k1 } from 'ox'
-import { KeyAuthorization } from 'ox/tempo'
+import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import { createClient, http, parseUnits } from 'viem'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
@@ -590,6 +591,130 @@ test.describe('mpp', () => {
           `mpp.LimitError: The charge of 0.6 exceeds the access key's limit of <left> left for token ${pathUsd}. Sign in with an access key whose limit covers the charge.`,
         ])
         await capture('rejected with LimitError')
+      })
+    })
+
+    test('attaches the key authorization of a new access key to one charge at a time across instances on one store', async ({
+      capture,
+      page,
+    }) => {
+      // The instances of a Node or Worker server's requests share one `Store.memory`. Each pays
+      // its first charge with the same access key, which the chain does not hold yet. The node
+      // keeps one transaction that carries the key authorization, so only one may carry it.
+      const owner = generatePrivateKey()
+      await Chain.fund({ address: privateKeyToAddress(owner) })
+      const session = backendSession({ owner })
+      const store = Store.memory()
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const charge = merchant({ recipient })
+      // Whether the transaction of each credential carries the key authorization.
+      const carried: boolean[] = []
+      const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const header = new Request(input, init).headers.get('authorization')
+        if (header) {
+          const signed = Credential.deserialize<{ signature: `0x${string}` }>(
+            header,
+          ).payload.signature as TxEnvelopeTempo.Serialized
+          carried.push(!!TxEnvelopeTempo.deserialize(signed).keyAuthorization)
+        }
+        return charge(input, init)
+      }) as typeof globalThis.fetch
+      const payers = [0, 1, 2].map(() =>
+        Accounts.create({
+          chain: Chain.chain.id,
+          clientId: 'https://app.example.com',
+          plugins: [viem({ transport: http(Chain.rpcUrl) }), mpp({ fetch })],
+          store,
+        }).mpp({ session }),
+      )
+
+      await test.step('pays one charge of 0.1 from each of three instances at once', async () => {
+        const started = Date.now()
+        const statuses = await Promise.all(
+          payers.map(async (payer) => {
+            const response = await payer.fetch('https://merchant.test/0.1')
+            return response.status
+          }),
+        )
+        const elapsed = Date.now() - started
+        await show(page, statuses.map(String))
+
+        expect(statuses).toEqual([200, 200, 200])
+        expect(carried.filter(Boolean)).toEqual([true])
+        await expect
+          .poll(() => Chain.balance({ address: recipient, token: pathUsd }))
+          .toBe(parseUnits('0.3', 6))
+        // A dropped transaction holds its send for about 20 seconds.
+        expect(elapsed).toBeLessThan(10_000)
+        expect(
+          await Chain.accessKey({
+            accessKey: session.accessKey.keyAuthorization.keyId!,
+            address: session.accessKey.account,
+          }),
+        ).toMatchObject({ isRevoked: false })
+        await capture('paid from each instance')
+      })
+    })
+
+    test('releases a canceled registration wait and pays the next charge on the shared store', async ({
+      capture,
+      page,
+    }) => {
+      const owner = generatePrivateKey()
+      await Chain.fund({ address: privateKeyToAddress(owner) })
+      const session = backendSession({ owner })
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const fetch = merchant({ recipient })
+      const memory = Store.memory()
+      const release = Promise.withResolvers<void>()
+      const queued = Promise.withResolvers<AbortSignal>()
+      // Hold the real store lock ahead of the canceled payment, so it cannot fill by chance.
+      const waiting = Store.from({
+        ...memory,
+        lock(key, fn, options) {
+          if (key.endsWith(':hold')) {
+            void memory.lock!(key, () => release.promise)
+            queued.resolve(options!.signal!)
+          }
+          return memory.lock!(key, fn, options)
+        },
+      })
+      const payer = (store: Store.Store) =>
+        Accounts.create({
+          chain: Chain.chain.id,
+          clientId: 'https://app.example.com',
+          plugins: [viem({ transport: http(Chain.rpcUrl) }), mpp({ fetch })],
+          store,
+        }).mpp({ session })
+
+      await test.step('cancels the queued charge before the store lock opens', async () => {
+        const controller = new AbortController()
+        const canceled = payer(waiting).fetch('https://merchant.test/0.6', {
+          signal: controller.signal,
+        })
+        const result = Promise.allSettled([canceled])
+        try {
+          const lock = await queued.promise
+          controller.abort()
+          await expect.poll(() => lock.aborted).toBe(true)
+          expect(await result).toMatchObject([
+            { status: 'rejected', reason: controller.signal.reason },
+          ])
+        } finally {
+          release.resolve()
+        }
+        await show(page, ['canceled'])
+        await capture('canceled before filling')
+      })
+
+      await test.step('settles only the next charge on the chain', async () => {
+        const response = await payer(memory).fetch('https://merchant.test/0.1')
+        expect(response.status).toBe(200)
+        await expect
+          .poll(() => Chain.balance({ address: recipient, token: pathUsd }))
+          .toBe(parseUnits('0.1', 6))
+        await show(page, [String(response.status)])
+        await capture('next charge paid')
       })
     })
 

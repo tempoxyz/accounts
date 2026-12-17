@@ -324,7 +324,9 @@ export declare namespace relay {
     /**
      * The handler of the app's relay route. Its `fetch` serves a request to the route, and returns
      * its JSON-RPC response. A method other than `POST` returns 405. A `POST` without a valid
-     * access token returns 401 with the reason `invalid_token`. A `POST` with the DPoP scheme
+     * access token returns 401 with the reason `invalid_token`. Without `verify: false`,
+     * one or more spaces separate `Bearer` or `DPoP` from the token in `Authorization`.
+     * A `POST` with the DPoP scheme
      * whose proof is missing or does not verify returns 401 with the reason `invalid_dpop_proof`,
      * so the caller sends a new proof and no refresh. A `POST` with a DPoP proof that the
      * route accepted before returns 401 with the reason `invalid_dpop_proof`, since a proof signs
@@ -333,8 +335,9 @@ export declare namespace relay {
      * reason `rate_limited`. While the process holds 100,000, a new one returns 503 with the reason
      * `temporarily_unavailable`.
      * In Tempo API mode, or in Viem mode with verification, a body above 1 MiB returns 413 with
-     * the reason `body_too_large`. An interrupted body in either case returns 400 with the reason
-     * `invalid_request` before the route calls `authorize` or the sponsor.
+     * the reason `body_too_large`. If the stream fails or middleware already read or locked the
+     * body, the route returns 400 with the reason `invalid_request`. It calls neither `authorize` nor
+     * the sponsor. To inspect the body in middleware, read a clone of the request.
      * In Viem mode with `verify: false`, Viem reads the body itself. An interrupted body returns
      * HTTP 200 with JSON-RPC error -32700, and a body above 16 MiB returns 413. A body that is not one JSON object,
      * such as a JSON-RPC batch, returns 400 with the reason `invalid_request`, since `authorize`

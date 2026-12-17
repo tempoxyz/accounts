@@ -57,6 +57,7 @@ import type { viem } from './plugins/viem.js'
 import type * as React from './react/index.js'
 import * as Session from './Session.js'
 import * as SignIn from './internal/SignIn.js'
+import * as SignOut from './internal/SignOut.js'
 import type { Store } from './Store.js'
 import type * as TempoAccount from './internal/TempoAccount.js'
 
@@ -429,11 +430,13 @@ export declare namespace RequestError {
     | 'relying_party_taken'
     | 'resource_exists'
     | 'scope_without_limit'
+    | 'sentinel_unavailable'
     | 'session_changed'
     | 'session_required'
     | 'sign_not_permitted'
     | 'sign_out_link_expired'
     | 'signing_key_in_use'
+    | 'sso_required'
     | 'too_many_signing_keys'
     | 'unexpected'
     | 'unknown_allowance'
@@ -567,6 +570,8 @@ export type Config = {
    * sets its own `createFn`.
    */
   createFn?: PasskeyActions.register.Options['createFn'] | undefined
+  /** Millisecond clock for the local expiry of device codes. Defaults to `Date.now`. */
+  deviceCodeNow?: (() => number) | undefined
   /**
    * The DPoP key that binds the app's tokens ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)).
    * Each token request sends a proof from it, and Tempo ID issues `DPoP` tokens. Absent, the tokens
@@ -903,6 +908,8 @@ export type Accounts<
      *   - `challenge_not_permitted`: The app sent a `challenge` without the `tempo-id:sign` scope.
      *   - `organization_membership_required`: The user is not a member of `organization`, which
      *     `meta.organization` names.
+     *   - `sso_required`: The organization in `meta.organization` requires enterprise SSO, and
+     *     the session was not created through its SSO provider.
      * @throws {RequestError} With `invalid_field`, `rate_limited`, `upstream_unavailable`, or
      *   `unexpected`, when a field is missing or malformed, or a retry later may succeed.
      * @throws {RequestError} With `server_error` and status 0, when the check of the browser's
@@ -1258,8 +1265,10 @@ export type Accounts<
      * such as one above its limits, throws `Actions.account.PageRequiredError` once the access key's
      * attempt ends. A payment above what is left of a limit, which only the node knows, throws it
      * with the node's refusal as its `cause`. So does a call outside the access key's scopes, with
-     * a message that names the scopes. A payment of an access key that the chain holds
-     * revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
+     * a message that names the scopes. A payment of a token that the access key's limits leave out
+     * throws it without a viem transaction attempt. Without `session`, resolving the payer can
+     * first read Tempo ID.
+     * A payment of an access key that the chain holds revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
      * the node's refusal. Examples are a revocation on Tempo ID's connections page, and a device
      * whose clock is behind the chain's. On an instance without a plugin that sends a payment,
      * such as `viem`, it throws at once outside a page, with a message that names the missing plugin.
@@ -1523,7 +1532,7 @@ export type Accounts<
        * holds no `upgradeAvailable`. A function can call `authorize` itself to read it.
        *
        * With `true` or an object, a refusal that only an interactive sign-in resolves
-       * (`upgrade_required` or `webauthn_required`) returns `undefined`, so the page shows its
+       * (`sso_required`, `upgrade_required`, or `webauthn_required`) returns `undefined`, so the page shows its
        * sign-in. A third-party client ID, such as an origin, also returns `undefined`, with no
        * authorization request, since it signs in only on an approval page. So does an instance
        * outside a browser without `redirectUri`, such as a CLI's. Tempo ID accepts no redirect URI
@@ -2428,6 +2437,8 @@ export function create<
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
   let exchanging: Promise<Session.Any | undefined> | undefined
 
+  const signOuts = SignOut.create()
+
   const context: Plugin.Context = {
     accessKey,
     defaultAccessKey: () =>
@@ -2513,6 +2524,7 @@ export function create<
       rotations: session.rotations,
       settled: session.settled,
       signedOut: session.signedOut,
+      signOutVersion: signOuts.version,
       status: session.status,
       stored: session.stored,
       unmark: session.unmark,
@@ -3768,19 +3780,26 @@ export function create<
                 (error: unknown) => Api.unloaded(error, { noun: 'payment' }),
               )
               Payment.token(parameters.token, { chainId })
-              if (fixed || !current) return sent
-              const live = [
-                current.accessKey,
-                ...(current.accessKeys ?? []),
-              ].some(
-                (entry) =>
-                  entry &&
-                  Number(entry.chainId) === chainId &&
-                  AccessKey_internal.held(entry) &&
-                  !AccessKey_internal.expired(entry),
+              const session = fixed ?? current
+              if (!session) return sent
+              const key = [
+                session.accessKey,
+                ...(session.accessKeys ?? []),
+              ].find((entry) => entry && Number(entry.chainId) === chainId)
+              if (
+                !key ||
+                !AccessKey_internal.held(key) ||
+                AccessKey_internal.expired(key) ||
+                key.account.toLowerCase() !== account.toLowerCase()
               )
-              if (!live) throw new AccessKeyRequiredError()
-              return sent
+                throw new AccessKeyRequiredError()
+              if (Payment.limited(key, { chainId, token: parameters.token }))
+                return sent
+              const AccountActions = await loadActions()
+              throw new AccountActions.PageRequiredError({
+                payment: true,
+                token: false,
+              })
             })
           : attempt
       // Attach a rejection handler synchronously before awaiting the lazy chunk so a fast plugin
@@ -4613,25 +4632,31 @@ export function create<
       document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
-    const before = (async () => {
-      for (const plugin of plugins) await plugin.hooks?.beforeSignOut?.(context)
-    })()
-    before.catch(() => undefined)
-    // The hooks settle before `signOut` settles, also when the session's sign-out rejects. A call
-    // that joins a sign-out in progress receives the sign-in page of its logout.
-    // The function catches a synchronous throw too, so the hooks settle before it rejects.
-    const signInUrl = await (async () => session.signOut(options))().catch(
-      async (error: unknown) => {
-        await before.catch(() => undefined)
-        throw error
-      },
-    )
-    await before
-    for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
-    // Without `returnTo`, the call resolves `undefined`, as its type states. An empty one names no
-    // page, and resolves an object without `signInUrl`.
-    if (options.returnTo === undefined) return undefined
-    return signInUrl ? { signInUrl } : {}
+    signOuts.start()
+    try {
+      const before = (async () => {
+        for (const plugin of plugins)
+          await plugin.hooks?.beforeSignOut?.(context)
+      })()
+      before.catch(() => undefined)
+      // The hooks settle before `signOut` settles, also when the session's sign-out rejects. A call
+      // that joins a sign-out in progress receives the sign-in page of its logout.
+      // The function catches a synchronous throw too, so the hooks settle before it rejects.
+      const signInUrl = await (async () => session.signOut(options))().catch(
+        async (error: unknown) => {
+          await before.catch(() => undefined)
+          throw error
+        },
+      )
+      await before
+      for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
+      // Without `returnTo`, the call resolves `undefined`, as its type states. An empty one names no
+      // page, and resolves an object without `signInUrl`.
+      if (options.returnTo === undefined) return undefined
+      return signInUrl ? { signInUrl } : {}
+    } finally {
+      signOuts.finish()
+    }
   }
 
   // `pay.preload` loads the frame that the next `pay` of the payment takes.
@@ -5131,6 +5156,7 @@ const interactive = new Set<RequestError.Reason>([
   // A renewal refused for an organization that the user left leaves them signed out, so the page
   // shows its sign-in.
   'organization_membership_required',
+  'sso_required',
   'upgrade_required',
   'webauthn_required',
 ])
