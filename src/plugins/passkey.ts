@@ -197,6 +197,7 @@ export function passkey(options: passkey.Options = {}) {
          * Registers a new passkey for the signed-in user, with the plugin's `createFn` and `getFn`, and returns
          * its `address` and `id`. The new passkey owns an account of its own. Leaves the session as
          * it is. Call it from a click, since the user approves two prompts.
+         * Without `accessKey`, the call uses the optional `chain` and does not wait for the stored chain.
          *
          * After a `signOut` without `everywhere`, or one with it that rejects or whose logout has
          * no answer yet, such as after a reload during it, and before the next sign-in, the call throws `session_required` before any request or prompt, also in a new
@@ -312,13 +313,14 @@ export function passkey(options: passkey.Options = {}) {
                 'Invalid account: a passkey registration creates a Tempo Account, which `account: false` creates none of. Create the instance without `account`.',
               status: 0,
             })
-          // The access key names the instance's chain, so the stored selection loads beside the read
-          // of the mark. A failed read keeps the chain. The change starts before both reads, so a
-          // sign-out that completes during a read or a prompt overtakes the registration.
-          const reading = context.chain.load().then(
-            () => undefined,
-            (error: unknown) => ({ error }),
-          )
+          // Only an access key needs the stored chain. Load it beside the sign-out mark.
+          const reading =
+            parameters.accessKey === undefined
+              ? Promise.resolve(undefined)
+              : context.chain.load().then(
+                  () => undefined,
+                  (error: unknown) => ({ error }),
+                )
           const loading = reading.then(() => undefined)
           const change = context.session.change({ loading })
           const [signedOut, read] = await Promise.all([
@@ -769,7 +771,8 @@ export function passkey(options: passkey.Options = {}) {
                     signal.aborted &&
                     path.endsWith('/v1/auth/passkey/options')
                   )
-                    throw reason()
+                    // Identify this cancellation through the transport error, even without a native reason.
+                    throw signal
                   return (config.fetch ?? fetch)(input, init)
                 },
               }
@@ -792,7 +795,9 @@ export function passkey(options: passkey.Options = {}) {
             // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
             // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.
             change.fail(
-              signal?.aborted && !(error instanceof Accounts.RequestError)
+              signal?.aborted &&
+                (!(error instanceof Accounts.RequestError) ||
+                  error.cause === signal)
                 ? reason()
                 : error,
             ),
