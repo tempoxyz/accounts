@@ -2192,6 +2192,68 @@ describe('redirect', () => {
     `)
   })
 
+  test('sends no stored email as login_hint after a sign-out of an instance without the plugin, which an instance created after it reads', async () => {
+    // The store holds the user's session and the email that an earlier sign-in of the plugin wrote.
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    await store.setItem(
+      'tempo-id:login-hint:["http://127.0.0.1:9","https://app.example.com"]',
+      'user@example.com',
+    )
+    const requests: { loginHint: string | null; prompt: string | null }[] = []
+    const options = {
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      redirectUri: 'https://app.example.com/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } as const
+    const other = Accounts.create({ ...options, plugins: [] })
+    await other.session.get()
+
+    // No Tempo ID listens at the URL, so the revocation fails, and the sign-out still ends the
+    // session. The instance with the plugin starts after it, such as after a restart of the app.
+    await other.signOut().catch(() => undefined)
+    const accounts = Accounts.create({
+      ...options,
+      plugins: [
+        redirect({
+          // The user closes the system browser, so no code reaches the app.
+          open(url) {
+            const params = new URL(url).searchParams
+            requests.push({
+              loginHint: params.get('login_hint'),
+              prompt: params.get('prompt'),
+            })
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+    })
+    await accounts.redirect.signIn({ accessKey: false })
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        {
+          "loginHint": null,
+          "prompt": "login",
+        },
+      ]
+    `)
+  })
+
   test('requests prompt=login after a sign-out whose flag the store wrote, when the read of the flag fails', async () => {
     const memory = Store.memory()
     // The read of the sign-out flag fails, as a store that does not respond does.
