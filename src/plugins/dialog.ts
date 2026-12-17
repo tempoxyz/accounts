@@ -52,7 +52,9 @@ const heldFor = 10_000
  *
  * A browser page without a session, or with an expired one, loads the dialog's frame, hidden, as
  * the instance is created, so the first sign-in shows at once. Every page without `backend` loads it
- * once its session ends. A page without a saved session that an authorization in progress restores
+ * once its session ends. A sign-in that sets the instance's session, without `backend`, loads no
+ * new frame in place of one that it did not keep, such as after a popup. A page without a saved session that an authorization in
+ * progress restores
  * loads none, nor does one whose expired session that authorization renews, such as at the mount
  * of `react`, since the renewal shows no sign-in. With `backend`, the page reads `GET {backend}/auth/session` once, and loads the frame
  * only if the backend holds no session for its cookie, or the read fails. The plugin sees no end of
@@ -1156,7 +1158,9 @@ export declare namespace dialog {
        * refused token, or an expired access key that no authorization renews. With
        * `backend`, a page loads it only if `GET {backend}/auth/session` returns no session, and a
        * sign-in after a sign-out without a reload loads it at the click. A page
-       * that holds a frame that has not failed, such as one that a sign-in kept, loads no other.
+       * that holds a frame that has not failed, such as one that a sign-in kept, loads no other. A
+       * sign-in that sets the instance's session, such as one in a popup, loads no frame in place of
+       * one that it did not keep.
        * Defaults to `true`, so a hidden page can learn which resources the frame accepts before a click.
        * With `'visible'`, an app that signs in without per-call resources can wait until the page shows.
        * An instance resource or a browser without IntersectionObserver v2 still loads the frame at once.
