@@ -12,6 +12,7 @@ import { TokenId } from 'ox/tempo'
 import { decodeFunctionData, formatUnits, type Hex, type Transport } from 'viem'
 import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
+import { RequestError } from '../../Accounts.js'
 import * as FeeAllowance from '../FeeAllowance.js'
 
 /** What a failure needs before its transaction can send again. */
@@ -1039,6 +1040,35 @@ export declare namespace accepts {
     original: Omit<keeps.Holder, 'account'>
     /** The holder of the replacement's access key. */
     replacement: keeps.Holder
+  }
+}
+
+/**
+ * Returns whether the refusal of a retry's sign-in on a page is the user's denial, which closes the
+ * retry with `RetryClosedError`. Tempo ID refuses a user who is not a member of the sign-in's
+ * organization with the same `access_denied` and no `reason`, so a retry that names an
+ * organization keeps the refusal. A refusal with `signedIn` ends the session, so it keeps its error.
+ *
+ * @example
+ * ```ts
+ * const closes = Retry.denied(error, { organization: undefined })
+ * // true for the user's denial
+ * ```
+ */
+export function denied(error: unknown, options: denied.Options): boolean {
+  if (options.organization !== undefined) return false
+  return (
+    error instanceof RequestError &&
+    error.code === 'access_denied' &&
+    error.reason === undefined &&
+    !error.signedIn
+  )
+}
+
+export declare namespace denied {
+  type Options = {
+    /** The organization ID that the retry's sign-in names. Absent for a session of no organization. */
+    organization: string | undefined
   }
 }
 
