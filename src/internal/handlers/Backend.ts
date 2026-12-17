@@ -472,9 +472,14 @@ export function create(options: create.Options): create.ReturnType {
     // such as a grant of an ended session, falls back to the redirect.
     // A refused sign-in's callback keeps its refusal, so the grant overrides no denial.
     // A silent page that a refused check marked waits for the mark's end, as its own check does.
-    const throttled =
-      mode === 'silent' &&
-      BackendCookie.get(request, { name: BackendCookie.names.checked, scope })
+    // A mark that names an organization, which `leaveSignedOut` writes, checks only its pages.
+    const mark = BackendCookie.get(request, {
+      name: BackendCookie.names.checked,
+      scope,
+    })
+    const checked =
+      mark !== undefined && (!mark.startsWith('org_') || mark === organization)
+    const throttled = mode === 'silent' && checked
     const grant =
       options.sessionGrant &&
       navigation(request) &&
@@ -525,27 +530,36 @@ export function create(options: create.Options): create.ReturnType {
 
     // A request that the handler leaves signed out reaches the route, where `session.get(request)`
     // reads the cookie's session. A session of another organization ends first, and the request
-    // repeats at its own URL without its cookie, so the route never reads a refused session.
+    // repeats at its own path without its cookie, so the route never reads a refused session.
     const leaveSignedOut = async (): Promise<authenticate.ReturnType> => {
       if (!id || read === undefined || read instanceof RequestError || member)
         return { type: 'signedOut' }
       await backend.end({ id }).catch(() => undefined)
-      // A 307 repeats the request with its method and body, such as a bearer POST. Its own URL is
-      // same-origin, also for a path that starts with `//`.
+      // A 307 repeats the request with its method and body, such as a bearer POST. A relative path
+      // stays on the origin that the browser sees, also behind a proxy. `/.` keeps a `//` path on it.
       const response = new Response(null, {
-        headers: { 'cache-control': 'no-store', location: url.href },
+        headers: {
+          'cache-control': 'no-store',
+          location: `${url.pathname.startsWith('//') ? '/.' : ''}${page}`,
+        },
         status: 307,
       })
       response.headers.append(
         'set-cookie',
         BackendCookie.serialize({ name: BackendCookie.names.session, scope }),
       )
-      // The mark of a refused silent sign-in of this organization would also skip the silent
-      // sign-in of the user's own organization, which now has no session.
-      response.headers.append(
-        'set-cookie',
-        BackendCookie.serialize({ name: BackendCookie.names.checked, scope }),
-      )
+      // The refused silent sign-in of this organization marked the whole browser. The mark now names
+      // the organization, so its repeat skips the sign-in, and the user's own organization signs in.
+      if (mode === 'silent' && organization && mark === '1')
+        response.headers.append(
+          'set-cookie',
+          BackendCookie.serialize({
+            maxAge: checkedMaxAge,
+            name: BackendCookie.names.checked,
+            scope,
+            value: organization,
+          }),
+        )
       return { response, type: 'response' }
     }
 
@@ -558,10 +572,7 @@ export function create(options: create.Options): create.ReturnType {
         !navigation(request) ||
         failed ||
         signedOut(request, { scope }) ||
-        BackendCookie.get(request, {
-          name: BackendCookie.names.checked,
-          scope,
-        }) ||
+        checked ||
         (hint &&
           !BackendCookie.hints.some((name) =>
             BackendCookie.get(request, { name, scope }),
