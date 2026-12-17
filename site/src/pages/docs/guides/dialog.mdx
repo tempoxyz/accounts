@@ -133,8 +133,6 @@ export const accounts = Accounts.create({
 
 <SourceLink name="signOut" path="src/Accounts.ts">`signOut`</SourceLink> empties the session, and revokes its refresh token. The user stays signed in to Tempo ID.
 
-If another tab signs out while the dialog waits for approval, the dialog closes even if the store holds no session.
-
 :::code-group
 
 ```tsx [SignOut.tsx]
