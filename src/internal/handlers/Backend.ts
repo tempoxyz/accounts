@@ -523,6 +523,24 @@ export function create(options: create.Options): create.ReturnType {
       }
     }
 
+    // A request that the handler leaves signed out reaches the route, where `session.get(request)`
+    // reads the cookie's session. A session of another organization ends first, and the request
+    // repeats without its cookie, so the route never reads a session that `organization` refuses.
+    const leaveSignedOut = async (): Promise<authenticate.ReturnType> => {
+      if (!id || read === undefined || read instanceof RequestError || member)
+        return { type: 'signedOut' }
+      await backend.end({ id }).catch(() => undefined)
+      const response = new Response(null, {
+        headers: { 'cache-control': 'no-store', location: page },
+        status: 302,
+      })
+      response.headers.append(
+        'set-cookie',
+        BackendCookie.serialize({ name: BackendCookie.names.session, scope }),
+      )
+      return { response, type: 'response' }
+    }
+
     const returnPath =
       options.returnTo === undefined
         ? page
@@ -541,7 +559,7 @@ export function create(options: create.Options): create.ReturnType {
             BackendCookie.get(request, { name, scope }),
           ))
       )
-        return { type: 'signedOut' }
+        return leaveSignedOut()
       const response = await redirect(request, {
         accessKey: false,
         organization,
@@ -553,7 +571,7 @@ export function create(options: create.Options): create.ReturnType {
         silent: true,
       })
       // A refused start shows no error on a page that requires no sign-in.
-      if (response.status !== 302) return { type: 'signedOut' }
+      if (response.status !== 302) return leaveSignedOut()
       // The sign-in reads the current Tempo ID session, as a check does, so it saves the mark too.
       const presence = presenceOf(request)
       if (presence)
@@ -565,15 +583,9 @@ export function create(options: create.Options): create.ReturnType {
     }
 
     // A request with its own credentials, such as a bearer access token, reaches the route, which
-    // reads it with `session.get(request)`. A cookie that names a session of another organization
-    // stops it, since `session.get` would read that session.
-    const refused = read !== undefined && !(read instanceof RequestError)
-    if (
-      !navigation(request) &&
-      request.headers.has('authorization') &&
-      !refused
-    )
-      return { type: 'signedOut' }
+    // reads it with `session.get(request)`.
+    if (!navigation(request) && request.headers.has('authorization'))
+      return leaveSignedOut()
     if (!navigation(request))
       return {
         response: Response.json(
@@ -1567,7 +1579,9 @@ export declare namespace authenticate {
      * A refused exchange, such as with `sso_required`, falls back to the redirect. A session that
      * the cookie names returns only if it names `organization`. A session of another organization,
      * or of none, signs in again as a browser without a session does, and the new session replaces
-     * it. The check that follows a switch of the Tempo ID session names no organization. A store of an
+     * it. Where the handler would leave such a request signed out, such as a bearer request or a
+     * fetch on a silent page, the session ends, and a redirect repeats the request without its
+     * cookie, so `session.get` never reads it. The check that follows a switch of the Tempo ID session names no organization. A store of an
      * earlier release, such as a Durable Object not yet deployed, drops `organization` from the
      * redirect, so deploy the store before a page passes it. Absent, the sign-in names no organization.
      */

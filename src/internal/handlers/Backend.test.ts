@@ -3297,17 +3297,28 @@ describe('authenticate', () => {
         'org_aaaaaaaaaaaaaaaaaaaaaaaa',
       ),
     ])
-    // A request with its own credentials reaches the route only without another organization's
-    // cookie, which `session.get` would read.
-    const bearer = await Promise.all(
-      [`__Host-tempo-id.sid=${member.id}`, ''].map(async (cookie) => {
+    // A request that the handler leaves signed out reaches the route, which reads the cookie's
+    // session with `session.get`, so another organization's session ends first, and the request
+    // repeats without its cookie: a bearer request, and a fetch on a silent page.
+    const leftSignedOut = await Promise.all(
+      (
+        [
+          ['bearer', `__Host-tempo-id.sid=${member.id}`, {}],
+          ['bearer', '', {}],
+          ['silent', `__Host-tempo-id.sid=${member.id}`, { mode: 'silent' }],
+        ] as const
+      ).map(async ([kind, cookie, options]) => {
         const result = await accounts.handler.authenticate(
           new Request(page, {
-            headers: { authorization: 'Bearer token', cookie },
+            headers:
+              kind === 'bearer'
+                ? { authorization: 'Bearer token', cookie }
+                : { cookie },
           }),
-          { organization: 'org_bbbbbbbbbbbbbbbbbbbbbbbb' },
+          { organization: 'org_bbbbbbbbbbbbbbbbbbbbbbbb', ...options },
         )
-        return result.type === 'response' ? result.response.status : result.type
+        if (result.type !== 'response') return result.type
+        return `${result.response.status} ${result.response.headers.get('location')} ${result.response.headers.getSetCookie().join()}`
       }),
     )
 
@@ -3325,10 +3336,11 @@ describe('authenticate', () => {
         "/oauth2/authorize organization=null prompt=none",
       ]
     `)
-    expect(bearer).toMatchInlineSnapshot(`
+    expect(leftSignedOut).toMatchInlineSnapshot(`
       [
-        401,
+        "302 /notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "signedOut",
+        "302 /notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
       ]
     `)
   })
