@@ -7,7 +7,7 @@
 import { custom, http, type Transport } from 'viem'
 import { Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
-import { AccessKeyRequiredError } from '../../Accounts.js'
+import { AccessKeyRequiredError, RequestError } from '../../Accounts.js'
 import { AccessKeyExpiredError } from '../../plugins/viem.js'
 import * as Retry from './Retry.js'
 
@@ -884,6 +884,55 @@ describe('accepts', () => {
   ] as const)('%s returns %o', (_, expected, entry, accepted) => {
     expect(
       Retry.accepts({ expected, original, replacement: entry }) === accepted,
+    ).toMatchInlineSnapshot(`true`)
+  })
+})
+
+describe('denied', () => {
+  const denial = {
+    code: 'access_denied',
+    message: 'User denied access',
+    status: 0,
+  } as const
+
+  test.each([
+    ["the user's denial", true, new RequestError(denial), undefined],
+    [
+      'a denial of a sign-in that names an organization, which a non-member refusal resembles',
+      false,
+      new RequestError(denial),
+      'org_A',
+    ],
+    [
+      'a refusal after the sign-in verified, which ends the session',
+      false,
+      new RequestError({ ...denial, signedIn: true }),
+      undefined,
+    ],
+    [
+      'a refusal with a reason',
+      false,
+      new RequestError({
+        ...denial,
+        reason: 'organization_membership_required',
+      }),
+      undefined,
+    ],
+    [
+      'another code',
+      false,
+      new RequestError({ ...denial, code: 'invalid_request' }),
+      undefined,
+    ],
+    [
+      'an error of another class',
+      false,
+      new Error('User denied access'),
+      undefined,
+    ],
+  ] as const)('%s returns %s', (_, closes, error, organization) => {
+    expect(
+      Retry.denied(error, { organization }) === closes,
     ).toMatchInlineSnapshot(`true`)
   })
 })
