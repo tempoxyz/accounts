@@ -480,14 +480,16 @@ export function create(options: create.Options): create.ReturnType {
     // such as a grant of an ended session, falls back to the redirect.
     // A refused sign-in's callback keeps its refusal, so the grant overrides no denial.
     // A silent page that a refused check marked waits for the mark's end, as its own check does.
-    // A mark that names an organization, which a refused silent sign-in for it writes, checks only
-    // its pages.
+    // A mark that lists organizations, which refused silent sign-ins for them write, checks only
+    // their pages.
     const mark = BackendCookie.get(request, {
       name: BackendCookie.names.checked,
       scope,
     })
     const checked =
-      mark !== undefined && (!mark.startsWith('org_') || mark === organization)
+      mark !== undefined &&
+      (!mark.startsWith('org_') ||
+        (organization !== undefined && mark.split('.').includes(organization)))
     const throttled = mode === 'silent' && checked
     const grant =
       options.sessionGrant &&
@@ -762,7 +764,10 @@ export function create(options: create.Options): create.ReturnType {
             name: BackendCookie.names.checked,
             scope,
             // A refusal for an organization marks only its pages, so other pages still sign in.
-            value: entry.organization ?? '1',
+            value: refusedMark(request, {
+              organization: entry.organization,
+              scope,
+            }),
           }),
         )
       else if (check.id === entry.id && saved)
@@ -1891,6 +1896,32 @@ function sessionCookie(
     value: session.id,
   })
 }
+
+/**
+ * Returns the `checked` mark after a refused silent sign-in for `organization`. A mark of every page,
+ * such as `1`, stays. A list of organizations gains `organization`, and keeps its newest
+ * {@link markedOrganizations}. Without `organization`, the mark covers every page.
+ */
+function refusedMark(
+  request: Request,
+  options: { organization?: string | undefined; scope: BackendCookie.Scope },
+) {
+  const { organization, scope } = options
+  const mark = BackendCookie.get(request, {
+    name: BackendCookie.names.checked,
+    scope,
+  })
+  if (!organization || (mark !== undefined && !mark.startsWith('org_')))
+    return '1'
+  const listed = (mark?.split('.') ?? []).filter(
+    (item) => organizationId.test(item) && item !== organization,
+  )
+  // A cookie value holds no comma (RFC 6265 §4.1.1), so `.` separates the organizations.
+  return [...listed, organization].slice(-markedOrganizations).join('.')
+}
+
+/** The most organizations that the `checked` mark lists. */
+const markedOrganizations = 10
 
 /** An organization ID in a sign-in's cookie: `org_` and 24 base62 characters. */
 const organizationId = /^org_[A-Za-z\d]{24}$/

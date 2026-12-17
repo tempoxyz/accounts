@@ -3392,9 +3392,27 @@ describe('authenticate', () => {
       ),
     )
     const cookie = `${cookies(started!, callback)}; tempo-id-signed-in=1`
+    // A refusal for org A as well keeps org B's mark.
+    const startA = await accounts.handler.authenticate(
+      new Request(page, { headers: { ...navigate, cookie } }),
+      { mode: 'silent', organization: 'org_aaaaaaaaaaaaaaaaaaaaaaaa' },
+    )
+    const startedA = startA.type === 'response' ? startA.response : undefined
+    const stateA = new URL(startedA!.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    const callbackA = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=login_required&state=${stateA}`,
+        { headers: { cookie: `${cookie}; ${cookies(startedA!)}` } },
+      ),
+    )
+    const both = `${cookies(startedA!, callbackA)}; tempo-id-signed-in=1`
     const results = [
       await authenticate(cookie, 'org_bbbbbbbbbbbbbbbbbbbbbbbb'),
-      await authenticate(cookie, 'org_aaaaaaaaaaaaaaaaaaaaaaaa'),
+      await authenticate(both, 'org_aaaaaaaaaaaaaaaaaaaaaaaa'),
+      await authenticate(both, 'org_bbbbbbbbbbbbbbbbbbbbbbbb'),
+      await authenticate(both, 'org_cccccccccccccccccccccccc'),
       await authenticate(
         '__Host-tempo-id.checked=1; tempo-id-signed-in=1',
         'org_aaaaaaaaaaaaaaaaaaaaaaaa',
@@ -3402,18 +3420,23 @@ describe('authenticate', () => {
     ]
 
     expect(
-      callback.headers
-        .getSetCookie()
-        .filter((value) => value.startsWith('__Host-tempo-id.checked')),
+      [callback, callbackA].flatMap((response) =>
+        response.headers
+          .getSetCookie()
+          .filter((value) => value.startsWith('__Host-tempo-id.checked')),
+      ),
     ).toMatchInlineSnapshot(`
       [
         "__Host-tempo-id.checked=org_bbbbbbbbbbbbbbbbbbbbbbbb; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60",
+        "__Host-tempo-id.checked=org_bbbbbbbbbbbbbbbbbbbbbbbb.org_aaaaaaaaaaaaaaaaaaaaaaaa; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600",
       ]
     `)
     expect(results).toMatchInlineSnapshot(`
       [
         "signedOut",
-        "prompt=none organization=org_aaaaaaaaaaaaaaaaaaaaaaaa",
+        "signedOut",
+        "signedOut",
+        "prompt=none organization=org_cccccccccccccccccccccccc",
         "signedOut",
       ]
     `)
