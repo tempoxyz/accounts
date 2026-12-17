@@ -64,7 +64,7 @@ describe('create', () => {
 })
 
 describe('verifyRequest', () => {
-  test("accepts a DPoP proof whose `htu` names the request's URL with the default port or an upper-case host, and refuses another path or port", async () => {
+  test("accepts a DPoP proof whose `htu` names the request's URL with the default port or an upper-case host, and refuses another path or port, or a claim outside RFC 3986", async () => {
     const { privateKey, publicKey } = await generateKeyPair('RS256')
     const jwk = { ...(await exportJWK(publicKey)), alg: 'RS256', kid: 'test' }
     const verifier = AccessToken.create({
@@ -111,20 +111,32 @@ describe('verifyRequest', () => {
     }
 
     const results = {
+      // RFC 3986 reads the host as `attacker.example`, and the URL parser as `api.example`.
+      backslash: await verify('https://api.example\\@attacker.example/../me'),
       'default port': await verify('https://api.example:443/me'),
+      // The URL parser maps the full-width letters to `api`.
+      'full-width host': await verify('https://\uff41\uff50\uff49.example/me'),
+      'long path': await verify(
+        `https://api.example/${'a/'.repeat(64)}${'../'.repeat(64)}me`,
+      ),
       normalized: await verify('https://api.example/me'),
       'other path': await verify('https://api.example/other'),
       'other port': await verify('https://api.example:8443/me'),
       'upper-case host': await verify('https://API.example/me'),
+      userinfo: await verify('https://user@api.example/me'),
     }
 
     expect(results).toMatchInlineSnapshot(`
       {
+        "backslash": undefined,
         "default port": "user_1",
+        "full-width host": undefined,
+        "long path": undefined,
         "normalized": "user_1",
         "other path": undefined,
         "other port": undefined,
         "upper-case host": "user_1",
+        "userinfo": undefined,
       }
     `)
   })

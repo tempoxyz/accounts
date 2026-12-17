@@ -656,21 +656,10 @@ async function proof(options: {
     pad: false,
     url: true,
   })
-  // Another client can name the same URL in another form, such as with the default port or an
-  // upper-case host, so the check compares both URLs after normalization (RFC 9449 §4.3).
-  const htu = (() => {
-    if (typeof payload.htu !== 'string') return undefined
-    try {
-      const parsed = new URL(payload.htu)
-      return `${parsed.origin}${parsed.pathname}`
-    } catch {
-      return undefined
-    }
-  })()
   if (
     payload.ath !== ath ||
     payload.htm !== dpop.method ||
-    htu !== `${url.origin}${url.pathname}` ||
+    !names(payload.htu, url) ||
     (await calculateJwkThumbprint(protectedHeader.jwk!)) !== boundTo
   )
     throw new InvalidError({
@@ -683,6 +672,28 @@ async function proof(options: {
     // jose accepts the proof until its age, in whole seconds, exceeds the window and the tolerance.
     expiresAt: ((payload.iat as number) + proofMaxAge + proofSkew + 1) * 1000,
     id: String(payload.jti),
+  }
+}
+
+/**
+ * Returns whether the `htu` claim of a proof names `url`. Another client can name the same URL in
+ * another form, such as with the default port or an upper-case host, so the check compares both URLs
+ * after normalization (RFC 9449 §4.3). A claim outside the syntax of RFC 3986, such as with a
+ * backslash, a userinfo, or a non-ASCII character, names no URL, since parsers read it differently.
+ * A claim longer than the URL by more than a port parses never, which bounds the work of the parse.
+ */
+function names(htu: unknown, url: URL): boolean {
+  const expected = `${url.origin}${url.pathname}`
+  if (htu === expected) return true
+  if (typeof htu !== 'string') return false
+  if (htu.length > expected.length + 6 || !/^[!-[\]-~]+$/.test(htu))
+    return false
+  try {
+    const parsed = new URL(htu)
+    if (parsed.username !== '' || parsed.password !== '') return false
+    return `${parsed.origin}${parsed.pathname}` === expected
+  } catch {
+    return false
   }
 }
 
