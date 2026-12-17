@@ -641,6 +641,34 @@ describe('email', () => {
     )
   })
 
+  test('each TSDoc example that adds the plugin names a client ID, since sendCode refuses the page origin that an instance without one names', () => {
+    const root = Path.join(import.meta.dirname, '..')
+    const files = Fs.readdirSync(root, { recursive: true, encoding: 'utf8' })
+      .filter((file) => file.endsWith('.ts') && !file.endsWith('.test.ts'))
+      .sort()
+
+    // Each `ts` fence of a TSDoc comment, without the comment's `*` prefix.
+    const examples = files.flatMap((file) => {
+      const source = Fs.readFileSync(Path.join(root, file), 'utf8')
+      const fences = source.matchAll(/^\s*\* ```ts\n([\s\S]*?)^\s*\* ```$/gm)
+      return [...fences].map((fence) => ({
+        code: fence[1]!.replace(/^\s*\* ?/gm, ''),
+        file,
+      }))
+    })
+
+    expect(
+      examples
+        .filter(
+          (example) =>
+            /\bemail\(\)/.test(example.code) &&
+            /Accounts\.create\(/.test(example.code) &&
+            !/\bclientId\b/.test(example.code),
+        )
+        .map((example) => example.file),
+    ).toMatchInlineSnapshot(`[]`)
+  })
+
   test.each([
     { code: null },
     { code: { toString: null } },
