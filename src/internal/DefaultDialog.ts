@@ -478,10 +478,11 @@ export function plugin(): Dialog {
             latest = call
             for (const earlier of waiting) earlier.send({ type: 'replace' })
           }
+          const change = context.session.change({ signIn: true })
           return await awaitChunk({
             accessKey: handoff.accessKey,
             call,
-            change: context.session.change(),
+            change,
             invoke: (resolved) => resolved.signIn(parameters),
             mode,
             reserve: !invalid,
@@ -490,7 +491,7 @@ export function plugin(): Dialog {
             validate: defer
               ? () => loaded_validate?.(context.config, { accessKey, funding })
               : undefined,
-          })
+          }).finally(change.release)
         }) as dialog.signIn.Fn,
         signMessage: async (parameters: dialog.signMessage.Parameters) => {
           if (!browser) {
@@ -969,6 +970,13 @@ function validPermissions(accessKey: Permissions) {
     const rules = new Map<string, Set<string | undefined>>()
     for (const scope of accessKey.scopes) {
       if (scope.recipients && !validAddresses(scope.recipients)) return false
+      // The loaded chunk parses a signature. A selector holds 4 bytes.
+      if (
+        typeof scope.selector === 'string' &&
+        scope.selector.startsWith('0x') &&
+        !/^0x[0-9a-f]{8}$/i.test(scope.selector)
+      )
+        return false
       if (!Address.validate(scope.address, { strict: false })) continue
       const key = scope.address.toLowerCase()
       const call =

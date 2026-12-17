@@ -789,17 +789,32 @@ export function passkey(options: passkey.Options = {}) {
           const requestConfig = signal
             ? {
                 ...config,
-                fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+                fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
                   const path = new URL(
                     input instanceof Request ? input.url : input,
                   ).pathname
-                  if (
-                    signal.aborted &&
-                    path.endsWith('/v1/auth/passkey/options')
-                  )
-                    // Identify this cancellation through the transport error, even without a native reason.
-                    throw signal
-                  return (config.fetch ?? fetch)(input, init)
+                  // Verification can commit a sign-in, so only the options request takes the signal.
+                  if (!path.endsWith('/v1/auth/passkey/options'))
+                    return (config.fetch ?? fetch)(input, init)
+                  // Identify this cancellation through the transport error, even without a native reason.
+                  if (signal.aborted) throw signal
+                  // The abort cancels the request until its response arrives. The body reader drops a
+                  // transport error, so an abort during the read ends at the ceremony's check. The
+                  // listener then leaves the app's long-lived signal.
+                  const controller = new AbortController()
+                  const abort = () => controller.abort(signal.reason)
+                  signal.addEventListener('abort', abort, { once: true })
+                  try {
+                    return await (config.fetch ?? fetch)(input, {
+                      ...init,
+                      signal: controller.signal,
+                    })
+                  } catch (error) {
+                    // A fetch can reject an abort with its own error, such as a polyfill's.
+                    throw signal.aborted ? signal : error
+                  } finally {
+                    signal.removeEventListener('abort', abort)
+                  }
                 },
               }
             : config
@@ -818,8 +833,8 @@ export function passkey(options: passkey.Options = {}) {
             select: selecting,
             user: () => SignIn.cancellationUser(context.session),
           }).catch((error: unknown) =>
-            // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
-            // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.
+            // The options request wraps a fetch abort as a network error. Keep the original
+            // reason for that abort and the ceremony, but preserve a refusal from Tempo ID.
             change.fail(
               signal?.aborted &&
                 (!(error instanceof Accounts.RequestError) ||
@@ -1079,9 +1094,9 @@ export declare namespace passkey {
       /**
        * Cancels the sign-in, such as a `conditional` one before a sign-in from a button, since the
        * browser runs one ceremony at a time. An abort before the ceremony shows no prompt, and sends
-       * no assertion. An abort before the options request also sends none. An abort during the
-       * ceremony ends it, also for a `getFn` that ignores the signal. The call then rejects with
-       * the signal's reason.
+       * no assertion. An abort skips the options request, or cancels it until its response arrives.
+       * An abort during the ceremony ends it, also for a `getFn` that ignores the signal.
+       * The call rejects with the signal's reason.
        */
       signal?: AbortSignal | undefined
       /**

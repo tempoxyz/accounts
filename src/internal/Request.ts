@@ -325,6 +325,9 @@ export function request(
 }
 
 /**
+ * A violation of an access key rule has the OAuth code `invalid_authorization_details`. A limit
+ * outside the uint256 range has `invalid_request`, since the field cannot encode it.
+ *
  * Returns the resolved permissions of `accessKey`. Throws `invalid_expiry` for an expiry that is not
  * a whole number of seconds, such as `Date.now() / 1000 + 3600`, or that holds milliseconds, such as
  * `Date.now() + 3_600_000`, and `expiry_passed` for an expiry that has passed, such as a lifetime
@@ -333,7 +336,8 @@ export function request(
  * expiry of 0 never expires. Throws `empty_limits` for empty limits, `empty_scopes` for empty scopes,
  * `invalid_field` for a limit outside the uint256 range, `invalid_period` for a period, as a number or a duration,
  * that is not a whole number of seconds from 0 to `Number.MAX_SAFE_INTEGER`, `duplicate_limit` for
- * two limits on one token, `duplicate_scope` for two scopes of one call on a target,
+ * two limits on one token, `unsupported_call` for a malformed selector,
+ * `duplicate_scope` for two scopes of one call on a target,
  * `invalid_recipients` for the zero address or a repeated address in `spenders` or a scope's
  * `recipients`, and `scope_without_limit` for a scope on a listed token that the limits leave out. A dialog calls it before its popup opens, so a refused request opens no window.
  */
@@ -345,7 +349,7 @@ export function permissions(
   const { expiry } = options.accessKey
   if (typeof expiry === 'string' && /^-\d+[dhmsw]$/.test(expiry))
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: 'accessKey.expiry',
       message:
         'Invalid `expiry`: a negative duration has already passed. Use a future Unix time in seconds, or a positive duration.',
@@ -370,7 +374,7 @@ export function permissions(
     !(resolved.expiry < millisecondExpiry)
   )
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: 'accessKey.expiry',
       message: `Invalid \`expiry\`: the duration "${options.accessKey.expiry.length > 20 ? `${options.accessKey.expiry.slice(0, 19)}…` : options.accessKey.expiry}" ends after the year 33658. Use a shorter duration, such as \`'1d'\`.`,
       reason: 'invalid_expiry',
@@ -378,7 +382,7 @@ export function permissions(
     })
   if (resolved.expiry !== undefined && !Number.isSafeInteger(resolved.expiry))
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: 'accessKey.expiry',
       message: `Invalid \`expiry\`: ${resolved.expiry} is not a whole number of seconds. Round the Unix time down with \`Math.floor\`, or use a duration, such as \`'1h'\`.`,
       reason: 'invalid_expiry',
@@ -388,7 +392,7 @@ export function permissions(
   // the access key would outlive the lifetime that the app names.
   if (resolved.expiry !== undefined && resolved.expiry >= millisecondExpiry)
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: 'accessKey.expiry',
       message: `Invalid \`expiry\`: ${resolved.expiry} is after the year 33658, such as a time in milliseconds. Use Unix seconds, such as \`Math.floor(Date.now() / 1000) + 3600\`, or a duration, such as \`'1h'\`.`,
       reason: 'invalid_expiry',
@@ -396,7 +400,7 @@ export function permissions(
     })
   if (resolved.expiry && resolved.expiry <= Date.now() / 1000)
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: 'accessKey.expiry',
       message: `Invalid \`expiry\`: ${new Date(resolved.expiry * 1000).toUTCString()} has passed. Use a future Unix time in seconds, or a duration, such as \`'1h'\`.`,
       reason: 'expiry_passed',
@@ -406,7 +410,7 @@ export function permissions(
   // request.
   if (resolved.limits?.length === 0)
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: 'accessKey.limits',
       message:
         'Empty `limits`. Name at least one token, or leave out `limits` in a headless sign-in that may spend any amount.',
@@ -415,7 +419,7 @@ export function permissions(
     })
   if (resolved.scopes?.length === 0)
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: 'accessKey.scopes',
       message:
         'Empty `scopes`. Name at least one call, or leave out `scopes` to fill them from `limits`.',
@@ -467,7 +471,7 @@ export function permissions(
     )
   if (duplicate)
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: `accessKey.limits.${duplicate.index}.token`,
       message: `Duplicate limit for ${duplicate.entry.token}. Limit each token once.`,
       reason: 'duplicate_limit',
@@ -486,10 +490,20 @@ export function permissions(
       const { address } = item.scope
       if (!Address.validate(address, { strict: false })) return false
       const key = address.toLowerCase()
-      const call =
+      const parsed =
         item.scope.selector === undefined
           ? undefined
           : selector(item.scope.selector)
+      if (parsed === null)
+        throw new RequestError({
+          code: 'invalid_authorization_details',
+          field: `accessKey.scopes.${item.index}.selector`,
+          message:
+            'Invalid `selector`: the call does not parse. Use a 4-byte selector or a function signature, such as `transfer(address,uint256)`.',
+          reason: 'unsupported_call',
+          status: 0,
+        })
+      const call = parsed
       const named = rules.get(key)
       if (
         named &&
@@ -501,7 +515,7 @@ export function permissions(
     })
   if (repeated)
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: `accessKey.scopes.${repeated.index}.selector`,
       message: `Duplicate scope for ${repeated.scope.selector ?? 'any call'} on ${repeated.scope.address}. Name each call on a target once.`,
       reason: 'duplicate_scope',
@@ -564,7 +578,7 @@ export function permissions(
   })()
   if (recipient)
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: recipient.field,
       message: `Invalid recipient ${recipient.value}: it is the zero address, or it repeats. Name each recipient once, and never the zero address.`,
       reason: 'invalid_recipients',
@@ -759,14 +773,17 @@ export function pushes(auth: Config) {
 
 /**
  * Returns a scope's selector as the 4-byte form that two scopes compare by, from a selector or a
- * function signature. A signature that does not parse stays as written, for Tempo ID to refuse.
+ * function signature. Returns `null` for a malformed selector or signature.
  */
 function selector(value: string) {
-  if (value.startsWith('0x')) return value.toLowerCase()
+  if (value.startsWith('0x'))
+    return value.length === 10 && Hex.validate(value, { strict: true })
+      ? value.toLowerCase()
+      : null
   try {
     return AbiFunction.getSelector(value)
   } catch {
-    return value
+    return null
   }
 }
 
@@ -774,7 +791,7 @@ function selector(value: string) {
 function invalidPeriod(options: invalidPeriod.Options) {
   const { entry, index } = options
   return new RequestError({
-    code: 'invalid_request',
+    code: 'invalid_authorization_details',
     field: `accessKey.limits.${index}.period`,
     message: `Invalid \`period\` on ${entry.token}: ${entry.period} is not a whole number of seconds from 0 to ${Number.MAX_SAFE_INTEGER}. Use a whole number of seconds, a duration, such as \`'1d'\`, or 0 for a one-time limit.`,
     reason: 'invalid_period',

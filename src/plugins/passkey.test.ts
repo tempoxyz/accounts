@@ -9,7 +9,7 @@ import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { P256, PublicKey, Secp256k1 } from 'ox'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -161,6 +161,117 @@ describe('passkey', () => {
         "status": 0,
       }
     `)
+  })
+
+  test('signIn cancels the options request and rejects with the abort reason', async () => {
+    const controller = new AbortController()
+    const reason = new Error('The page closed.')
+    const requests: Request[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        const request = new Request(input, init)
+        requests.push(request)
+        const response = fetch(request)
+        controller.abort(reason)
+        return response
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect({
+      aborted: requests.map((request) => request.signal.aborted),
+      reason: error === reason,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "aborted": [
+          true,
+        ],
+        "reason": true,
+        "session": undefined,
+      }
+    `)
+  })
+
+  test('signIn rejects with the abort reason when the fetch rejects the abort of the options request with its own error', async () => {
+    const controller = new AbortController()
+    const reason = new Error('The page closed.')
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      // An app's fetch can reject an abort with its own error, as a polyfill such as whatwg-fetch does.
+      fetch: (input, init) => {
+        const response = fetch(input, init).catch(() => {
+          throw new DOMException('Aborted', 'AbortError')
+        })
+        controller.abort(reason)
+        return response
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error === reason).toMatchInlineSnapshot(`true`)
+  })
+
+  test('signIn rejects with the abort reason when the app aborts while the options response body reads', async () => {
+    const controller = new AbortController()
+    const reason = new Error('The page closed.')
+    let release = () => {}
+    const released = new Promise<void>((resolve) => (release = resolve))
+    // Sends the headers of the options response at once, and its body after the abort.
+    const server = Http.createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.flushHeaders()
+      void released.then(() =>
+        response.end(
+          JSON.stringify({
+            options: { challenge: `0x${'00'.repeat(16)}` },
+          }),
+        ),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('No port.')
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      // Aborts after the response returns to the sign-in, while its body reads.
+      fetch: async (input, init) => {
+        const response = await fetch(input, init)
+        setImmediate(() => {
+          controller.abort(reason)
+          release()
+        })
+        return response
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${address.port}`,
+    })
+
+    const error = await accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error === reason).toMatchInlineSnapshot(`true`)
   })
 
   test('signIn rejects with the reason of a signal that aborted, before any request or prompt, and keeps the user signed out', async () => {

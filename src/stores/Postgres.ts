@@ -2,6 +2,7 @@
  * A store in a Postgres table, as `Store.postgres` returns it.
  * @module
  */
+import { Bytes, Hash } from 'ox'
 import { createActor } from 'xstate'
 import * as Broadcast from '../internal/Broadcast.js'
 import * as Clock from '../internal/Clock.js'
@@ -91,7 +92,7 @@ export function create(
     )
   const parts = name.split('.')
   const table = parts.map((part) => `"${part}"`).join('.')
-  const index = `"${parts.at(-1)}_expires_at_idx"`
+  const index = `"${indexName(parts.at(-1) ?? name)}"`
 
   // The creation of the table, which the first query that finds no table starts, and which the
   // queries of the store that find no table share. A table that exists needs no `create`, so a role
@@ -440,6 +441,19 @@ function connection(client: create.Client, options: { table: string }) {
   const connect = tables.get(table) ?? Broadcast.create()
   tables.set(table, connect)
   return connect
+}
+
+/**
+ * Returns the name of the index on `expires_at` of the table `name`. Postgres keeps the first 63
+ * bytes of an identifier, so a longer name could name the table itself, and `if not exists` would
+ * then skip the index. A name that does not fit keeps 31 characters of the table, and 16 hex digits
+ * of its SHA-256 hash.
+ */
+function indexName(name: string) {
+  const suffix = '_expires_at_idx'
+  if (name.length + suffix.length <= 63) return `${name}${suffix}`
+  const hash = Hash.sha256(Bytes.fromString(name), { as: 'Hex' }).slice(2, 18)
+  return `${name.slice(0, 31)}_${hash}${suffix}`
 }
 
 /**

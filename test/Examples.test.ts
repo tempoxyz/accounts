@@ -287,6 +287,53 @@ describe('examples/mobile', () => {
 
     expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`""`)
   }, 20_000)
+
+  test('bundles none of the default plugins of the root entry, since Metro holds each dynamic import in the one bundle of the app', async () => {
+    // Metro bundles an app in one file, with the `react-native` condition, and loads no chunk on
+    // demand, so a module that a dynamic import reaches adds to each launch.
+    const { metafile } = await Esbuild.build({
+      bundle: true,
+      conditions: ['src', 'react-native'],
+      entryPoints: [Path.join(root, 'App.tsx')],
+      format: 'esm',
+      jsx: 'automatic',
+      logLevel: 'silent',
+      metafile: true,
+      // An output file, which `write: false` keeps in memory, holds the bytes of each module.
+      outfile: 'index.js',
+      platform: 'neutral',
+      plugins: [
+        {
+          name: 'external',
+          // The check reads only the package's own modules, so every other package stays external.
+          setup: (build) =>
+            build.onResolve({ filter: /^[^./]/ }, (args) =>
+              /^accounts(\/|$)/.test(args.path)
+                ? undefined
+                : { external: true },
+            ),
+        },
+      ],
+      write: false,
+    })
+
+    // A module that tree-shaking drops holds no bytes of the output.
+    const modules = Object.values(metafile.outputs)
+      .flatMap((output) =>
+        Object.entries(output.inputs)
+          .filter(([, input]) => input.bytesInOutput > 0)
+          .map(([input]) => input),
+      )
+      .map((input) =>
+        Path.relative(
+          Path.join(examples, '..'),
+          Path.resolve(process.cwd(), input),
+        ),
+      )
+      .filter((input) => defaults.test(input))
+
+    expect(modules).toMatchInlineSnapshot(`[]`)
+  }, 20_000)
 })
 
 describe('examples/wagmi', () => {
