@@ -726,6 +726,114 @@ describe('viem', () => {
     `)
   })
 
+  test("rejects the node's bare refusal of a spent limit with no device grant for a fee token outside the access key's limits", async () => {
+    const ousd = Tokens.ousd(42431).address
+    const path = '0x20c0000000000000000000000000000000000000' as const
+    let deviceRequests = 0
+    const tempoId = Http.createServer((request, response) => {
+      if (request.url === '/device/code') deviceRequests++
+      response.writeHead(404)
+      response.end()
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url =
+      'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    await store.setItem(
+      'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 42431,
+              limits: [{ limit: 5_000_000n, token: ousd }],
+              owner,
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          transport: custom(
+            {
+              async request(args: { method: string; params?: unknown }) {
+                const [first] = (args.params ?? []) as readonly unknown[]
+                if (args.method === 'eth_chainId') return '0xa5bf'
+                if (args.method === 'eth_fillTransaction') {
+                  const request = first as Record<string, unknown>
+                  return {
+                    raw: '0x',
+                    tx: {
+                      ...request,
+                      chainId: '0xa5bf',
+                      gas: '0x186a0',
+                      maxFeePerGas: '0x3b9aca00',
+                      maxPriorityFeePerGas: '0x1',
+                      nonce: request.nonce ?? '0x7',
+                      nonceKey: request.nonceKey ?? '0x0',
+                      type: '0x76',
+                    },
+                  }
+                }
+                // The node's transaction pool refuses the fee in a token without a limit with the
+                // bare error name and no revert data.
+                if (args.method === 'eth_sendRawTransactionSync')
+                  return Promise.reject(
+                    Object.assign(new Error('SpendingLimitExceeded'), {
+                      code: -32000,
+                    }),
+                  )
+                // The read of the spent limit fails, which counts as a spent limit.
+                if (args.method === 'eth_call')
+                  return Promise.reject(new Error('rpc unavailable'))
+                return Promise.reject(
+                  new Error('Unexpected request: ' + args.method),
+                )
+              },
+            },
+            { retryCount: 0 },
+          ),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.viem
+      .sendTransactionSync({
+        data: '0x12345678',
+        feeToken: path,
+        to: '0x00000000000000000000000000000000000000b0',
+      })
+      .catch((error: unknown) => error)
+
+    expect({
+      details: (error as BaseError | undefined)?.details,
+      requests: deviceRequests,
+    }).toMatchInlineSnapshot(`
+      {
+        "details": "SpendingLimitExceeded",
+        "requests": 0,
+      }
+    `)
+  })
+
   test('skips the device funding retry for an arbitrary contract call when the RPC balance read fails', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const
     let deviceRequests = 0

@@ -3047,6 +3047,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // The new access key holds no spend, so only the whole limit decides its limit, also for
           // a call whose spend the rest of another call's new access key did not hold.
           const limits = current.keyAuthorization.limits
+          // A new access key holds the tokens of the old one's limits, so it pays no fee in a token
+          // outside them, such as after the node's bare refusal of that fee. Only a sponsor pays it.
+          if (
+            !sponsored &&
+            feeToken &&
+            limits?.length &&
+            !limits.some((entry) => Address.isEqual(entry.token, feeToken))
+          )
+            throw error
           const within = Retry.within(limits, {
             parameters: named === undefined ? parameters : named,
           })
