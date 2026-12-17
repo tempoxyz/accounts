@@ -997,7 +997,15 @@ export function redirect(options: redirect.Options = {}) {
           await context.session.ended()
           if (!kept() || hinted.get(context.config) === email) return
           // The memo follows a write that succeeds, so a failed write retries at the next sign-in.
-          await store?.setItem(hintKey(context.config), email)
+          // The memo starts empty at each launch, and a refresh of the restored session runs the
+          // hook. A local store's `update`, such as the device's secure store, reads the email and
+          // writes only another one, so the refresh writes nothing.
+          if (store?.local && store.update)
+            await store.update(hintKey(context.config), () => ({
+              result: undefined,
+              value: email,
+            }))
+          else await store?.setItem(hintKey(context.config), email)
           if (kept()) {
             hinted.set(context.config, email)
             unhinted.delete(context.config)
