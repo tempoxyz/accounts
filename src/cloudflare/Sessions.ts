@@ -34,7 +34,10 @@ const maxNameSize = 1024
  * with the tag that the plugin gave both the session and its entry at the sign-in, so each sign-in again leaves no entry in
  * the index, and a session that a sign-in saves again under the ID keeps its own. Its `store` keeps
  * each entry in the object that the entry's key names, so every
- * request's instance shares the `viem` plugin's marks of registered access keys. An object of an
+ * request's instance shares the `viem` plugin's marks of registered access keys. The object of a
+ * key also holds the `lock` of the key, so the instances of several isolates attach the key
+ * authorization of an access key one at a time. A hold ends when its `fn` settles, or when the
+ * request of its isolate ends. An object of an
  * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, `unlinkTag`, and the
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
  * error, so during a rollout such a sign-in reuses the browser's Tempo ID session, and a silent
@@ -235,6 +238,48 @@ export function durableObject(
       store: {
         async getItem(key) {
           return Rpc.unwrap(await stub(key).getItem({ key }))
+        },
+        // Each isolate holds its own memory, so the object of the key holds the lock, and the
+        // instances of two isolates attach the key authorization of one access key one at a time.
+        async lock(key, fn, options = {}) {
+          const { signal } = options
+          signal?.throwIfAborted()
+
+          // `fn` runs in this isolate, so its result and its error keep their class.
+          let status: 'running' | 'waiting' = 'waiting'
+          let result: ReturnType<typeof fn> | undefined
+          const held = stub(key)
+            .lock({ key }, async () => {
+              // A waiter that gave up runs no `fn`, and the next hold takes the lock at once.
+              if (signal?.aborted) return
+              status = 'running'
+              // A synchronous throw of `fn` rejects `result` too, so its error never crosses the RPC.
+              try {
+                result = fn()
+              } catch (error) {
+                result = Promise.reject(error)
+              }
+              await result.then(
+                () => undefined,
+                () => undefined,
+              )
+            })
+            .then(Rpc.unwrap)
+          // An abort ends only the wait. Once `fn` runs, the call waits for it.
+          await new Promise<void>((resolve, reject) => {
+            const abort = () => {
+              if (status === 'waiting') reject(signal!.reason)
+            }
+            signal?.addEventListener('abort', abort, { once: true })
+            // The chain never rejects, since `resolve` and `reject` settle the outer promise.
+            void held
+              .then(resolve, reject)
+              .finally(() => signal?.removeEventListener('abort', abort))
+          }).catch((error: unknown) => {
+            // A call that ends after `fn` started returns the result of `fn`.
+            if (!result) throw error
+          })
+          return await result!
         },
         async removeItem(key) {
           Rpc.unwrap(await stub(key).removeItem({ key }))

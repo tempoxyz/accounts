@@ -833,6 +833,22 @@ describe('Store.file', () => {
     `)
   }, 30_000)
 
+  test('error: an already aborted lock rejects with the signal reason even when the store directory is a file', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const path = Path.join(directory, 'blocked')
+    await Fs.writeFile(path, '')
+    const store = File.create(Path.join(path, 'store.json'))
+    const signal = AbortSignal.abort(new Error('gave up'))
+
+    const result = store.lock!('session', () => Promise.resolve('held'), {
+      signal,
+    })
+
+    const error = await result.catch((error: unknown) => error)
+    expect(error === signal.reason).toMatchInlineSnapshot(`true`)
+  })
+
   test('behavior: an aborted signal ends the wait for the lock that another store of the file holds, which then runs no fn', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')
