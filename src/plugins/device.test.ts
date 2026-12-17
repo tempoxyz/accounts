@@ -599,6 +599,76 @@ describe('device', () => {
     }
   })
 
+  test('signIn sends its first poll once onCode returns, when onCode outlasted the interval of the code', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
+    const paths: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      paths.push(request.url ?? '')
+      response.setHeader('content-type', 'application/json')
+      if (request.url === '/device/code') {
+        response.end(
+          JSON.stringify({
+            device_code: 'code',
+            expires_in: 600,
+            interval: 5,
+            user_code: 'BCDF-GHJK',
+            verification_uri: 'https://id.tempo.xyz/device',
+          }),
+        )
+        return
+      }
+      response.statusCode = 400
+      response.end(JSON.stringify({ error: 'access_denied' }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    // The clock moves past the interval while `onCode` runs, as a user who reads the code does.
+    let skipped = 0
+    const accounts = Accounts.create({
+      accessKey: { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      deviceCodeNow: () => Date.now() + skipped,
+      plugins: [
+        device({
+          onCode: () => {
+            skipped = 5_000
+          },
+        }),
+      ],
+      store: Store.file(Path.join(directory, 'session.json')),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      // The signal ends the sign-in before a second interval would pass.
+      const error = await accounts.device
+        .signIn({ signal: AbortSignal.timeout(3_000) })
+        .catch((error: unknown) => error)
+
+      expect({
+        error:
+          error instanceof Accounts.RequestError
+            ? error.code
+            : (error as Error).name,
+        paths,
+      }).toMatchInlineSnapshot(`
+        {
+          "error": "access_denied",
+          "paths": [
+            "/device/code",
+            "/oauth2/token",
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  }, 10_000)
+
   test('signIn throws expired_token once the code expires, while a poll receives no response', async () => {
     // The server answers the code request with a code that expires in 2 seconds, and holds each poll
     // open without a response, as a stalled network does.

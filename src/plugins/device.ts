@@ -406,7 +406,8 @@ export function device(options: device.Options = {}) {
          *
          * If a poll fails with a network error, a rate limit, or a server error, the wait doubles
          * until a poll is answered, and the poll continues until the code expires. The code expires
-         * after 10 minutes, including the time in `onCode`.
+         * after 10 minutes, including the time in `onCode`. The time in `onCode` also counts toward
+         * the wait before the first poll, so an `onCode` that outlasts the interval polls at once.
          *
          * If the instance signs out first, the sign-in sends no further poll. A poll in flight
          * finishes, and the sign-out revokes the tokens of an approval that it carries.
