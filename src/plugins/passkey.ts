@@ -13,7 +13,7 @@ import * as Session from '../Session.js'
 /**
  * How long concurrent calls of `passkey.available` share one read, in milliseconds. A call after it
  * sends a new request, so a read without a response holds no later call. A read that returns `true`
- * answers each later call.
+ * answers later calls for the same `url` and `clientId`, as `passkey.available` describes.
  */
 const sharedReadLifetime = 5_000
 
@@ -50,10 +50,11 @@ export function passkey(options: passkey.Options = {}) {
       // The read that runs, which concurrent calls of `available` and `prepare` share. A settled read
       // clears it, so a later call reads the realms again.
       let reading: { promise: Promise<boolean>; startedAt: number } | undefined
-      // The read that returned `true`, with the Tempo ID and the app that it read. The page's origin
-      // stays, so a later call for the same `url` and `clientId`, such as the prepared sign-in of the
-      // form after a sign-out, sends no read before its options. `false` also follows a failed read,
-      // so each later call reads again.
+      // The last read that returned `true`, with the Tempo ID and the app that it read. The page's
+      // origin stays, so a later call for the same `url` and `clientId`, such as the prepared sign-in
+      // of the form after a sign-out, sends no read before its options, also after a switch to another
+      // `url` or `clientId` and back. Only a `true` for another key replaces it. `false` also follows
+      // a failed read, so each later call reads again.
       let confirmed: { key: string; promise: Promise<boolean> } | undefined
 
       // Returns the read of `GET /v1/realms` that returned `true`, the read that runs, or starts one.
@@ -199,9 +200,13 @@ export function passkey(options: passkey.Options = {}) {
          * Concurrent calls, such as the two effects of a React StrictMode mount, share one request
          * for up to 5 seconds after it starts, also with `passkey.prepare`.
          *
-         * A read that returns `true` answers each later call with no request, until the instance's
-         * `url` or `clientId` changes. The sign-in form after a `signOut` then prepares its options
-         * in one round. After `false`, a later call reads again.
+         * A read that returns `true` answers each later call with no request while the instance's
+         * `url` and `clientId` are the ones it read. The sign-in form after a `signOut` then prepares
+         * its options in one round. After `false`, a later call reads again.
+         *
+         * The instance keeps only the last `true`, with the `url` and `clientId` that it read. A
+         * switch to another `url` or `clientId` and back reuses that `true`, unless a read there
+         * also returned `true`.
          *
          * @example
          * ```ts
@@ -940,7 +945,7 @@ export declare namespace passkey {
        * options at once. With `false`, it requests no options until its `signIn`. Absent, the
        * handle shares the read of `passkey.available`, also one that runs.
        *
-       * Absent, after a read of `passkey.available` that returned `true`, the handle requests the
+       * Absent, when `passkey.available` answers `true` from an earlier read, the handle requests the
        * options at once.
        */
       available?: boolean | undefined
