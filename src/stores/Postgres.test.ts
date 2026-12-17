@@ -193,6 +193,28 @@ describe('Store.postgres', () => {
     `)
   })
 
+  test('behavior: a store on a table whose name fills the identifier limit creates the index on expires_at', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    // Postgres keeps 63 bytes of an identifier, so the table's name with a suffix names the table.
+    const table = 'a'.repeat(63)
+    const store = Postgres.create(
+      { query: (text, values) => database.query(text, [...values]) },
+      { table },
+    )
+
+    await store.setItem('pending', 'new', { expiresAt: Date.now() + 60_000 })
+    const { rows } = await database.query<{ tablename: string }>(
+      "select tablename from pg_indexes where indexdef like '%(expires_at)%'",
+    )
+
+    expect(rows.map((row) => row.tablename === table)).toMatchInlineSnapshot(`
+      [
+        true,
+      ]
+    `)
+  })
+
   test('behavior: the same store creates its table again after a database reset', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())

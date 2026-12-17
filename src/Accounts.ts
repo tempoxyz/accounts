@@ -1461,7 +1461,7 @@ export type Accounts<
        *
        * A readable challenge still applies if the response body fails to decode.
        * New tokens send the request again if its body reads twice. Examples include a string,
-       * a `Blob` from the current realm, and an `ArrayBuffer` from the page or an iframe.
+       * a `Blob`, and an `ArrayBuffer`. Both a `Blob` and an `ArrayBuffer` can come from an iframe.
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *

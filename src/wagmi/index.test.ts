@@ -37,7 +37,7 @@ import {
   tempoModerato,
 } from 'viem/tempo/chains'
 import { rolldown } from 'vite/rolldown'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import { createActor, getNextSnapshot, initialTransition } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
@@ -312,6 +312,29 @@ describe('tempoId', () => {
     const instance = await config.connectors[0]!.getInstance()
 
     expect(instance.config.account).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('uses the stored chain on the first getClient call unless the call names a chain', async () => {
+    const store = Store.memory()
+    function create() {
+      return createConfig({
+        chains: [tempo, tempoLocalnet],
+        connectors: [tempoId({ clientId: 'client_test', store })],
+        transports: {
+          [tempo.id]: http(),
+          [tempoLocalnet.id]: http(),
+        },
+      }).connectors[0]!
+    }
+    await create().switchChain!({ chainId: tempoLocalnet.id })
+
+    const connector = create()
+    const client = await connector.getClient!()
+    const named = await connector.getClient!({ chainId: tempo.id })
+
+    expect(await connector.getChainId()).toMatchInlineSnapshot(`1337`)
+    expect(client.chain?.id).toMatchInlineSnapshot(`1337`)
+    expect(named.chain?.id).toMatchInlineSnapshot(`4217`)
   })
 
   test('switchChain selects another chain of the config, and refuses one outside it', async () => {
@@ -2114,6 +2137,279 @@ describe('tempoId', () => {
         },
       ]
     `)
+  })
+
+  test.each([
+    { kind: 'refresh', succeeds: false },
+    { kind: 'authorize', succeeds: true },
+  ] as const)(
+    'checks a $kind commit during sign-in over a held session',
+    async ({ kind, succeeds }) => {
+      let context: Plugin.Context
+      const config = createConfig({
+        chains,
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              email(),
+              Plugin.from({
+                id: 'capture',
+                setup(value) {
+                  context = value
+                },
+              }),
+            ],
+            store: await sessionStore(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports,
+      })
+      const connector = config.connectors[0]!
+
+      const result = await connect(config, {
+        accessKey: false,
+        connector,
+        signIn: async () => {
+          const held = context.session.get()!
+          if (!Session.tempoId(held))
+            throw new Error('Expected a Tempo ID session.')
+          await context.session
+            .change(kind === 'refresh' ? { update: true } : { restore: true })
+            .commit(Session.from({ ...held, accessToken: 'next-token' }))
+        },
+      }).catch((error: Error) => error.name)
+
+      if (succeeds) expect(typeof result).toMatchInlineSnapshot(`"object"`)
+      else expect(result).toMatchInlineSnapshot(`"wagmi.SignInIncompleteError"`)
+    },
+  )
+
+  test.each([
+    { kind: 'sign-in', legacy: false, requested: false },
+    { kind: 'sign-in', legacy: false, requested: true },
+    { kind: 'refresh', legacy: false, requested: false },
+    { kind: 'sign-in', legacy: true, requested: false },
+    { kind: 'sign-in', legacy: true, requested: true },
+    { kind: 'refresh', legacy: true, requested: false },
+    { kind: 'stale refresh', legacy: true, requested: false },
+    { kind: 'ambiguous sign-in', legacy: true, requested: false },
+  ] as const)(
+    "checks a second instance's same-account $kind with requested permissions: $requested, legacy record: $legacy",
+    async ({ kind, legacy, requested }) => {
+      const requests: string[] = []
+      const server = await serve((request, response) => {
+        const path = recordRequest(requests, request)
+        if (path === '/oauth2/token') return writeTokens(response, requests)
+        return writeJson(response, 200, {})
+      })
+      onTestFinished(server.close)
+      const options = {
+        clientId: 'https://app.example.com',
+        store: Store.memory(),
+        url: server.url,
+      }
+      let writer!: Plugin.Context
+      // The legacy session record contains the session but no grant identifier.
+      const legacyStore = Store.from({
+        ...options.store,
+        setItem(name, value, settings) {
+          if (name === writer.session.name) {
+            const { state, version } = value as {
+              state: { session: unknown }
+              version: number
+            }
+            return options.store.setItem(
+              name,
+              { state: { session: state.session }, version },
+              settings,
+            )
+          }
+          return options.store.setItem(name, value, settings)
+        },
+      })
+      const other = Accounts.create({
+        ...options,
+        chain: tempo.id,
+        plugins: [
+          Plugin.from({
+            id: 'capture',
+            setup(context) {
+              writer = context
+            },
+          }),
+        ],
+        store: legacy ? legacyStore : options.store,
+      })
+      const owner = Secp256k1.randomPrivateKey()
+      const account = privateKeyToAccount(owner)
+      const original = Session.from({
+        accessKey: createAccessKey({
+          chainId: tempo.id,
+          owner,
+        }),
+        accessToken: 'access-token-0',
+        address: account.address,
+        challengeSignature: await account.signMessage({
+          message: 'first challenge',
+        }),
+        expiresAt: Date.now() + 60000,
+        refreshToken: 'refresh-token-0',
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      await writer.session.change().commit(original)
+      if (kind === 'stale refresh') {
+        // Both grants predate connect. The reader loads the stored grant. The writer keeps
+        // its longer-lived grant when it reloads the record, which has no receipt time.
+        await options.store.setItem(writer.session.name, {
+          state: {
+            session: {
+              ...original,
+              accessToken: 'reader-access',
+              challengeSignature: await account.signMessage({
+                message: 'reader challenge',
+              }),
+              expiresAt: original.expiresAt - 20000,
+              refreshToken: 'reader-refresh',
+            },
+          },
+          version: 0,
+        })
+      }
+
+      const config = createConfig({
+        chains,
+        connectors: [tempoId({ ...options, plugins: [email()] })],
+        transports,
+      })
+      const connector = config.connectors[0]!
+      const result = await connect(config, {
+        accessKey: requested
+          ? { expiry: Math.floor(Date.now() / 1000) + 86400 }
+          : false,
+        connector,
+        signIn: async (instance) => {
+          if (kind === 'stale refresh') {
+            expect(
+              (await instance.session.get())?.accessToken,
+            ).toMatchInlineSnapshot(`"reader-access"`)
+            const refreshed = await other.session.refresh()
+            expect(
+              refreshed?.challengeSignature === original.challengeSignature,
+            ).toMatchInlineSnapshot(`true`)
+          } else if (kind === 'refresh') await other.session.refresh()
+          else
+            await writer.session.change().commit(
+              Session.from({
+                ...original,
+                accessToken: 'access-token-1',
+                challengeSignature:
+                  kind === 'sign-in' && legacy
+                    ? await account.signMessage({ message: 'second challenge' })
+                    : original.challengeSignature,
+                expiresAt: original.expiresAt + 60000,
+                refreshToken: 'refresh-token-1',
+              }),
+            )
+          await expect
+            .poll(async () => (await instance.session.get())?.accessToken)
+            .toMatch(/^access-token-1$/)
+        },
+      }).then(
+        () => 'connected',
+        (error: Error) => error.name,
+      )
+
+      const refreshes = requests.filter((entry) =>
+        entry.startsWith('POST /oauth2/token'),
+      ).length
+      const status = getConnection(config).status
+      if (kind === 'refresh' || kind === 'stale refresh')
+        expect(refreshes).toMatchInlineSnapshot(`1`)
+      else expect(refreshes).toMatchInlineSnapshot(`0`)
+      if (legacy || kind !== 'sign-in') {
+        expect(result).toMatchInlineSnapshot(`"wagmi.SignInIncompleteError"`)
+        expect(status).toMatchInlineSnapshot(`"disconnected"`)
+      } else if (requested) {
+        expect(result).toMatchInlineSnapshot(`"Accounts.SupersededError"`)
+        expect(status).toMatchInlineSnapshot(`"disconnected"`)
+      } else {
+        expect(result).toMatchInlineSnapshot(`"connected"`)
+        expect(status).toMatchInlineSnapshot(`"connected"`)
+      }
+    },
+  )
+
+  test('keeps the requested local grant when another chain refreshes it during connect', async () => {
+    const requests: string[] = []
+    const server = await serve((request, response) => {
+      const path = recordRequest(requests, request)
+      if (path === '/oauth2/token') return writeTokens(response, requests)
+      return writeJson(response, 404, {})
+    })
+    onTestFinished(server.close)
+    const options = {
+      clientId: 'https://app.example.com',
+      store: Store.memory(),
+      url: server.url,
+    }
+    const keys = [tempo, tempoModerato].map(({ id }) =>
+      createAccessKey({ chainId: id, owner: Secp256k1.randomPrivateKey() }),
+    )
+    let writer!: Plugin.Context
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          ...options,
+          plugins: [
+            Plugin.from({
+              id: 'capture',
+              setup(context) {
+                writer = context
+              },
+            }),
+          ],
+        }),
+      ],
+      transports,
+    })
+
+    const result = await connect(config, {
+      accessKey: { expiry: Math.floor(Date.now() / 1000) + 3600 },
+      connector: config.connectors[0]!,
+      signIn: async (instance) => {
+        await writer.session.change().commit(
+          Session.from({
+            accessKey: keys[0]!,
+            accessKeys: [keys[1]!],
+            accessToken: 'access-token-0',
+            expiresAt: Date.now() + 60000,
+            refreshToken: 'refresh-token-0',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        )
+        const other = Accounts.create({
+          ...options,
+          chain: tempo.id,
+          chains: [tempo.id, tempoModerato.id],
+        })
+        await other.switchChain({ chainId: tempoModerato.id })
+        const refreshed = await other.session.refresh()
+        expect(
+          refreshed?.accessKey?.account === keys[1]!.account,
+        ).toMatchInlineSnapshot(`true`)
+        await expect
+          .poll(async () => (await instance.session.get())?.accessToken)
+          .toMatch(/^access-token-1$/)
+      },
+    })
+
+    expect(result.accounts.length).toMatchInlineSnapshot(`1`)
+    expect(result.accounts[0] === keys[0]!.account).toMatchInlineSnapshot(
+      `true`,
+    )
   })
 
   test('throws `Accounts.SupersededError` from `connect` when a sign-out ends the session that its sign-in set', async () => {
