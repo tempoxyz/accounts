@@ -1155,5 +1155,155 @@ export async function start(
   // store one at a time. A custom store, which may expire entries, takes no lock, so a stalled
   // custom store never blocks another instance's start. Each write keeps the rows that this page
   // wrote since, so starts that overlap in one page keep each other's row.
-  await exclusive(au
-[stdout cut after its first 49152 bytes: the command printed 55189 bytes in all, stdout and stderr together, and /tmp/nanocode/a7c80322-3dc3-79df-aea2-bb4002580f8c/tasks/b6mbcwfen.output holds them]
+  await exclusive(auth, async () => {
+    const index =
+      ((await store.getItem(indexKey)) as Index | null | undefined) ?? []
+    const now = Date.now()
+    const expiresAt = now + pendingLifetime
+    // The page's rows that have not expired, with this redirect's.
+    const page = [
+      ...(written.get(store) ?? []).filter((entry) => entry.expiresAt > now),
+      { expiresAt, state: pending.state },
+    ]
+    written.set(store, page)
+    const rows = [
+      ...index,
+      ...page.filter(
+        (entry) => !index.some((row) => row.state === entry.state),
+      ),
+    ]
+    const expired = rows.filter((entry) => entry.expiresAt <= now)
+    const kept = rows.filter((entry) => entry.expiresAt > now)
+    const resources = Verifier.resourcesOf(auth)
+    // The lock holds until every write settles, so a write that fails first never lets another
+    // tab read the index while this tab's index write still runs.
+    const results = await Promise.allSettled([
+      ...expired.map((entry) => store.removeItem(storeKey(entry.state))),
+      store.setItem(indexKey, kept, {
+        expiresAt,
+      }),
+      // The entry names the instance's configured chain and resources, so the return completes it
+      // also after a `switchChain` in another tab, and an instance for another resource leaves it.
+      store.setItem(
+        storeKey(pending.state),
+        {
+          ...pending,
+          configured: Verifier.configuredOf(auth),
+          ...(resources.length > 0 ? { resources } : {}),
+        },
+        { expiresAt },
+      ),
+    ])
+    const failed = results.find((result) => result.status === 'rejected')
+    if (failed) throw failed.reason
+  })
+  const refreshed = refresh?.()
+  const target = refreshed ? await refreshed : url
+  Verifier.save(auth, pending)
+  window.location.assign(target)
+}
+
+export declare namespace start {
+  type Options = {
+    /**
+     * The access key to request: what it may do, and the app's own access key as `account`, which
+     * {@link complete} needs too, and which defaults to a new access key. Without it, the sign-in
+     * authorizes no access key. The user approves it, so it may exceed the headless ceiling.
+     */
+    accessKey?: WithAccount | undefined
+    /**
+     * A message, which `challengeSignature` signs as `address`. Without an access key, the
+     * signature is over its EIP-191 hash, as `personal_sign` signs it. With one, the key
+     * authorization's `witness` binds that hash, and the signature is the key authorization's.
+     * Tempo ID's page shows the message, from any app, with or without an access key.
+     */
+    challenge?: string | undefined
+    /**
+     * The amount that the app needs in the user's Tempo Account. After the approval, an account that
+     * holds less opens Tempo ID's funding page before the callback. Absent, no funding page opens.
+     */
+    funding?: Funding.Funding | undefined
+    /** The address that Tempo ID's sign-in page fills in its email field, as `login_hint`. */
+    loginHint?: string | undefined
+    /** The organization ID whose member signs in, as `createUrl` takes it. Absent, none. */
+    organization?: string | undefined
+    /** The registered resources that the tokens are for. Defaults to the instance's `resource`. */
+    resource?: Config['resource']
+  }
+}
+
+/**
+ * Runs `fn` while no other start in the origin's pages rewrites the default store's index, under
+ * the browser's Web Lock. With a custom `store`, or without Web Locks, such as outside a browser, it
+ * runs `fn` at once. The lock's name is no store key, so a store that locks each key never waits
+ * for the lock that its caller holds.
+ */
+function exclusive<value>(
+  auth: Config,
+  fn: () => Promise<value>,
+): Promise<value> {
+  const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
+    ?.locks
+  if (auth.store || !locks) return fn()
+  return locks.request(`${indexKey}:exclusive`, fn)
+}
+
+/**
+ * The redirect this page load returns from, for each store, app, configured chain, Tempo ID
+ * deployment, and configured resources, so its code is redeemed once, and only by an instance that
+ * started it, also after `switchChain`.
+ */
+const completed = new WeakMap<
+  object,
+  Map<string, Promise<complete.ReturnType>>
+>()
+
+/**
+ * The index rows that each store's `start` calls wrote in this page, so a write of the index keeps
+ * the rows of starts that overlap it.
+ */
+const written = new WeakMap<object, Index>()
+
+/** Where `start` keeps the index of pending redirects in `store`. */
+const indexKey = 'tempo-id:redirects'
+
+/** The pending redirects of `store`, each with its expiry, in milliseconds. */
+type Index = readonly { expiresAt: number; state: string }[]
+
+/** How long a redirect's pending state stays in `store` without its callback, in milliseconds. */
+const pendingLifetime = 60 * 60 * 1000
+
+/** The shared key of a redirect that keeps its pending state without an entry of its own. */
+const legacyStoreKey = 'tempo-id:redirect'
+
+/** A redirect's pending state as `store` returns it. A custom store may return `null`. */
+/**
+ * Returns whether `stored` is this instance's redirect of an earlier version, which names no Tempo
+ * ID deployment, so no instance redeems its code.
+ */
+function outdated(auth: Config, stored: NonNullable<Stored>) {
+  return (
+    stored.issuer === undefined &&
+    Verifier.owns(auth, { ...stored, issuer: Verifier.issuerOf(auth) })
+  )
+}
+
+/**
+ * The entry of a redirect in `store`, with the configured chain of the instance that started it.
+ * An entry that an earlier version saved names no configured chain.
+ */
+type Stored =
+  | ((Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey) & {
+      configured?: number | undefined
+      resources?: readonly string[] | undefined
+    })
+  | null
+  | undefined
+
+/**
+ * Returns where the redirect of `state` keeps its pending state in `store`. Each redirect has its
+ * own entry, so a redirect that another tab of the app starts never replaces it.
+ */
+function storeKey(state: string) {
+  return `tempo-id:redirect:${state}`
+}

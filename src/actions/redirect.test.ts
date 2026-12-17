@@ -1538,5 +1538,91 @@ describe('organization', () => {
       url: 'https://id.example.com',
     })
 
-    const { pending: st
-[stdout cut after its first 49152 bytes: the command printed 51911 bytes in all, stdout and stderr together, and /tmp/nanocode/a7c80322-3dc3-79df-aea2-bb4002580f8c/tasks/b035rlyt5.output holds them]
+    const { pending: started } = await createUrl(auth, {
+      organization,
+      redirectUri: pending.redirectUri,
+    })
+
+    expect(started.organization).toBe(organization)
+  })
+
+  test("handleResult, which completes the dialog's sign-in in the web message mode, refuses tokens of no organization for a request that named one", () => {
+    const error = (() => {
+      try {
+        handleResult({
+          authorization: {
+            access_token: 'access-token',
+            expires_in: 3600,
+            id_token: idToken(),
+          },
+          pending: { ...pending, organization },
+          state: pending.state,
+        })
+      } catch (error) {
+        return error
+      }
+      return undefined
+    })()
+
+    expect(
+      error instanceof RequestError && {
+        code: error.code,
+        reason: error.reason,
+        signedIn: error.signedIn,
+      },
+    ).toMatchInlineSnapshot(`
+      {
+        "code": "access_denied",
+        "reason": "organization_membership_required",
+        "signedIn": true,
+      }
+    `)
+  })
+})
+
+describe('silent refusal marking', () => {
+  const auth = from({
+    clientId: 'https://app.example.com',
+    redirectUri: 'https://app.example.com/',
+    url: 'https://id.example.com',
+  })
+
+  test('marks login_required as a silent refusal only for a prompt=none redirect', async () => {
+    const interactive = await createUrl(auth)
+    const interactiveError = await handleCallback(auth, {
+      pending: interactive.pending,
+      url: `https://app.example.com/?error=login_required&state=${interactive.pending.state}`,
+    }).catch((error: unknown) => error)
+
+    const silent = await createUrl(auth, { prompt: 'none' })
+    const silentError = await handleCallback(auth, {
+      pending: silent.pending,
+      url: `https://app.example.com/?error=login_required&state=${silent.pending.state}`,
+    }).catch((error: unknown) => error)
+
+    const { silent: _, ...legacyPending } = interactive.pending
+    const legacyError = await handleCallback(auth, {
+      pending: legacyPending,
+      url: `https://app.example.com/?error=login_required&state=${legacyPending.state}`,
+    }).catch((error: unknown) => error)
+
+    const silentDenied = await handleCallback(auth, {
+      pending: silent.pending,
+      url: `https://app.example.com/?error=access_denied&state=${silent.pending.state}`,
+    }).catch((error: unknown) => error)
+
+    expect({
+      interactive: SignIn.silentRefusal(interactiveError),
+      legacy: SignIn.silentRefusal(legacyError),
+      silent: SignIn.silentRefusal(silentError),
+      silentDenied: SignIn.silentRefusal(silentDenied),
+    }).toMatchInlineSnapshot(`
+      {
+        "interactive": false,
+        "legacy": true,
+        "silent": true,
+        "silentDenied": false,
+      }
+    `)
+  })
+})
