@@ -1390,7 +1390,7 @@ describe('redirect', () => {
     `)
   })
 
-  test('reads the stored chain selection, the saved session, the login hint, the sign-out flag, and its answer on a store without update in one store round before open', async () => {
+  test("reads the stored chain selection, the saved session, the login hint, the sign-out flag, its answer on a store without update, and the session's sign-out marks in one store round before open", async () => {
     const memory = Store.memory()
     // Each read records the reads in flight when it starts, so sequential reads record 0.
     const reads: string[] = []
@@ -1398,7 +1398,7 @@ describe('redirect', () => {
     const store = Store.from({
       async getItem(key) {
         reads.push(
-          `${key.split(':')[1]}${key.endsWith(':chain') ? ':chain' : ''} ${inFlight}`,
+          `${key.split(':')[1]}${key.slice(key.lastIndexOf(']') + 1)} ${inFlight}`,
         )
         inFlight++
         try {
@@ -1428,6 +1428,8 @@ describe('redirect', () => {
         "login-hint 2",
         "signed-out 3",
         "signed-out-answered 4",
+        "session:signed-out 5",
+        "session:signed-out:logout 6",
       ]
     `)
   })
@@ -2132,6 +2134,61 @@ describe('redirect', () => {
         "login",
         null,
       ]
+    `)
+  })
+
+  test('opens no silent sign-in, and requests prompt=login, after a sign-out of an instance without the plugin on the same store', async () => {
+    // Two instances of one page share the store, which holds the user's session. Only one holds
+    // the plugin.
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const prompts: (string | null)[] = []
+    const options = {
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      redirectUri: 'https://app.example.com/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } as const
+    const accounts = Accounts.create({
+      ...options,
+      plugins: [
+        redirect({
+          // The user closes the system browser, so no code reaches the app.
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+    })
+    const other = Accounts.create({ ...options, plugins: [] })
+    await Promise.all([accounts.session.get(), other.session.get()])
+
+    // No Tempo ID listens at the URL, so the revocation fails, and the sign-out still ends the session.
+    await other.signOut().catch(() => undefined)
+    const silent = await accounts.redirect.signIn({ prompt: 'none' })
+    await accounts.redirect.signIn({ accessKey: false })
+
+    expect({ prompts, silent }).toMatchInlineSnapshot(`
+      {
+        "prompts": [
+          "login",
+        ],
+        "silent": undefined,
+      }
     `)
   })
 

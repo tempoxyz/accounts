@@ -35,6 +35,8 @@ import * as Session from '../Session.js'
  * flag at the start of `signOut`, in the instance's `store`. The next `signIn` requests
  * `prompt=login`, so Tempo ID shows its sign-in page before it returns to the app. A sign-in
  * without a sign-out before it reuses the browser's session. Each sign-out writes a flag of its own.
+ * A sign-out without `everywhere` of an instance without the plugin on the same `store` marks the
+ * session, and the next `signIn` requests `prompt=login` too.
  * A sign-in removes the flag only in one atomic step: with the store's `update`, or in IndexedDB,
  * the default store in a browser. On any other store, it keeps the flag and stores the flag that it
  * answered, so a later sign-in sends `prompt=login` only for a flag that no sign-in answered. Each sign-in sends the email of the
@@ -248,6 +250,9 @@ export function redirect(options: redirect.Options = {}) {
       store && !store.update && !DefaultStore.indexedDbOf(context.config.store)
         ? store.getItem(answeredKey(context.config)).catch(() => undefined)
         : undefined,
+      // The session's own mark shows a sign-out of an instance without this plugin, which writes
+      // no flag of its own. The system browser keeps its Tempo ID session after it too.
+      context.session.signedOut(),
     ])
     return { ended, landed, store, values }
   }
@@ -815,14 +820,15 @@ export function redirect(options: redirect.Options = {}) {
         const { ended, landed, store, values } =
           pendingCall?.reads ??
           browserReads(context, parameters, pendingCall?.batch)
-        const [[loginHint, flag, answeredFlag], failure] = await Promise.all([
-          values,
-          loading.then(
-            () => undefined,
-            (error: unknown) => ({ error }),
-          ),
-          pendingCall?.ready,
-        ])
+        const [[loginHint, flag, answeredFlag, marked], failure] =
+          await Promise.all([
+            values,
+            loading.then(
+              () => undefined,
+              (error: unknown) => ({ error }),
+            ),
+            pendingCall?.ready,
+          ])
         // A store that fails the reads of two entries, such as `Store.file` on a file without valid
         // JSON, fails the save of the session too, so the sign-in rejects before the user signs in.
         // A store that parses each entry alone, such as `Store.postgres`, saves the session under
@@ -867,7 +873,10 @@ export function redirect(options: redirect.Options = {}) {
           !!store.update
         const unread = read && own === landed ? undefined : own
         // A custom store may return `null` for a missing item.
-        const signedOut = ending || unread !== undefined || stored != null
+        const flagged = ending || unread !== undefined || stored != null
+        // A sign-out of an instance without this plugin leaves only the session's mark, and no flag
+        // for the sign-in to remove.
+        const signedOut = flagged || marked
         // After a sign-out, the system browser keeps its Tempo ID session, so a silent sign-in
         // would sign the user straight back in.
         if (silent && signedOut) {
@@ -936,7 +945,7 @@ export function redirect(options: redirect.Options = {}) {
         await change.commit(session)
         if ((signOuts.get(context.config) ?? 0) !== started) return session
         signingOut.delete(context.config)
-        if (!signedOut) return session
+        if (!flagged) return session
         await (async () => {
           const key = signedOutKey(context.config)
           // The flag is removed only while it holds the value that this sign-in read, so another
