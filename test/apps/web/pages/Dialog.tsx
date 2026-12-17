@@ -214,6 +214,25 @@ export async function start() {
             },
           }),
         ),
+      'Sign in with a malformed selector': async () =>
+        App.describe(
+          await accounts.dialog.signIn({
+            accessKey: {
+              limits: [
+                {
+                  limit: '10',
+                  token: '0x20c0000000000000000000000000000000000000',
+                },
+              ],
+              scopes: [
+                {
+                  address: '0x20c0000000000000000000000000000000000000',
+                  selector: '0xa9059c',
+                },
+              ],
+            },
+          }),
+        ),
       'Sign in with inherited popup and signal': async () => {
         const signal = App.signal()
         const parameters = Object.create({
