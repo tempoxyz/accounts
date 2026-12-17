@@ -1877,6 +1877,35 @@ describe('mpp', () => {
     `)
   })
 
+  test('handles a failed first session read after the request aborts', async () => {
+    const controller = new AbortController()
+    const store = Store.from({
+      ...Store.memory(),
+      getItem() {
+        controller.abort(new Error('The request timed out.'))
+        return Promise.reject(new Error('The store is offline.'))
+      },
+    })
+    const accounts = instance({ store })
+    const unhandled: unknown[] = []
+    const record = (reason: unknown) => unhandled.push(reason)
+    process.on('unhandledRejection', record)
+
+    const error = await accounts
+      .fetch('http://mpp.test/proof', { signal: controller.signal })
+      .catch((error: unknown) => error)
+    // Node reports an unhandled rejection after the microtasks of the current turn.
+    await new Promise((resolve) => setImmediate(resolve))
+    process.off('unhandledRejection', record)
+
+    expect({ error, unhandled }).toMatchInlineSnapshot(`
+      {
+        "error": [Error: The request timed out.],
+        "unhandled": [],
+      }
+    `)
+  })
+
   test("rejects a charge with the reason of the request's signal when it aborts during a store read that stalls", async () => {
     const memory = Store.memory()
     const controller = new AbortController()

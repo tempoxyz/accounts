@@ -43,8 +43,6 @@ bun add accounts mppx react react-dom viem
 
 The access key's limit caps the sum of the charges. The <SourceLink name="mpp" path="src/mpp/index.ts">`mpp`</SourceLink> plugin adds <SourceLink name="mpp.fetch" path="src/mpp/index.ts">`accounts.fetch`</SourceLink>, which works the same in a CLI, with the session of the <SourceLink name="device" path="src/plugins/device.ts">`device`</SourceLink> plugin.
 
-If the request aborts while the store loads the session, the call rejects with the abort reason. Other calls can still use the same read.
-
 The plugin pays on the chain and the transport of the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin, or of Tempo's own RPC without one. For a local node, [Use another Tempo ID or chain](/docs/guides/viem#use-another-tempo-id-or-chain) sets both.
 
 ```ts [tempo.config.ts]

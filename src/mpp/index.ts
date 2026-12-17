@@ -1485,10 +1485,9 @@ export function mpp(options: mpp.Options = {}) {
         const { signal } = options
         if (signal?.aborted) throw Retry.aborted(signal)
         // Other calls share the first read. An abort ends only this request's wait.
-        const loading = PaymentSession.empty(context)
-        const empty = signal
-          ? await Retry.abortable(loading, { signal })
-          : await loading
+        const empty = await Retry.abortable(PaymentSession.empty(context), {
+          signal,
+        })
         if (empty || context.session.get()) return
         if (messaged(instance.config.store)) return
         await Retry.abortable(
