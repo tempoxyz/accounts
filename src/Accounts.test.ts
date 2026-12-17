@@ -4979,6 +4979,7 @@ describe('RequestError', () => {
       'relying_party_taken',
       'resource_exists',
       'scope_without_limit',
+      'sentinel_unavailable',
       'session_changed',
       'session_required',
       'sign_not_permitted',
