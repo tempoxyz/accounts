@@ -5,10 +5,11 @@
  * @module
  */
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { P256, PublicKey, Secp256k1 } from 'ox'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -206,14 +207,14 @@ describe('passkey', () => {
     const accounts = Accounts.create({
       chain: 1337,
       clientId: 'https://app.example.com',
-      // Rejects an abort with a new error, as a polyfill such as whatwg-fetch does.
-      fetch: (_input, init) =>
-        new Promise<Response>((_, reject) => {
-          init?.signal?.addEventListener('abort', () =>
-            reject(new DOMException('Aborted', 'AbortError')),
-          )
-          controller.abort(reason)
-        }),
+      // An app's fetch can reject an abort with its own error, as a polyfill such as whatwg-fetch does.
+      fetch: (input, init) => {
+        const response = fetch(input, init).catch(() => {
+          throw new DOMException('Aborted', 'AbortError')
+        })
+        controller.abort(reason)
+        return response
+      },
       plugins: [passkey()],
       store: Store.memory(),
       url: 'http://127.0.0.1:9',
@@ -229,39 +230,41 @@ describe('passkey', () => {
   test('signIn rejects with the abort reason when the app aborts while the options response body reads', async () => {
     const controller = new AbortController()
     const reason = new Error('The page closed.')
-    const body = JSON.stringify({
-      options: { challenge: `0x${'00'.repeat(16)}` },
+    let release = () => {}
+    const released = new Promise<void>((resolve) => (release = resolve))
+    // Sends the headers of the options response at once, and its body after the abort.
+    const server = Http.createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.flushHeaders()
+      void released.then(() =>
+        response.end(
+          JSON.stringify({
+            options: { challenge: `0x${'00'.repeat(16)}` },
+          }),
+        ),
+      )
     })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('No port.')
     const accounts = Accounts.create({
       chain: 1337,
       clientId: 'https://app.example.com',
-      // As a fetch does, an abort of the request's signal errors the body that still reads.
-      fetch: (_input, init) =>
-        Promise.resolve(
-          new Response(
-            new ReadableStream<Uint8Array>(
-              {
-                pull(stream) {
-                  let errored = false
-                  init?.signal?.addEventListener('abort', () => {
-                    errored = true
-                    stream.error(init.signal?.reason)
-                  })
-                  controller.abort(reason)
-                  if (errored) return
-                  stream.enqueue(new TextEncoder().encode(body))
-                  stream.close()
-                },
-              },
-              // The body reads only after the response arrives.
-              { highWaterMark: 0 },
-            ),
-            { headers: { 'content-type': 'application/json' } },
-          ),
-        ),
+      // Aborts after the response returns to the sign-in, while its body reads.
+      fetch: async (input, init) => {
+        const response = await fetch(input, init)
+        setImmediate(() => {
+          controller.abort(reason)
+          release()
+        })
+        return response
+      },
       plugins: [passkey()],
       store: Store.memory(),
-      url: 'http://127.0.0.1:9',
+      url: `http://127.0.0.1:${address.port}`,
     })
 
     const error = await accounts.passkey
