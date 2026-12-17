@@ -81,6 +81,45 @@ describe('email', () => {
     return { accounts, close, requests }
   }
 
+  test('sendCode returns after the response while the store read for signIn waits', async () => {
+    const { accounts, close, requests } = await dropped({})
+    const memory = Store.memory()
+    const gate = Promise.withResolvers<void>()
+    const reads: string[] = []
+    const instance = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      plugins: [email()],
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          reads.push(key)
+          await gate.promise
+          return memory.getItem(key)
+        },
+      }),
+      url: accounts.config.url,
+    })
+
+    const events: string[] = []
+    const sent = instance.email
+      .sendCode({ email: 'user@example.com' })
+      .then(() => events.push('sent'))
+    try {
+      await expect.poll(() => events, { timeout: 1000 }).toEqual(['sent'])
+      expect(reads.length).toBeGreaterThan(0)
+      expect(requests).toMatchInlineSnapshot(`
+        [
+          "POST /v1/auth/code",
+        ]
+      `)
+    } finally {
+      gate.resolve()
+      await sent
+      await close()
+    }
+  })
+
   test('sendCode throws RequestError with status 0 when the request receives no response', async () => {
     const accounts = create()
 

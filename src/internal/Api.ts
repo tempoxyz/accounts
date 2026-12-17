@@ -225,8 +225,8 @@ export function post(
 
 /**
  * Returns `auth` with a `fetch` that throws {@link RequestError} with status 0 and `message`
- * when the request receives no response, such as offline. The original error is its `cause`. A caller
- * after the user signs in, such as the code exchange, marks the error `signedIn` itself.
+ * when `fetch` throws synchronously or rejects. The original error is its `cause`. A caller after
+ * the user signs in, such as the code exchange, marks the error `signedIn` itself.
  */
 export function answered(
   auth: Accounts.Config,
@@ -234,15 +234,18 @@ export function answered(
 ): Accounts.Config {
   return {
     ...auth,
-    fetch: ((input, init) =>
-      (auth.fetch ?? globalThis.fetch)(input, init).catch((error: unknown) => {
+    fetch: (async (input, init) => {
+      try {
+        return await (auth.fetch ?? globalThis.fetch)(input, init)
+      } catch (error) {
         throw new RequestError({
           cause: error,
           code: 'server_error',
           message: options.message,
           status: 0,
         })
-      })) satisfies typeof globalThis.fetch,
+      }
+    }) satisfies typeof globalThis.fetch,
   }
 }
 
@@ -429,6 +432,7 @@ function challengeError(response: Response, expected: string) {
   const delimiters = /[",]/g
   const quotedDelimiters = /["\\]/g
   let found = false
+  let scheme: string | undefined
   let start = 0
   while (start < header.length) {
     const index = delimiters.test(header)
@@ -447,12 +451,18 @@ function challengeError(response: Response, expected: string) {
     }
     const part = header.slice(start, index).trim()
     start = index + 1
-    // A challenge's first parameter follows its scheme. Later parameters stand alone.
-    const prefix =
-      /^(?:[!#$%&'*+.^_\x60|~\w-]+[ \t]+)?error[ \t]*=[ \t]*/i.exec(part)
+    // A parameter continues the last challenge. Only a scheme starts a new one, even
+    // when the parameter has spaces before its equals sign.
+    const challenge = /^([!#$%&'*+.^_\x60|~\w-]+)(?:[ \t]+(?=[^= \t])|$)/.exec(
+      part,
+    )
+    if (challenge) scheme = challenge[1]!.toLowerCase()
+    if (expected === 'use_dpop_nonce' && scheme !== 'dpop') continue
+    const parameter = part.slice(challenge?.[0].length ?? 0)
+    const prefix = /^error[ \t]*=[ \t]*/i.exec(parameter)
     if (!prefix) continue
     const match = /^(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_\x60|~\w-]+))$/.exec(
-      part.slice(prefix[0].length),
+      parameter.slice(prefix[0].length),
     )
     if (match) {
       found = true
@@ -465,7 +475,7 @@ function challengeError(response: Response, expected: string) {
 
 /**
  * Returns the nonce that the response requires in the next DPoP proof: the `DPoP-Nonce` header of
- * a status 401 with a `WWW-Authenticate` challenge that names `use_dpop_nonce` (RFC 9449 §9).
+ * a status 401 with a `DPoP` challenge that names `use_dpop_nonce` (RFC 9449 §9).
  * Permits spaces and tabs around the challenge separator (RFC 9110 §11.2).
  * Returns `undefined` for any other response.
  */

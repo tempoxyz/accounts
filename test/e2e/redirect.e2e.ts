@@ -569,6 +569,30 @@ test.describe('redirect', () => {
     })
   })
 
+  test('loads no redirect actions for the app’s error and guest parameters', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() =>
+      sessionStorage.setItem('tempo-id-test:store', 'redis'),
+    )
+
+    await test.step('reads the store without a callback', async () => {
+      await page.goto(`${url}?error=app_notice&guest=1&reauthorize=0`)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+
+      const requests = await page.evaluate(
+        () =>
+          performance
+            .getEntriesByType('resource')
+            .filter((entry) => /\/redirect-[\w-]+\.js$/.test(entry.name))
+            .length,
+      )
+      expect(requests).toBe(0)
+      await capture('no callback')
+    })
+  })
+
   test('drops a code that the page did not request', async ({
     capture,
     page,
