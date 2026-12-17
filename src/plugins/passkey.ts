@@ -494,6 +494,9 @@ export function passkey(options: passkey.Options = {}) {
             available: boolean | Promise<boolean>,
             chainId?: number,
           ) => {
+            // The options request names the Tempo ID and the app of the call, as its realms read
+            // does, so a change during the wait for the chain pairs no answer with another app.
+            const { clientId, url } = config
             const requested = subject()
             // The change commits nothing. It reports a sign-out since the request, here or in
             // another tab, also one between a sign-in and now, whose user before and after is none.
@@ -508,7 +511,7 @@ export function passkey(options: passkey.Options = {}) {
               import('../actions/passkey.js'),
             ]).then(([named, PasskeyActions]) =>
               PasskeyActions.prepare(
-                { ...config, chainId: named },
+                { ...config, chainId: named, clientId, url },
                 {
                   accessKey: resolved.accessKey,
                   account: resolved.account,
