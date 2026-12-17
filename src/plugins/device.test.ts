@@ -19,6 +19,53 @@ import * as Store from '../Store.js'
 import { device } from './index.js'
 
 describe('device', () => {
+  test('authorize sends the stored chain after a CLI signs out and starts a new grant', async () => {
+    const directory = await Fs.promises.mkdtemp(
+      Path.join(Os.tmpdir(), 'device-'),
+    )
+    const file = Path.join(directory, 'session.json')
+    const chains: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        chains.push(new URLSearchParams(body).get('chain_id'))
+        response.writeHead(400).end()
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const cli = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'cli:acme-example',
+        plugins: [device()],
+        store: Store.file(file),
+        url: `http://127.0.0.1:${port}`,
+      })
+
+    try {
+      const accounts = cli()
+      await accounts.switchChain({ chainId: 42431 })
+      await accounts.signOut()
+
+      await cli()
+        .device.authorize({ accessKey: undefined, challenge: 'hello' })
+        .catch(() => undefined)
+
+      expect(chains).toMatchInlineSnapshot(`
+        [
+          "42431",
+        ]
+      `)
+    } finally {
+      await Promise.all([
+        new Promise((resolve) => server.close(resolve)),
+        Fs.promises.rm(directory, { force: true, recursive: true }),
+      ])
+    }
+  })
+
   // Nothing listens at the URL, so each request rejects with a network error.
   function create(store: Store.Store = Store.memory()) {
     return Accounts.create({
@@ -181,40 +228,52 @@ describe('device', () => {
     `)
   })
 
-  test('signIn rejects with the reason of a signal that aborts while the read of the store stalls', async () => {
-    // A read of a FIFO without a writer settles only once a writer opens it.
-    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
-    const file = Path.join(directory, 'session.json')
-    ChildProcess.execFileSync('mkfifo', [file])
-    const codes: device.Code[] = []
-    const accounts = Accounts.create({
-      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
-      chain: 42431,
-      clientId: 'cli:acme-example',
-      plugins: [device({ onCode: (code) => void codes.push(code) })],
-      store: Store.file(file),
-      url: 'http://127.0.0.1:9',
-    })
-    const controller = new AbortController()
+  test.each(['authorize', 'signIn'] as const)(
+    '%s rejects with the reason of a signal that aborts while the read of the store stalls',
+    async (method) => {
+      // A read of a FIFO without a writer settles only once a writer opens it.
+      const directory = Fs.mkdtempSync(
+        Path.join(Os.tmpdir(), 'accounts-device-'),
+      )
+      const file = Path.join(directory, 'session.json')
+      ChildProcess.execFileSync('mkfifo', [file])
+      const codes: device.Code[] = []
+      const accounts = Accounts.create({
+        accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [device({ onCode: (code) => void codes.push(code) })],
+        store: Store.file(file),
+        url: 'http://127.0.0.1:9',
+      })
+      const controller = new AbortController()
 
-    try {
-      const signIn = accounts.device
-        .signIn({ signal: controller.signal })
-        .catch((error: unknown) => error)
-      controller.abort(new Error('Timed out.'))
-      const error = await signIn
+      try {
+        const signal = controller.signal
+        const pending = (
+          method === 'authorize'
+            ? accounts.device.authorize({
+                accessKey: undefined,
+                challenge: 'hello',
+                signal,
+              })
+            : accounts.device.signIn({ signal })
+        ).catch((error: unknown) => error)
+        controller.abort(new Error('Timed out.'))
+        const error = await pending
 
-      expect({ codes: codes.length, error }).toMatchInlineSnapshot(`
+        expect({ codes: codes.length, error }).toMatchInlineSnapshot(`
         {
           "codes": 0,
           "error": [Error: Timed out.],
         }
       `)
-    } finally {
-      Fs.closeSync(Fs.openSync(file, 'w'))
-      Fs.rmSync(directory, { force: true, recursive: true })
-    }
-  })
+      } finally {
+        Fs.closeSync(Fs.openSync(file, 'w'))
+        Fs.rmSync(directory, { force: true, recursive: true })
+      }
+    },
+  )
 
   test('signIn aborts the code request at an abort of signal, so a stalled request holds no connection', async () => {
     // The server accepts each connection and never answers, as a stalled network does.
@@ -427,6 +486,117 @@ describe('device', () => {
       `[Accounts.RequestError: The poll received no response. Check the connection, and poll again.]`,
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
+  })
+
+  test('signIn rejects at expiry without a poll when onCode stays pending', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
+    const paths: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      paths.push(request.url ?? '')
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          device_code: 'code',
+          expires_in: 1,
+          user_code: 'BCDF-GHJK',
+          verification_uri: 'https://id.tempo.xyz/device',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const accounts = Accounts.create({
+      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: () => new Promise<void>(() => {}) })],
+      store: Store.file(Path.join(directory, 'session.json')),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      const error = await accounts.device
+        .signIn({ signal: AbortSignal.timeout(3_000) })
+        .catch((error: unknown) => error)
+
+      expect(error).toMatchInlineSnapshot(
+        `[Accounts.RequestError: Device code expired. Request a new code.]`,
+      )
+      expect((error as Accounts.RequestError).code).toMatchInlineSnapshot(
+        `"expired_token"`,
+      )
+      expect(paths).toMatchInlineSnapshot(`
+        [
+          "/device/code",
+        ]
+      `)
+      expect(await accounts.session.get()).toMatchInlineSnapshot(`undefined`)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test('signIn rejects at expiry without a poll when the clock jumps while onCode stays pending', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
+    const paths: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      paths.push(request.url ?? '')
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          device_code: 'code',
+          expires_in: 600,
+          interval: 1,
+          user_code: 'BCDF-GHJK',
+          verification_uri: 'https://id.tempo.xyz/device',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    // The clock jumps past the code's expiry after `onCode` starts, as a sleep of the machine does.
+    let skipped = 0
+    const accounts = Accounts.create({
+      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      deviceCodeNow: () => Date.now() + skipped,
+      plugins: [
+        device({
+          onCode: () => {
+            setTimeout(() => {
+              skipped = 600_000
+            }, 100)
+            return new Promise<void>(() => {})
+          },
+        }),
+      ],
+      store: Store.file(Path.join(directory, 'session.json')),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      const error = await accounts.device
+        .signIn({ signal: AbortSignal.timeout(4_000) })
+        .catch((error: unknown) => error)
+
+      expect(error).toMatchInlineSnapshot(
+        `[Accounts.RequestError: Device code expired. Request a new code.]`,
+      )
+      expect(paths).toMatchInlineSnapshot(`
+        [
+          "/device/code",
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
   })
 
   test('signIn throws expired_token once the code expires, while a poll receives no response', async () => {
