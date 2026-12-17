@@ -293,7 +293,7 @@ export default app
 <SourceLink name="create" path="src/stores/Memory.ts">`Store.memory`</SourceLink> keeps the sessions in the process, so a restart loses them. In production, use a store that each replica shares, such as <SourceLink name="create" path="src/stores/Postgres.ts">`Store.postgres`</SourceLink> or <SourceLink name="create" path="src/stores/Redis.ts">`Store.redis`</SourceLink>.
 :::
 
-A backend shows no screen, so a refused charge rejects with its error.
+A backend shows no screen, so a refused charge rejects with its error. If the balance does not cover a charge, the charge rejects with <SourceLink name="BalanceError" path="src/mpp/index.ts">`mpp.BalanceError`</SourceLink>, whose `amount` and `token` name what the Tempo Account lacks.
 
 A 402 response whose every Tempo charge names another chain than the access key's rejects with <SourceLink name="ChainError" path="src/mpp/index.ts">`mpp.ChainError`</SourceLink> before the access key signs, on a page as on a backend.
 

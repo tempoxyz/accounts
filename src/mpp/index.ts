@@ -62,11 +62,12 @@ import * as Session from '../Session.js'
 import type * as Store from '../Store.js'
 
 /**
- * The Tempo Account holds less of a subscription's token than its first period costs, so no dialog
- * opens. On a page, the payer shows the deposit page first, then sends the request again, whose
- * subscription opens the dialog. Only a subscription whose request already sent a credential of
- * another payment, which cannot send again after the deposit page, rejects with this error. Outside
- * a page, and with `retry` or its `balance` off, the payer reads no balance, and never throws it.
+ * The Tempo Account holds less of a token than a payment costs. A charge that the chain refuses for
+ * the balance throws it where no deposit page resolves the refusal, such as on a backend, with the
+ * chain's refusal as `cause`. A subscription's balance, which the payer reads before the dialog,
+ * throws it only for a request that already sent a credential of another payment, which cannot send
+ * again after the deposit page. On a page, the payer shows the deposit page first, then sends the
+ * request again.
  */
 export class BalanceError extends Error {
   override readonly name = 'mpp.BalanceError'
@@ -77,7 +78,8 @@ export class BalanceError extends Error {
 
   constructor(options: BalanceError.Options) {
     super(
-      `The Tempo Account holds ${options.amount} less of the token ${options.token} than the subscription's first period costs. Deposit ${options.amount} of the token, then subscribe again.`,
+      `The Tempo Account holds ${options.amount} less of the token ${options.token} than the payment costs. Deposit ${options.amount} of the token, then pay again.`,
+      options.cause === undefined ? undefined : { cause: options.cause },
     )
     this.amount = options.amount
     this.token = options.token
@@ -88,6 +90,8 @@ export declare namespace BalanceError {
   type Options = {
     /** The amount that the account lacks, in the units of the token. */
     amount: string
+    /** The chain's refusal of the charge. Absent for a subscription's balance read. */
+    cause?: unknown
     /** The token's address. */
     token: Address.Address
   }
@@ -1532,7 +1536,7 @@ export function mpp(options: mpp.Options = {}) {
               })
                 .fetch(input, init)
                 .catch((error: unknown) => {
-                  throw revoked(error)
+                  throw chainError(error)
                 })
             // mppx pays each 402 response of one request in turn, so a payment can fail after an
             // earlier one of the same request settled. The request sends again only before its
@@ -1562,8 +1566,8 @@ export function mpp(options: mpp.Options = {}) {
                 throw error
               }
             }
-            // The retry reads the chain's refusal of a revoked access key, so only a refusal that it
-            // leaves becomes the instance's error.
+            // The retry reads the chain's refusal of a revoked access key or a low balance, so only a
+            // refusal that it leaves becomes the instance's error.
             return retried(send, {
               // A named account holds no access key, so only a deposit resolves its failure.
               kinds: overrides.account
@@ -1573,7 +1577,7 @@ export function mpp(options: mpp.Options = {}) {
               replayable: () => !sent && resendable(input, init),
               signal: SessionManager.signalOf(input, init),
             }).catch((error: unknown) => {
-              throw revoked(error)
+              throw chainError(error)
             })
           },
           // Each call resolves the payer, as `fetch` does, so a call after a load, a renewal, or a
@@ -1586,7 +1590,7 @@ export function mpp(options: mpp.Options = {}) {
                 .mcp(client)
                 .callTool(params, resultSchema, options)
                 .catch((error: unknown) => {
-                  throw revoked(error)
+                  throw chainError(error)
                 })
             },
           }),
@@ -2225,8 +2229,10 @@ export declare namespace mpp {
      * @throws {MaxAmountInvalidError} For a `maxAmount` that is no decimal amount of 0 or more.
      * @throws {MaxAmountPrecisionError} For a `maxAmount` of more than 6 decimals.
      * @throws {MaxAmountRequiredError} For a charge of a guest session without `maxAmount`.
-     * @throws {BalanceError} For a subscription whose first period the Tempo Account cannot pay,
-     *   when the request cannot send again after the deposit page.
+     * @throws {BalanceError} For a charge that the chain refuses for the balance, with the
+     *   chain's refusal as `cause`, where no deposit page or device code resolves it, such as on a
+     *   backend. For a subscription whose first period the Tempo Account cannot pay, when the
+     *   request cannot send again after the deposit page.
      * @throws {ChainError} For a subscription challenge on another chain than the payer's, before
      *   the dialog opens, and for a 402 response whose every Tempo charge is on another chain than
      *   the payer's, before the access key signs.
@@ -2326,6 +2332,8 @@ export declare namespace mpp {
      * @throws {Accounts.AccessKeyRequiredError} For a request, stream, or top-up that the chain
      *   refuses, since it holds the access key revoked, with the chain's refusal as `cause`, as
      *   for `fetch`.
+     * @throws {BalanceError} For a request, stream, or top-up that the chain refuses for the
+     *   balance, with the chain's refusal as `cause`, as for `fetch`.
      * @throws {ChainError} For a session challenge on another chain than the payer's, except during `close()`.
      * @throws {RangeError} If `allowedChainIds` excludes the payer's chain.
      * @throws {TypeError} If every session offer names a malformed chain ID.
@@ -3957,24 +3965,38 @@ function shortfall(error: unknown): Retry.Failure | undefined {
 }
 
 /**
- * Returns `Accounts.AccessKeyRequiredError` for the chain's refusal of a charge whose access key it
- * holds revoked, such as after a revocation on Tempo ID's connections page, with the refusal as
- * `cause`. Returns any other error as it is.
+ * Returns the error of the chain's refusal of a charge, with the refusal as `cause`:
+ * `Accounts.AccessKeyRequiredError` for an access key that the chain holds revoked, such as after a
+ * revocation on Tempo ID's connections page, and {@link BalanceError} for a balance below the
+ * amount, which names the amount that the account lacks. Returns any other error as it is. A retry
+ * reads the refusal first, so the deposit page that it shows reads no error of this function.
  */
-function revoked(error: unknown) {
+function chainError(error: unknown) {
   // A Viem copy other than this package's, such as mppx's own, builds the refusal, so any error
   // decodes.
   if (!(error instanceof Error)) return error
-  if (ExecutionError.from(error).errorName !== 'KeyAlreadyRevoked') return error
-  return new Accounts.AccessKeyRequiredError({ cause: error })
+  const decoded = ExecutionError.from(error)
+  if (decoded.errorName === 'KeyAlreadyRevoked')
+    return new Accounts.AccessKeyRequiredError({ cause: error })
+  if (decoded.errorName !== 'InsufficientBalance') return error
+  // `InsufficientBalance(available, required, token)`. TIP-20 tokens hold 6 decimals. The variant
+  // without arguments names no amount, so it stays as it is.
+  const [available, required, token] = decoded.args ?? []
+  if (typeof available !== 'bigint' || typeof required !== 'bigint')
+    return error
+  return new BalanceError({
+    amount: formatUnits(required - available, 6),
+    cause: error,
+    token: token as Address.Address,
+  })
 }
 
 /**
- * Throws the error that {@link revoked} returns for `error`, for the `catch` of a session manager's
- * request, stream, and top-up, so they reject as `fetch` does.
+ * Throws the error that {@link chainError} returns for `error`, for the `catch` of a session
+ * manager's request, stream, and top-up, so they reject as `fetch` does.
  */
 function rethrow(error: unknown): never {
-  throw revoked(error)
+  throw chainError(error)
 }
 
 /**
