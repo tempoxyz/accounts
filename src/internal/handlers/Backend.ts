@@ -356,6 +356,7 @@ export function create(options: create.Options): create.ReturnType {
       accessKey = false,
       hint = true,
       mode = 'required',
+      organization,
       par = accessKey ? undefined : false,
     } = options
 
@@ -395,6 +396,7 @@ export function create(options: create.Options): create.ReturnType {
       const response = await redirect(request, {
         accessKey: false,
         check: { keyed: mode === 'required' && Boolean(accessKey) },
+        organization,
         par: false,
         prompt: 'none',
         returnTo: page,
@@ -477,6 +479,7 @@ export function create(options: create.Options): create.ReturnType {
         .exchange({
           accessKey: mode === 'required' ? accessKey : false,
           grant,
+          organization,
           userIp: options.userIp,
         })
         .catch((error: unknown) => {
@@ -532,6 +535,7 @@ export function create(options: create.Options): create.ReturnType {
         return { type: 'signedOut' }
       const response = await redirect(request, {
         accessKey: false,
+        organization,
         par: false,
         prompt: 'none',
         // A refused silent sign-in renders the page signed out, also with a `returnTo` elsewhere.
@@ -573,6 +577,7 @@ export function create(options: create.Options): create.ReturnType {
     return {
       response: await redirect(request, {
         accessKey,
+        organization,
         par,
         prompt: signedOut(request, { scope }) ? 'login' : undefined,
         returnTo: returnPath,
@@ -1537,6 +1542,13 @@ export declare namespace authenticate {
      * a Tempo ID session, and shows no Tempo ID page. Defaults to `required`.
      */
     mode?: 'required' | 'silent' | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The session grant
+     * exchange, the redirect, and each `prompt=none` sign-in name it, as `backend.start` describes.
+     * A refused exchange, such as with `sso_required`, falls back to the redirect. A session that
+     * the cookie names returns whatever its organization. Absent, the sign-in names no organization.
+     */
+    organization?: string | undefined
     /**
      * Whether a `required` sign-in goes to `POST /oauth2/par` first. An app that requires pushed
      * requests sets `true`. Defaults to `false` without `accessKey`, which saves a round, and to

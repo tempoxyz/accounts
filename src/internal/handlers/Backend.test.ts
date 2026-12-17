@@ -3179,6 +3179,87 @@ describe('authenticate', () => {
     )
   })
 
+  test('names organization in the session grant exchange, and in the redirect after a refused exchange, such as with sso_required', async () => {
+    const organization = 'org_0123456789abcdefghijklmn'
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        const fields = new URLSearchParams(body)
+        requests.push(
+          `${request.url} ${fields.get('organization')} ${fields.get('session_grant')}`,
+        )
+        response.writeHead(403, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            error: 'access_denied',
+            error_description:
+              'SSO required: the organization requires enterprise SSO. Sign in through the redirect.',
+            meta: { organization },
+            reason: 'sso_required',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      clientId: origin,
+      clientSecret: 'secret',
+      handler: { basePath: '/accounts' },
+      plugins: [backend({ store: Store.memory() })],
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    const result = await accounts.handler.authenticate(
+      new Request(page, {
+        headers: { ...navigate, cookie: `${BackendCookie.grant}=grant` },
+      }),
+      { organization, sessionGrant: true },
+    )
+    const response = result.type === 'response' ? result.response : undefined
+    const location = new URL(response!.headers.get('location')!)
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "/oauth2/token org_0123456789abcdefghijklmn grant",
+      ]
+    `)
+    expect(response!.status).toMatchInlineSnapshot(`302`)
+    expect(location.pathname).toMatchInlineSnapshot(`"/oauth2/authorize"`)
+    expect(location.searchParams.get('organization')).toMatchInlineSnapshot(
+      `"org_0123456789abcdefghijklmn"`,
+    )
+  })
+
+  test('names organization in a silent sign-in with prompt=none', async () => {
+    const accounts = instance()
+
+    const result = await accounts.handler.authenticate(
+      new Request(page, {
+        headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+      }),
+      { mode: 'silent', organization: 'org_0123456789abcdefghijklmn' },
+    )
+    const response = result.type === 'response' ? result.response : undefined
+    const location = new URL(response!.headers.get('location')!)
+
+    expect(
+      ['organization', 'prompt'].map((name) => location.searchParams.get(name)),
+    ).toMatchInlineSnapshot(`
+      [
+        "org_0123456789abcdefghijklmn",
+        "none",
+      ]
+    `)
+  })
+
   test('pushes the request with par, or with an access key of an app that pushes, and without both does not', async () => {
     const accounts = Accounts.create({
       clientId: origin,
