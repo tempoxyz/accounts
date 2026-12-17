@@ -6,6 +6,8 @@
 import * as Path from 'node:path'
 import { Address, Hex, Secp256k1 } from 'ox'
 import { AccountConfig, KeyAuthorization, SignatureEnvelope } from 'ox/tempo'
+import { createClient, http } from 'viem'
+import { tempo } from 'viem/chains'
 import { Account } from 'viem/tempo'
 import { rolldown } from 'vite/rolldown'
 import { describe, expect, test } from 'vite-plus/test'
@@ -220,5 +222,82 @@ describe('toAccount', () => {
     })()
 
     expect(error?.name).toMatchInlineSnapshot(`"AccessKey.KeyTypeError"`)
+  })
+})
+
+describe('verifyAuthorization', () => {
+  // An invalid authorization must fail before the request, while a failed read must reject.
+  const client = createClient({
+    chain: tempo,
+    transport: http('http://127.0.0.1:9', { retryCount: 0 }),
+  })
+
+  test('refuses a malformed, altered or misdirected grant without a chain read', async () => {
+    const signed = await owner.signKeyAuthorization(
+      { address: supplied.address, type: 'p256' },
+      { chainId: 4217n },
+    )
+    const rpc = KeyAuthorization.toRpc(signed)
+
+    for (const keyAuthorization of [
+      { ...rpc, keyId: '0x12' as const },
+      { ...rpc, expiry: '0x1' as const },
+    ])
+      expect(
+        await AccessKey.verifyAuthorization(client, {
+          account: owner.address,
+          keyAuthorization,
+        }),
+      ).toMatchInlineSnapshot(`false`)
+
+    expect(
+      await AccessKey.verifyAuthorization(client, {
+        account: supplied.address,
+        keyAuthorization: rpc,
+      }),
+    ).toMatchInlineSnapshot(`false`)
+  })
+
+  test('refuses valid signatures bound to another chain or sender', async () => {
+    for (const binding of [
+      { chainId: 42431n },
+      { account: supplied.address, chainId: 4217n },
+    ]) {
+      const unsigned = KeyAuthorization.from({
+        ...binding,
+        address: supplied.address,
+        type: 'p256',
+      })
+      const signature = Secp256k1.sign({
+        payload: KeyAuthorization.getSignPayload(unsigned),
+        privateKey: ownerKey,
+      })
+      const keyAuthorization = KeyAuthorization.toRpc(
+        KeyAuthorization.from(unsigned, { signature }),
+      )
+
+      expect(
+        await AccessKey.verifyAuthorization(client, {
+          account: owner.address,
+          keyAuthorization,
+        }),
+      ).toMatchInlineSnapshot(`false`)
+    }
+  })
+
+  test('rejects when the chain cannot confirm that a valid root key still owns the account', async () => {
+    const signed = await owner.signKeyAuthorization(
+      { address: supplied.address, type: 'p256' },
+      { chainId: 4217n },
+    )
+
+    const result = AccessKey.verifyAuthorization(client, {
+      account: owner.address,
+      keyAuthorization: KeyAuthorization.toRpc(signed),
+    })
+
+    await expect(result).rejects.toMatchObject({
+      name: 'ContractFunctionExecutionError',
+    })
   })
 })

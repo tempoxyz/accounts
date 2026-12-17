@@ -5,12 +5,11 @@
  * the access key.
  * @module
  */
-import { Address, Hex } from 'ox'
-import { KeyAuthorization, SignatureEnvelope } from 'ox/tempo'
+import { Address } from 'ox'
+import type { KeyAuthorization } from 'ox/tempo'
 import { type Chain, type Client, hashMessage, type Transport } from 'viem'
-import { verifyHash } from 'viem/actions'
-import { Actions } from 'viem/tempo'
 import type * as AccessToken from './AccessToken.js'
+import * as KeyProof from './internal/KeyProof.js'
 
 /**
  * The key authorization does not prove the challenge for the app and its user. The key
@@ -87,43 +86,10 @@ export async function verify(
   options: verify.Options,
 ): Promise<verify.ReturnType> {
   const { accessToken, challenge } = options
-  // The proof comes from the caller, so a malformed one is a refusal, never a parser's error. The
-  // parser checks neither the key ID nor the witness's type, and only the payload encodes each
-  // other field, such as the expiry and the limits. So each read of the proof that throws is here.
-  //
-  // The payload encodes each address and the witness as bytes, and encodes an object with a `length`
-  // as that many bytes. So each of them is checked before the payload, which keeps the work of a
-  // proof in proportion to its size. `Address.assert` tests a pattern, which converts its input to
-  // a string, so `Hex.assert` first refuses a value that is no string, such as an array of one
-  // address.
-  const { authorization, payload } = (() => {
-    try {
-      const authorization = KeyAuthorization.fromRpc(options.keyAuthorization)
-      const { account, limits = [], scopes = [] } = authorization
-      const addresses = [
-        authorization.address,
-        ...(account === undefined ? [] : [account]),
-        ...limits.map((limit) => limit.token),
-        ...scopes.flatMap((scope) => [
-          scope.address,
-          ...(scope.recipients ?? []),
-        ]),
-      ]
-      for (const address of addresses) {
-        Hex.assert(address, { strict: true })
-        Address.assert(address, { strict: false })
-      }
-      if (authorization.witness !== undefined)
-        Hex.assert(authorization.witness, { strict: true })
-
-      return {
-        authorization,
-        payload: KeyAuthorization.getSignPayload(authorization),
-      }
-    } catch {
-      throw new InvalidError({ reason: 'the key authorization is malformed' })
-    }
-  })()
+  const proof = KeyProof.read(options.keyAuthorization)
+  if (!proof)
+    throw new InvalidError({ reason: 'the key authorization is malformed' })
+  const { authorization } = proof
 
   if (authorization.witness?.toLowerCase() !== hashMessage(challenge))
     throw new InvalidError({
@@ -149,42 +115,10 @@ export async function verify(
       reason: "the app's access token does not name the access key",
     })
 
-  // A configurable account's signature needs the chain, which holds the account's configuration. A
-  // root key's signature verifies locally for the account's address. A P256 or WebAuthn envelope
-  // embeds its public key, so the signature itself is checked, never only the address. A root key
-  // signs for the account only until the account holds a configuration, so the chain decides that
-  // too, for the one account whose address the root key derives.
-  const { signature } = authorization
   const signed = await Promise.all(
-    entries.map(async (entry) => {
-      if (signature.type === 'configurable')
-        return await verifyHash(client, {
-          address: entry.account,
-          hash: payload,
-          signature: Hex.from(SignatureEnvelope.serialize(signature)),
-        })
-
-      const valid = (() => {
-        // An envelope that the owner cannot sign with, such as an access key's, fails the check.
-        try {
-          return SignatureEnvelope.verify(signature, {
-            address: entry.account,
-            payload,
-          })
-        } catch {
-          return false
-        }
-      })()
-      if (!valid) return false
-
-      // Viem's `verifyHash` refuses a retired root key too, with up to two requests for each
-      // candidate account. The local check leaves one account, so one read decides. A chain without
-      // configurable accounts answers the zero commitment.
-      const commitment = await Actions.accounts.getConfigCommitment(client, {
-        account: entry.account,
-      })
-      return Hex.toBigInt(commitment) === 0n
-    }),
+    entries.map((entry) =>
+      KeyProof.verify(client, { account: entry.account, proof }),
+    ),
   )
   const entry = entries[signed.indexOf(true)]
   if (!entry)
