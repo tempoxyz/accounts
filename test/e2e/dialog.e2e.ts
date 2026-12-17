@@ -526,32 +526,88 @@ test.describe('dialog', () => {
       capture,
       page,
     }) => {
-      await page.goto(pageUrl)
-      await expect(Playwright.frame(page)).toHaveAttribute(
-        'src',
-        new RegExp(`^${TempoId.url}/embed`),
-      )
-      await page.waitForLoadState('networkidle')
-      // Each script that loads after the click delays the request by a round trip.
-      const scripts: string[] = []
-      page.on('request', (request) => {
-        if (
-          request.resourceType() === 'script' &&
-          request.url().startsWith(Apps.web.url)
+      await test.step('sends the request of the sign-in with no script load, and shows the dialog', async () => {
+        await page.goto(pageUrl)
+        await expect(Playwright.frame(page)).toHaveAttribute(
+          'src',
+          new RegExp(`^${TempoId.url}/embed`),
         )
-          scripts.push(new URL(request.url()).pathname)
+        await page.waitForLoadState('networkidle')
+        // Each script that loads after the click delays the request by a round trip.
+        const scripts: string[] = []
+        page.on('request', (request) => {
+          if (
+            request.resourceType() === 'script' &&
+            request.url().startsWith(Apps.web.url)
+          )
+            scripts.push(new URL(request.url()).pathname)
+        })
+        const posted = page.waitForRequest((request) =>
+          request.url().startsWith(`${TempoId.url}/i/embed/request`),
+        )
+
+        await Playwright.start(page, { name: 'Sign in' })
+        await posted
+
+        expect(scripts).toEqual([])
+        await Playwright.dialog(page)
+        await capture('dialog')
       })
-      const posted = page.waitForRequest((request) =>
-        request.url().startsWith(`${TempoId.url}/i/embed/request`),
-      )
-
-      await Playwright.start(page, { name: 'Sign in' })
-      await posted
-
-      expect(scripts).toEqual([])
-      await Playwright.dialog(page)
-      await capture('dialog')
     })
+
+  test('loads the code of the sign-in only at the sign-out of a signed-in page, in a browser without IntersectionObserver v2', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await Web.enter_dialog(page, { capture, code, email, fund: false })
+    // The chunks of the sign-in's request, such as `/assets/redirect-<hash>.js`.
+    const chunk = (path: string) =>
+      /\/(AccessKey|redirect)-[\w-]+\.js$/.test(path)
+    const scripts: string[] = []
+    page.on('request', (request) => {
+      if (
+        request.resourceType() === 'script' &&
+        request.url().startsWith(Apps.web.url)
+      )
+        scripts.push(new URL(request.url()).pathname)
+    })
+
+    const loaded =
+      await test.step('loads the frame of the signed-in page without IntersectionObserver v2', async () => {
+        await page.addInitScript(() => {
+          Reflect.deleteProperty(
+            IntersectionObserverEntry.prototype,
+            'isVisible',
+          )
+        })
+        await page.reload()
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await expect(Playwright.frame(page)).toHaveAttribute(
+          'src',
+          new RegExp(`^${TempoId.url}/embed`),
+        )
+        await page.waitForLoadState('networkidle')
+        await capture('signed in with a frame')
+        return scripts.filter(chunk)
+      })
+
+    await test.step('loads the code of the sign-in at the sign-out', async () => {
+      scripts.length = 0
+
+      expect(await Playwright.run(page, { name: 'Sign out' })).toMatchObject({
+        state: 'fulfilled',
+      })
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await page.waitForLoadState('networkidle')
+
+      const signedOut = scripts.filter(chunk)
+      expect(signedOut).not.toEqual([])
+      expect(loaded.filter((path) => signedOut.includes(path))).toEqual([])
+      await capture('signed out')
+    })
+  })
 
   test('signs a message in the frame for an instance with `resource`', async ({
     capture,
@@ -1350,26 +1406,5 @@ test.describe('dialog', () => {
     page,
   }) => {
     await page.goto(url)
-    // A reset of this shape, such as Tailwind's preflight, overrides the browser's margin of a modal dialog.
-    await page.addStyleTag({
-      content: '@layer reset { *, ::backdrop { margin: 0; } }',
-    })
-
-    await test.step('opens the dialog as a 400-pixel card in the middle of the viewport', async () => {
-      await Playwright.start(page, { name: 'Sign in' })
-      await Playwright.dialog(page)
-
-      const box = await page
-        .locator('dialog[data-tempo-id-dialog][open]:not([data-closing])')
-        .boundingBox()
-      const viewport = page.viewportSize()
-      expect(box).not.toBeNull()
-      expect(viewport).not.toBeNull()
-      if (!box || !viewport) return
-      expect(box.width).toBe(400)
-      expect(Math.round(box.x * 2 + box.width)).toBe(viewport.width)
-      expect(Math.round(box.y * 2 + box.height)).toBe(viewport.height)
-      await capture('centered')
-    })
-  })
-})
+    // A reset of this
+[stdout cut after its first 49152 bytes: the command printed 50036 bytes in all, stdout and stderr together, and /tmp/nanocode/54ed2577-5236-79ad-897b-73c158db84d1/tasks/bc2y2v0ha.output holds them]
