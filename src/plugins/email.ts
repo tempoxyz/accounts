@@ -146,7 +146,8 @@ export function email(options: email.Options = {}) {
         /**
          * Emails a sign-in code to `email`. The response is the same for every address, so it
          * reveals no account. Tempo ID emails the code after its response, so the call does not
-         * report a failed send.
+         * report a failed send. The call returns without waiting for the store reads or the
+         * module that `signIn` needs.
          *
          * @throws {Accounts.RequestError} When Tempo ID refuses the request, with one of these
          *   `reason` values, which
@@ -178,16 +179,13 @@ export function email(options: email.Options = {}) {
               userIp: parameters.userIp,
             })
           }
-          // The sign-in's actions, the stored refusals, and the stored chain load beside the request,
-          // so the sign-in that follows loads no chunk and reads no store before its request. The
-          // request waits for none of them. A page loads the chain with the instance. A failed load
-          // of the actions or the chain keeps it, and the sign-in loads it again.
-          await Promise.all([
-            EmailCode.sendCode(config, { email: parameters.email }),
-            import('../actions/email.js').catch(() => undefined),
-            context.chain.load().catch(() => undefined),
-            loadUnlisted(),
-          ])
+          const sent = EmailCode.sendCode(config, { email: parameters.email })
+          // Only signIn needs these preloads. It joins pending reads and retries failed loads,
+          // so the form can accept the code as soon as the request succeeds.
+          void import('../actions/email.js').catch(() => undefined)
+          void context.chain.load().catch(() => undefined)
+          void loadUnlisted()
+          return sent
         },
         /**
          * Signs the user in with the emailed code, sets the instance's session, and returns it.
@@ -284,6 +282,7 @@ export function email(options: email.Options = {}) {
          *   - `organization_membership_required`: The user is not a member of `organization`,
          *     which `meta.organization` names.
          *   - `rejected`: The user holds no Tempo Account, and the app's first realm creates none.
+         *   - `sso_required`: The organization in `meta.organization` requires enterprise SSO.
          *   - `upgrade_required`: The call cannot run a passkey ceremony, and the access key waits
          *     for a wallet.tempo passkey's upgrade. For a user without an account,
          *     `meta.credentialId` names the email's passkey.

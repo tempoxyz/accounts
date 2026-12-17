@@ -469,18 +469,14 @@ async function read(request: Request) {
   }
   if (!request.body) return new Uint8Array()
 
+  if (request.bodyUsed || request.body.locked) return unreadable()
+
   const chunks: Uint8Array[] = []
   const reader = request.body.getReader()
   let size = 0
   for (;;) {
     const chunk = await reader.read().catch(() => undefined)
-    if (!chunk)
-      return failure({
-        message:
-          'Invalid request: the body could not be read. Send the complete request again.',
-        reason: 'invalid_request',
-        status: 400,
-      })
+    if (!chunk) return unreadable()
     const { done, value } = chunk
     if (done) break
     size += value.byteLength
@@ -499,6 +495,16 @@ async function read(request: Request) {
     offset += chunk.byteLength
   }
   return bytes
+}
+
+/** Refuses a body that the route cannot read in full. */
+function unreadable() {
+  return failure({
+    message:
+      'Invalid request: the body could not be read. Send the complete request again.',
+    reason: 'invalid_request',
+    status: 400,
+  })
 }
 
 /** Refuses a request whose body exceeds `maxBodySize`. */
