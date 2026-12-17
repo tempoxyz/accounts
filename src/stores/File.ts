@@ -97,6 +97,7 @@ export class NodeRequiredError extends Error {
  * `<path>.<SHA-256 of the key>.lock`, so the instances of several processes on the file send one
  * refresh. The hold renews the lock file for at most 30 seconds, so a slow refresh keeps it. The
  * lock of a crashed or stalled process goes to the next process 10 seconds after its last renewal.
+ * If the signal already aborted, `lock` rejects with its reason without accessing the file system.
  * `connect` delivers each saved change to the other instances of the process on the file, also
  * through another store of its path, so a sign-out empties their sessions at once. Another process
  * reads the sign-out only from the file.
@@ -281,6 +282,7 @@ export function create(path?: string): Store.Store {
     // Each process holds its own Web Locks, so the processes on the file, such as two runs of a CLI,
     // order their refreshes through a lock file of the key, and rotate a refresh token once.
     async lock(key, fn, options) {
+      options?.signal?.throwIfAborted()
       const { Fs, Path } = node()
       // The hold awaits `fn`, which can change the working directory. The path is absolute, so its
       // release removes the same lock file.

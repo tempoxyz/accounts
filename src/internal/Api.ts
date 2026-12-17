@@ -393,7 +393,8 @@ const clientAssertionType =
 /**
  * Returns the headers that send `accessToken` to `url`: the `DPoP` scheme and a new proof for a
  * DPoP token (RFC 9449 §7.1), and the Bearer scheme otherwise. The token's own `cnf` decides, so a
- * Bearer token from before the instance held a key still works. Throws `invalid_dpop_proof` for a
+ * Bearer token from before the instance held a key still works. With `tempoId`, the proof names the
+ * URL's path at Tempo ID's issuer, as Tempo ID checks it. Throws `invalid_dpop_proof` for a
  * DPoP token that the instance's key does not bind, which every API refuses, as {@link checkBound}
  * does, so the caller sends no request.
  */
@@ -403,6 +404,11 @@ export async function tokenHeaders(
     accessToken: string
     method: string
     nonce?: string | undefined
+    /**
+     * The request goes to a route of Tempo ID. An app's own URL, such as of `session.fetch`, never
+     * sets it, also at the origin of `url`.
+     */
+    tempoId?: boolean | undefined
     url: string | URL
   },
 ): Promise<Record<string, string>> {
@@ -415,12 +421,23 @@ export async function tokenHeaders(
     dpop: await Dpop.proof(auth.dpop, {
       accessToken,
       // Tempo ID's own routes refuse a fast clock's `iat`, and other APIs keep their own window.
-      issuer: new URL(url).origin === new URL(auth.url).origin,
+      issuer:
+        options.tempoId === true ||
+        new URL(url).origin === new URL(auth.url).origin,
       method,
       nonce,
-      url,
+      // Tempo ID compares `htu` with its public issuer, which `url` can reach at another address.
+      url: options.tempoId ? issuerUrl(auth, new URL(url).pathname) : url,
     }),
   }
+}
+
+/**
+ * Returns `pathname` at Tempo ID's issuer. A `pathname` that starts with `//` stays a path, and
+ * never names another host.
+ */
+function issuerUrl(auth: Accounts.Config, pathname: string) {
+  return new URL(`${issuer(auth)}${pathname}`)
 }
 
 /**
@@ -547,8 +564,13 @@ const integrityAlgorithms = [
  * The `init.integrity` metadata applies only to the final response. After a redirect, the final
  * response has `redirected` set.
  *
- * In a page, the browser follows the redirects, since `manual` hides `Location`. An
- * `init.redirect` other than `follow` goes to `fn` as it is.
+ * With `sign`, a redirect to the same origin replaces the headers that `sign` returns, such as a
+ * new `DPoP` proof for the URL and method of the next request (RFC 9449 §4.3). Only a request that
+ * still holds its `DPoP` header calls `sign`, so no hop after one to another origin sends the
+ * access token.
+ *
+ * In a page, the browser follows the redirects, since `manual` hides `Location`. Each request then
+ * sends the first request's headers. An `init.redirect` other than `follow` goes to `fn` as it is.
  *
  * @throws {TypeError} For a redirect to a URL other than `http:` or `https:`, to a URL with a
  * username or password, to another origin with `init.mode` `same-origin`, or after 20 redirects.
@@ -643,6 +665,18 @@ export async function tokenFetch(
         'proxy-authorization',
       ])
         headers.delete(name)
+    // A DPoP proof names one URL and method, and an API accepts each proof once, so the next request
+    // at the same origin sends a new one. After a hop to another origin, the request holds no proof,
+    // and no later hop restores the access token.
+    else if (options.sign && headers.has('dpop'))
+      for (const [name, value] of Object.entries(
+        await options.sign({
+          method,
+          nonce: response.headers.get('dpop-nonce') || undefined,
+          url: next,
+        }),
+      ))
+        headers.set(name, value)
     if (referring) {
       // The referrer that a request sends is the referrer of the next (Fetch standard, "main
       // fetch"), so a later policy never restores what an earlier policy removed.
@@ -677,6 +711,19 @@ export declare namespace tokenFetch {
   type Options = {
     /** The request's options, with the headers of the access token. */
     init: Init
+    /**
+     * Returns the headers of the access token for a request after a redirect to the same origin,
+     * such as a new `DPoP` proof for its method and URL. Absent, each request sends the headers of
+     * `init`.
+     */
+    sign?:
+      | ((options: {
+          method: string
+          /** The `DPoP-Nonce` header of the redirect, or `undefined` if it has none. */
+          nonce: string | undefined
+          url: URL
+        }) => Promise<Record<string, string>>)
+      | undefined
     /** The URL of the request. */
     url: URL
   }
@@ -1095,7 +1142,8 @@ async function readBody(response: Response): Promise<unknown> {
     if (new TextEncoder().encode(text).byteLength > refusalBodyLimit)
       return undefined
     try {
-      return JSON.parse(text) as unknown
+      // React Native can keep the byte order mark that TextDecoder strips from a stream.
+      return JSON.parse(text.replace(/^\uFEFF/, '')) as unknown
     } catch {
       return undefined
     }
@@ -1155,11 +1203,16 @@ export function resendable(body: RequestInit['body']) {
   )
     return true
 
-  // An iframe has its own ArrayBuffer constructor. The getter checks the buffer itself, unlike
+  // An iframe has its own constructors. The native getters check the body itself, unlike
   // a string tag, which a stream can also supply.
   try {
     Reflect.get(ArrayBuffer.prototype, 'byteLength', body)
     return true
+  } catch {
+    // Not an ArrayBuffer.
+  }
+  try {
+    return typeof Reflect.get(Blob.prototype, 'size', body) === 'number'
   } catch {
     return false
   }
@@ -1200,7 +1253,7 @@ export function unbound(
 
 /**
  * Returns the `DPoP` header of a request to `path` with the instance's DPoP key, or no header
- * without one.
+ * without one. The proof names `path` at Tempo ID's issuer, as Tempo ID checks it.
  */
 export async function dpop(
   auth: Accounts.Config,
@@ -1212,7 +1265,8 @@ export async function dpop(
       accessToken: options.accessToken,
       issuer: true,
       method: options.method,
-      url: new URL(options.path, auth.url),
+      // Tempo ID compares `htu` with its public issuer, which `url` can reach at another address.
+      url: issuerUrl(auth, options.path),
     }),
   }
 }

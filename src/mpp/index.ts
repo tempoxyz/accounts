@@ -393,7 +393,7 @@ type Turn = {
  * [mppx](https://github.com/wevm/mppx). The access key of the instance's session signs every
  * charge, proof, and voucher, so none reaches the account's owner. Each member reads the instance's
  * session at each payment, and `fetch` loads the stored session first, such as after a reload.
- * An abort of the request's signal rejects a charge also while its read of the store stalls.
+ * An abort rejects the request even during the first session read. Other calls still await that read.
  *
  * - `accounts.fetch`: `fetch` that pays each charge an endpoint challenges for, with the access key
  *   of the instance's session, and in a browser each subscription.
@@ -918,9 +918,16 @@ export function mpp(options: mpp.Options = {}) {
         options: { resend?: boolean | undefined } = {},
       ) {
         if (!scope) return undefined
-        const read = async () => {
+        // An abort of `signal` rejects the wait at once, also while the access token waits for its
+        // refresh, as `session.fetch` does. The refresh continues for other calls. An aborted
+        // signal starts no read, whose rejection no caller would handle.
+        const read = async (signal?: AbortSignal) => {
+          if (signal?.aborted) throw Retry.aborted(signal)
           if (ended()) throw new Accounts.SignedOutError()
-          const accessToken = await instance.session.accessToken()
+          const accessToken = await Retry.abortable(
+            instance.session.accessToken(),
+            { signal },
+          )
           if (ended()) throw new Accounts.SignedOutError()
           return accessToken
         }
@@ -957,12 +964,21 @@ export function mpp(options: mpp.Options = {}) {
             // identity.
             const held = context.session.get()
             if (held && !Session.tempoId(held) && !ended()) return request
-            const accessToken = await read().catch((error: unknown) => {
-              // A request with a credential, such as the paid retry of a pushed transfer or a
-              // session manager's close, still goes out, without the tokens it can no longer read.
-              if (attempt.challenge || paid(request)) return undefined
-              throw error
-            })
+            const accessToken = await read(request.signal).catch(
+              (error: unknown) => {
+                // A request with a credential, such as the paid retry of a pushed transfer or a
+                // session manager's close, still goes out, without the tokens it can no longer
+                // read. An aborted request goes out in no case. It rejects with the abort's reason
+                // and cancels its body, as `fetch` does, so a streamed body releases its source.
+                if (request.signal.aborted) {
+                  const reason = Retry.aborted(request.signal)
+                  request.body?.cancel(reason).catch(() => {})
+                  throw reason
+                }
+                if (attempt.challenge || paid(request)) return undefined
+                throw error
+              },
+            )
             if (accessToken === undefined) return request
             // mppx signs without a nonce. With a nonce, let it attach the ID token but leave
             // the signature to Api.tokenHeaders, so each request signs only once.
@@ -1482,8 +1498,13 @@ export function mpp(options: mpp.Options = {}) {
        * for the second read. A session that the read adopts runs the sign-in hooks of plugins.
        */
       async function load(options: { signal?: AbortSignal | undefined } = {}) {
-        if ((await PaymentSession.empty(context)) || context.session.get())
-          return
+        const { signal } = options
+        if (signal?.aborted) throw Retry.aborted(signal)
+        // Other calls share the first read. An abort ends only this request's wait.
+        const empty = await Retry.abortable(PaymentSession.empty(context), {
+          signal,
+        })
+        if (empty || context.session.get()) return
         if (messaged(instance.config.store)) return
         await Retry.abortable(
           context.session.reload({ hooks: true }).catch(() => undefined),
@@ -1502,12 +1523,12 @@ export function mpp(options: mpp.Options = {}) {
             // `init`, so a getter that answers another body later decides nothing.
             const init = request && membersOf(request)
             if (!overrides.session && !overrides.account)
-              await load({ signal: signalOf(input, init) })
+              await load({ signal: SessionManager.signalOf(input, init) })
             // A fixed session signs for a backend, which shows no screen.
             if (overrides.session)
               return payer(overrides, {
                 resend: copyable(input, init),
-                signal: signalOf(input, init),
+                signal: SessionManager.signalOf(input, init),
               })
                 .fetch(input, init)
                 .catch((error: unknown) => {
@@ -1534,7 +1555,7 @@ export function mpp(options: mpp.Options = {}) {
                   balance,
                   page: true,
                   resend: copyable(input, init),
-                  signal: signalOf(input, init),
+                  signal: SessionManager.signalOf(input, init),
                 }).fetch(input, tracked)
               } catch (error) {
                 if (shortfall(error)) balance = false
@@ -1550,7 +1571,7 @@ export function mpp(options: mpp.Options = {}) {
                 : ['accessKey', 'balance', 'limit'],
               overrides,
               replayable: () => !sent && resendable(input, init),
-              signal: signalOf(input, init),
+              signal: SessionManager.signalOf(input, init),
             }).catch((error: unknown) => {
               throw revoked(error)
             })
@@ -1577,12 +1598,19 @@ export function mpp(options: mpp.Options = {}) {
               return guarded({ maxDeposit, overrides, parameters })
             // The instance reads its stored session only at `load`, such as after a restart, so the
             // manager loads it at its first request, as `fetch` does.
-            return SessionManager.deferred(async () => {
+            return SessionManager.deferred(async (waiting) => {
               // A session in memory before the load, such as after a read of the session since the
               // manager's creation, returns without a store read, so the first request reads it.
               const loaded = !context.session.get()
               await load()
-              return guarded({ loaded, maxDeposit, overrides, parameters })
+              // Only a call that waits on the load skips its store read. After the aborts of all
+              // waiting calls, a later request reads the store.
+              return guarded({
+                loaded: loaded && waiting(),
+                maxDeposit,
+                overrides,
+                parameters,
+              })
             })
           },
         }
@@ -1727,14 +1755,18 @@ export function mpp(options: mpp.Options = {}) {
         // timeout, keeps the instance's session, as the core actions' reloads do. A browser's
         // tabs, and the instances on a `local` store with `connect`, receive each sign-out as a
         // message, whose handler also runs the plugins' hooks, so they read nothing.
-        const checkStored = async () => {
+        const checkStored = async (signal: AbortSignal | undefined) => {
+          // A call that aborts still spends the exemption, so the next call reads the store.
+          const exempt = fresh
+          fresh = false
+          if (signal?.aborted) throw Retry.aborted(signal)
           check()
           if (messaged(instance.config.store)) return
-          if (fresh) {
-            fresh = false
-            return
-          }
-          await context.session.reload().catch(() => undefined)
+          if (exempt) return
+          await Retry.abortable(
+            context.session.reload().catch(() => undefined),
+            { signal },
+          )
           check()
         }
         // The calls of `close` in progress. Their final voucher signs the amount spent, so the access
@@ -1760,12 +1792,18 @@ export function mpp(options: mpp.Options = {}) {
             'replayable' | 'signal'
           > = {},
         ) =>
-          retried(send, {
-            ...request,
-            accessKey,
-            kinds: ['balance'],
-            overrides,
-          })
+          retried(
+            async () => {
+              await checkStored(request.signal)
+              return send()
+            },
+            {
+              ...request,
+              accessKey,
+              kinds: ['balance'],
+              overrides,
+            },
+          )
         // The manager's getters read its own state, so the guard inherits them.
         return Object.create(manager, {
           close: {
@@ -1780,29 +1818,17 @@ export function mpp(options: mpp.Options = {}) {
           },
           fetch: {
             value: (...args: Parameters<mpp.SessionManager['fetch']>) =>
-              funded(
-                async () => {
-                  await checkStored()
-                  return manager.fetch(...args)
-                },
-                {
-                  replayable: () => resendable(...args),
-                  signal: signalOf(...args),
-                },
-              ).catch(rethrow),
+              funded(() => manager.fetch(...args), {
+                replayable: () => resendable(...args),
+                signal: SessionManager.signalOf(...args),
+              }).catch(rethrow),
           },
           sse: {
             value: (...args: Parameters<mpp.SessionManager['sse']>) =>
-              funded(
-                async () => {
-                  await checkStored()
-                  return manager.sse(...args)
-                },
-                {
-                  replayable: () => resendable(...args),
-                  signal: signalOf(...args),
-                },
-              ).catch(rethrow),
+              funded(() => manager.sse(...args), {
+                replayable: () => resendable(...args),
+                signal: SessionManager.signalOf(...args),
+              }).catch(rethrow),
           },
           topUp: {
             value: (...args: Parameters<mpp.SessionManager['topUp']>) => {
@@ -1810,7 +1836,6 @@ export function mpp(options: mpp.Options = {}) {
               // channel while the deposit page shows, and the retry must not top up that one.
               const channelId = manager.channelId
               return funded(async () => {
-                await checkStored()
                 if (manager.channelId !== channelId)
                   throw new Error(
                     "Invalid top-up: the session's channel changed while the top-up waited. Call `topUp` again, which tops up the current channel.",
@@ -1821,13 +1846,9 @@ export function mpp(options: mpp.Options = {}) {
           },
           ws: {
             value: (...args: Parameters<mpp.SessionManager['ws']>) =>
-              funded(
-                async () => {
-                  await checkStored()
-                  return manager.ws(...args)
-                },
-                { signal: args[1]?.signal },
-              ).catch(rethrow),
+              funded(() => manager.ws(...args), {
+                signal: args[1]?.signal,
+              }).catch(rethrow),
           },
         }) as mpp.SessionManager
       }
@@ -1996,7 +2017,7 @@ export declare namespace mpp {
      * An abort of a request's `signal`, as of the `signal` of `retry`, rejects the payment with the
      * signal's reason. The screen closes once no payment or transaction waits on it, so a screen
      * that another payment shares stays open. A session manager's `fetch`, `sse`, and `ws` take the
-     * `signal` of their `init`.
+     * `signal` of their `init`. An abort also ends the wait for the session manager's store read.
      *
      * A screen stays open while the instance's session can change, such as through a sign-in in
      * another tab. If the session then names another user, or holds no access key of the Tempo
@@ -3150,7 +3171,7 @@ function create(options: {
     const call = (
       payload.init as { [turnOf]?: Turn | undefined } | undefined
     )?.[turnOf]
-    const signal = signalOf(payload.input, payload.init)
+    const signal = SessionManager.signalOf(payload.input, payload.init)
     // A selected offer's failure keeps its own error, so the request reads no other chain.
     if (call) call.offers = undefined
     if (call) {
@@ -3175,7 +3196,7 @@ function create(options: {
       },
       {
         keyAuthorizationManager: keyed.keyAuthorizationManager,
-        signal: signalOf(payload.input, payload.init),
+        signal: SessionManager.signalOf(payload.input, payload.init),
       },
     )
     return undefined
@@ -3250,7 +3271,10 @@ function create(options: {
 
   /**
    * Returns the receipt read of the transaction of a charge's credential, which reads the chain at
-   * most once. Returns `undefined` for a credential that names no transaction.
+   * most once. A receipt records the registration that the transaction attached, since the chain
+   * applies the key authorization of each transaction that it includes, also of one that reverts.
+   * So the next charge attaches no key authorization, which the node refuses. Returns `undefined`
+   * for a credential that names no transaction.
    */
   function receiptOf(serialized: string): Inclusion | undefined {
     const signed = transaction(serialized)
@@ -3260,7 +3284,12 @@ function create(options: {
     const receipt: Inclusion = {
       read() {
         pending ??= getTransactionReceipt(client, { hash: signed.hash }).then(
-          (value) => ({ receipt: value }),
+          (value) => {
+            // The receipt is the chain's own, so the registration needs no read to confirm it.
+            if (signed.keyAuthorization)
+              landed(signed.serialized, () => Promise.resolve(true))
+            return { receipt: value }
+          },
           (error: unknown) => ({ error }),
         )
         return pending
@@ -3491,7 +3520,7 @@ function create(options: {
         .catch(async (error: unknown) => {
           if (!call.sent) call.end?.()
           // Viem wraps the reason of an abort before a signature in its own error.
-          const signal = signalOf(input, init)
+          const signal = SessionManager.signalOf(input, init)
           if (signal?.aborted && !call.sent) throw signal.reason
           throw (
             elsewhere(call) ??
@@ -3909,14 +3938,6 @@ function resendable(input: RequestInfo | URL, init?: { body?: unknown }) {
     !(init?.body instanceof ReadableStream) &&
     !(input instanceof Request && input.bodyUsed)
   )
-}
-
-/** Returns the abort signal of a request: the one of its `init`, or else of its `Request`. */
-function signalOf(
-  input: RequestInfo | URL | undefined,
-  init?: { signal?: AbortSignal | null | undefined },
-) {
-  return init?.signal ?? (input instanceof Request ? input.signal : undefined)
 }
 
 /**

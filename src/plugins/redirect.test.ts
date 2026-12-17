@@ -10,7 +10,8 @@ import * as Fs from 'node:fs'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { Base64 } from 'ox'
+import { Base64, PublicKey, Secp256k1 } from 'ox'
+import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
@@ -217,6 +218,437 @@ describe('redirect', () => {
             "token": "0x20C0000000000000000000000000000000000000",
           },
         ],
+      }
+    `)
+  })
+
+  test('reads the access key on the stored chain for a system browser sign-in', async () => {
+    const reads: number[] = []
+    const limits: string[] = []
+    const memory = Store.memory()
+    let markers = 0
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        if (key.startsWith('tempo-id:signed-out:')) markers++
+        return memory.getItem(key)
+      },
+    })
+    const options = {
+      chain: 4217,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            const encoded = new URL(url).searchParams.get('key_authorization')!
+            const authorization = JSON.parse(
+              Buffer.from(encoded, 'base64url').toString(),
+            ) as {
+              limits: { limit: string }[]
+            }
+            limits.push(authorization.limits[0]!.limit)
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } satisfies Accounts.create.Options
+    await Accounts.create(options).switchChain({ chainId: 42431 })
+    const accounts = Accounts.create({
+      ...options,
+      accessKey: (): Permissions.Permissions => {
+        const chain = accounts.chain.get()
+        reads.push(chain)
+        const limit = chain === 42431 ? '1' : '100'
+        return { expiry: '1d', limits: [{ limit, token: 'ousd' }] }
+      },
+    })
+
+    await Promise.all([accounts.redirect.signIn(), accounts.redirect.signIn()])
+
+    expect({ limits, markers, reads }).toMatchInlineSnapshot(`
+      {
+        "limits": [
+          "0xf4240",
+        ],
+        "markers": 1,
+        "reads": [
+          42431,
+          42431,
+        ],
+      }
+    `)
+  })
+
+  test('keeps default permissions on their selected chain beside an explicit request for equal permissions', async () => {
+    const flag = Promise.withResolvers<void>()
+    const memory = Store.memory()
+    const limit: Permissions.Limit = { limit: '1', token: 'ousd' }
+    const reads: number[] = []
+    const requests: { chainId: string; limit: string }[] = []
+    const accounts = Accounts.create({
+      accessKey: (): Permissions.Permissions => {
+        const chain = accounts.chain.get()
+        reads.push(chain)
+        return { expiry: '1d', limits: [limit] }
+      },
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            const encoded = new URL(url).searchParams.get('key_authorization')!
+            const { chainId, limits } = JSON.parse(
+              Buffer.from(encoded, 'base64url').toString(),
+            ) as { chainId: string; limits: { limit: string }[] }
+            requests.push({ chainId, limit: limits[0]!.limit })
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          if (key.startsWith('tempo-id:signed-out:')) await flag.promise
+          return memory.getItem(key)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const explicit = accounts.redirect.signIn({
+      accessKey: { expiry: '1d', limits: [{ limit: '1', token: 'ousd' }] },
+    })
+    const pending = accounts.redirect.signIn()
+    await expect.poll(() => reads.length).toBe(1)
+    limit.limit = '100'
+    await accounts.switchChain({ chainId: 4217 })
+    flag.resolve()
+    await Promise.all([explicit, pending])
+
+    expect({
+      reads,
+      requests: requests.sort((a, b) => a.chainId.localeCompare(b.chainId)),
+    }).toMatchInlineSnapshot(`
+      {
+        "reads": [
+          42431,
+        ],
+        "requests": [
+          {
+            "chainId": "0x1079",
+            "limit": "0xf4240",
+          },
+          {
+            "chainId": "0xa5bf",
+            "limit": "0xf4240",
+          },
+        ],
+      }
+    `)
+  })
+
+  test('reads a distinct sign-in’s login hint beside the pending chain selection', async () => {
+    const chain = Promise.withResolvers<void>()
+    const memory = Store.memory()
+    const hints: (string | null)[] = []
+    let reads = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            hints.push(new URL(url).searchParams.get('login_hint'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          if (key.endsWith(':chain')) await chain.promise
+          if (key.startsWith('tempo-id:login-hint:')) reads++
+          return memory.getItem(key)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({
+      challenge: 'first',
+      loginHint: 'alice@example.com',
+    })
+    const second = accounts.redirect.signIn({ challenge: 'second' })
+    const beforeSelection = reads
+    chain.resolve()
+    await Promise.all([first, second])
+
+    expect({
+      beforeSelection,
+      hints: hints.sort((a, b) => String(a).localeCompare(String(b))),
+      reads,
+    }).toMatchInlineSnapshot(`
+      {
+        "beforeSelection": 1,
+        "hints": [
+          "alice@example.com",
+          null,
+        ],
+        "reads": 1,
+      }
+    `)
+  })
+
+  test('reads a peer’s sign-out before a distinct silent sign-in while the first request is pending', async () => {
+    const chain = Promise.withResolvers<void>()
+    const firstRead = Promise.withResolvers<void>()
+    let cold = true
+    const memory = Store.memory()
+    const prompts: (string | null)[] = []
+    const reads: string[] = []
+    const store = Store.from({
+      async getItem(key) {
+        // Hold the first response, not the state of the store: a peer can still write to it.
+        const value = memory.getItem(key)
+        if (key.endsWith(':chain') && cold) {
+          cold = false
+          await chain.promise
+        }
+        const entry = key.split(':')[1]!
+        if (entry === 'signed-out' || entry === 'signed-out-answered') {
+          const first = !reads.includes(entry)
+          reads.push(entry)
+          if (first) await firstRead.promise
+        }
+        return value
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const options = {
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } satisfies Accounts.create.Options
+    const peer = Accounts.create(options)
+    const accounts = Accounts.create(options)
+
+    const first = accounts.redirect.signIn({ accessKey: false })
+    await peer.signOut()
+    const silent = accounts.redirect.signIn({ prompt: 'none' })
+    chain.resolve()
+    firstRead.resolve()
+    await Promise.all([first, silent])
+
+    expect({ prompts, reads }).toMatchInlineSnapshot(`
+      {
+        "prompts": [
+          null,
+        ],
+        "reads": [
+          "signed-out",
+          "signed-out-answered",
+          "signed-out",
+          "signed-out-answered",
+        ],
+      }
+    `)
+  })
+
+  test('joins the original cold sign-in when a retry starts outside its join interval', async () => {
+    const chain = Promise.withResolvers<void>()
+    const memory = Store.memory()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          if (key.endsWith(':chain')) await chain.promise
+          return memory.getItem(key)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn()
+    const second = accounts.redirect.signIn()
+    const at = Date.now()
+    await expect
+      .poll(() => Date.now() - at, { interval: 100, timeout: 3000 })
+      .toBeGreaterThanOrEqual(1000)
+    const retry = accounts.redirect.signIn()
+    chain.resolve()
+    await Promise.all([first, second, retry])
+
+    expect(opens).toMatchInlineSnapshot(`2`)
+  })
+
+  test('keeps each account named by the default addressed access key', async () => {
+    const accountsNamed = [
+      '0x1111111111111111111111111111111111111111',
+      '0x2222222222222222222222222222222222222222',
+    ] as const
+    const requests: { account: string; keyType: string; witness: string }[] = []
+    let reads = 0
+    const accounts = Accounts.create({
+      accessKey() {
+        const access = accountsNamed[reads++]!
+        const permissions = {
+          address: '0x3333333333333333333333333333333333333333',
+          expiry: '1d',
+          limits: [{ limit: '1', token: 'ousd' }],
+        } satisfies Permissions.WithAddress
+        Object.setPrototypeOf(permissions, {
+          get access() {
+            return access
+          },
+          type: 'p256',
+          witness: `0x${'44'.repeat(32)}`,
+        })
+        return permissions
+      },
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            const encoded = new URL(url).searchParams.get('key_authorization')!
+            const { account, keyType, witness } = JSON.parse(
+              Buffer.from(encoded, 'base64url').toString(),
+            ) as (typeof requests)[number]
+            requests.push({ account, keyType, witness })
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await Promise.all([accounts.redirect.signIn(), accounts.redirect.signIn()])
+
+    expect(requests.sort((a, b) => a.account.localeCompare(b.account)))
+      .toMatchInlineSnapshot(`
+        [
+          {
+            "account": "0x1111111111111111111111111111111111111111",
+            "keyType": "p256",
+            "witness": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          },
+          {
+            "account": "0x2222222222222222222222222222222222222222",
+            "keyType": "p256",
+            "witness": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          },
+        ]
+      `)
+  })
+
+  test('uses the default access key’s signer before its public key', async () => {
+    const account = Account.fromSecp256k1(Secp256k1.randomPrivateKey(), {
+      access: '0x1111111111111111111111111111111111111111',
+    })
+    const publicKey = PublicKey.toHex(
+      Secp256k1.getPublicKey({ privateKey: Secp256k1.randomPrivateKey() }),
+    )
+    const requests: { owner: string; signer: boolean }[] = []
+    const accounts = Accounts.create({
+      accessKey: () => ({
+        account,
+        expiry: '1d',
+        limits: [{ limit: '1', token: 'ousd' }],
+        publicKey,
+      }),
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            const encoded = new URL(url).searchParams.get('key_authorization')!
+            const authorization = JSON.parse(
+              Buffer.from(encoded, 'base64url').toString(),
+            ) as { account: string; address: string }
+            requests.push({
+              owner: authorization.account,
+              signer: authorization.address === account.accessKeyAddress,
+            })
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await accounts.redirect.signIn()
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        {
+          "owner": "0x1111111111111111111111111111111111111111",
+          "signer": true,
+        },
+      ]
+    `)
+  })
+
+  test('reads the access key once for a system browser sign-in', async () => {
+    let reads = 0
+    let opens = 0
+    const accounts = Accounts.create({
+      accessKey: () => {
+        reads++
+        return { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] }
+      },
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await accounts.redirect.signIn()
+
+    expect({ opens, reads }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "reads": 1,
       }
     `)
   })

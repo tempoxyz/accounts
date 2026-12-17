@@ -1029,6 +1029,50 @@ describe('backend', () => {
     `)
   })
 
+  test('disconnect names the path at the issuer in the DPoP proof, when `url` reaches Tempo ID at another address', async () => {
+    const dpop = await Dpop.create()
+    const accessToken = boundToken(dpop)
+    const proofs: string[] = []
+    // A proxy of Tempo ID, whose public issuer is `https://id.example.com`.
+    const server = Http.createServer((request, response) => {
+      const proof = String(request.headers.dpop ?? '')
+      const { htu } = JSON.parse(
+        Base64.toString(proof.split('.')[1] ?? ''),
+      ) as { htu?: string | undefined }
+      proofs.push(`${request.method} ${request.url} htu=${htu}`)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end('{"remaining":[]}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop,
+      issuer: 'https://id.example.com',
+      plugins: [backend({ store: Store.memory() })],
+      url: `http://127.0.0.1:${port}`,
+    })
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 3600 }), accessToken },
+    })
+
+    const report = await accounts.backend.disconnect({ id })
+
+    expect({ proofs, report }).toMatchInlineSnapshot(`
+      {
+        "proofs": [
+          "POST /v1/connection/disconnect htu=https://id.example.com/v1/connection/disconnect",
+        ],
+        "report": {
+          "remaining": [],
+        },
+      }
+    `)
+  })
+
   test('ends a session with sid only while the session names that sid, so a session that replaced it under its ID stays', async () => {
     const accounts = instance({ store: Store.memory() })
     const part = (value: unknown) =>
