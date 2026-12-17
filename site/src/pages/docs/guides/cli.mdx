@@ -726,8 +726,6 @@ export const accounts = Accounts.create({
 
 A server cannot hold one request open until the user approves. <SourceLink name="authorize" path="src/plugins/device.ts">`device.authorize`</SourceLink> starts the grant in one request, and <SourceLink name="poll" path="src/plugins/device.ts">`device.poll`</SourceLink> sends one poll in each later request.
 
-After a restart, `device.authorize` uses the chain that `switchChain` saved. The program need not read the session first.
-
 Neither call sets a session. <SourceLink name="poll" path="src/plugins/device.ts">`poll`</SourceLink> names the access key of <SourceLink name="authorize" path="src/plugins/device.ts">`authorize`</SourceLink> again, so the server generates the access key, and keeps its private key with the device code until the code expires.
 
 :::note
