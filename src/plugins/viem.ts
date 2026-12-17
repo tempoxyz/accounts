@@ -3047,16 +3047,18 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // The new access key holds no spend, so only the whole limit decides its limit, also for
           // a call whose spend the rest of another call's new access key did not hold.
           const limits = current.keyAuthorization.limits
-          // The node's bare refusal, with no revert data, refuses the fee. A new access key holds the
-          // tokens of the old one's limits, so it pays no fee in a token outside them. A refusal with
-          // revert data names a spent limit, which a new access key resolves, also when a sponsor that
-          // the plugin's `transport` reaches pays the fee.
+          // The node's bare refusal, with no revert data, refuses the fee, so only the limit of the fee
+          // token counts. A new access key holds the tokens of the old one's limits, so it pays no fee
+          // in a token outside them. A refusal with revert data names a spent limit, which a new
+          // access key resolves, also when a sponsor that the plugin's `transport` reaches pays the fee.
+          const refusedFee =
+            Retry.bare(error) === 'SpendingLimitExceeded' && !sponsored
+              ? feeToken
+              : undefined
           if (
-            Retry.bare(error) === 'SpendingLimitExceeded' &&
-            !sponsored &&
-            feeToken &&
+            refusedFee &&
             limits?.length &&
-            !limits.some((entry) => Address.isEqual(entry.token, feeToken))
+            !limits.some((entry) => Address.isEqual(entry.token, refusedFee))
           )
             throw error
           const within = Retry.within(limits, {
@@ -3095,7 +3097,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   chainId,
                   limits: Retry.counted(current.keyAuthorization, {
                     refused: requested ? undefined : named,
-                  }),
+                  }).filter(
+                    (entry) =>
+                      !refusedFee || Address.isEqual(entry.token, refusedFee),
+                  ),
                   transport,
                 }).catch(() => true))))
           )
