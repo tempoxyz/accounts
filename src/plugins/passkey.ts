@@ -50,14 +50,16 @@ export function passkey(options: passkey.Options = {}) {
       // The read that runs, which concurrent calls of `available` and `prepare` share. A settled read
       // clears it, so a later call reads the realms again.
       let reading: { promise: Promise<boolean>; startedAt: number } | undefined
-      // The read that returned `true`. The page's origin and the app's realms stay for the
-      // instance, so a later call, such as the prepared sign-in of the form after a sign-out, sends no
-      // read before its options. `false` also follows a failed read, so each later call reads again.
-      let confirmed: Promise<boolean> | undefined
+      // The read that returned `true`, with the Tempo ID and the app that it read. The page's origin
+      // stays, so a later call for the same `url` and `clientId`, such as the prepared sign-in of the
+      // form after a sign-out, sends no read before its options. `false` also follows a failed read,
+      // so each later call reads again.
+      let confirmed: { key: string; promise: Promise<boolean> } | undefined
 
       // Returns the read of `GET /v1/realms` that returned `true`, the read that runs, or starts one.
       function read(): Promise<boolean> {
-        if (confirmed) return confirmed
+        const key = JSON.stringify([config.url, config.clientId])
+        if (confirmed?.key === key) return confirmed.promise
         // A request without a response never settles, so a call after `sharedReadLifetime`
         // sends its own request, and a stalled read holds no later call.
         const startedAt = Date.now()
@@ -77,7 +79,7 @@ export function passkey(options: passkey.Options = {}) {
           if (reading === entry) reading = undefined
         }
         void entry.promise.then((passkeys) => {
-          if (passkeys) confirmed = entry.promise
+          if (passkeys) confirmed = { key, promise: entry.promise }
           clear()
         }, clear)
         return entry.promise
@@ -192,9 +194,11 @@ export function passkey(options: passkey.Options = {}) {
         /**
          * Returns whether a passkey sign-in runs on this page, from `GET /v1/realms`. Never rejects.
          * Concurrent calls, such as the two effects of a React StrictMode mount, share one request
-         * for up to 5 seconds after it starts, also with `passkey.prepare`. After a read returns
-         * `true`, each later call returns `true` with no request, so the sign-in form that shows
-         * after a `signOut` prepares its options in one round. After `false`, a later call reads again.
+         * for up to 5 seconds after it starts, also with `passkey.prepare`.
+         *
+         * A read that returns `true` answers each later call with no request, until the instance's
+         * `url` or `clientId` changes. The sign-in form after a `signOut` then prepares its options
+         * in one round. After `false`, a later call reads again.
          *
          * @example
          * ```ts
@@ -928,8 +932,10 @@ export declare namespace passkey {
        * Whether a passkey sign-in runs on this page, if the app knows it, such as a first-party app
        * on its own origin. The handle then sends no `GET /v1/realms`. With `true`, it requests the
        * options at once. With `false`, it requests no options until its `signIn`. Absent, the
-       * handle shares the read of `passkey.available`, also one that runs, and after a read that
-       * returned `true` requests the options at once.
+       * handle shares the read of `passkey.available`, also one that runs.
+       *
+       * Absent, after a read of `passkey.available` that returned `true`, the handle requests the
+       * options at once.
        */
       available?: boolean | undefined
     }

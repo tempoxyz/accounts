@@ -553,18 +553,29 @@ describe('passkey', () => {
       url: `http://127.0.0.1:${port}`,
     })
 
-    const first = await accounts.passkey.available()
-    const later = await accounts.passkey.available()
-    const prepared = accounts.passkey.prepare({ accessKey: false })
-    const available = await prepared.available
-    await expect.poll(() => paths.at(-1)).toBe('/v1/auth/passkey/options')
-    server.close()
+    const result = await (async () => {
+      try {
+        const first = await accounts.passkey.available()
+        const later = await accounts.passkey.available()
+        const prepared = accounts.passkey.prepare({ accessKey: false })
+        const available = await prepared.available
+        await expect.poll(() => paths.at(-1)).toBe('/v1/auth/passkey/options')
+        // Another Tempo ID has realms of its own, so its first call reads them. The closed port
+        // answers nothing, so the read returns `false`.
+        accounts.config.url = 'http://127.0.0.1:9'
+        const moved = await accounts.passkey.available()
+        return { available, first, later, moved }
+      } finally {
+        server.close()
+      }
+    })()
 
-    expect({ available, first, later }).toMatchInlineSnapshot(`
+    expect(result).toMatchInlineSnapshot(`
       {
         "available": true,
         "first": true,
         "later": true,
+        "moved": false,
       }
     `)
     expect(paths).toMatchInlineSnapshot(`
