@@ -69,7 +69,7 @@ The [`mobile`](https://github.com/tempoxyz/accounts/tree/main/examples/mobile) e
 
 <SourceLink name="expo" path="src/plugins/expo.ts">`expo`</SourceLink> returns two plugins. The first sets the instance's store to the secure store, and its <SourceLink name="expo.redirectUri" path="src/plugins/expo.ts">`redirectUri`</SourceLink> on the app's scheme. The second is the <SourceLink name="redirect" path="src/plugins/redirect.ts">`redirect`</SourceLink> plugin, whose sign-in opens the sheet.
 
-`Accounts` comes from `accounts/lite`, whose <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> adds no default plugin. Metro puts each dynamic import in the one bundle of the app, so the default plugins of `accounts` add about 400 kB of minified code.
+Metro puts each dynamic import in the one bundle of the app. The default plugins of the root entry would add about 400 kB of minified code, so the snippet imports from the lite entry.
 
 ```ts [tempo.config.ts]
 import { expo } from 'accounts/expo'
