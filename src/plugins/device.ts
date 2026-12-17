@@ -8,6 +8,7 @@ import * as DeviceActions from '../actions/device.js'
 import type * as Funding from '../internal/Funding.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
+import * as Retry from '../internal/viem/Retry.js'
 import * as Plugin from '../Plugin.js'
 import type { Permissions, WithAccount } from '../Permissions.js'
 import type * as Session from '../Session.js'
@@ -164,7 +165,8 @@ export function device(options: device.Options = {}) {
         /**
          * Starts the device grant for an access key, and returns its code and the device code that
          * `poll` redeems. Sets no session, so a backend can start the grant in one request and poll
-         * in later ones. Keep `deviceCode` as secret as a session until the code expires.
+         * in later ones. The grant uses the stored chain selection, as `device.signIn` does.
+         * Keep `deviceCode` as secret as a session until the code expires.
          *
          * @throws {Accounts.RequestError} When Tempo ID refuses the code request, or the code request
          *   receives no response, as `device.signIn` lists.
@@ -192,6 +194,13 @@ export function device(options: device.Options = {}) {
         async authorize(
           parameters: device.authorize.Parameters,
         ): Promise<device.authorize.ReturnType> {
+          await Retry.abortable(
+            context.chain.load().catch(() => undefined),
+            {
+              signal: parameters.signal,
+            },
+          )
+
           // A claim's access key takes the instance's access key, or the default one.
           const grant = await DeviceActions.authorize(context.config, {
             ...parameters,
