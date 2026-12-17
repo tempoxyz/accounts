@@ -6,7 +6,6 @@
  */
 import * as Fs from 'node:fs'
 import * as Http from 'node:http'
-import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { P256, PublicKey, Secp256k1 } from 'ox'
@@ -543,7 +542,7 @@ describe('passkey', () => {
       response.end(JSON.stringify({ passkeys: true }))
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const { port } = server.address() as AddressInfo
+    const { port } = server.address() as { port: number }
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
@@ -600,7 +599,7 @@ describe('passkey', () => {
       )
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const { port } = server.address() as AddressInfo
+    const { port } = server.address() as { port: number }
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://a.example',
@@ -641,7 +640,7 @@ describe('passkey', () => {
       response.end(JSON.stringify({ passkeys: true }))
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const { port } = server.address() as AddressInfo
+    const { port } = server.address() as { port: number }
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
