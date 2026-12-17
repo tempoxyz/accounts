@@ -474,6 +474,7 @@ async function sign(
             : async (signal) => (message = await source(signal)),
         // The signature keeps no token, so the request names no resource and keeps the frame.
         resource: [],
+        session: false,
         scope: auth.scope
           .split(' ')
           .filter((entry) => entry !== 'offline_access')
@@ -506,6 +507,7 @@ async function authorize<
     deferred: defers,
     mode: requested = 'iframe',
     retried,
+    session,
     settle,
     signal,
     timeout = 10_000,
@@ -814,7 +816,10 @@ async function authorize<
     (redirectModule ?? import('./redirect.js')).catch(
       () => import('./redirect.js'),
     )
-  // Whether the call signed the user in, so the page shows the session and preloads no frame.
+  // Whether the call set a session of the instance, so the page shows the session and preloads no
+  // frame. The plugin loads one once that session ends. It follows no session of a backend, and
+  // `signMessage` sets none, so their ends still preload one.
+  const sets = backend === undefined && session !== false
   let authorized = false
   try {
     // Tempo ID's pages in a popup window show their compact screens, as OpenID Connect's
@@ -998,7 +1003,7 @@ async function authorize<
           replaced,
         ])
       dropped(auth, { authorization, signal })
-      authorized = true
+      authorized = sets
       return { authorization, funding }
     }
     const callbackUrl = new URL(callback.url)
@@ -1036,7 +1041,7 @@ async function authorize<
       ])
     // A signal that aborts as the redemption settles still rejects the call.
     dropped(auth, { authorization, signal })
-    authorized = true
+    authorized = sets
     return { authorization, funding }
   } finally {
     ending.abort()
@@ -1072,7 +1077,7 @@ async function authorize<
       sheet?.close()
       // A browser without IntersectionObserver v2 signs in to an app that Tempo ID does not trust
       // through a popup, so it preloads no frame for that app again. A preload that the page asked
-      // for during the sign-in loads now, unless the sign-in returned a session.
+      // for during the sign-in loads now, unless the sign-in set a session of the instance.
       const usable = visibility() || trusted !== false
       const next = queued ?? entry?.options
       if (preloads && next && usable && !machines.entry(actor.getSnapshot()))
@@ -1284,6 +1289,8 @@ declare namespace authorize {
     backend?: { basePath: string } | undefined
     /** Whether the call retries a sign-in outside the gesture, so a popup waits for a click. */
     retried?: boolean | undefined
+    /** `false` for a call that sets no session of the instance, such as `signMessage`. */
+    session?: false | undefined
     /**
      * Runs with the authorization before the call ends, such as a backend's verification of its
      * signed message. A later sign-in, the signal, or a close of the dialog ends it too, and aborts
@@ -1931,7 +1938,8 @@ export namespace machines {
    *   holds the dialog and no other preload took the instance's place. `dialog.ts` then hides the
    *   frame, which a failed frame refuses.
    * - `preloads`: whether it loads a new frame if it keeps none. It still holds the dialog, and
-   *   returned no session, since the page then shows that session and loads the frame once it ends.
+   *   set no session of the instance, since the page then shows that session and loads the frame
+   *   once it ends.
    *   A browser without IntersectionObserver v2 loads the frame also with a session.
    * - `queued`: the options of the preload that waited for it, which loads if it keeps no frame.
    */
@@ -1951,7 +1959,7 @@ export namespace machines {
 
   export declare namespace ending {
     type Options = {
-      /** Whether the sign-in returned a session. */
+      /** Whether the sign-in set a session of the instance, whose end loads a frame. */
       authorized: boolean
       /** The token of the sign-in that ends. */
       call: number
