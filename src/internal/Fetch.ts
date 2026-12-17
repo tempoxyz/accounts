@@ -13,7 +13,7 @@ import * as Api from './Api.js'
  * sends no request, for a DPoP token that the instance's key does not bind, or without a key.
  * A redirect to another origin drops the access token, also in a runtime whose `fetch` keeps it.
  *
- * If the API refuses a DPoP proof with status 401, `use_dpop_nonce`, and a `DPoP-Nonce` header
+ * If a 401 response has a `DPoP` challenge with `use_dpop_nonce` and a `DPoP-Nonce` header
  * (RFC 9449 §9), the call sends the request once more with a proof of that nonce.
  * The challenge still applies if the response body fails to decode. A stream body
  * reads once, so the call returns the refusal. With `nonces`, the next call to the API sends the
