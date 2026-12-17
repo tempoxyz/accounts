@@ -924,4 +924,683 @@ export declare namespace rest {
 
   type Options = {
     /**
-     * The limit of `token` that the chain holds for the access key, in base units
+     * The limit of `token` that the chain holds for the access key, in base units. Absent for an
+     * access key that the chain does not hold.
+     */
+    remaining: bigint | undefined
+    /** The token's address. */
+    token: Address.Address
+  }
+}
+
+/**
+ * Returns whether a relay or another fee payer sponsors the transaction of `parameters`, so the
+ * sender's access key limit pays no network fee. A `feePayer` equal to `options.account` is the
+ * sender itself and is not externally sponsored.
+ *
+ * @example
+ * ```ts
+ * const free = Retry.sponsored(parameters, {
+ *   account: '0x0000000000000000000000000000000000000001',
+ *   relayed: false,
+ * })
+ * ```
+ */
+export function sponsored(
+  parameters: unknown,
+  options: sponsored.Options,
+): boolean {
+  if (options.relayed) return true
+  if (!parameters || typeof parameters !== 'object') return false
+  const { feePayer, feePayerSignature } = parameters as {
+    feePayer?: unknown
+    feePayerSignature?: unknown
+  }
+  if (feePayer === true || feePayerSignature !== undefined) return true
+  const address =
+    typeof feePayer === 'string'
+      ? feePayer
+      : feePayer && typeof feePayer === 'object' && 'address' in feePayer
+        ? feePayer.address
+        : undefined
+  return (
+    typeof address === 'string' &&
+    Address.validate(address) &&
+    !Address.isEqual(address, options.account)
+  )
+}
+
+export declare namespace sponsored {
+  type Options = {
+    /** The sender account's address. */
+    account: `0x${string}`
+    /** Whether the plugin's relay route sponsors the call's transactions. */
+    relayed: boolean
+  }
+}
+
+/**
+ * Returns whether the headless renewal of an expired access key keeps that access key's holder: the
+ * same user, the same organization or none on both, and an access key on the same account. The retry
+ * commits only a renewal that keeps it, so a renewal for another context never signs the resend.
+ *
+ * @example
+ * ```ts
+ * const kept = Retry.keeps({
+ *   expired: { account: '0x…', organization: 'org_…', user: 'user_1' },
+ *   renewed: { account: '0x…', organization: 'org_…', user: 'user_1' },
+ * })
+ * // true
+ * ```
+ */
+export function keeps(options: keeps.Options): boolean {
+  const { expired, renewed } = options
+  if (!renewed?.account || !expired.account || !expired.user) return false
+  return (
+    renewed.user === expired.user &&
+    renewed.organization === expired.organization &&
+    Address.isEqual(renewed.account, expired.account)
+  )
+}
+
+export declare namespace keeps {
+  type Options = {
+    /** The holder of the expired access key: its account on chain, and the session's user and organization. */
+    expired: Holder
+    /** The holder of the renewal's access key. Absent for a renewal that returned nothing. */
+    renewed: Holder | undefined
+  }
+
+  /** The user, organization, and account that an access key belongs to. */
+  type Holder = {
+    /** The account of the access key. Absent for a session without one. */
+    account: Address.Address | undefined
+    /** The organization ID. Absent for a session of no organization. */
+    organization: string | undefined
+    /** The user's ID. Absent for a session without one. */
+    user: string | undefined
+  }
+}
+
+/**
+ * Returns whether a retry accepts the replacement session of a sign-in or a device grant: the same
+ * user, the same organization or none on both, an access key, and the expected account if the retry
+ * names one. The retry discards any other replacement and rejects with `RetryAccountError`.
+ *
+ * @example
+ * ```ts
+ * const accepted = Retry.accepts({
+ *   expected: '0x…',
+ *   original: { organization: 'org_…', user: 'user_1' },
+ *   replacement: { account: '0x…', organization: 'org_…', user: 'user_1' },
+ * })
+ * // true
+ * ```
+ */
+export function accepts(options: accepts.Options): boolean {
+  const { expected, original, replacement } = options
+  if (!replacement.account) return false
+  return (
+    replacement.user === original.user &&
+    replacement.organization === original.organization &&
+    (expected === undefined || Address.isEqual(replacement.account, expected))
+  )
+}
+
+export declare namespace accepts {
+  type Options = {
+    /** The account that the replacement's access key must hold. Absent, any account. */
+    expected: Address.Address | undefined
+    /** The user and organization of the session that the retry replaces. */
+    original: Omit<keeps.Holder, 'account'>
+    /** The holder of the replacement's access key. */
+    replacement: keeps.Holder
+  }
+}
+
+/**
+ * Returns whether the refusal of a retry's sign-in on a page is the user's denial, which closes the
+ * retry with `RetryClosedError`. Tempo ID refuses a user who is not a member of the sign-in's
+ * organization with the same `access_denied` and no `reason`, so a retry that names an
+ * organization keeps the refusal. A refusal with `signedIn` ends the session, so it keeps its error.
+ *
+ * @example
+ * ```ts
+ * const closes = Retry.denied(error, { organization: undefined })
+ * // true for the user's denial
+ * ```
+ */
+export function denied(error: unknown, options: denied.Options): boolean {
+  if (options.organization !== undefined) return false
+  return (
+    error instanceof RequestError &&
+    error.code === 'access_denied' &&
+    error.reason === undefined &&
+    !error.signedIn
+  )
+}
+
+export declare namespace denied {
+  type Options = {
+    /** The organization ID that the retry's sign-in names. Absent for a session of no organization. */
+    organization: string | undefined
+  }
+}
+
+/**
+ * Returns what a retry does with the headless renewal of an expired access key, and whether the retry
+ * revokes the renewal's refresh token. A sign-in or a sign-out that replaced the chain's access key
+ * during the renewal supersedes it, and the renewal's own change ends its tokens. Another retry's
+ * commit on another chain keeps the chain's access key, so it supersedes nothing. A renewal that the
+ * retry neither keeps nor supersedes sets no session, so its refresh token ends.
+ *
+ * | `overtaken` and `replaced` | `kept`  | `aborted` | `action`    |
+ * | ------------------------ | ------- | --------- | ----------- |
+ * | `true`                   | any     | any       | `supersede` |
+ * | `false`                  | `false` | any       | `fallback`  |
+ * | `false`                  | `true`  | `true`    | `abort`     |
+ * | `false`                  | `true`  | `false`   | `commit`    |
+ *
+ * @example
+ * ```ts
+ * const { action, revoke } = Retry.renewal({
+ *   aborted: false,
+ *   issued: true,
+ *   kept: true,
+ *   overtaken: false,
+ *   replaced: false,
+ * })
+ * // { action: 'commit', revoke: false }
+ * ```
+ */
+export function renewal(options: renewal.Options): renewal.ReturnType {
+  const { aborted, issued, kept, overtaken, replaced } = options
+  const action = (() => {
+    if (overtaken && replaced) return 'supersede'
+    if (!kept) return 'fallback'
+    if (aborted) return 'abort'
+    return 'commit'
+  })()
+  return {
+    action,
+    revoke: issued && (action === 'abort' || action === 'fallback'),
+  }
+}
+
+export declare namespace renewal {
+  type Options = {
+    /** Whether the retry's `signal` aborted. */
+    aborted: boolean
+    /** Whether the renewal returned a refresh token. */
+    issued: boolean
+    /** Whether the renewal returned an access key for the session's user and account. */
+    kept: boolean
+    /** Whether a sign-in, a sign-out, or another retry's commit completed during the renewal. */
+    overtaken: boolean
+    /** Whether the session no longer holds the expired access key on the retry's chain. */
+    replaced: boolean
+  }
+
+  type ReturnType = {
+    /**
+     * `commit` sets the renewal as the session, `abort` rejects with the signal's reason,
+     * `supersede` ends the renewal through its change and rejects with `Accounts.SupersededError`,
+     * and `fallback` shows the sign-in.
+     */
+    action: 'abort' | 'commit' | 'fallback' | 'supersede'
+    /** Whether the retry revokes the renewal's refresh token itself. */
+    revoke: boolean
+  }
+}
+
+/**
+ * Creates the record of the sends that a retry lets each access key send again, by the access key's
+ * address: each holds from the check that lets it send until the send settles. The checks of one
+ * access key run one at a time, so a check reads the chain after the sends of the checks before it.
+ *
+ * @example
+ * ```ts
+ * const resends = Retry.resends()
+ * const release = await resends.check(keyId, async () => {
+ *   await resends.settled(keyId, { timeout: 30_000 })
+ *   return resends.hold(keyId)
+ * })
+ * ```
+ */
+/** How long an unconfirmed async spend stays tracked before expiring, in milliseconds. */
+const pendingLimit = 5 * 60_000
+
+/** Per-access-key resend coordinator machine: manages holds, queued checks, and pending async spends. */
+const resendMachine = setup({
+  actions: {
+    cancelCheck: assign(({ context, event }) => {
+      if (event.type !== 'check.cancel') return {}
+      return { queue: context.queue.filter((entry) => entry !== event.id) }
+    }),
+    clearPending: assign(({ context, event }) => {
+      if (event.type !== 'pending.clear') return {}
+      const cleared = new Set(event.hashes.map((hash) => hash.toLowerCase()))
+      return {
+        pending: context.pending.filter(
+          (entry) => !cleared.has(entry.hash.toLowerCase()),
+        ),
+      }
+    }),
+    endHold: assign(({ context, event }) => {
+      if (event.type !== 'hold.end') return {}
+      const held = context.holds.find((entry) => entry.id === event.id)
+      if (!held) return {}
+      const holds = context.holds.filter((entry) => entry.id !== event.id)
+      if (!event.hashes?.length) return { holds }
+      const live = context.pending.filter(
+        (entry) => event.at - entry.at < pendingLimit,
+      )
+      const seen = new Set(live.map((entry) => entry.hash.toLowerCase()))
+      const added: PendingSpend[] = []
+      for (const hash of event.hashes) {
+        if (seen.has(hash.toLowerCase())) continue
+        seen.add(hash.toLowerCase())
+        added.push({
+          ...(held.spend
+            ? { amount: held.spend.amount, token: held.spend.token }
+            : {}),
+          at: event.at,
+          hash,
+        })
+      }
+      return {
+        holds,
+        pending: [...live, ...added].slice(-32),
+      }
+    }),
+    enqueueCheck: assign(({ context, event }) => {
+      if (event.type !== 'check.enqueue') return {}
+      if (context.active === undefined) return { active: event.id }
+      return { queue: [...context.queue, event.id] }
+    }),
+    finishCheck: assign(({ context, event }) => {
+      if (event.type !== 'check.finish' || context.active !== event.id)
+        return {}
+      const [next, ...rest] = context.queue
+      return { active: next, queue: rest }
+    }),
+    startHold: assign(({ context, event }) => {
+      if (event.type !== 'hold.start') return {}
+      return {
+        holds: [...context.holds, { id: event.id, spend: event.spend }],
+      }
+    }),
+  },
+  guards: {
+    becomesIdleAfterCancel: ({ context, event }) =>
+      event.type === 'check.cancel' &&
+      context.holds.length === 0 &&
+      context.active === undefined &&
+      context.queue.every((entry) => entry === event.id),
+    becomesIdleAfterFinish: ({ context, event }) =>
+      event.type === 'check.finish' &&
+      context.active === event.id &&
+      context.holds.length === 0 &&
+      context.queue.length === 0,
+    becomesIdleAfterHoldEnd: ({ context, event }) =>
+      event.type === 'hold.end' &&
+      context.active === undefined &&
+      context.queue.length === 0 &&
+      context.holds.every((entry) => entry.id === event.id),
+  },
+  types: {
+    context: {} as {
+      active: string | undefined
+      holds: readonly { id: string; spend?: Spend | undefined }[]
+      pending: readonly PendingSpend[]
+      queue: readonly string[]
+    },
+    events: {} as
+      | { id: string; type: 'check.cancel' }
+      | { id: string; type: 'check.enqueue' }
+      | { id: string; type: 'check.finish' }
+      | {
+          at: number
+          hashes?: readonly Hex[] | undefined
+          id: string
+          type: 'hold.end'
+        }
+      | { id: string; spend?: Spend | undefined; type: 'hold.start' }
+      | { hashes: readonly Hex[]; type: 'pending.clear' },
+  },
+}).createMachine({
+  context: { active: undefined, holds: [], pending: [], queue: [] },
+  id: 'resends',
+  initial: 'idle',
+  states: {
+    active: {
+      on: {
+        'check.cancel': [
+          {
+            actions: 'cancelCheck',
+            guard: 'becomesIdleAfterCancel',
+            target: 'idle',
+          },
+          { actions: 'cancelCheck' },
+        ],
+        'check.enqueue': { actions: 'enqueueCheck' },
+        'check.finish': [
+          {
+            actions: 'finishCheck',
+            guard: 'becomesIdleAfterFinish',
+            target: 'idle',
+          },
+          { actions: 'finishCheck' },
+        ],
+        'hold.end': [
+          {
+            actions: 'endHold',
+            guard: 'becomesIdleAfterHoldEnd',
+            target: 'idle',
+          },
+          { actions: 'endHold' },
+        ],
+        'hold.start': { actions: 'startHold' },
+        'pending.clear': { actions: 'clearPending' },
+      },
+    },
+    idle: {
+      on: {
+        'check.enqueue': { actions: 'enqueueCheck', target: 'active' },
+        'hold.start': { actions: 'startHold', target: 'active' },
+        'pending.clear': { actions: 'clearPending' },
+      },
+    },
+  },
+})
+
+type ResendActor = ActorRefFrom<typeof resendMachine>
+
+export function resends(): resends.ReturnType {
+  const actors = new Map<string, ResendActor>()
+  // Ids of checks and holds. React Native's shim provides `getRandomValues` only, not `randomUUID`.
+  let ids = 0
+
+  function actorOf(key: string): ResendActor {
+    let actor = actors.get(key)
+    if (!actor) {
+      actor = createActor(resendMachine).start()
+      actors.set(key, actor)
+    }
+    return actor
+  }
+
+  function cleanup(key: string, actor: ResendActor) {
+    const snapshot = actor.getSnapshot()
+    if (snapshot.matches('idle') && snapshot.context.pending.length === 0) {
+      actor.stop()
+      if (actors.get(key) === actor) actors.delete(key)
+    }
+  }
+
+  async function check<value>(
+    accessKey: string,
+    fn: (signal: AbortSignal) => Promise<value>,
+    options: resends.CheckOptions = {},
+  ): Promise<value> {
+    const { signal, timeout } = options
+    if (signal?.aborted) throw aborted(signal)
+    const key = accessKey.toLowerCase()
+    const actor = actorOf(key)
+    const id = String(++ids)
+    actor.send({ id, type: 'check.enqueue' })
+    if (actor.getSnapshot().context.active !== id) {
+      try {
+        await waitFor(
+          actor,
+          (snapshot) => snapshot.context.active === id,
+          signal ? { signal } : undefined,
+        )
+      } catch {
+        actor.send({ id, type: 'check.cancel' })
+        cleanup(key, actor)
+        if (signal?.aborted) throw aborted(signal)
+        throw new Error('The check wait ended.')
+      }
+    }
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(aborted(signal!))
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer =
+      timeout !== undefined
+        ? setTimeout(
+            () => controller.abort(new Error('The check timed out.')),
+            timeout,
+          )
+        : undefined
+    if (signal?.aborted) onAbort()
+    try {
+      const running = fn(controller.signal)
+      // Prevent an unhandled rejection if abort or timeout settles the race before `running` rejects.
+      void running.catch(() => undefined)
+      return await abortable(running, {
+        signal: controller.signal,
+      })
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      actor.send({ id, type: 'check.finish' })
+      cleanup(key, actor)
+    }
+  }
+
+  function confirm(accessKey: string, hashes: readonly Hex[]) {
+    if (!hashes.length) return
+    const key = accessKey.toLowerCase()
+    const actor = actors.get(key)
+    if (!actor) return
+    actor.send({ hashes, type: 'pending.clear' })
+    cleanup(key, actor)
+  }
+
+  function hold(accessKey: string, options?: resends.HoldOptions): Release {
+    const key = accessKey.toLowerCase()
+    const actor = actorOf(key)
+    const id = String(++ids)
+    actor.send({ id, spend: options?.spend, type: 'hold.start' })
+    return (hashes) => {
+      actor.send({ at: Date.now(), hashes, id, type: 'hold.end' })
+      cleanup(key, actor)
+    }
+  }
+
+  function pending(accessKey: string): readonly PendingSpend[] {
+    const key = accessKey.toLowerCase()
+    const actor = actors.get(key)
+    if (!actor) return []
+    const now = Date.now()
+    return actor
+      .getSnapshot()
+      .context.pending.filter((entry) => now - entry.at < pendingLimit)
+  }
+
+  async function settled(
+    accessKey: string,
+    options: { signal?: AbortSignal | undefined; timeout: number },
+  ) {
+    const { signal, timeout } = options
+    const key = accessKey.toLowerCase()
+    const actor = actors.get(key)
+    if (!actor || actor.getSnapshot().context.holds.length === 0) return true
+    if (signal?.aborted) return false
+    return await waitFor(
+      actor,
+      (snapshot) => snapshot.context.holds.length === 0,
+      signal ? { signal, timeout } : { timeout },
+    ).then(
+      () => true,
+      () => false,
+    )
+  }
+
+  return { check, confirm, hold, pending, settled }
+}
+
+export declare namespace resends {
+  type CheckOptions = {
+    /** Aborts waiting for the queue or running the check. */
+    signal?: AbortSignal | undefined
+    /** Bounds how long the check runs once active, in milliseconds. */
+    timeout?: number | undefined
+  }
+
+  type HoldOptions = {
+    /** The spend of the held send, when known. */
+    spend?: Spend | undefined
+  }
+
+  type ReturnType = {
+    /**
+     * Runs `fn` once each earlier check of `accessKey` settled, and returns its result. A hold that
+     * `fn` takes counts for each later check. Aborting `options.signal` leaves the queue at once.
+     */
+    check: <value>(
+      accessKey: string,
+      fn: (signal: AbortSignal) => Promise<value>,
+      options?: CheckOptions,
+    ) => Promise<value>
+    /** Removes confirmed transaction hashes from the access key's pending async spends. */
+    confirm: (accessKey: string, hashes: readonly Hex[]) => void
+    /** Holds a send of `accessKey` until the returned function ends the hold. */
+    hold: (accessKey: string, options?: HoldOptions) => Release
+    /** Returns unconfirmed async sends recorded on `accessKey`. */
+    pending: (accessKey: string) => readonly PendingSpend[]
+    /**
+     * Resolves with `true` once no send of `accessKey` holds it, also one that a hold during the
+     * wait added. Resolves with `false` once `options.timeout` passes, in milliseconds, or once
+     * `options.signal` aborts.
+     */
+    settled: (
+      accessKey: string,
+      options: { signal?: AbortSignal | undefined; timeout: number },
+    ) => Promise<boolean>
+  }
+}
+
+/**
+ * Returns whether `error`, or an error in its causes, is the timeout of an
+ * `eth_sendRawTransactionSync`, which is code `4` of EIP-7966. The node took the transaction, and
+ * ended its wait for the receipt, so the error is no refusal.
+ */
+function timeout(error: unknown) {
+  const seen = new Set<unknown>()
+  let current = error
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current)
+    const entry = current as { cause?: unknown; code?: unknown }
+    if (entry.code === 4) return true
+    current = entry.cause
+  }
+  return false
+}
+
+/**
+ * Returns whether `error`, or an error in its causes, is the account's refusal to sign a transaction
+ * without an access key on the client's chain. Several copies of the package can load, so the
+ * error's name identifies it.
+ */
+function unsigned(error: unknown) {
+  return named(error, { name: 'Accounts.AccessKeyRequiredError' })
+}
+
+/**
+ * Returns whether `error`, or an error in its causes, has `options.name`. The module loads no
+ * error class of the plugin, so the name identifies it.
+ */
+function named(error: unknown, options: { name: string }) {
+  const seen = new Set<unknown>()
+  let current = error
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current)
+    const entry = current as { cause?: unknown; name?: unknown }
+    if (entry.name === options.name) return true
+    current = entry.cause
+  }
+  return false
+}
+
+/**
+ * Returns whether a call with `args` signs with the client's account, which the session's access key
+ * follows. A call that names the client's own account, as Viem's contract actions and wagmi's
+ * actions do, follows it too. A call that names another `account`, such as the account's root key,
+ * does not, nor does an approval by `hash` of a stored operation, which names its own account.
+ */
+function follows(args: readonly unknown[], options: follows.Options) {
+  const [parameters] = args
+  if (!parameters || typeof parameters !== 'object') return true
+  const { account, hash } = parameters as { account?: unknown; hash?: unknown }
+  if (hash !== undefined) return false
+  return (
+    account === undefined ||
+    account === options.account ||
+    !!options.own?.(account)
+  )
+}
+
+declare namespace follows {
+  type Options = {
+    /** The client's own account, which follows the session. */
+    account: unknown
+    /** Returns whether `account` stands for the client's own account. */
+    own?: ((account: unknown) => boolean) | undefined
+  }
+}
+
+/**
+ * Returns the reason of the aborted `signal`, or an `AbortError` for React Native's `AbortSignal`,
+ * which has neither `reason` nor `throwIfAborted`.
+ *
+ * @example
+ * ```ts
+ * if (signal.aborted) throw Retry.aborted(signal)
+ * ```
+ */
+/**
+ * Returns whether a call resolved with `hash`: as its result, or as a value of its result, such as
+ * the `hash` of a token action's result.
+ */
+function returned(result: unknown, hash: Hex): boolean {
+  const matches = (value: unknown) =>
+    typeof value === 'string' && value.toLowerCase() === hash.toLowerCase()
+  if (matches(result)) return true
+  if (!result || typeof result !== 'object') return false
+  return Object.values(result).some(matches)
+}
+
+export function aborted(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined) return signal.reason
+  return Object.assign(new Error('The operation was aborted.'), {
+    name: 'AbortError',
+  })
+}
+
+/** Resolves `value`, or rejects with the reason of `options.signal` once it aborts. */
+export async function abortable<value>(
+  value: Promise<value>,
+  options: { signal: AbortSignal | undefined },
+): Promise<value> {
+  const { signal } = options
+  if (!signal) return await value
+  if (signal.aborted) {
+    // The caller stops waiting, so a later rejection of `value` would otherwise go unhandled.
+    value.catch(() => undefined)
+    throw aborted(signal)
+  }
+  let abort: (() => void) | undefined
+  try {
+    return await Promise.race([
+      value,
+      new Promise<never>((_, reject) => {
+        abort = () => reject(aborted(signal))
+        signal.addEventListener('abort', abort, { once: true })
+      }),
+    ])
+  } finally {
+    if (abort) signal.removeEventListener('abort', abort)
+  }
+}
