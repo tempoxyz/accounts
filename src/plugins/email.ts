@@ -146,7 +146,8 @@ export function email(options: email.Options = {}) {
         /**
          * Emails a sign-in code to `email`. The response is the same for every address, so it
          * reveals no account. Tempo ID emails the code after its response, so the call does not
-         * report a failed send.
+         * report a failed send. The call returns without waiting for the store reads or the
+         * module that `signIn` needs.
          *
          * @throws {Accounts.RequestError} When Tempo ID refuses the request, with one of these
          *   `reason` values, which
@@ -159,8 +160,8 @@ export function email(options: email.Options = {}) {
          *   - `backend_sign_in_not_permitted`: On a backend, the app has no client secret or keys,
          *     or does not hold backend sign-in.
          * @throws {Accounts.RequestError} With `rejected` and status 400, when `clientId` names a
-         *   third-party app, such as an origin, without client authentication. The call reads no
-         *   store and sends no request.
+         *   third-party app, such as an origin, without client authentication. The call sends no
+         *   request.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when the request
          *   receives no response, such as offline.
          *
@@ -178,17 +179,13 @@ export function email(options: email.Options = {}) {
               userIp: parameters.userIp,
             })
           }
-          EmailCode.firstParty(config)
-          // The sign-in's actions, the stored refusals, and the stored chain load beside the request,
-          // so the sign-in that follows loads no chunk and reads no store before its request. The
-          // request waits for none of them. A page loads the chain with the instance. A failed load
-          // of the actions or the chain keeps it, and the sign-in loads it again.
-          await Promise.all([
-            EmailCode.sendCode(config, { email: parameters.email }),
-            import('../actions/email.js').catch(() => undefined),
-            context.chain.load().catch(() => undefined),
-            loadUnlisted(),
-          ])
+          const sent = EmailCode.sendCode(config, { email: parameters.email })
+          // Only signIn needs these preloads. It joins pending reads and retries failed loads,
+          // so the form can accept the code as soon as the request succeeds.
+          void import('../actions/email.js').catch(() => undefined)
+          void context.chain.load().catch(() => undefined)
+          void loadUnlisted()
+          return sent
         },
         /**
          * Signs the user in with the emailed code, sets the instance's session, and returns it.
@@ -223,8 +220,8 @@ export function email(options: email.Options = {}) {
          * `reason`.
          *
          * @throws {Accounts.RequestError} With `rejected` and status 400, when `clientId` names a
-         *   third-party app, such as an origin, without client authentication. The call skips the
-         *   access key callback, reads no store, and sends no request.
+         *   third-party app, such as an origin, without client authentication. The call sends no
+         *   request.
          * @throws {Accounts.RequestError} With `invalid_field`, the field `code`, and status 0,
          *   unless `code` is a string with 6 digits. The call sends no request, and prompts for no
          *   passkey, so the code stays valid.
@@ -285,6 +282,7 @@ export function email(options: email.Options = {}) {
          *   - `organization_membership_required`: The user is not a member of `organization`,
          *     which `meta.organization` names.
          *   - `rejected`: The user holds no Tempo Account, and the app's first realm creates none.
+         *   - `sso_required`: The organization in `meta.organization` requires enterprise SSO.
          *   - `upgrade_required`: The call cannot run a passkey ceremony, and the access key waits
          *     for a wallet.tempo passkey's upgrade. For a user without an account,
          *     `meta.credentialId` names the email's passkey.
@@ -348,7 +346,6 @@ export function email(options: email.Options = {}) {
         async signIn(
           parameters: email.signIn.Parameters,
         ): Promise<email.signIn.ReturnType> {
-          if (!backend) EmailCode.firstParty(config)
           // The request names the instance's chain, so the stored selection loads first. A failed read
           // keeps the chain. The change starts at the call, so a sign-out after it overtakes it.
           const loading = context.chain.load().catch(() => undefined)
