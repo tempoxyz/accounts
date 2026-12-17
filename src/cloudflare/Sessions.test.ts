@@ -828,6 +828,25 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
+  test('behavior: the lock of `store` rejects with the error of an `fn` that throws synchronously, which keeps its class', async () => {
+    const result = await run([
+      "const store = Sessions.durableObject(namespace)({ clientId: 'app', scope: 'openid', url: 'http://127.0.0.1:9' }).store",
+      "class Refused extends Error { name = 'Refused' }",
+      "const refused = await store.lock('tempo-id:registration:hold', () => { throw new Refused('refused') }).catch((e) => e)",
+      "const next = await store.lock('tempo-id:registration:hold', async () => 'next')",
+      'return Response.json({ instance: refused instanceof Refused, message: refused.message, name: refused.name, next })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "instance": true,
+        "message": "refused",
+        "name": "Refused",
+        "next": "next",
+      }
+    `)
+  })
+
   test('behavior: an abort ends the wait for the lock of `store`, which runs no `fn` of the waiter', async () => {
     const result = await run([
       "const stores = [0, 1].map(() => Sessions.durableObject(namespace)({ clientId: 'app', scope: 'openid', url: 'http://127.0.0.1:9' }).store)",

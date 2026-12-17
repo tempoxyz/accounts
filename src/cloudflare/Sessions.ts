@@ -253,7 +253,12 @@ export function durableObject(
               // A waiter that gave up runs no `fn`, and the next hold takes the lock at once.
               if (signal?.aborted) return
               status = 'running'
-              result = fn()
+              // A synchronous throw of `fn` rejects `result` too, so its error never crosses the RPC.
+              try {
+                result = fn()
+              } catch (error) {
+                result = Promise.reject(error)
+              }
               await result.then(
                 () => undefined,
                 () => undefined,
@@ -266,6 +271,7 @@ export function durableObject(
               if (status === 'waiting') reject(signal!.reason)
             }
             signal?.addEventListener('abort', abort, { once: true })
+            // The chain never rejects, since `resolve` and `reject` settle the outer promise.
             void held
               .then(resolve, reject)
               .finally(() => signal?.removeEventListener('abort', abort))
