@@ -530,9 +530,13 @@ export function create(options: create.Options): create.ReturnType {
       if (!id || read === undefined || read instanceof RequestError || member)
         return { type: 'signedOut' }
       await backend.end({ id }).catch(() => undefined)
+      // A 307 repeats the request with its method and body, such as a bearer POST.
       const response = new Response(null, {
-        headers: { 'cache-control': 'no-store', location: page },
-        status: 302,
+        headers: {
+          'cache-control': 'no-store',
+          location: returnTo(page, { origin: url.origin }),
+        },
+        status: 307,
       })
       response.headers.append(
         'set-cookie',

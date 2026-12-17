@@ -3336,13 +3336,27 @@ describe('authenticate', () => {
         "/oauth2/authorize organization=null prompt=none",
       ]
     `)
+    // A path that names another origin repeats on the app's root instead.
+    const stray = await accounts.backend.save({ session: session() })
+    const doubleSlash = await accounts.handler.authenticate(
+      new Request(`${origin}//evil.example/path`, {
+        headers: { cookie: `__Host-tempo-id.sid=${stray.id}` },
+      }),
+      { mode: 'silent', organization: 'org_bbbbbbbbbbbbbbbbbbbbbbbb' },
+    )
+
     expect(leftSignedOut).toMatchInlineSnapshot(`
       [
-        "302 /notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "307 /notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "signedOut",
-        "302 /notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "307 /notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
       ]
     `)
+    expect(
+      doubleSlash.type === 'response'
+        ? doubleSlash.response.headers.get('location')
+        : doubleSlash,
+    ).toMatchInlineSnapshot(`"/"`)
   })
 
   test('pushes the request with par, or with an access key of an app that pushes, and without both does not', async () => {
