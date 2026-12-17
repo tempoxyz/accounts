@@ -341,6 +341,36 @@ describe('email', () => {
     expect(calls[0]).toMatchInlineSnapshot(`"fetch /v1/auth/code/verify"`)
   })
 
+  test("signIn rejects with the store's error before any request without client authentication when the store's read fails, so the code stays valid", async () => {
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: () => Promise.reject(new Error('Database unavailable.')),
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const requests: string[] = []
+    // Records each request, which then fails with a network error.
+    const record = (async (input, init) => {
+      requests.push(new URL(String(input)).pathname)
+      return fetch(input, init)
+    }) satisfies typeof fetch
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: record,
+      plugins: [email()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.email
+      .signIn({ code: '123456', email: 'user@example.com' })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(`[Error: Database unavailable.]`)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
   test("signIn reads a code in full-width or Arabic-Indic digits, as a keyboard of the user's script types it, as its ASCII digits, on a page and on a backend", async () => {
     const codes: unknown[] = []
     // Records the code of each sign-in request, which then fails with a network error.
