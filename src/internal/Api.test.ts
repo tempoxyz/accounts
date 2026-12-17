@@ -1372,7 +1372,7 @@ describe('tokens', () => {
 })
 
 describe('tokenHeaders', () => {
-  test("signs a proof with the device's current `iat` for an app's API, and one 60 seconds earlier for Tempo ID", async () => {
+  test("signs a proof with the device's current `iat` for an app's API, and one 60 seconds earlier for Tempo ID, also at another address", async () => {
     const dpop = await Dpop.create()
     const auth = Accounts.from({
       clientId: 'https://app.example.com',
@@ -1391,13 +1391,18 @@ describe('tokenHeaders', () => {
 
     const ages = await Promise.all(
       [
-        'https://api.example.com/me',
-        'https://id.example.com/oauth2/userinfo',
-      ].map(async (url) => {
+        { url: 'https://api.example.com/me' },
+        { url: 'https://id.example.com/oauth2/userinfo' },
+        // A route of Tempo ID through another address, such as the sessions' own URL of Tempo ID.
+        {
+          tempoId: true,
+          url: 'https://proxy.example.com/v1/connection/disconnect',
+        },
+      ].map(async (options) => {
         const headers = await Api.tokenHeaders(auth, {
           accessToken,
           method: 'GET',
-          url,
+          ...options,
         })
         const { iat } = decodeJwt(headers.dpop!)
         // A second can pass between the reads. Adding 0 turns the -0 of such a read into 0.
@@ -1408,6 +1413,7 @@ describe('tokenHeaders', () => {
     expect(ages).toMatchInlineSnapshot(`
       [
         0,
+        60,
         60,
       ]
     `)

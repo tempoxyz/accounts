@@ -421,7 +421,9 @@ export async function tokenHeaders(
     dpop: await Dpop.proof(auth.dpop, {
       accessToken,
       // Tempo ID's own routes refuse a fast clock's `iat`, and other APIs keep their own window.
-      issuer: new URL(url).origin === new URL(auth.url).origin,
+      issuer:
+        options.tempoId === true ||
+        new URL(url).origin === new URL(auth.url).origin,
       method,
       nonce,
       // Tempo ID compares `htu` with its public issuer, which `url` can reach at another address.
