@@ -478,10 +478,11 @@ export function plugin(): Dialog {
             latest = call
             for (const earlier of waiting) earlier.send({ type: 'replace' })
           }
+          const change = context.session.change({ signIn: true })
           return await awaitChunk({
             accessKey: handoff.accessKey,
             call,
-            change: context.session.change(),
+            change,
             invoke: (resolved) => resolved.signIn(parameters),
             mode,
             reserve: !invalid,
@@ -490,7 +491,7 @@ export function plugin(): Dialog {
             validate: defer
               ? () => loaded_validate?.(context.config, { accessKey, funding })
               : undefined,
-          })
+          }).finally(change.release)
         }) as dialog.signIn.Fn,
         signMessage: async (parameters: dialog.signMessage.Parameters) => {
           if (!browser) {
