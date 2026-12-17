@@ -288,7 +288,7 @@ describe('accounts.handler', () => {
     `)
   })
 
-  test("serves only a scope's address, recipients, and selector, and keeps an empty selector", async () => {
+  test("serves only a scope's address, recipients, and selector, and keeps each selector as written", async () => {
     const scope = {
       address: '0x20c0000000000000000000000000000000000000',
       note: 'internal',
@@ -315,7 +315,7 @@ describe('accounts.handler', () => {
               scope,
               {
                 address: '0x20c0000000000000000000000000000000000001',
-                selector: '',
+                selector: '0xA9059CBB',
               },
             ],
           },
@@ -346,8 +346,67 @@ describe('accounts.handler', () => {
         },
         {
           "address": "0x20c0000000000000000000000000000000000001",
-          "selector": "",
+          "selector": "0xA9059CBB",
         },
+      ]
+    `)
+  })
+
+  test('refuses a malformed selector with unsupported_call at the first request', async () => {
+    const results = await Promise.all(
+      [['0xa9059c'], ['0xa9059c', '0xA9059C'], ['']].map((selectors) =>
+        Accounts.create({
+          chain: 'testnet',
+          connections: {
+            metadata: {
+              accessKey: {
+                limits: [{ limit: '25', token: 'ousd' }],
+                scopes: selectors.map((selector) => ({
+                  address: '0x20c0000000000000000000006a37da5c996874be',
+                  selector,
+                })),
+              },
+              privateKey: {
+                crv: 'P-256',
+                kid: 'api',
+                kty: 'EC',
+                x: 'x',
+                y: 'y',
+              },
+            },
+            resource: 'https://api.example/mcp',
+            store: Memory.create(),
+          },
+        })
+          .handler.fetch(
+            new Request(
+              'https://api.example/.well-known/oauth-protected-resource/mcp',
+            ),
+          )
+          .then(
+            (response) => response.status,
+            (error: unknown) =>
+              error instanceof Accounts.RequestError
+                ? [error.field, error.reason]
+                : error,
+          ),
+      ),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        [
+          "accessKey.scopes.0.selector",
+          "unsupported_call",
+        ],
+        [
+          "accessKey.scopes.0.selector",
+          "unsupported_call",
+        ],
+        [
+          "accessKey.scopes.0.selector",
+          "unsupported_call",
+        ],
       ]
     `)
   })

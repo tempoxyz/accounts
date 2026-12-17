@@ -1541,7 +1541,11 @@ export async function abortable<value>(
 ): Promise<value> {
   const { signal } = options
   if (!signal) return await value
-  if (signal.aborted) throw aborted(signal)
+  if (signal.aborted) {
+    // The caller stops waiting, so a later rejection of `value` would otherwise go unhandled.
+    value.catch(() => undefined)
+    throw aborted(signal)
+  }
   let abort: (() => void) | undefined
   try {
     return await Promise.race([

@@ -393,7 +393,7 @@ type Turn = {
  * [mppx](https://github.com/wevm/mppx). The access key of the instance's session signs every
  * charge, proof, and voucher, so none reaches the account's owner. Each member reads the instance's
  * session at each payment, and `fetch` loads the stored session first, such as after a reload.
- * An abort of the request's signal rejects a charge also while its read of the store stalls.
+ * An abort rejects the request even during the first session read. Other calls still await that read.
  *
  * - `accounts.fetch`: `fetch` that pays each charge an endpoint challenges for, with the access key
  *   of the instance's session, and in a browser each subscription.
@@ -918,9 +918,16 @@ export function mpp(options: mpp.Options = {}) {
         options: { resend?: boolean | undefined } = {},
       ) {
         if (!scope) return undefined
-        const read = async () => {
+        // An abort of `signal` rejects the wait at once, also while the access token waits for its
+        // refresh, as `session.fetch` does. The refresh continues for other calls. An aborted
+        // signal starts no read, whose rejection no caller would handle.
+        const read = async (signal?: AbortSignal) => {
+          if (signal?.aborted) throw Retry.aborted(signal)
           if (ended()) throw new Accounts.SignedOutError()
-          const accessToken = await instance.session.accessToken()
+          const accessToken = await Retry.abortable(
+            instance.session.accessToken(),
+            { signal },
+          )
           if (ended()) throw new Accounts.SignedOutError()
           return accessToken
         }
@@ -957,12 +964,21 @@ export function mpp(options: mpp.Options = {}) {
             // identity.
             const held = context.session.get()
             if (held && !Session.tempoId(held) && !ended()) return request
-            const accessToken = await read().catch((error: unknown) => {
-              // A request with a credential, such as the paid retry of a pushed transfer or a
-              // session manager's close, still goes out, without the tokens it can no longer read.
-              if (attempt.challenge || paid(request)) return undefined
-              throw error
-            })
+            const accessToken = await read(request.signal).catch(
+              (error: unknown) => {
+                // A request with a credential, such as the paid retry of a pushed transfer or a
+                // session manager's close, still goes out, without the tokens it can no longer
+                // read. An aborted request goes out in no case. It rejects with the abort's reason
+                // and cancels its body, as `fetch` does, so a streamed body releases its source.
+                if (request.signal.aborted) {
+                  const reason = Retry.aborted(request.signal)
+                  request.body?.cancel(reason).catch(() => {})
+                  throw reason
+                }
+                if (attempt.challenge || paid(request)) return undefined
+                throw error
+              },
+            )
             if (accessToken === undefined) return request
             // mppx signs without a nonce. With a nonce, let it attach the ID token but leave
             // the signature to Api.tokenHeaders, so each request signs only once.
@@ -1482,8 +1498,13 @@ export function mpp(options: mpp.Options = {}) {
        * for the second read. A session that the read adopts runs the sign-in hooks of plugins.
        */
       async function load(options: { signal?: AbortSignal | undefined } = {}) {
-        if ((await PaymentSession.empty(context)) || context.session.get())
-          return
+        const { signal } = options
+        if (signal?.aborted) throw Retry.aborted(signal)
+        // Other calls share the first read. An abort ends only this request's wait.
+        const empty = await Retry.abortable(PaymentSession.empty(context), {
+          signal,
+        })
+        if (empty || context.session.get()) return
         if (messaged(instance.config.store)) return
         await Retry.abortable(
           context.session.reload({ hooks: true }).catch(() => undefined),
@@ -3916,7 +3937,9 @@ function signalOf(
   input: RequestInfo | URL | undefined,
   init?: { signal?: AbortSignal | null | undefined },
 ) {
-  return init?.signal ?? (input instanceof Request ? input.signal : undefined)
+  // A `null` signal of `init` detaches the signal of the `Request`, as `fetch` reads it.
+  if (init?.signal !== undefined) return init.signal ?? undefined
+  return input instanceof Request ? input.signal : undefined
 }
 
 /**

@@ -1156,11 +1156,16 @@ export function resendable(body: RequestInit['body']) {
   )
     return true
 
-  // An iframe has its own ArrayBuffer constructor. The getter checks the buffer itself, unlike
+  // An iframe has its own constructors. The native getters check the body itself, unlike
   // a string tag, which a stream can also supply.
   try {
     Reflect.get(ArrayBuffer.prototype, 'byteLength', body)
     return true
+  } catch {
+    // Not an ArrayBuffer.
+  }
+  try {
+    return typeof Reflect.get(Blob.prototype, 'size', body) === 'number'
   } catch {
     return false
   }

@@ -604,6 +604,46 @@ test.describe('session', () => {
     })
   })
 
+  test('resends an iframe Blob after the API refuses a DPoP token', async ({
+    capture,
+    code,
+    email,
+    errors,
+    page,
+  }) => {
+    await page.goto(
+      `${Apps.web.url}${Apps.web.paths.custom}?accessKey=false&dpop=1`,
+    )
+    const session = await Playwright.signIn_custom(page, { code, email })
+    expect(session.state).toBe('fulfilled')
+    const refreshes = grants(page)
+    const uploads: string[] = []
+    await page.route(`${Apps.web.url}/notes`, (route) => {
+      const request = route.request()
+      uploads.push(
+        `${request.headers().dpop ? 'DPoP' : 'Bearer'} ${request.method()} ${request.postData()}`,
+      )
+      if (uploads.length === 1)
+        return route.fulfill({
+          headers: { 'www-authenticate': 'DPoP error="invalid_token"' },
+          status: 401,
+        })
+      return route.fulfill({ status: 204 })
+    })
+
+    await test.step('refreshes once and sends the same bytes again', async () => {
+      const result = await Playwright.run(page, {
+        name: 'Upload an iframe Blob',
+      })
+
+      expect(refreshes).toEqual(['refresh_token'])
+      expect(uploads).toEqual(['DPoP POST note', 'DPoP POST note'])
+      expect(result.value).toBe(204)
+      expect(errors.splice(0)).toEqual([expect.stringContaining('401')])
+      await capture('uploaded')
+    })
+  })
+
   test('refuses the dialog’s tokens for an app that requires DPoP to an instance with no DPoP key', async ({
     capture,
     code,
