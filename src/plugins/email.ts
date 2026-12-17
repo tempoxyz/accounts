@@ -160,8 +160,8 @@ export function email(options: email.Options = {}) {
          *   - `backend_sign_in_not_permitted`: On a backend, the app has no client secret or keys,
          *     or does not hold backend sign-in.
          * @throws {Accounts.RequestError} With `rejected` and status 400, when `clientId` names a
-         *   third-party app, such as an origin, without client authentication. The call sends no
-         *   request.
+         *   third-party app, such as an origin, without client authentication. The call reads no
+         *   store and sends no request.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when the request
          *   receives no response, such as offline.
          *
@@ -179,6 +179,7 @@ export function email(options: email.Options = {}) {
               userIp: parameters.userIp,
             })
           }
+          EmailCode.firstParty(config)
           const sent = EmailCode.sendCode(config, { email: parameters.email })
           // Only signIn needs these preloads. It joins pending reads and retries failed loads,
           // so the form can accept the code as soon as the request succeeds.
@@ -220,8 +221,8 @@ export function email(options: email.Options = {}) {
          * `reason`.
          *
          * @throws {Accounts.RequestError} With `rejected` and status 400, when `clientId` names a
-         *   third-party app, such as an origin, without client authentication. The call sends no
-         *   request.
+         *   third-party app, such as an origin, without client authentication. The call skips the
+         *   access key callback, reads no store, and sends no request.
          * @throws {Accounts.RequestError} With `invalid_field`, the field `code`, and status 0,
          *   unless `code` is a string with 6 digits. The call sends no request, and prompts for no
          *   passkey, so the code stays valid.
@@ -346,6 +347,7 @@ export function email(options: email.Options = {}) {
         async signIn(
           parameters: email.signIn.Parameters,
         ): Promise<email.signIn.ReturnType> {
+          if (!backend) EmailCode.firstParty(config)
           // The request names the instance's chain, so the stored selection loads first. A failed read
           // keeps the chain. The change starts at the call, so a sign-out after it overtakes it.
           const loading = context.chain.load().catch(() => undefined)

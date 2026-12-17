@@ -121,6 +121,8 @@ export const accounts = Accounts.create({
 
 <SourceLink name="mpp.mcp.session" path="src/mpp/index.ts">`accounts.mpp.session`</SourceLink> returns a session manager, which holds the channel in memory and opens none yet. <SourceLink name="mpp.maxDeposit" path="src/mpp/index.ts">`maxDeposit`</SourceLink> caps the first deposit, each automatic top-up, and the session's total.
 
+On a server, the manager checks the store for a sign-out before it sends a request. If the store stalls, a `signal` on `fetch`, `sse`, or `ws` lets the caller end the wait without sending the request.
+
 :::code-group
 
 ```tsx [Start.tsx]

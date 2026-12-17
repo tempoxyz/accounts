@@ -236,6 +236,7 @@ export function backend(options: backend.Options) {
           const tokenHeaders = await sessions.headers({
             id,
             method: 'POST',
+            tempoId: true,
             url: new URL(path, config.url).href,
           })
           if (!tokenHeaders) return undefined

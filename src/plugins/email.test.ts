@@ -523,6 +523,52 @@ describe('email', () => {
     `)
   })
 
+  test('refuses an origin before either call reads the store or resolves the access key', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        reads.push(key)
+        return memory.getItem(key)
+      },
+    })
+    const create = () =>
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        plugins: [email()],
+        store,
+      })
+    const address = 'user@example.com'
+
+    const reasons = await Promise.all(
+      [
+        create().email.sendCode({ email: address }),
+        create().email.signIn({
+          accessKey() {
+            throw new Error('No access key configured.')
+          },
+          code: '123456',
+          email: address,
+        }),
+      ].map((call) =>
+        call.catch((error: unknown) =>
+          error instanceof Accounts.RequestError ? error.reason : 'unexpected',
+        ),
+      ),
+    )
+
+    expect({ reads: reads.length, reasons }).toMatchInlineSnapshot(`
+      {
+        "reads": 0,
+        "reasons": [
+          "rejected",
+          "rejected",
+        ],
+      }
+    `)
+  })
+
   test('sendCode and signIn refuse a third-party client ID with rejected and status 400, before any request', async () => {
     const paths: string[] = []
     // Records the path of each request, which then fails with a network error.

@@ -7,7 +7,7 @@
 import { custom, http, type Transport } from 'viem'
 import { Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
-import { AccessKeyRequiredError } from '../../Accounts.js'
+import { AccessKeyRequiredError, RequestError } from '../../Accounts.js'
 import { AccessKeyExpiredError } from '../../plugins/viem.js'
 import * as Retry from './Retry.js'
 
@@ -258,6 +258,29 @@ describe('attempt', () => {
   })
 })
 
+describe('abortable', () => {
+  test('rejects with the reason of an aborted signal, and handles a later rejection of the value', async () => {
+    const unhandled: unknown[] = []
+    const record = (reason: unknown) => unhandled.push(reason)
+    process.on('unhandledRejection', record)
+
+    const error = await Retry.abortable(
+      Promise.reject(new Error('The store is offline.')),
+      { signal: AbortSignal.abort(new Error('The request timed out.')) },
+    ).catch((error: unknown) => error)
+    // Node reports an unhandled rejection after the microtasks of the current turn.
+    await new Promise((resolve) => setImmediate(resolve))
+    process.off('unhandledRejection', record)
+
+    expect({ error, unhandled }).toMatchInlineSnapshot(`
+      {
+        "error": [Error: The request timed out.],
+        "unhandled": [],
+      }
+    `)
+  })
+})
+
 describe('create', () => {
   test('names no error of a failure that its transport did not mark, since the node may have taken the transaction', () => {
     const retry = Retry.create()
@@ -310,6 +333,38 @@ describe('create', () => {
     expect(retry.classify(error)).toMatchInlineSnapshot(`
       {
         "kind": "accessKey",
+      }
+    `)
+  })
+
+  test("reads the node's refusal of a raw transaction that names only the error, such as a fee above the limit of the fee token, as a spent limit", async () => {
+    const retry = Retry.create()
+    // The node's transaction pool refuses the send with the bare error name and no revert data.
+    const transport = retry.transport(
+      custom(
+        {
+          request() {
+            return Promise.reject(
+              Object.assign(new Error('SpendingLimitExceeded'), {
+                code: -32000,
+              }),
+            )
+          },
+        },
+        { retryCount: 0 },
+      ),
+    )
+
+    const error = await transport({})
+      .request({ method: 'eth_sendRawTransactionSync', params: ['0x76'] })
+      .catch((error: unknown) => error)
+
+    expect(retry.errorName(error)).toMatchInlineSnapshot(
+      `"SpendingLimitExceeded"`,
+    )
+    expect(retry.classify(error)).toMatchInlineSnapshot(`
+      {
+        "kind": "limit",
       }
     `)
   })
@@ -861,6 +916,55 @@ describe('accepts', () => {
   ] as const)('%s returns %o', (_, expected, entry, accepted) => {
     expect(
       Retry.accepts({ expected, original, replacement: entry }) === accepted,
+    ).toMatchInlineSnapshot(`true`)
+  })
+})
+
+describe('denied', () => {
+  const denial = {
+    code: 'access_denied',
+    message: 'User denied access',
+    status: 0,
+  } as const
+
+  test.each([
+    ["the user's denial", true, new RequestError(denial), undefined],
+    [
+      'a denial of a sign-in that names an organization, which a non-member refusal resembles',
+      false,
+      new RequestError(denial),
+      'org_A',
+    ],
+    [
+      'a refusal after the sign-in verified, which ends the session',
+      false,
+      new RequestError({ ...denial, signedIn: true }),
+      undefined,
+    ],
+    [
+      'a refusal with a reason',
+      false,
+      new RequestError({
+        ...denial,
+        reason: 'organization_membership_required',
+      }),
+      undefined,
+    ],
+    [
+      'another code',
+      false,
+      new RequestError({ ...denial, code: 'invalid_request' }),
+      undefined,
+    ],
+    [
+      'an error of another class',
+      false,
+      new Error('User denied access'),
+      undefined,
+    ],
+  ] as const)('%s returns %s', (_, closes, error, organization) => {
+    expect(
+      Retry.denied(error, { organization }) === closes,
     ).toMatchInlineSnapshot(`true`)
   })
 })
