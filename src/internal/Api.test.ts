@@ -1387,7 +1387,7 @@ describe('tokens', () => {
 })
 
 describe('tokenHeaders', () => {
-  test("signs a proof with the device's current `iat` for an app's API, and one 60 seconds earlier for Tempo ID", async () => {
+  test("signs a proof with the device's current `iat` for an app's API, and one 60 seconds earlier for Tempo ID, also at another address", async () => {
     const dpop = await Dpop.create()
     const auth = Accounts.from({
       clientId: 'https://app.example.com',
@@ -1406,13 +1406,18 @@ describe('tokenHeaders', () => {
 
     const ages = await Promise.all(
       [
-        'https://api.example.com/me',
-        'https://id.example.com/oauth2/userinfo',
-      ].map(async (url) => {
+        { url: 'https://api.example.com/me' },
+        { url: 'https://id.example.com/oauth2/userinfo' },
+        // A route of Tempo ID through another address, such as the sessions' own URL of Tempo ID.
+        {
+          tempoId: true,
+          url: 'https://proxy.example.com/v1/connection/disconnect',
+        },
+      ].map(async (options) => {
         const headers = await Api.tokenHeaders(auth, {
           accessToken,
           method: 'GET',
-          url,
+          ...options,
         })
         const { iat } = decodeJwt(headers.dpop!)
         // A second can pass between the reads. Adding 0 turns the -0 of such a read into 0.
@@ -1424,8 +1429,58 @@ describe('tokenHeaders', () => {
       [
         0,
         60,
+        60,
       ]
     `)
+  })
+
+  test('names the path at the issuer in the proof of a request to Tempo ID that `url` reaches at another address, and the URL itself for an API, also at the origin of `url`', async () => {
+    const dpop = await Dpop.create()
+    const auth = Accounts.from({
+      clientId: 'https://app.example.com',
+      dpop,
+      issuer: 'https://id.example.com',
+      url: 'http://127.0.0.1:8787',
+    })
+    const accessToken = [
+      Base64.fromString(JSON.stringify({ alg: 'RS256' }), base64url),
+      Base64.fromString(
+        JSON.stringify({ cnf: { jkt: Dpop.thumbprint(dpop) } }),
+        base64url,
+      ),
+      'signature',
+    ].join('.')
+
+    const proofs = await Promise.all([
+      Api.dpop(auth, { method: 'POST', path: '/oauth2/token' }),
+      // A path that starts with `//` names no other host.
+      ...[
+        'http://127.0.0.1:8787/v1/connection/disconnect?client_id=app',
+        'http://127.0.0.1:8787//api.example.com/me',
+      ].map((url) =>
+        Api.tokenHeaders(auth, {
+          accessToken,
+          method: 'POST',
+          tempoId: true,
+          url,
+        }),
+      ),
+      // An app can serve its own API at the origin of `url`, beside a proxy of Tempo ID.
+      ...['http://127.0.0.1:8787/api/me', 'https://api.example.com/me'].map(
+        (url) => Api.tokenHeaders(auth, { accessToken, method: 'POST', url }),
+      ),
+    ])
+
+    expect(proofs.map((headers) => decodeJwt(headers.dpop!).htu))
+      .toMatchInlineSnapshot(`
+        [
+          "https://id.example.com/oauth2/token",
+          "https://id.example.com/v1/connection/disconnect",
+          "https://id.example.com//api.example.com/me",
+          "http://127.0.0.1:8787/api/me",
+          "https://api.example.com/me",
+        ]
+      `)
   })
 })
 

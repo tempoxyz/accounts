@@ -619,7 +619,8 @@ export type Config = {
   guest?: boolean | undefined
   /**
    * The public issuer of Tempo ID when `url` reaches it at a different address.
-   * Sign-in and the token verifiers expect this origin in `iss`. Defaults to the origin of `url`.
+   * Sign-in and the token verifiers expect this origin in `iss`. Each DPoP proof of a request to
+   * Tempo ID names it in `htu`. Defaults to the origin of `url`.
    */
   issuer?: string | undefined
   /**

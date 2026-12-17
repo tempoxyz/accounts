@@ -393,7 +393,8 @@ const clientAssertionType =
 /**
  * Returns the headers that send `accessToken` to `url`: the `DPoP` scheme and a new proof for a
  * DPoP token (RFC 9449 §7.1), and the Bearer scheme otherwise. The token's own `cnf` decides, so a
- * Bearer token from before the instance held a key still works. Throws `invalid_dpop_proof` for a
+ * Bearer token from before the instance held a key still works. With `tempoId`, the proof names the
+ * URL's path at Tempo ID's issuer, as Tempo ID checks it. Throws `invalid_dpop_proof` for a
  * DPoP token that the instance's key does not bind, which every API refuses, as {@link checkBound}
  * does, so the caller sends no request.
  */
@@ -403,6 +404,11 @@ export async function tokenHeaders(
     accessToken: string
     method: string
     nonce?: string | undefined
+    /**
+     * The request goes to a route of Tempo ID. An app's own URL, such as of `session.fetch`, never
+     * sets it, also at the origin of `url`.
+     */
+    tempoId?: boolean | undefined
     url: string | URL
   },
 ): Promise<Record<string, string>> {
@@ -415,12 +421,23 @@ export async function tokenHeaders(
     dpop: await Dpop.proof(auth.dpop, {
       accessToken,
       // Tempo ID's own routes refuse a fast clock's `iat`, and other APIs keep their own window.
-      issuer: new URL(url).origin === new URL(auth.url).origin,
+      issuer:
+        options.tempoId === true ||
+        new URL(url).origin === new URL(auth.url).origin,
       method,
       nonce,
-      url,
+      // Tempo ID compares `htu` with its public issuer, which `url` can reach at another address.
+      url: options.tempoId ? issuerUrl(auth, new URL(url).pathname) : url,
     }),
   }
+}
+
+/**
+ * Returns `pathname` at Tempo ID's issuer. A `pathname` that starts with `//` stays a path, and
+ * never names another host.
+ */
+function issuerUrl(auth: Accounts.Config, pathname: string) {
+  return new URL(`${issuer(auth)}${pathname}`)
 }
 
 /**
@@ -1236,7 +1253,7 @@ export function unbound(
 
 /**
  * Returns the `DPoP` header of a request to `path` with the instance's DPoP key, or no header
- * without one.
+ * without one. The proof names `path` at Tempo ID's issuer, as Tempo ID checks it.
  */
 export async function dpop(
   auth: Accounts.Config,
@@ -1248,7 +1265,8 @@ export async function dpop(
       accessToken: options.accessToken,
       issuer: true,
       method: options.method,
-      url: new URL(options.path, auth.url),
+      // Tempo ID compares `htu` with its public issuer, which `url` can reach at another address.
+      url: issuerUrl(auth, options.path),
     }),
   }
 }
