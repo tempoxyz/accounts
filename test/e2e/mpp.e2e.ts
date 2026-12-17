@@ -606,6 +606,21 @@ test.describe('mpp', () => {
       const session = backendSession({ limit: parseUnits('1', 6), owner })
       // The JSON-RPC methods that the payer sends to the node.
       const methods: string[] = []
+      const charge = merchant({
+        recipient: privateKeyToAddress(generatePrivateKey()),
+      })
+      // Whether the transaction of each credential carries the key authorization.
+      const carried: boolean[] = []
+      const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const header = new Request(input, init).headers.get('authorization')
+        if (header) {
+          const signed = Credential.deserialize<{ signature: `0x${string}` }>(
+            header,
+          ).payload.signature as TxEnvelopeTempo.Serialized
+          carried.push(!!TxEnvelopeTempo.deserialize(signed).keyAuthorization)
+        }
+        return charge(input, init)
+      }) as typeof globalThis.fetch
       const payer = Accounts.create({
         chain: Chain.chain.id,
         clientId: 'https://app.example.com',
@@ -621,11 +636,7 @@ test.describe('mpp', () => {
               },
             }),
           }),
-          mpp({
-            fetch: merchant({
-              recipient: privateKeyToAddress(generatePrivateKey()),
-            }),
-          }),
+          mpp({ fetch }),
         ],
         store: Store.memory(),
       }).mpp({ session })
@@ -638,21 +649,31 @@ test.describe('mpp', () => {
         await show(page, [outcome])
 
         expect(outcome).toBe('mpp.LimitError')
+        // The transaction carried the key authorization, and the node holds the access key, where
+        // it returns the zero address for one that it does not hold.
+        expect(carried[0]).toBe(true)
+        const metadata = await Chain.accessKey({
+          accessKey: session.accessKey.keyAuthorization.keyId!,
+          address: session.accessKey.account,
+        })
+        expect(metadata.isRevoked).toBe(false)
         expect(
-          await Chain.accessKey({
-            accessKey: session.accessKey.keyAuthorization.keyId!,
-            address: session.accessKey.account,
-          }),
-        ).toMatchObject({ isRevoked: false })
+          Address.isEqual(
+            metadata.address,
+            session.accessKey.keyAuthorization.keyId!,
+          ),
+        ).toBe(true)
         await capture('rejected with LimitError')
       })
 
       await test.step('pays a charge of 0.5 with one fill, which attaches no key authorization', async () => {
+        carried.length = 0
         methods.length = 0
         const response = await payer.fetch('https://merchant.test/0.5')
         await show(page, [String(response.status)])
 
         expect(response.status).toBe(200)
+        expect(carried).toEqual([false])
         // A fill that attaches the key authorization again fails with `KeyAlreadyExists`, and Viem
         // fills a second time.
         expect(
