@@ -2071,6 +2071,104 @@ describe('redirect', () => {
     `)
   })
 
+  test('writes no login hint at the refresh of a session that a relaunch restores, whose email the secure store holds', async () => {
+    const values = new Map<string, string>()
+    // The entries that the secure store reads or writes, and the entries that it writes.
+    const touched: string[] = []
+    const writes: string[] = []
+    // The entry before the tuple of the deployment and the app, and any suffix, such as `:rotated`.
+    const entry = (key: string) =>
+      key
+        .replace(/_([0-9a-f]{4})/g, (_, code: string) =>
+          String.fromCharCode(Number.parseInt(code, 16)),
+        )
+        .replace(/\[.*\]/, '…')
+    // The device's secure store, which keeps its values across launches of the app.
+    const secureStore = {
+      deleteItemAsync: (key: string) =>
+        Promise.resolve(void values.delete(key)),
+      getItemAsync(key: string) {
+        touched.push(entry(key))
+        return Promise.resolve(values.get(key) ?? null)
+      },
+      setItemAsync(key: string, value: string) {
+        touched.push(entry(key))
+        writes.push(entry(key))
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    }
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    // Each call is a launch of the app, with a new instance on the same secure store.
+    const launch = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            // The user signs in on Tempo ID's page, which returns a code.
+            open(url, options) {
+              const params = new URL(url).searchParams
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store: DeviceStore.create(secureStore),
+        url: 'http://127.0.0.1:9',
+      })
+    const first = launch()
+    await first.session.get()
+    await first.redirect.signIn({ accessKey: false })
+    await expect.poll(() => writes.includes('tempo-id:login-hint:…')).toBe(true)
+    const second = launch()
+    await second.session.get()
+    touched.length = 0
+    writes.length = 0
+
+    await second.session.refresh()
+    // The refresh runs the plugin's `afterSignIn` hook, which accesses the email after the refresh
+    // resolves. A later call on the entry waits for the hook's write of it.
+    await expect
+      .poll(() => touched.includes('tempo-id:login-hint:…'))
+      .toBe(true)
+    await DeviceStore.create(secureStore).update!(
+      'tempo-id:login-hint:["http://127.0.0.1:9","example-mobile"]',
+      (value) => ({ result: undefined, value }),
+    )
+
+    expect(writes).toMatchInlineSnapshot(`
+      [
+        "tempo-id:session:…:rotated",
+        "tempo-id:session:…:rotated",
+        "tempo-id:session:…",
+      ]
+    `)
+  })
+
   test("sends no prompt=login from an instance whose sign-out another instance's sign-in on the same `Store.memory` already answered", async () => {
     const claims = {
       aud: 'https://app.example.com',
