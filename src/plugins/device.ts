@@ -153,13 +153,18 @@ export function device(options: device.Options = {}) {
             verificationUriComplete: grant.verificationUriComplete,
           })
           if (shown) {
-            // At expiry, let the grant report its own error without sending a poll.
+            // At expiry, let the grant report its own error without sending a poll. The timer reads
+            // the clock again at each interval, as the grant's wait does, so a jump of the clock,
+            // such as after a sleep, ends the race.
             let timer: ReturnType<typeof setTimeout> | undefined
             const expiry = new Promise<void>((resolve) => {
               const arm = () => {
                 const left = deadline - now()
                 if (left <= 0) return resolve()
-                timer = setTimeout(arm, Math.min(left, 2 ** 31 - 1))
+                timer = setTimeout(
+                  arm,
+                  Math.min(left, grant.interval * 1000, 2 ** 31 - 1),
+                )
               }
               arm()
             })
