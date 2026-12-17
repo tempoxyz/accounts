@@ -1404,7 +1404,7 @@ describe('createUrl', () => {
           () => 'navigates',
           (error: unknown) =>
             error instanceof RequestError
-              ? `${error.reason} ${error.field} ${error.status}`
+              ? `${error.code} ${error.reason} ${error.field} ${error.status}`
               : String(error),
         ),
       ),
@@ -1412,9 +1412,9 @@ describe('createUrl', () => {
 
     expect(results).toMatchInlineSnapshot(`
       [
-        "missing_permissions accessKey.scopes 0",
-        "missing_permissions accessKey.limits 0",
-        "invalid_expiry accessKey.expiry 0",
+        "invalid_authorization_details missing_permissions accessKey.scopes 0",
+        "invalid_authorization_details missing_permissions accessKey.limits 0",
+        "invalid_authorization_details invalid_expiry accessKey.expiry 0",
       ]
     `)
   })

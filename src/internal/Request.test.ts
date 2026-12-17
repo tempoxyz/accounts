@@ -287,6 +287,7 @@ describe('authorizeUrl', () => {
 
     expect(
       errors.map((error) => ({
+        code: (error as Accounts.RequestError).code,
         field: (error as Accounts.RequestError).field,
         message: (error as Accounts.RequestError).message,
         name: (error as Error).name,
@@ -296,6 +297,7 @@ describe('authorizeUrl', () => {
     ).toMatchInlineSnapshot(`
       [
         {
+          "code": "invalid_request",
           "field": "accessKey.limits.0.limit",
           "message": "Invalid limit on 0x20c0000000000000000000006a37DA5C996874BE: the limit is negative. Use a limit of 0 or more.",
           "name": "Accounts.RequestError",
@@ -303,6 +305,7 @@ describe('authorizeUrl', () => {
           "status": 0,
         },
         {
+          "code": "invalid_request",
           "field": "accessKey.limits.0.limit",
           "message": "Invalid limit on 0x20c0000000000000000000006a37DA5C996874BE: the limit is negative. Use a limit of 0 or more.",
           "name": "Accounts.RequestError",
@@ -328,12 +331,14 @@ describe('authorizeUrl', () => {
     }).catch((error: unknown) => error)
 
     expect({
+      code: (error as Accounts.RequestError).code,
       field: (error as Accounts.RequestError).field,
       message: (error as Accounts.RequestError).message,
       reason: (error as Accounts.RequestError).reason,
       status: (error as Accounts.RequestError).status,
     }).toMatchInlineSnapshot(`
       {
+        "code": "invalid_authorization_details",
         "field": "accessKey.limits.1.token",
         "message": "Duplicate limit for 0x20c0000000000000000000006a37DA5C996874BE. Limit each token once.",
         "reason": "duplicate_limit",
@@ -359,12 +364,14 @@ describe('authorizeUrl', () => {
     }).catch((error: unknown) => error)
 
     expect({
+      code: (error as Accounts.RequestError).code,
       field: (error as Accounts.RequestError).field,
       message: (error as Accounts.RequestError).message,
       reason: (error as Accounts.RequestError).reason,
       status: (error as Accounts.RequestError).status,
     }).toMatchInlineSnapshot(`
       {
+        "code": "invalid_authorization_details",
         "field": "accessKey.scopes.1.address",
         "message": "Scope on 0x20c0000000000000000000000000000000000000 has no limit. Add a limit for it, or remove the scope.",
         "reason": "scope_without_limit",
@@ -495,6 +502,7 @@ describe('authorizeUrl', () => {
 
     expect(
       errors.map((error) => ({
+        code: (error as Accounts.RequestError).code,
         field: (error as Accounts.RequestError).field,
         reason: (error as Accounts.RequestError).reason,
         status: (error as Accounts.RequestError).status,
@@ -502,36 +510,43 @@ describe('authorizeUrl', () => {
     ).toMatchInlineSnapshot(`
       [
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.scopes.1.selector",
           "reason": "duplicate_scope",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.scopes.2.selector",
           "reason": "duplicate_scope",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.scopes.1.selector",
           "reason": "duplicate_scope",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.scopes.1.selector",
           "reason": "duplicate_scope",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.limits.0.spenders.0",
           "reason": "invalid_recipients",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.limits.0.spenders.1",
           "reason": "invalid_recipients",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.scopes.1.recipients.1",
           "reason": "invalid_recipients",
           "status": 0,
@@ -599,6 +614,7 @@ describe('authorizeUrl', () => {
 
     expect(
       errors.map((error) => ({
+        code: (error as Accounts.RequestError).code,
         field: (error as Accounts.RequestError).field,
         name: (error as Error).name,
         reason: (error as Accounts.RequestError).reason,
@@ -607,12 +623,14 @@ describe('authorizeUrl', () => {
     ).toMatchInlineSnapshot(`
       [
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.limits",
           "name": "Accounts.RequestError",
           "reason": "empty_limits",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.scopes",
           "name": "Accounts.RequestError",
           "reason": "empty_scopes",
@@ -645,6 +663,7 @@ describe('authorizeUrl', () => {
 
     expect(
       errors.map((error) => ({
+        code: (error as Accounts.RequestError).code,
         field: (error as Accounts.RequestError).field,
         name: (error as Error).name,
         reason: (error as Accounts.RequestError).reason,
@@ -653,30 +672,35 @@ describe('authorizeUrl', () => {
     ).toMatchInlineSnapshot(`
       [
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.expiry",
           "name": "Accounts.RequestError",
           "reason": "invalid_expiry",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.limits.0.period",
           "name": "Accounts.RequestError",
           "reason": "invalid_period",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.limits.0.period",
           "name": "Accounts.RequestError",
           "reason": "invalid_period",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.limits.0.period",
           "name": "Accounts.RequestError",
           "reason": "invalid_period",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.limits.0.period",
           "name": "Accounts.RequestError",
           "reason": "invalid_period",
@@ -814,11 +838,13 @@ describe('permissions', () => {
 
       expect(error).toBeInstanceOf(Accounts.RequestError)
       expect({
+        code: (error as Accounts.RequestError).code,
         field: (error as Accounts.RequestError).field,
         reason: (error as Accounts.RequestError).reason,
         status: (error as Accounts.RequestError).status,
       }).toMatchInlineSnapshot(`
       {
+        "code": "invalid_authorization_details",
         "field": "accessKey.expiry",
         "reason": "expiry_passed",
         "status": 0,
@@ -845,12 +871,14 @@ describe('permissions', () => {
     })()
 
     expect({
+      code: (error as Accounts.RequestError).code,
       field: (error as Accounts.RequestError).field,
       name: (error as Error).name,
       reason: (error as Accounts.RequestError).reason,
       status: (error as Accounts.RequestError).status,
     }).toMatchInlineSnapshot(`
       {
+        "code": "invalid_authorization_details",
         "field": "accessKey.expiry",
         "name": "Accounts.RequestError",
         "reason": "invalid_expiry",
@@ -948,6 +976,7 @@ describe('permissions', () => {
         ).limits?.[0]?.period
       } catch (error) {
         return {
+          code: (error as Accounts.RequestError).code,
           field: (error as Accounts.RequestError).field,
           name: (error as Error).name,
           reason: (error as Accounts.RequestError).reason,
@@ -960,18 +989,21 @@ describe('permissions', () => {
       [
         9007199254740991,
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.limits.0.period",
           "name": "Accounts.RequestError",
           "reason": "invalid_period",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.limits.0.period",
           "name": "Accounts.RequestError",
           "reason": "invalid_period",
           "status": 0,
         },
         {
+          "code": "invalid_authorization_details",
           "field": "accessKey.limits.0.period",
           "name": "Accounts.RequestError",
           "reason": "invalid_period",

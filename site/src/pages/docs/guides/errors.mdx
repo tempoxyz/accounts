@@ -157,7 +157,7 @@ export const accounts = Accounts.create({ chain: 'testnet' })
 
 ### Detect a refusal before a request
 
-The package refuses some options, such as a past <SourceLink name="expiry" path="src/Permissions.ts">`expiry`</SourceLink>, before any request. The error holds Tempo ID's reason, and <SourceLink name="RequestError.status" path="src/Accounts.ts">`status`</SourceLink> 0.
+The package refuses some options, such as a past <SourceLink name="expiry" path="src/Permissions.ts">`expiry`</SourceLink>, before any request. For a past expiry, the error holds Tempo ID's OAuth code and reason, with <SourceLink name="RequestError.status" path="src/Accounts.ts">`status`</SourceLink> 0.
 
 :::code-group
 
@@ -172,7 +172,7 @@ export async function signIn() {
     })
   } catch (error) {
     if (!(error instanceof Accounts.RequestError)) throw error
-    console.log(error.reason, error.status) // 'expiry_passed', 0
+    console.log(error.code, error.reason, error.status) // 'invalid_authorization_details', 'expiry_passed', 0
   }
 }
 ```
