@@ -3,6 +3,7 @@
  * named account outside a page, which the payer refuses before any request.
  * @module
  */
+import { AbortController as NativeAbortController } from 'abort-controller'
 import { PGlite } from '@electric-sql/pglite'
 import Esbuild from 'esbuild'
 import { Challenge, Credential } from 'mppx'
@@ -1850,6 +1851,139 @@ describe('mpp', () => {
     `)
   })
 
+  test(
+    'aborts a session manager request while its Postgres read waits for a transaction',
+    { timeout: 30_000 },
+    async () => {
+      const database = new PGlite()
+      onTestFinished(() => database.close())
+      const reads: string[] = []
+      const store = Store.postgres({
+        query: (text, values) => {
+          reads.push(text)
+          return database.query(text, [...values])
+        },
+      })
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const accounts = instance({ store })
+      await accounts.session.get()
+      const manager = accounts.mpp.session()
+      const controller = new AbortController()
+      const errors: unknown[] = []
+
+      // The transaction holds the connection until the request rejects.
+      await database.transaction(async () => {
+        reads.length = 0
+        const request = manager
+          .fetch('http://127.0.0.1:9', {
+            signal: controller.signal,
+          })
+          .catch((error: unknown) => errors.push(error))
+        await expect.poll(() => reads.length).toBe(1)
+        controller.abort(new Error('The request timed out.'))
+
+        await expect.poll(() => errors.length).toBe(1)
+        await request
+        expect(errors).toMatchInlineSnapshot(`
+        [
+          [Error: The request timed out.],
+        ]
+      `)
+      })
+    },
+  )
+
+  test(
+    'aborts the first request of a session manager while the Postgres read of its start waits for a transaction',
+    { timeout: 30_000 },
+    async () => {
+      const database = new PGlite()
+      onTestFinished(() => database.close())
+      const reads: string[] = []
+      const store = Store.postgres({
+        query: (text, values) => {
+          reads.push(text)
+          return database.query(text, [...values])
+        },
+      })
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const accounts = instance({ store })
+      const manager = accounts.mpp.session()
+      const controller = new AbortController()
+      const errors: unknown[] = []
+
+      // The transaction holds the connection until the request rejects.
+      await database.transaction(async () => {
+        reads.length = 0
+        const request = manager
+          .fetch('http://127.0.0.1:9', {
+            signal: controller.signal,
+          })
+          .catch((error: unknown) => errors.push(error))
+        await expect.poll(() => reads.length).toBeGreaterThan(0)
+        controller.abort(new Error('The request timed out.'))
+
+        await expect.poll(() => errors.length).toBe(1)
+        await request
+        expect(errors).toMatchInlineSnapshot(`
+          [
+            [Error: The request timed out.],
+          ]
+        `)
+      })
+    },
+  )
+
+  test('reads the store at the next request of a session manager after its first request aborts during the Postgres read of its start', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const reads: string[] = []
+    const store = Store.postgres({
+      query: (text, values) => {
+        reads.push(text)
+        return database.query(text, [...values])
+      },
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const accounts = instance({ store })
+    const manager = accounts.mpp.session()
+    const controller = new AbortController()
+
+    // The transaction holds the connection until the first request rejects.
+    const first = await database.transaction(async () => {
+      reads.length = 0
+      const request = manager
+        .fetch('http://127.0.0.1:9', { signal: controller.signal })
+        .catch((error: unknown) => error)
+      await expect.poll(() => reads.length).toBeGreaterThan(0)
+      controller.abort(new Error('The request timed out.'))
+      return request
+    })
+    // The start's load then reads the session.
+    await expect.poll(() => accounts.session.get()).toBeDefined()
+    // Another process signs out, with no message to this instance.
+    await store.removeItem(name)
+    const second = await manager
+      .fetch('http://127.0.0.1:9')
+      .catch((error: unknown) => error)
+
+    expect({ first, second }).toMatchInlineSnapshot(`
+      {
+        "first": [Error: The request timed out.],
+        "second": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
   test('rejects with the abort reason during the first session read without cancelling a concurrent restore', async () => {
     const controller = new AbortController()
     const memory = Store.memory()
@@ -1875,6 +2009,81 @@ describe('mpp', () => {
         "restored": undefined,
       }
     `)
+  })
+
+  test('rejects the aborted first request of a session manager with an AbortError for a signal without a reason', async () => {
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const accounts = instance({ store })
+    const manager = accounts.mpp.session()
+    // React Native installs this polyfill as its global `AbortController`.
+    const controller =
+      new NativeAbortController() as unknown as globalThis.AbortController
+    controller.abort()
+
+    const error = await manager
+      .fetch('http://127.0.0.1:9', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[AbortError: The operation was aborted.]`,
+    )
+  })
+
+  test('reads the store at the next request of a session manager after its first request aborts', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const accounts = instance({ store })
+    const manager = accounts.mpp.session()
+
+    const first = await manager
+      .fetch('http://127.0.0.1:9', {
+        signal: AbortSignal.abort(new Error('The request timed out.')),
+      })
+      .catch((error: unknown) => error)
+    // Another process signs out, with no message to this instance.
+    await store.removeItem(name)
+    const second = await manager
+      .fetch('http://127.0.0.1:9')
+      .catch((error: unknown) => error)
+
+    expect({ first, second }).toMatchInlineSnapshot(`
+      {
+        "first": [Error: The request timed out.],
+        "second": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
+  test("sends a session manager's request whose `init` clears the aborted signal of its `Request` with null", async () => {
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const accounts = instance({ store })
+    await accounts.session.get()
+    const manager = accounts.mpp.session()
+    const request = new Request('http://127.0.0.1:9/content', {
+      signal: AbortSignal.abort(new Error('The request timed out.')),
+    })
+
+    // Nothing listens at the URL, so a request that the manager sends rejects with a network error.
+    const error = await manager
+      .fetch(request, { signal: null })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
   })
 
   test('ignores the aborted signal of a `Request` whose `init` passes `signal: null`', async () => {
