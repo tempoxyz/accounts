@@ -1329,6 +1329,85 @@ describe('Store.postgres', () => {
     expect(holds).toMatchInlineSnapshot(`[]`)
   })
 
+  test('behavior: an instance that has not read its session adopts the sign-in and the sign-out of another instance on the table with one read of the session each', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const client = {
+      query: (text: string, values: readonly unknown[]) =>
+        database.query(text, [...values]),
+    }
+    // The store of the later instances records their reads of the session. Every store shares
+    // `client`, so each instance hears the saves of the others.
+    const reads: string[] = []
+    const postgres = Postgres.create(client)
+    const recorded = Store.from({
+      ...postgres,
+      getItem(key) {
+        if (key === name) reads.push('session')
+        return postgres.getItem(key)
+      },
+    })
+    // The plugin commits a session, as a sign-in does, with no request. The session holds no
+    // refresh token, so its sign-out sends no request.
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({
+              commit: () =>
+                context.session.change().commit(
+                  Session.from({
+                    accessToken: 'access-token',
+                    expiresAt: Date.now() + 3_600_000,
+                    user: { email: 'user@example.com', id: 'user_1' },
+                  }),
+                ),
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const first = create(Postgres.create(client))
+    // Each later instance reads no session before the message, as a tab that shows no session yet.
+    const second = create(recorded)
+    await first.session.get()
+
+    await first.test.commit()
+    await expect
+      .poll(() => second.session.status.get().session?.user.id, {
+        timeout: 1_000,
+      })
+      .toBe('user_1')
+    const signIn = [...reads]
+    reads.length = 0
+    const third = create(recorded)
+    await first.signOut()
+    await expect
+      .poll(() => third.session.status.get().status, { timeout: 1_000 })
+      .toBe('signedOut')
+    await expect
+      .poll(() => second.session.status.get().status, { timeout: 1_000 })
+      .toBe('signedOut')
+
+    expect({ signIn, signOut: reads }).toMatchInlineSnapshot(`
+      {
+        "signIn": [
+          "session",
+        ],
+        "signOut": [
+          "session",
+          "session",
+        ],
+      }
+    `)
+  })
+
   test('behavior: instances that refresh one session at once each hold the lock of other processes once, and send one refresh', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())
