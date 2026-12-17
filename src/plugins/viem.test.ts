@@ -726,7 +726,7 @@ describe('viem', () => {
     `)
   })
 
-  test("rejects the node's bare refusal of a spent limit with no device grant for a fee token outside the access key's limits", async () => {
+  test("rejects the node's bare refusal of a spent limit with no device grant for a fee token outside the access key's limits, and signs in for a refusal with revert data", async () => {
     const ousd = Tokens.ousd(42431).address
     const path = '0x20c0000000000000000000000000000000000000' as const
     let deviceRequests = 0
@@ -743,93 +743,113 @@ describe('viem', () => {
     )
     const url =
       'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
-    const store = Store.memory()
-    const owner = Secp256k1.randomPrivateKey()
-    await store.setItem(
-      'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
-      {
-        state: {
-          session: Session.from({
-            accessKey: createAccessKey({
-              chainId: 42431,
-              limits: [{ limit: 5_000_000n, token: ousd }],
-              owner,
-            }),
-            accessToken: 'access-token',
-            expiresAt: Date.now() + 60 * 60 * 1000,
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
-      },
-    )
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'cli:acme-example',
-      plugins: [
-        device({ onCode: () => {} }),
-        viem({
-          transport: custom(
-            {
-              async request(args: { method: string; params?: unknown }) {
-                const [first] = (args.params ?? []) as readonly unknown[]
-                if (args.method === 'eth_chainId') return '0xa5bf'
-                if (args.method === 'eth_fillTransaction') {
-                  const request = first as Record<string, unknown>
-                  return {
-                    raw: '0x',
-                    tx: {
-                      ...request,
-                      chainId: '0xa5bf',
-                      gas: '0x186a0',
-                      maxFeePerGas: '0x3b9aca00',
-                      maxPriorityFeePerGas: '0x1',
-                      nonce: request.nonce ?? '0x7',
-                      nonceKey: request.nonceKey ?? '0x0',
-                      type: '0x76',
-                    },
-                  }
-                }
-                // The node's transaction pool refuses the fee in a token without a limit with the
-                // bare error name and no revert data.
-                if (args.method === 'eth_sendRawTransactionSync')
-                  return Promise.reject(
-                    Object.assign(new Error('SpendingLimitExceeded'), {
-                      code: -32000,
-                    }),
-                  )
-                // The read of the spent limit fails, which counts as a spent limit.
-                if (args.method === 'eth_call')
-                  return Promise.reject(new Error('rpc unavailable'))
-                return Promise.reject(
-                  new Error('Unexpected request: ' + args.method),
-                )
-              },
-            },
-            { retryCount: 0 },
+    // The node's transaction pool refuses the fee in a token without a limit with the bare error
+    // name and no revert data. A refusal with revert data names a spent limit, which a sponsor relay
+    // as the plugin's `transport` can send for a fee token outside the limits.
+    const refusals = {
+      bare: () =>
+        Object.assign(new Error('SpendingLimitExceeded'), { code: -32000 }),
+      reverted: () =>
+        Object.assign(
+          new Error(
+            'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
           ),
-        }),
-      ],
-      store,
-      url,
-    })
-    await accounts.session.get()
+          { code: 3, data: '0x8a9e71ea' },
+        ),
+    }
+    const results: Record<string, unknown> = {}
 
-    const error = await accounts.viem
-      .sendTransactionSync({
-        data: '0x12345678',
-        feeToken: path,
-        to: '0x00000000000000000000000000000000000000b0',
+    for (const [name, refusal] of Object.entries(refusals)) {
+      deviceRequests = 0
+      const store = Store.memory()
+      const owner = Secp256k1.randomPrivateKey()
+      await store.setItem(
+        'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
+        {
+          state: {
+            session: Session.from({
+              accessKey: createAccessKey({
+                chainId: 42431,
+                limits: [{ limit: 5_000_000n, token: ousd }],
+                owner,
+              }),
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: () => {} }),
+          viem({
+            transport: custom(
+              {
+                async request(args: { method: string; params?: unknown }) {
+                  const [first] = (args.params ?? []) as readonly unknown[]
+                  if (args.method === 'eth_chainId') return '0xa5bf'
+                  if (args.method === 'eth_fillTransaction') {
+                    const request = first as Record<string, unknown>
+                    return {
+                      raw: '0x',
+                      tx: {
+                        ...request,
+                        chainId: '0xa5bf',
+                        gas: '0x186a0',
+                        maxFeePerGas: '0x3b9aca00',
+                        maxPriorityFeePerGas: '0x1',
+                        nonce: request.nonce ?? '0x7',
+                        nonceKey: request.nonceKey ?? '0x0',
+                        type: '0x76',
+                      },
+                    }
+                  }
+                  if (args.method === 'eth_sendRawTransactionSync')
+                    return Promise.reject(refusal())
+                  // The read of the spent limit fails, which counts as a spent limit.
+                  if (args.method === 'eth_call')
+                    return Promise.reject(new Error('rpc unavailable'))
+                  return Promise.reject(
+                    new Error('Unexpected request: ' + args.method),
+                  )
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store,
+        url,
       })
-      .catch((error: unknown) => error)
+      await accounts.session.get()
 
-    expect({
-      details: (error as BaseError | undefined)?.details,
-      requests: deviceRequests,
-    }).toMatchInlineSnapshot(`
+      const error = await accounts.viem
+        .sendTransactionSync({
+          data: '0x12345678',
+          feeToken: path,
+          to: '0x00000000000000000000000000000000000000b0',
+        })
+        .catch((error: unknown) => error)
+      results[name] = {
+        name: (error as Error | undefined)?.name,
+        requests: deviceRequests,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
       {
-        "details": "SpendingLimitExceeded",
-        "requests": 0,
+        "bare": {
+          "name": "TransactionExecutionError",
+          "requests": 0,
+        },
+        "reverted": {
+          "name": "Accounts.RequestError",
+          "requests": 1,
+        },
       }
     `)
   })

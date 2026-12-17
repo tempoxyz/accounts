@@ -3047,9 +3047,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // The new access key holds no spend, so only the whole limit decides its limit, also for
           // a call whose spend the rest of another call's new access key did not hold.
           const limits = current.keyAuthorization.limits
-          // A new access key holds the tokens of the old one's limits, so it pays no fee in a token
-          // outside them, such as after the node's bare refusal of that fee. Only a sponsor pays it.
+          // The node's bare refusal, with no revert data, refuses the fee. A new access key holds the
+          // tokens of the old one's limits, so it pays no fee in a token outside them. A refusal with
+          // revert data names a spent limit, which a new access key resolves, also when a sponsor that
+          // the plugin's `transport` reaches pays the fee.
           if (
+            Retry.bare(error) === 'SpendingLimitExceeded' &&
             !sponsored &&
             feeToken &&
             limits?.length &&
