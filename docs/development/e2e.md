@@ -162,7 +162,8 @@ An app without `tempo-id:sign` meets Tempo ID's bounds for a sign-in with no pag
 
 - The user grants each access key on a page of Tempo ID. The sign-in form shows the grant to a new user, and the approval page shows it to a signed-in one.
 - The dialog's frame holds each action until its controls show for a moment. `signIn` detects the hold from the frame's report of its visibility, and `approve` takes `held: true` for that frame.
-- Tempo ID's responses to the routes of an app's own form name no third-party origin. The browser blocks each one, and logs two console errors, which the spec asserts and removes from `errors`.
+- `email.sendCode` and `email.signIn` reject a third-party client ID with `rejected` before either call reads the store or sends a request. The refusal skips the access key callback.
+- The browser blocks the response to `passkey.available` because Tempo ID grants no third-party origin access to `/v1/realms`. The spec checks the console errors and removes them from `errors`.
 - `accounts.authorize` rejects before any request, and `useSession` authorizes nothing at a mount.
 
 ### Backend app
