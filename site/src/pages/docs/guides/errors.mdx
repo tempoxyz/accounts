@@ -354,7 +354,7 @@ export const accounts = Accounts.create({
 
 ### Handle an ended retry
 
-If a transaction fails for its access key, its limit, or its balance, the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin shows a screen that resolves it, then sends again. If the user closes the screen, or denies the sign-in for a new access key, the call throws <SourceLink name="RetryClosedError" path="src/plugins/viem.ts">`Plugins.viem.RetryClosedError`</SourceLink>.
+If a transaction fails for its access key, its limit, or its balance, the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin shows a screen that resolves it, then sends again. If the user closes the screen, or denies the sign-in for a new access key, the call throws <SourceLink name="RetryClosedError" path="src/plugins/viem.ts">`Plugins.viem.RetryClosedError`</SourceLink>. For a session of an organization, a denial rejects with <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> instead, since Tempo ID refuses a user outside the organization in the same form.
 
 If the sign-in for a new access key returns another account, the call throws <SourceLink name="RetryAccountError" path="src/plugins/viem.ts">`Plugins.viem.RetryAccountError`</SourceLink>. The app matches both by name.
 
