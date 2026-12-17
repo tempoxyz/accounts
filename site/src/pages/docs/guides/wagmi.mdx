@@ -340,8 +340,6 @@ export const accounts = Accounts.create({
 
 An app with its own wagmi config adds the <SourceLink name="tempoId" path="src/wagmi/index.ts">`tempoId`</SourceLink> connector, which takes the options of <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> but <SourceLink name="from.chain" path="src/Accounts.ts">`chain`</SourceLink>. The instance starts on the first chain unless the connector names another chain.
 
-After a reload, the connector's `getClient()` waits for the saved chain selection. Pass `chainId` to request a client for a specific chain instead.
-
 ```ts [config.ts]
 import { tempoId } from 'accounts/wagmi'
 import { createConfig, http } from 'wagmi'
