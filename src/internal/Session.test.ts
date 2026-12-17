@@ -3574,6 +3574,72 @@ describe('machines.session', () => {
       })
   })
 
+  describe('storedGrant', () => {
+    const cases = [
+      ['same identifier', 'a', 'a', false, false],
+      ['same identifier on another chain', 'a', 'a', true, false],
+      ['new identifier for the same account', 'a', 'b', false, true],
+      ['first identified grant', undefined, 'a', false, true],
+      ['legacy refresh', undefined, undefined, false, false],
+      ['legacy account switch', undefined, undefined, true, true],
+      ['refresh from an older writer', 'a', undefined, false, false],
+      ['account switch from an older writer', 'a', undefined, true, true],
+    ] as const
+
+    for (const [name, previous, id, switched, adopted] of cases)
+      test(name, () => {
+        const grant = machines.storedGrant(
+          { grant: { id: previous, source: 'local', version: 1 }, version: 1 },
+          id,
+          switched,
+        )
+
+        expect(grant.id === id).toMatchInlineSnapshot(`true`)
+        if (adopted) {
+          expect(grant.source).toMatchInlineSnapshot(`"adopted"`)
+          expect(grant.version).toMatchInlineSnapshot(`2`)
+        } else {
+          expect(grant.source).toMatchInlineSnapshot(`"local"`)
+          expect(grant.version).toMatchInlineSnapshot(`1`)
+        }
+      })
+  })
+
+  describe('localGrant and granted', () => {
+    const cases = [
+      ['unchanged local grant', 'local', 1],
+      ['new local grant', 'local', 2],
+      ['unchanged adopted grant', 'adopted', 1],
+      ['new adopted grant', 'adopted', 2],
+    ] as const
+
+    for (const [name, source, version] of cases)
+      test(name, () => {
+        const actor = createActor(machines.session).start()
+        actor.send({
+          grant: { id: 'first', source, version: 1 },
+          session: renewed,
+          type: 'set',
+        })
+        const started = actor.getSnapshot()
+        actor.send({
+          grant: { id: version === 1 ? 'first' : 'second', source, version },
+          session: renewed,
+          type: 'set',
+        })
+        const snapshot = actor.getSnapshot()
+        const local = machines.localGrant(snapshot)
+        const completion = machines.granted(snapshot, started)
+
+        if (source === 'local') expect(local).toMatchInlineSnapshot(`true`)
+        else expect(local).toMatchInlineSnapshot(`false`)
+        if (version === 1) expect(completion).toMatchInlineSnapshot(`undefined`)
+        else if (source === 'local')
+          expect(completion).toMatchInlineSnapshot(`"local"`)
+        else expect(completion).toMatchInlineSnapshot(`"adopted"`)
+      })
+  })
+
   describe('switches', () => {
     const cases = [
       ["another user's session", other, renewed, true],
@@ -3867,6 +3933,58 @@ describe('machines.session', () => {
 })
 
 describe('create', () => {
+  test('recognizes only a later sign-in after a failed session handoff', async () => {
+    const name = 'tempo-id:session'
+    const backing = Store.memory()
+    const options = {
+      chainId: () => 42431,
+      enabled: true,
+      name,
+      signOut: () => Promise.resolve(),
+      store: backing,
+    }
+    const failure = Promise.withResolvers<void>()
+    const reader = create({
+      ...options,
+      store: Store.from({
+        getItem: (key) => backing.getItem(key),
+        removeItem: (key) => backing.removeItem(key),
+        async setItem(key, value) {
+          const record = value as {
+            state?: { session?: { accessToken?: string } }
+          }
+          if (key === name && record.state?.session?.accessToken === 'other')
+            await failure.promise
+          await backing.setItem(key, value)
+        },
+      }),
+    })
+    const writer = create(options)
+    const issued = Date.now()
+    const session = (token: string, index: number) =>
+      Session.from({
+        accessToken: token,
+        expiresAt: issued + 60000 + index,
+        receivedAt: issued + index,
+        refreshToken: token,
+        user: { email: 'user@example.org', id: 'user_1' },
+      })
+    await reader.load()
+    await writer.change().commit(session('other', 2))
+    await reader.change().commit(session('held', 1))
+    await expect.poll(() => reader.get()?.accessToken).toBe('other')
+    const started = reader.actor!.getSnapshot()
+
+    failure.reject(new Error('store unavailable'))
+    await expect.poll(() => reader.get()?.accessToken).toBe('held')
+    const rolledBack = machines.granted(reader.actor!.getSnapshot(), started)
+    await reader.change().commit(session('next', 3))
+    const completed = machines.granted(reader.actor!.getSnapshot(), started)
+
+    expect(completed).toMatchInlineSnapshot(`"local"`)
+    expect(rolledBack).toMatchInlineSnapshot(`undefined`)
+  })
+
   test('reads the store again at a load after a failed preload with `retry`', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))

@@ -1850,6 +1850,48 @@ describe('mpp', () => {
     `)
   })
 
+  test('rejects with the abort reason during the first session read without cancelling a concurrent restore', async () => {
+    const controller = new AbortController()
+    const memory = Store.memory()
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        if (key === name) controller.abort(new Error('The request timed out.'))
+        return memory.getItem(key)
+      },
+    })
+    const accounts = instance({ store })
+
+    const [error, restored] = await Promise.all([
+      accounts
+        .fetch('http://mpp.test/proof', { signal: controller.signal })
+        .catch((error: unknown) => error),
+      accounts.session.get(),
+    ])
+
+    expect({ error, restored }).toMatchInlineSnapshot(`
+      {
+        "error": [Error: The request timed out.],
+        "restored": undefined,
+      }
+    `)
+  })
+
+  test('ignores the aborted signal of a `Request` whose `init` passes `signal: null`', async () => {
+    const accounts = instance({ store: Store.memory() })
+    const request = new Request('http://mpp.test/proof', {
+      signal: AbortSignal.abort(new Error('The request timed out.')),
+    })
+
+    const error = await accounts
+      .fetch(request, { signal: null })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+  })
+
   test("rejects a charge with the reason of the request's signal when it aborts during a store read that stalls", async () => {
     const memory = Store.memory()
     const controller = new AbortController()

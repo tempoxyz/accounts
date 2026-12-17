@@ -60,10 +60,15 @@ export default function UseSessionCookies() {
   const [authenticated, setAuthenticated] = useState<Result>()
   const [signedOut, setSignedOut] = useState<Result>()
 
-  // The cookie can name a session of an earlier visit. Both handlers settle the promise.
+  // The cookie can name a session of an earlier visit. Both handlers settle the promise. A failed
+  // read, such as a 503 of an unavailable store, shows the first step.
   useEffect(() => {
     void fetch(`${path}/auth/session`)
-      .then((response) => response.json() as Promise<{ session: Session }>)
+      .then((response) =>
+        response.ok
+          ? (response.json() as Promise<{ session: Session | null }>)
+          : { session: null },
+      )
       .then(
         (body) => setSession(body.session),
         () => setSession(null),
