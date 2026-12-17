@@ -3260,6 +3260,60 @@ describe('authenticate', () => {
     `)
   })
 
+  test('returns a stored session only for its organization, signs in again for another or none, and checks a switch of the Tempo ID session without one', async () => {
+    const accounts = instance()
+    const member = await accounts.backend.save({
+      session: Session.from({
+        ...session(),
+        user: {
+          email: 'user@example.com',
+          id: 'user_1',
+          organization: { id: 'org_aaaaaaaaaaaaaaaaaaaaaaaa', role: 'admin' },
+        },
+      }),
+    })
+    const plain = await accounts.backend.save({ session: session() })
+    const authenticate = (cookie: string, organization: string) =>
+      accounts.handler.authenticate(
+        new Request(page, { headers: { ...navigate, cookie } }),
+        { organization },
+      )
+
+    const results = await Promise.all([
+      authenticate(
+        `__Host-tempo-id.sid=${member.id}`,
+        'org_aaaaaaaaaaaaaaaaaaaaaaaa',
+      ),
+      authenticate(
+        `__Host-tempo-id.sid=${member.id}`,
+        'org_bbbbbbbbbbbbbbbbbbbbbbbb',
+      ),
+      authenticate(
+        `__Host-tempo-id.sid=${plain.id}`,
+        'org_aaaaaaaaaaaaaaaaaaaaaaaa',
+      ),
+      authenticate(
+        `__Host-tempo-id.sid=${member.id}; tempo-id-signed-in=b`,
+        'org_aaaaaaaaaaaaaaaaaaaaaaaa',
+      ),
+    ])
+
+    expect(
+      results.map((result) => {
+        if (result.type !== 'response') return result.type
+        const location = new URL(result.response.headers.get('location')!)
+        return `${location.pathname} organization=${location.searchParams.get('organization')} prompt=${location.searchParams.get('prompt')}`
+      }),
+    ).toMatchInlineSnapshot(`
+      [
+        "session",
+        "/oauth2/authorize organization=org_bbbbbbbbbbbbbbbbbbbbbbbb prompt=null",
+        "/oauth2/authorize organization=org_aaaaaaaaaaaaaaaaaaaaaaaa prompt=null",
+        "/oauth2/authorize organization=null prompt=none",
+      ]
+    `)
+  })
+
   test('pushes the request with par, or with an access key of an app that pushes, and without both does not', async () => {
     const accounts = Accounts.create({
       clientId: origin,

@@ -438,7 +438,7 @@ The result is `session`, with `headers` that set the app's session cookie. The p
 
 The app needs backend sign-in, and the instance needs `clientSecret` or `clientAssertion`. A `required` page's `accessKey` must fit the [headless ceiling](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#headless-and-page-flows), since no page shows it. A `silent` page requests no access key. Pass the end user's address as `userIp`, so Tempo ID counts each user's exchanges in place of the app's. <SourceLink name="backend.exchange" path="src/plugins/backend.ts">`backend.exchange`</SourceLink> runs the same exchange in a route of the app's own.
 
-An app that requires an organization's members passes <SourceLink name="authenticate.organization" path="src/internal/handlers/Backend.ts">`organization`</SourceLink>. The exchange then checks the membership and the organization's SSO, as a headless sign-in does, and the user's `organization` names it. A refusal, such as `sso_required`, falls back to the redirect with the same `organization`.
+An app that requires an organization's members passes <SourceLink name="authenticate.organization" path="src/internal/handlers/Backend.ts">`organization`</SourceLink>. The exchange then checks the membership and the organization's SSO, as a headless sign-in does, and the user's `organization` names it. A refusal, such as `sso_required`, falls back to the redirect with the same `organization`. A session of another organization, or of none, signs in again for `organization`, and the new session replaces it. So a page with `organization` serves only that organization's members.
 
 ```ts [server.ts]
 app.use('*', async (c, next) => {

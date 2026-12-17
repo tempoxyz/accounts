@@ -376,7 +376,15 @@ export function create(options: create.Options): create.ReturnType {
         })
       : undefined
     const page = `${url.pathname}${url.search}`
-    if (read && !(read instanceof RequestError)) {
+    // A session of another organization, or of none, is no member's session, so the request signs in
+    // for `organization` as a browser without a session does, and the new session replaces it.
+    const member =
+      organization === undefined ||
+      (read !== undefined &&
+        !(read instanceof RequestError) &&
+        read.method === 'tempo-id' &&
+        read.user.organization?.id === organization)
+    if (read && !(read instanceof RequestError) && member) {
       // A presence mark that differs from the one that the app saw shows that the browser switched
       // to another Tempo ID session, such as another user's. A silent sign-in then follows that
       // session. The start saves the mark, so a check runs once for each mark. A start that fails
@@ -393,10 +401,11 @@ export function create(options: create.Options): create.ReturnType {
           })
       )
         return { session: read, type: 'session' }
+      // The check names no organization, so a switch to a user who is no member replaces the
+      // session, as any switch does. The next request then signs that user in for `organization`.
       const response = await redirect(request, {
         accessKey: false,
         check: { keyed: mode === 'required' && Boolean(accessKey) },
-        organization,
         par: false,
         prompt: 'none',
         returnTo: page,
@@ -1546,7 +1555,10 @@ export declare namespace authenticate {
      * The organization ID, `org_` and 24 base62 characters, whose member signs in. The session grant
      * exchange, the redirect, and each `prompt=none` sign-in name it, as `backend.start` describes.
      * A refused exchange, such as with `sso_required`, falls back to the redirect. A session that
-     * the cookie names returns whatever its organization. Absent, the sign-in names no organization.
+     * the cookie names returns only if it names `organization`. A session of another organization,
+     * or of none, signs in again as a browser without a session does, and the new session replaces
+     * it. The check that follows a switch of the Tempo ID session names no organization. Absent, the
+     * sign-in names no organization.
      */
     organization?: string | undefined
     /**
