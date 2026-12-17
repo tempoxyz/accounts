@@ -4,7 +4,8 @@
  * challenge. The cases cover a charge that the merchant broadcasts and one that the page
  * broadcasts, a proof of the account, the maximum of a call, which rejects before a signature, a
  * charge above the limit of the access key, which Tempo ID's payment page pays from the account, a
- * charge whose challenge follows another tab's sign-out, and one
+ * charge whose challenge follows another tab's sign-out, a backend's charge after a reverted charge
+ * that registered the access key, and one
  * in each mode whose transaction waits for its fill at a sign-out, which reject too, the screen for
  * a charge above the limit that remains, a session that pays each request with a voucher of one
  * channel, and a subscription that the merchant charges after one approval. Each case reads the
@@ -591,6 +592,73 @@ test.describe('mpp', () => {
           `mpp.LimitError: The charge of 0.6 exceeds the access key's limit of <left> left for token ${pathUsd}. Sign in with an access key whose limit covers the charge.`,
         ])
         await capture('rejected with LimitError')
+      })
+    })
+
+    test('attaches no key authorization to the charge after a charge whose transaction registered the access key and reverted', async ({
+      capture,
+      page,
+    }) => {
+      // The charge spends the whole limit, and the network fee in the same token exceeds it, so its
+      // transaction lands and reverts. The chain still applies its key authorization.
+      const owner = generatePrivateKey()
+      await Chain.fund({ address: privateKeyToAddress(owner) })
+      const session = backendSession({ limit: parseUnits('1', 6), owner })
+      // The JSON-RPC methods that the payer sends to the node.
+      const methods: string[] = []
+      const payer = Accounts.create({
+        chain: Chain.chain.id,
+        clientId: 'https://app.example.com',
+        plugins: [
+          viem({
+            transport: http(Chain.rpcUrl, {
+              async onFetchRequest(request) {
+                const body = (await request.clone().json()) as
+                  | { method: string }
+                  | readonly { method: string }[]
+                for (const entry of Array.isArray(body) ? body : [body])
+                  methods.push(entry.method)
+              },
+            }),
+          }),
+          mpp({
+            fetch: merchant({
+              recipient: privateKeyToAddress(generatePrivateKey()),
+            }),
+          }),
+        ],
+        store: Store.memory(),
+      }).mpp({ session })
+
+      await test.step('rejects a charge of the whole limit with LimitError, and the chain holds the access key', async () => {
+        const outcome = await payer.fetch('https://merchant.test/1').then(
+          (response) => String(response.status),
+          (error: Error) => error.name,
+        )
+        await show(page, [outcome])
+
+        expect(outcome).toBe('mpp.LimitError')
+        expect(
+          await Chain.accessKey({
+            accessKey: session.accessKey.keyAuthorization.keyId!,
+            address: session.accessKey.account,
+          }),
+        ).toMatchObject({ isRevoked: false })
+        await capture('rejected with LimitError')
+      })
+
+      await test.step('pays a charge of 0.5 with one fill, which attaches no key authorization', async () => {
+        methods.length = 0
+        const response = await payer.fetch('https://merchant.test/0.5')
+        await show(page, [String(response.status)])
+
+        expect(response.status).toBe(200)
+        // A fill that attaches the key authorization again fails with `KeyAlreadyExists`, and Viem
+        // fills a second time.
+        expect(
+          methods.filter((method) => method === 'eth_fillTransaction'),
+        ).toEqual(['eth_fillTransaction'])
+        await capture('paid 0.5')
       })
     })
 
