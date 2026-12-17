@@ -4,12 +4,16 @@
  *
  * @example
  * ```ts
- * import { Accounts, Plugin } from 'accounts'
+ * import { Accounts } from 'accounts'
+ * import { email } from 'accounts/plugins'
+ *
  * const accounts = Accounts.create({
  *   accessKey: {
  *     expiry: '1d',
  *     limits: [{ limit: '10', token: 'ousd' }],
  *   },
+ *   // The ID of the app's first-party registration. Only a first-party app signs in with `email`.
+ *   clientId: 'example-app',
  *   plugins: [email()],
  * })
  *
