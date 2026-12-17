@@ -422,7 +422,8 @@ export declare namespace tempoId {
      *   tab's session. A call whose `accessKey` names permissions throws, since that session can
      *   lack the access key.
      * @throws {SignInIncompleteError} When the sign-in set no session: a redirect that left the
-     *   page, a dismissed browser, or the email step of a passkey. After a redirect, wagmi's
+     *   page, a dismissed browser, or the email step of a passkey. A token refresh does not
+     *   complete the sign-in. After a redirect, wagmi's
      *   `reconnect` connects on the page that the browser returns to.
      * @throws {SignInRequiredError} Without `signIn`, when the instance holds no session, and each
      *   of its sign-in plugins takes input, such as `email`.
@@ -1129,38 +1130,37 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
               )
             : defaultSignIn
         if (!signIn && !fallback) throw new SignInRequiredError()
-        // The session machine counts each sign-in, so a count that grew shows a sign-in that set a
-        // session, which a sign-out can end before the read below.
-        const signIns = InternalSession.machines.signIns(
-          instance.session.actor.getSnapshot(),
-        )
-        await (
-          signIn
-            ? signIn(instance as tempoId.Instance<plugins>, { accessKey })
-            : (instance as unknown as Record<string, SignInFn>)[
-                fallback!
-              ]!.signIn({ accessKey })
-        ).catch(async (error: unknown) => {
-          // Another tab's sign-in closes the dialog, and the instance holds that session, so the
-          // read below connects it. That session can lack the access key that the call requests,
-          // so a call with its own `accessKey` rejects.
+        const started = instance.session.actor.getSnapshot()
+        let superseded: Accounts.SupersededError | undefined
+        try {
+          if (signIn)
+            await signIn(instance as tempoId.Instance<plugins>, { accessKey })
+          else
+            await (instance as unknown as Record<string, SignInFn>)[
+              fallback!
+            ]!.signIn({ accessKey })
+        } catch (error) {
+          // Another tab's sign-in closes the dialog. Its session can lack the requested access key.
           if (!(error instanceof Accounts.SupersededError)) throw error
           if (accessKey !== undefined && accessKey !== false) throw error
-          const next = await instance.session.get()
-          if (!next || next === current) throw error
-        })
-        // A sign-in that returned without a session, such as at the email step of a passkey, leaves
-        // the held session as it was, so only a new session completes it. A sign-out that ended the
-        // sign-in's session overtakes it, as a sign-out during the account read does.
+          superseded = error
+        }
+
         const next = await instance.session.get()
-        if (next && next !== current) return next
-        if (
-          InternalSession.machines.signIns(
-            instance.session.actor.getSnapshot(),
-          ) > signIns
+        const grant = InternalSession.machines.granted(
+          instance.session.actor.getSnapshot(),
+          started,
         )
+        if (grant === 'adopted' && accessKey)
           throw new Accounts.SupersededError()
-        return undefined
+        if (!current && next) return next
+        if (!grant) {
+          if (superseded) throw superseded
+          return undefined
+        }
+        if (!next || next === current)
+          throw superseded ?? new Accounts.SupersededError()
+        return next
       })().catch(rethrowRejection)
       if (!session) throw new SignInIncompleteError()
 
@@ -2279,10 +2279,21 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           throw error
         })
         connects.send({ attempt, type: 'connect.end' })
+        // wagmi reads `change` only once `connect` returns. Honor a replacement or sign-out
+        // that landed while the account read or a superseded sign-in settled.
+        const session = context!.session.get()
+        if (!session) throw new Accounts.SupersededError()
+        if (
+          'accessKey' in parameters &&
+          parameters.accessKey &&
+          !parameters.isReconnecting
+        ) {
+          const snapshot = getInstance().session.actor?.getSnapshot()
+          if (snapshot && !InternalSession.machines.localGrant(snapshot))
+            throw new Accounts.SupersededError()
+        }
+        const held = addressOf(session) ?? address
         disconnects.send({ type: 'connection.start' })
-        // wagmi reads `change` only once `connect` returns, so a session that another tab saves
-        // during the call, such as at an overlapping sign-in, connects in place of the call's own.
-        const held = addressOf(context!.session.get()) ?? address
         return {
           accounts: withCapabilities
             ? [{ address: held, capabilities: {} }]

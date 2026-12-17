@@ -1850,6 +1850,48 @@ describe('mpp', () => {
     `)
   })
 
+  test('rejects with the abort reason during the first session read without cancelling a concurrent restore', async () => {
+    const controller = new AbortController()
+    const memory = Store.memory()
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        if (key === name) controller.abort(new Error('The request timed out.'))
+        return memory.getItem(key)
+      },
+    })
+    const accounts = instance({ store })
+
+    const [error, restored] = await Promise.all([
+      accounts
+        .fetch('http://mpp.test/proof', { signal: controller.signal })
+        .catch((error: unknown) => error),
+      accounts.session.get(),
+    ])
+
+    expect({ error, restored }).toMatchInlineSnapshot(`
+      {
+        "error": [Error: The request timed out.],
+        "restored": undefined,
+      }
+    `)
+  })
+
+  test('ignores the aborted signal of a `Request` whose `init` passes `signal: null`', async () => {
+    const accounts = instance({ store: Store.memory() })
+    const request = new Request('http://mpp.test/proof', {
+      signal: AbortSignal.abort(new Error('The request timed out.')),
+    })
+
+    const error = await accounts
+      .fetch(request, { signal: null })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+  })
+
   test("rejects a charge with the reason of the request's signal when it aborts during a store read that stalls", async () => {
     const memory = Store.memory()
     const controller = new AbortController()
@@ -4139,6 +4181,215 @@ describe('mpp', () => {
           ],
           "status": 200,
         },
+      }
+    `)
+  })
+
+  test('rejects `fetch` with the reason of an abort while the access token for an origin of `identity.scope` waits for its refresh', async () => {
+    const controller = new AbortController()
+    const requests: string[] = []
+    // Tempo ID answers no refresh until the test ends, and the request aborts once the refresh
+    // reaches it.
+    const stalled: Http.ServerResponse[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      controller.abort(new Error('The request timed out.'))
+      stalled.push(response)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const response of stalled) response.destroy()
+          server.close(() => resolve())
+        }),
+    )
+    const store = Store.memory()
+    // The access token expires within 5 seconds, so its read waits for the refresh.
+    await store.setItem(
+      `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: {
+            ...session({ chainId: 1337, expiry: 3600 }),
+            expiresAt: Date.now() + 1_000,
+            refreshToken: 'refresh-token-1',
+          },
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: ['https://api.example.com'] } }),
+      ],
+      store,
+      url: origin,
+    })
+    let result: unknown = 'pending'
+
+    const settled = accounts
+      .mpp()
+      .fetch('https://api.example.com/notes', { signal: controller.signal })
+      .then(
+        (response) => (result = response.status),
+        (error: Error) => (result = error.message),
+      )
+    await expect.poll(() => result).not.toBe('pending')
+    await settled
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /oauth2/token",
+        ],
+        "result": "The request timed out.",
+      }
+    `)
+  })
+
+  test('starts no read of the access token for an origin of `identity.scope` once the signal of the request aborted, so a refused refresh leaves no unhandled rejection', async () => {
+    const controller = new AbortController()
+    const requests: string[] = []
+    // Tempo ID refuses each refresh, so each read of the access token rejects.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response
+        .writeHead(400, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ error: 'invalid_grant' }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    const unhandled: unknown[] = []
+    const listener = (reason: unknown) => unhandled.push(reason)
+    process.on('unhandledRejection', listener)
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          process.off('unhandledRejection', listener)
+          server.close(() => resolve())
+        }),
+    )
+    const store = Store.memory()
+    // The access token expires within 5 seconds, so its read refreshes it.
+    await store.setItem(
+      `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: {
+            ...session({ chainId: 1337, expiry: 3600 }),
+            expiresAt: Date.now() + 1_000,
+            refreshToken: 'refresh-token-1',
+          },
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: ['https://api.example.com'] } }),
+      ],
+      store,
+      url: origin,
+    })
+    await accounts.session.get()
+    controller.abort(new Error('The request timed out.'))
+
+    const error = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes', { signal: controller.signal })
+      .catch((error: Error) => error.message)
+    // A read of the access token joins a refresh in flight, so it settles after the refresh that an
+    // aborted request would start. Node reports an unhandled rejection after the microtasks run.
+    await accounts.session.accessToken().catch(() => undefined)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect({ error, requests, unhandled }).toMatchInlineSnapshot(`
+      {
+        "error": "The request timed out.",
+        "requests": [
+          "POST /oauth2/token",
+        ],
+        "unhandled": [],
+      }
+    `)
+  })
+
+  test('cancels the streamed body of a request to an origin of `identity.scope` with the reason of an abort while the access token waits for its refresh', async () => {
+    const controller = new AbortController()
+    // Tempo ID answers no refresh until the test ends, and the request aborts once the refresh
+    // reaches it.
+    const stalled: Http.ServerResponse[] = []
+    const server = Http.createServer((_request, response) => {
+      controller.abort(new Error('The request timed out.'))
+      stalled.push(response)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const response of stalled) response.destroy()
+          server.close(() => resolve())
+        }),
+    )
+    const store = Store.memory()
+    // The access token expires within 5 seconds, so its read waits for the refresh.
+    await store.setItem(
+      `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: {
+            ...session({ chainId: 1337, expiry: 3600 }),
+            expiresAt: Date.now() + 1_000,
+            refreshToken: 'refresh-token-1',
+          },
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: ['https://api.example.com'] } }),
+      ],
+      store,
+      url: origin,
+    })
+    const cancels: unknown[] = []
+    const body = new ReadableStream<Uint8Array>({
+      cancel(reason) {
+        cancels.push(reason instanceof Error ? reason.message : reason)
+      },
+    })
+
+    const error = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes', {
+        body,
+        duplex: 'half',
+        method: 'POST',
+        signal: controller.signal,
+      } as RequestInit)
+      .catch((error: Error) => error.message)
+    await expect.poll(() => cancels.length).toBe(1)
+
+    expect({ cancels, error, locked: body.locked }).toMatchInlineSnapshot(`
+      {
+        "cancels": [
+          "The request timed out.",
+        ],
+        "error": "The request timed out.",
+        "locked": false,
       }
     `)
   })

@@ -788,6 +788,97 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
       }
     `)
   })
+
+  test('behavior: the lock of `store` runs the holds of two instances one at a time, as in two isolates', async () => {
+    const result = await run([
+      // Each adapter stands for the instance of another isolate, which shares no memory with the first.
+      "const stores = [0, 1].map(() => Sessions.durableObject(namespace)({ clientId: 'app', scope: 'openid', url: 'http://127.0.0.1:9' }).store)",
+      "const key = 'tempo-id:registration:hold'",
+      // Without `lock`, an instance orders only its own holds, as the `viem` plugin does.
+      'const lock = (store, fn) => (store.lock ? store.lock(key, fn) : fn())',
+      'const log = []',
+      'let release',
+      'const released = new Promise((resolve) => { release = resolve })',
+      'let start',
+      'const started = new Promise((resolve) => { start = resolve })',
+      "const first = lock(stores[0], async () => { log.push('first:start'); start(); await released; log.push('first:end'); return 'first' })",
+      'await started',
+      "const second = lock(stores[1], async () => { log.push('second:start'); return 'second' })",
+      // One round trip to the object, so the second call reaches it before the first hold ends.
+      'await stores[1].getItem(key)',
+      'release()',
+      'const results = await Promise.all([first, second])',
+      "const refused = await lock(stores[1], async () => { throw new TypeError('refused') }).catch((e) => e.name)",
+      'return Response.json({ log, refused, results })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "log": [
+          "first:start",
+          "first:end",
+          "second:start",
+        ],
+        "refused": "TypeError",
+        "results": [
+          "first",
+          "second",
+        ],
+      }
+    `)
+  })
+
+  test('behavior: the lock of `store` rejects with the error of an `fn` that throws synchronously, which keeps its class', async () => {
+    const result = await run([
+      "const store = Sessions.durableObject(namespace)({ clientId: 'app', scope: 'openid', url: 'http://127.0.0.1:9' }).store",
+      "class Refused extends Error { name = 'Refused' }",
+      "const refused = await store.lock('tempo-id:registration:hold', () => { throw new Refused('refused') }).catch((e) => e)",
+      "const next = await store.lock('tempo-id:registration:hold', async () => 'next')",
+      'return Response.json({ instance: refused instanceof Refused, message: refused.message, name: refused.name, next })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "instance": true,
+        "message": "refused",
+        "name": "Refused",
+        "next": "next",
+      }
+    `)
+  })
+
+  test('behavior: an abort ends the wait for the lock of `store`, which runs no `fn` of the waiter', async () => {
+    const result = await run([
+      "const stores = [0, 1].map(() => Sessions.durableObject(namespace)({ clientId: 'app', scope: 'openid', url: 'http://127.0.0.1:9' }).store)",
+      "const key = 'tempo-id:registration:hold'",
+      'const log = []',
+      'let release',
+      'const released = new Promise((resolve) => { release = resolve })',
+      'let start',
+      'const started = new Promise((resolve) => { start = resolve })',
+      "const first = stores[0].lock(key, async () => { log.push('first'); start(); await released })",
+      'await started',
+      'const controller = new AbortController()',
+      "const waiter = stores[1].lock(key, async () => { log.push('waiter') }, { signal: controller.signal })",
+      'await stores[1].getItem(key)',
+      "controller.abort(new Error('gave up'))",
+      'const aborted = await waiter.catch((e) => e.message)',
+      'release()',
+      'await first',
+      "await stores[1].lock(key, async () => { log.push('next') })",
+      'return Response.json({ aborted, log })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "aborted": "gave up",
+        "log": [
+          "first",
+          "next",
+        ],
+      }
+    `)
+  })
 })
 
 /** Returns a new P-256 private key as a JWK, which a test Worker imports as a DPoP key. */
