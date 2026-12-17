@@ -38,7 +38,8 @@ import type {
  * failed removal rejects. It removes the callback parameters from the URL and keeps the app’s
  * `history.state`. A callback that denies the
  * redirect, such as `error=access_denied`, throws a `RequestError` with that `code` and status 0.
- * For an unsolicited code, cleanup keeps only the registered callback parameters present in the URL.
+ * For an unsolicited code at the redirect URI, cleanup keeps only the registered callback parameters
+ * present in the URL. Another page keeps its own `code`, such as the callback of another provider.
  * A callback with stored state but no code, error, or guest selection throws a `RequestError` with
  * `invalid_request` and the `field` `code`. The result carries an access key when `start`
  * received `accessKey`.
@@ -150,7 +151,12 @@ export function complete(
       started?.redirectUri ??
       auth.redirectUri ??
       url.origin
-    const registered = new URL(redirectUri).searchParams
+    const target = new URL(redirectUri)
+    const registered = target.searchParams
+    // Tempo ID returns only to the redirect URI, so a code on another page is the app's own, such as
+    // the callback of another provider.
+    const returned =
+      url.origin === target.origin && url.pathname === target.pathname
     // Another instance of the page, such as one of another app, completes its own redirect.
     if (stored != null && !Verifier.owns(auth, stored)) return undefined
     // A custom `store` may return `null` for a missing item.
@@ -173,9 +179,9 @@ export function complete(
     // rejects into this handler, not unhandled.
     removed?.catch(() => undefined)
     // The app keeps its own query and fragment, without the callback's parameters, which include the
-    // issuer's `iss` (RFC 9207). A code this page did not request is dropped too, since it redeems for
-    // whoever crafted its request. A page that is no callback of this page keeps its own `state` and
-    // `error` parameters.
+    // issuer's `iss` (RFC 9207). A code at the redirect URI that this page did not request is dropped
+    // too, since it redeems for whoever crafted its request. A page that is no callback of this page
+    // keeps its own `state` and `error` parameters, and another page keeps its own `code` too.
     const callback = [
       'code',
       'error',
@@ -185,7 +191,7 @@ export function complete(
       'iss',
       'state',
     ]
-    if (mine || url.searchParams.has('code')) {
+    if (mine || (returned && url.searchParams.has('code'))) {
       const clean = new URL(url)
       // Count only registered values, in one pass over the incoming query.
       const received = new Map<string, Map<string, number>>()
