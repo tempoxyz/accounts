@@ -2,9 +2,13 @@
 
 The end-to-end suite runs the package in Chromium, in small apps that use it as an app does. Each app signs a user in at a local Tempo ID, and acts on a local Tempo node. A second node serves a second chain, which an app switches to. The suite covers what a browser alone shows: the dialog's frame, a popup window, a redirect, the storage and the renewal of a session, a transaction that the access key signs, the cookie of a session that an app's backend holds, and a transaction whose fees a relay route pays. Tempo ID's own suite, in `tempoxyz/id`, covers Tempo ID's pages and API.
 
+Without `code` or `state`, the redirect page loads no redirect actions for the app’s `error` and `guest` parameters.
+
 The redirect spec checks that cleanup removes an unsolicited code without adding absent query parameters from the registered redirect URI.
 
 The session suite also checks how long a page keeps each instance alive. It drops 20 instances on one memory store and asks Chromium to collect them. No session channel should keep a dropped instance alive.
+
+Chromium provides `WeakRef`. The test in `src/stores/Memory.test.ts` runs workerd without it and checks that an instance can restore a session without a listener.
 
 ## Model
 
@@ -382,6 +386,7 @@ To check a change of spending limit, get the connector's provider with `getProvi
 - Assert the session's cookie through `context.cookies`: its name, `httpOnly`, and that a second context holds none.
 - The backend's transfer pays its fee in OUSD, as the page's does. Assert the remainder of the limit from the node's balance.
 - A sponsored transfer costs the sender the amount alone. Assert the sender's balance as an exact value, and the receipt's payer with `Chain.feePayer`.
+- To inspect a relay request in middleware, read a clone. The relay needs the original body.
 - If a relay refuses a sponsorship, the Viem transport sends the transaction with the sender's own fees. Assert the payer, not a rejection.
 - Viem retries a 403 response three times, so a relay whose `authorize` refuses logs four console errors.
 - A test that reads the Tempo API takes the `tempoApi` fixture, and its `describe` carries `TempoApi.tag` and the mode `default`. The API serves on one port, so its tests share one worker.
@@ -403,6 +408,7 @@ To check a change of spending limit, get the connector's provider with `getProvi
 - A passkey owns a Tempo Account of its own, which differs from the account of the email's sign-in. Fund it before a transfer.
 - `credentials()` returns each passkey with its `signCount`, which rises by one per ceremony. Assert it as the count of ceremonies that ran.
 - `verifies(false)` makes the authenticator refuse the user verification. The sign-in then rejects with an `AbortError`, as it does with no passkey.
+- If the app's `fetch` throws or rejects the options request, sign-in and registration throw `Accounts.RequestError` with status 0. Neither opens a prompt.
 - `passkey.prepare` requests the options before the click. Assert with `page.on('request')` that the prepared sign-in sends the verification alone.
 - If the access key expires before the click, a duration such as `'30s'` starts again with new options. A past Unix expiry returns `expiry_passed` without a prompt or a verification request.
 
