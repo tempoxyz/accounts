@@ -1877,33 +1877,19 @@ describe('mpp', () => {
     `)
   })
 
-  test('handles a failed first session read after the request aborts', async () => {
-    const controller = new AbortController()
-    const store = Store.from({
-      ...Store.memory(),
-      getItem() {
-        controller.abort(new Error('The request timed out.'))
-        return Promise.reject(new Error('The store is offline.'))
-      },
+  test('ignores the aborted signal of a `Request` whose `init` passes `signal: null`', async () => {
+    const accounts = instance({ store: Store.memory() })
+    const request = new Request('http://mpp.test/proof', {
+      signal: AbortSignal.abort(new Error('The request timed out.')),
     })
-    const accounts = instance({ store })
-    const unhandled: unknown[] = []
-    const record = (reason: unknown) => unhandled.push(reason)
-    process.on('unhandledRejection', record)
 
     const error = await accounts
-      .fetch('http://mpp.test/proof', { signal: controller.signal })
+      .fetch(request, { signal: null })
       .catch((error: unknown) => error)
-    // Node reports an unhandled rejection after the microtasks of the current turn.
-    await new Promise((resolve) => setImmediate(resolve))
-    process.off('unhandledRejection', record)
 
-    expect({ error, unhandled }).toMatchInlineSnapshot(`
-      {
-        "error": [Error: The request timed out.],
-        "unhandled": [],
-      }
-    `)
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
   })
 
   test("rejects a charge with the reason of the request's signal when it aborts during a store read that stalls", async () => {

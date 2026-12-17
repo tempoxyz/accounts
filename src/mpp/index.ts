@@ -3921,7 +3921,9 @@ function signalOf(
   input: RequestInfo | URL | undefined,
   init?: { signal?: AbortSignal | null | undefined },
 ) {
-  return init?.signal ?? (input instanceof Request ? input.signal : undefined)
+  // A `null` signal of `init` detaches the signal of the `Request`, as `fetch` reads it.
+  if (init?.signal !== undefined) return init.signal ?? undefined
+  return input instanceof Request ? input.signal : undefined
 }
 
 /**
