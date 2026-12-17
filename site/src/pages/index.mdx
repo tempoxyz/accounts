@@ -407,8 +407,8 @@ The file is CommonJS, as Expo's own template is. Expo's base TypeScript config e
 The <SourceLink name="expo" path="src/plugins/expo.ts">`expo`</SourceLink> plugin opens Tempo ID in the system browser, and keeps the session in the device's secure store.
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { viem } from 'accounts/plugins'
 import { react } from 'accounts/react'
 
@@ -462,8 +462,8 @@ export function App() {
 ```
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { viem } from 'accounts/plugins'
 import { react } from 'accounts/react'
 
@@ -516,8 +516,8 @@ export function Send() {
 ```
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { viem } from 'accounts/plugins'
 import { react } from 'accounts/react'
 

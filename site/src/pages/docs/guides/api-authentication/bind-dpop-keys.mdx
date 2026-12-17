@@ -238,8 +238,8 @@ Outside a browser, the wagmi connector's `reconnect` skips such a session, and i
 An Expo app passes <SourceLink name="secureStore" path="src/plugins/expo.ts">`secureStore`</SourceLink> of `accounts/expo`, the store of the <SourceLink name="expo" path="src/plugins/expo.ts">`expo`</SourceLink> preset, so the DPoP key stays in the device's secure store beside the session. Without it, <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> throws, since the next launch could not refresh the session. React Native has no `crypto.subtle`, so the app installs a WebCrypto polyfill before it calls `dpop`.
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo, secureStore } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { dpop } from 'accounts/plugins'
 
 export const accounts = Accounts.create({
