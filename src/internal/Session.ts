@@ -653,10 +653,13 @@ export function create(options: create.Options): create.ReturnType {
 
   // The read of the stored session, which every `load` shares, until one succeeds. `'read'` once one
   // succeeded.
-  let hydrating: Promise<Session.Any | undefined> | 'read' | undefined
+  let hydrating:
+    | Promise<Awaited<ReturnType<typeof readRecord>>>
+    | 'read'
+    | undefined
   // The failed read of a `preload` that no `hydrate` took, such as after a restore hook threw. The
   // next `preload` reads again in its place.
-  let unclaimed: Promise<Session.Any | undefined> | undefined
+  let unclaimed: Promise<Awaited<ReturnType<typeof readRecord>>> | undefined
   // The run of the latest sign-out, which a call that joins it returns, and the next one follows.
   // The machine's `signingOut` decides whether a sign-out runs. This holds only its promise, which
   // resolves with the sign-in page of its logout.
@@ -690,14 +693,14 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Starts the read of {@link hydrate}, or returns the one in progress. A failed read stays until a
    * `hydrate` or the next `preload` takes it, so a `preload` beside a restore makes the restore's
-   * `load` read nothing more, and a later read tries again. Resolves with the stored session, before
-   * the selection of the instance's chain.
+   * `load` read nothing more, and a later read tries again. Resolves with the stored session and its
+   * grant, before the selection of the instance's chain.
    */
   function startHydrate(
     actor: machines.session.Actor,
     writes: ReturnType<typeof queue>,
     onRead?: () => void,
-  ): Promise<Session.Any | undefined> {
+  ): Promise<Awaited<ReturnType<typeof readRecord>>> {
     if (hydrating === 'read') return Promise.resolve(undefined)
     if (hydrating) return hydrating
     // After a change, such as a sign-in, `hydrate` keeps the instance's newer session, so a read
@@ -747,7 +750,7 @@ export function create(options: create.Options): create.ReturnType {
         type: 'hydrate',
       })
       hydrating = 'read'
-      return stored?.session
+      return stored
     })()
     onRead?.()
     return hydrating
@@ -757,18 +760,22 @@ export function create(options: create.Options): create.ReturnType {
    * Reads the stored session once. Every read of the session before a change awaits it. A failed
    * read leaves the session unread, so the next read of the session tries again. It rejects with
    * the store's error before any change sets a session, and resolves `undefined` after one. Returns
-   * the stored session when the call awaited the read, which then holds the store's latest copy, or
-   * `undefined` otherwise.
+   * the stored session and its grant when the call awaited the read, which then holds the store's
+   * latest copy, or `undefined` otherwise.
    */
-  async function hydrate(
-    onRead?: () => void,
-  ): Promise<{ stored: Session.Any | undefined } | undefined> {
+  async function hydrate(onRead?: () => void): Promise<
+    | {
+        grantId: string | undefined
+        stored: Session.Any | undefined
+      }
+    | undefined
+  > {
     if (!actor) return undefined
     if (!writes) return undefined
     if (hydrating === 'read') return undefined
     const attempt = startHydrate(actor, writes, onRead)
     return await attempt.then(
-      (stored) => ({ stored }),
+      (record) => ({ grantId: record?.grantId, stored: record?.session }),
       (error: unknown) => {
         if (hydrating === attempt) hydrating = undefined
         if (unclaimed === attempt) unclaimed = undefined
@@ -1093,14 +1100,22 @@ export function create(options: create.Options): create.ReturnType {
   }): Promise<(() => Promise<void>) | undefined> {
     // A sign-out in progress here reads the store again under the lock, and handles later saves.
     if (!actor || !writes || context().signingOut) return undefined
-    await hydrate().catch(() => undefined)
+    // The first read of the store that the message starts follows the save that the message
+    // reports, so it holds the store's latest copy, and the adoption reads nothing more. A read that
+    // started before the message can predate that save, so the adoption reads the store again, as
+    // after a change here.
+    const joined = hydrating !== undefined
+    const hydrated = await hydrate().catch(() => undefined)
+    const first = joined ? undefined : hydrated
     await writes.flush().catch(() => undefined)
     const started = context().version
     const [read, loaded, marked] = await Promise.all([
-      (async () => writes.storage.getItem(name))().then(
-        (value) => ({ grantId: value?.grantId, stored: value?.session }),
-        () => undefined,
-      ),
+      first && started === 0
+        ? first
+        : (async () => writes.storage.getItem(name))().then(
+            (value) => ({ grantId: value?.grantId, stored: value?.session }),
+            () => undefined,
+          ),
       chainLoaded(),
       options.marked
         ? Promise.all(
