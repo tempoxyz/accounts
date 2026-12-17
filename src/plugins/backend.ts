@@ -235,6 +235,7 @@ export function backend(options: backend.Options) {
           // Durable Object's, whose DPoP key bound them.
           const tokenHeaders = await sessions.headers({
             id,
+            issuer: true,
             method: 'POST',
             url: new URL(path, config.url).href,
           })
