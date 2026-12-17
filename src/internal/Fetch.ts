@@ -11,10 +11,11 @@ import * as Api from './Api.js'
  * scheme and a new proof of the instance's `dpop` key for the request's method and URL. Any other
  * token goes as a Bearer token. Calls the instance's `fetch`. Throws `invalid_dpop_proof`, and
  * sends no request, for a DPoP token that the instance's key does not bind, or without a key.
- * A redirect to another origin drops the access token, also in a runtime whose `fetch` keeps it.
- * Outside a page, a redirect to the same origin sends a new proof for its URL and method. In a page,
- * the browser follows each redirect with the first proof, which an API at another URL refuses, so
- * send the request to the final URL.
+ * A redirect to another origin drops the access token, also in a runtime whose `fetch` keeps it,
+ * and no later request of the chain sends it. Outside a page, a redirect to the same origin sends a
+ * new proof for its URL and method, with the nonce that the redirect names if the API requires one.
+ * In a page, the browser follows each redirect with the first proof, which an API at another URL
+ * refuses, so send the request to the final URL.
  *
  * If a 401 response has a `DPoP` challenge with `use_dpop_nonce` and a `DPoP-Nonce` header
  * (RFC 9449 §9), the call sends the request once more with a proof of that nonce.
@@ -80,12 +81,22 @@ export async function fetch(
     })
     const headers = Api.requestHeaders(init.headers, { tokenHeaders })
     const proved = 'dpop' in tokenHeaders
+    // The nonce of the next proof after a redirect. A redirect can name a new nonce (RFC 9449 §8.2).
+    let current = nonce
     const response = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
       init: { ...init, headers, method },
       // A redirect to the same origin names another URL, and can change the method, so its request
-      // sends a new proof. The nonce of the origin still applies.
+      // sends a new proof. Only an API that requires a nonce gets the nonce of the redirect.
       sign: proved
-        ? (next) => Api.tokenHeaders(auth, { accessToken, nonce, ...next })
+        ? (next) => {
+            if (current !== undefined) current = next.nonce ?? current
+            return Api.tokenHeaders(auth, {
+              accessToken,
+              method: next.method,
+              nonce: current,
+              url: next.url,
+            })
+          }
         : undefined,
       url,
     })

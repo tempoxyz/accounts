@@ -548,7 +548,9 @@ const integrityAlgorithms = [
  * response has `redirected` set.
  *
  * With `sign`, a redirect to the same origin replaces the headers that `sign` returns, such as a
- * new `DPoP` proof for the URL and method of the next request (RFC 9449 §4.3).
+ * new `DPoP` proof for the URL and method of the next request (RFC 9449 §4.3). Only a request that
+ * still holds its `DPoP` header calls `sign`, so no hop after one to another origin sends the
+ * access token.
  *
  * In a page, the browser follows the redirects, since `manual` hides `Location`. Each request then
  * sends the first request's headers. An `init.redirect` other than `follow` goes to `fn` as it is.
@@ -647,10 +649,15 @@ export async function tokenFetch(
       ])
         headers.delete(name)
     // A DPoP proof names one URL and method, and an API accepts each proof once, so the next request
-    // at the same origin sends a new one.
-    else if (options.sign)
+    // at the same origin sends a new one. After a hop to another origin, the request holds no proof,
+    // and no later hop restores the access token.
+    else if (options.sign && headers.has('dpop'))
       for (const [name, value] of Object.entries(
-        await options.sign({ method, url: next }),
+        await options.sign({
+          method,
+          nonce: response.headers.get('dpop-nonce') || undefined,
+          url: next,
+        }),
       ))
         headers.set(name, value)
     if (referring) {
@@ -695,6 +702,8 @@ export declare namespace tokenFetch {
     sign?:
       | ((options: {
           method: string
+          /** The `DPoP-Nonce` header of the redirect, or `undefined` if it has none. */
+          nonce: string | undefined
           url: URL
         }) => Promise<Record<string, string>>)
       | undefined

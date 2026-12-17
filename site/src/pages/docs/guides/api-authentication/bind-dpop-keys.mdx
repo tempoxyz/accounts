@@ -89,7 +89,7 @@ export const accounts = Accounts.create({
 :::
 
 :::note
-A proof names one method and URL. Outside a browser, <SourceLink name="session.fetch" path="src/Accounts.ts">`session.fetch`</SourceLink> signs a new proof at each redirect to the same origin. In a browser, the browser follows a redirect with the first proof, so the API refuses it. Send each request to its final URL.
+A proof names one method and URL. Outside a browser, <SourceLink name="session.fetch" path="src/Accounts.ts">`session.fetch`</SourceLink> signs a new proof at each redirect to the same origin. In a browser, the browser follows a redirect with the first proof, so the API refuses it. <SourceLink name="backend.fetch" path="src/plugins/backend.ts">`backend.fetch`</SourceLink> also sends the first proof at each redirect. Send each of these requests to its final URL.
 :::
 
 ### Verify each proof<StepTag kind="server" />

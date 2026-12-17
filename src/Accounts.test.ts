@@ -10829,8 +10829,13 @@ describe('session.fetch', () => {
       .join('.')
     const requests: string[] = []
     const jtis = new Set<string>()
+    // A proof names the hash of the access token that it goes with in `ath`.
+    const ath = Base64.fromBytes(Hash.sha256(Bytes.fromString(accessToken)), {
+      pad: false,
+      url: true,
+    })
     // The API moved `/notes` to `/v2/notes`. It verifies each proof: its signature, the key that
-    // the token binds, its method, its URL, and a `jti` that it did not accept before.
+    // the token binds, the token, its method, its URL, and a `jti` that it did not accept before.
     const server = Http.createServer((request, response) => {
       const url = `http://${request.headers.host}${request.url}`
       if (request.url === '/notes') {
@@ -10846,6 +10851,7 @@ describe('session.fetch', () => {
           const bound =
             request.headers.authorization === `DPoP ${accessToken}` &&
             (await calculateJwkThumbprint(protectedHeader.jwk!)) === jkt &&
+            payload.ath === ath &&
             payload.htm === request.method &&
             payload.htu === url &&
             fresh
@@ -10899,6 +10905,181 @@ describe('session.fetch', () => {
       `)
     } finally {
       await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('signs the proof after a same-origin redirect with the nonce that the redirect names', async () => {
+    const dpop = await Dpop.create()
+    const jkt = Dpop.thumbprint(dpop)
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const requests: string[] = []
+    let count = 0
+    let nonce = 'nonce-0'
+    // The API requires a nonce, and names a new one in each response (RFC 9449 §8.2). It moved
+    // `/notes` to `/v2/notes`.
+    const server = Http.createServer((request, response) => {
+      const proof = String(request.headers.dpop ?? '')
+      const sent = (
+        Json.parse(Base64.toString(proof.split('.')[1] ?? '')) as {
+          nonce?: string | undefined
+        }
+      ).nonce
+      const valid = sent === nonce
+      requests.push(`${request.method} ${request.url} nonce=${sent}`)
+      nonce = `nonce-${++count}`
+      if (!valid) {
+        response.writeHead(401, {
+          'dpop-nonce': nonce,
+          'www-authenticate': 'DPoP error="use_dpop_nonce"',
+        })
+        return response.end()
+      }
+      if (request.url === '/notes') {
+        response.writeHead(308, { 'dpop-nonce': nonce, location: '/v2/notes' })
+        return response.end()
+      }
+      response.writeHead(200, { 'dpop-nonce': nonce }).end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      dpop,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const response = await accounts.session.fetch({
+        init: { body: 'note', method: 'POST' },
+        url: `http://127.0.0.1:${port}/notes`,
+      })
+
+      expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /notes nonce=undefined",
+            "POST /notes nonce=nonce-1",
+            "POST /v2/notes nonce=nonce-2",
+          ],
+          "status": 200,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('sends no access token after a redirect to another origin, also at a later redirect to the same origin', async () => {
+    const dpop = await Dpop.create()
+    const jkt = Dpop.thumbprint(dpop)
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const requests: string[] = []
+    // The API at the first origin redirects to another origin, which redirects to itself and back.
+    const listen = async (
+      route: (request: Http.IncomingMessage) => string | undefined,
+    ) => {
+      const server = Http.createServer((request, response) => {
+        const credentials = ['authorization', 'dpop']
+          .filter((name) => request.headers[name] !== undefined)
+          .join(',')
+        requests.push(`${request.url} ${credentials || 'none'}`)
+        const location = route(request)
+        if (location) response.writeHead(307, { location })
+        else response.writeHead(200)
+        response.end()
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      return server
+    }
+    const first = await listen((request) =>
+      request.url === '/start' ? `${other}/first` : undefined,
+    )
+    const second = await listen((request) =>
+      request.url === '/first'
+        ? '/second'
+        : `http://127.0.0.1:${(first.address() as AddressInfo).port}/back`,
+    )
+    const other = `http://localhost:${(second.address() as AddressInfo).port}`
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      dpop,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const response = await accounts.session.fetch({
+        url: `http://127.0.0.1:${(first.address() as AddressInfo).port}/start`,
+      })
+
+      expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "/start authorization,dpop",
+            "/first none",
+            "/second none",
+            "/back none",
+          ],
+          "status": 200,
+        }
+      `)
+    } finally {
+      await Promise.all(
+        [first, second].map(
+          (server) => new Promise((resolve) => server.close(resolve)),
+        ),
+      )
     }
   })
 
