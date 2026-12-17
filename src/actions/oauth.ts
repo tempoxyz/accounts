@@ -200,6 +200,7 @@ export async function userInfo(
   const response = await offline.fetch!(url, {
     headers: await Api.tokenHeaders(auth, {
       accessToken: options.accessToken,
+      issuer: true,
       method: 'GET',
       url,
     }),

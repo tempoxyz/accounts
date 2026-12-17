@@ -285,6 +285,7 @@ export async function connection(
       credentials: 'omit',
       headers: await Api.tokenHeaders(auth, {
         accessToken: options.accessToken,
+        issuer: true,
         method: 'GET',
         url,
       }),
@@ -368,6 +369,7 @@ export async function disconnect(
       credentials: 'omit',
       headers: await Api.tokenHeaders(auth, {
         accessToken: options.accessToken,
+        issuer: true,
         method: 'POST',
         url: new URL(path, auth.url),
       }),
@@ -478,6 +480,7 @@ export async function get(
         ? {
             headers: await Api.tokenHeaders(auth, {
               accessToken: options.accessToken,
+              issuer: true,
               method: 'GET',
               url,
             }),

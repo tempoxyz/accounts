@@ -393,8 +393,8 @@ const clientAssertionType =
 /**
  * Returns the headers that send `accessToken` to `url`: the `DPoP` scheme and a new proof for a
  * DPoP token (RFC 9449 §7.1), and the Bearer scheme otherwise. The token's own `cnf` decides, so a
- * Bearer token from before the instance held a key still works. A proof for a URL at the origin of
- * `url` names the URL's path at Tempo ID's issuer, as Tempo ID checks it. Throws `invalid_dpop_proof` for a
+ * Bearer token from before the instance held a key still works. With `issuer`, the proof names the
+ * URL's path at Tempo ID's issuer, as Tempo ID checks it. Throws `invalid_dpop_proof` for a
  * DPoP token that the instance's key does not bind, which every API refuses, as {@link checkBound}
  * does, so the caller sends no request.
  */
@@ -402,29 +402,40 @@ export async function tokenHeaders(
   auth: Accounts.Config,
   options: {
     accessToken: string
+    /**
+     * The request goes to a route of Tempo ID. An app's own URL, such as of `session.fetch`, never
+     * sets it, also at the origin of `url`.
+     */
+    issuer?: boolean | undefined
     method: string
     nonce?: string | undefined
     url: string | URL
   },
 ): Promise<Record<string, string>> {
-  const { accessToken, method, nonce } = options
+  const { accessToken, method, nonce, url } = options
   checkBound(auth, { accessToken })
   if (!auth.dpop || !bound(accessToken))
     return { authorization: `Bearer ${accessToken}` }
-  const url = new URL(options.url)
-  const own = url.origin === new URL(auth.url).origin
   return {
     authorization: `DPoP ${accessToken}`,
     dpop: await Dpop.proof(auth.dpop, {
       accessToken,
       // Tempo ID's own routes refuse a fast clock's `iat`, and other APIs keep their own window.
-      issuer: own,
+      issuer: new URL(url).origin === new URL(auth.url).origin,
       method,
       nonce,
       // Tempo ID compares `htu` with its public issuer, which `url` can reach at another address.
-      url: own ? new URL(url.pathname, issuer(auth)) : url,
+      url: options.issuer ? issuerUrl(auth, new URL(url).pathname) : url,
     }),
   }
+}
+
+/**
+ * Returns `pathname` at Tempo ID's issuer. A `pathname` that starts with `//` stays a path, and
+ * never names another host.
+ */
+function issuerUrl(auth: Accounts.Config, pathname: string) {
+  return new URL(`${issuer(auth)}${pathname}`)
 }
 
 /**
@@ -1217,7 +1228,7 @@ export async function dpop(
       issuer: true,
       method: options.method,
       // Tempo ID compares `htu` with its public issuer, which `url` can reach at another address.
-      url: new URL(options.path, issuer(auth)),
+      url: issuerUrl(auth, options.path),
     }),
   }
 }
