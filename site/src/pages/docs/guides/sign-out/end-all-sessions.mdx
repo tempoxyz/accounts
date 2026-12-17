@@ -182,8 +182,8 @@ export function SignOut() {
 ```
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 
 export const accounts = Accounts.create({
   chain: 'testnet',

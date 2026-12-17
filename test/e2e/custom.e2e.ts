@@ -411,7 +411,11 @@ test.describe('custom', () => {
           state: 'fulfilled',
           value: { available: true },
         })
-        expect(requests.splice(0)).toEqual(['POST /v1/auth/passkey/options'])
+        // The earlier read answered `true`, so the handle resolves before its options request.
+        await expect
+          .poll(() => requests)
+          .toEqual(['POST /v1/auth/passkey/options'])
+        requests.splice(0)
         await capture('prepared')
       })
 

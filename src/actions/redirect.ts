@@ -729,7 +729,7 @@ function bounded(accessKey: WithAccount | WithAddress) {
   ]
   if (missing[0])
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: `accessKey.${missing[0]}`,
       message: `Missing ${missing.map((field) => `\`${field}\``).join(' and ')}: an access key that spends any amount or makes any call needs a headless sign-in. Name \`limits\`, and leave out \`scopes\` to fill them from \`limits\`.`,
       reason: 'missing_permissions',
@@ -737,7 +737,7 @@ function bounded(accessKey: WithAccount | WithAddress) {
     })
   if (accessKey.expiry === false || accessKey.expiry === 0)
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: 'accessKey.expiry',
       message:
         "Invalid `expiry`: an access key that never expires needs a headless sign-in. Use a duration, such as `'1d'`, or a future Unix time in seconds.",

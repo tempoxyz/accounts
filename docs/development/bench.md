@@ -52,6 +52,8 @@ A starter holds no comment of this repository, since it stands for an app of a u
 
 A sign-in passes when a new user signs in at Tempo ID's pages, and the app shows the email and an address. A `pay`, `sponsor`, or `transfer` task also needs the transaction hash on the page or in the output of `send`. The transaction of `mpp`, `sponsor`, and `transfer` needs a signature of an access key of the shown Tempo Account. The transaction of `pay` needs only the shown Tempo Account as the sender: the owner signs it on the payment page, and Tempo ID's sponsor pays its fee. The grader opens the payment page in the dialog's frame or in a popup, and clicks Pay. An app whose access key sends the transfer with no page passes too. The grader funds each shown address from the node's faucet before the task. The backend's page also holds no entry in IndexedDB, and no token or private key in its storage or its script-readable cookies, since its server holds the session.
 
+With the Expo preset, an interactive `redirect.signIn()` reads the app’s `accessKey` function once per call. The request uses the permissions that the SDK compares for a double tap.
+
 The Expo grade runs `tsc --noEmit` and `expo export --platform ios`, then reads the code: the registration's client ID and redirect URI, the scheme in `app.json`, `accounts/expo`, `redirect.signIn`, the stack's URL and chain, and a transfer to the recipient.
 
 ## Instruction

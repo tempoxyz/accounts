@@ -201,6 +201,7 @@ export async function userInfo(
     headers: await Api.tokenHeaders(auth, {
       accessToken: options.accessToken,
       method: 'GET',
+      tempoId: true,
       url,
     }),
     // A redirect would send the access token to another origin.

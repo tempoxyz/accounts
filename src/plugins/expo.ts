@@ -48,8 +48,8 @@ import { redirect } from './redirect.js'
  *
  * @example
  * ```ts
- * import { Accounts } from 'accounts'
  * import { expo } from 'accounts/expo'
+ * import { Accounts } from 'accounts/lite'
  *
  * const accounts = Accounts.create({
  *   clientId: 'client_…',
@@ -92,8 +92,8 @@ export function expo(options: expo.Options) {
  *
  * @example
  * ```ts
- * import { Accounts } from 'accounts'
  * import { expo, secureStore } from 'accounts/expo'
+ * import { Accounts } from 'accounts/lite'
  * import { dpop } from 'accounts/plugins'
  *
  * const accounts = Accounts.create({

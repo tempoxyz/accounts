@@ -3,8 +3,8 @@
  * secure store, and sends OUSD with the access key of the sign-in.
  * @module
  */
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 import { viem } from 'accounts/plugins'
 import { react } from 'accounts/react'
 import * as React from 'react'

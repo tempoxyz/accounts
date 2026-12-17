@@ -11,7 +11,11 @@ import * as Api from './Api.js'
  * scheme and a new proof of the instance's `dpop` key for the request's method and URL. Any other
  * token goes as a Bearer token. Calls the instance's `fetch`. Throws `invalid_dpop_proof`, and
  * sends no request, for a DPoP token that the instance's key does not bind, or without a key.
- * A redirect to another origin drops the access token, also in a runtime whose `fetch` keeps it.
+ * A redirect to another origin drops the access token, also in a runtime whose `fetch` keeps it,
+ * and no later request of the chain sends it. Outside a page, a redirect to the same origin sends a
+ * new proof for its URL and method, with the nonce that the redirect names if the API requires one.
+ * In a page, the browser follows each redirect with the first proof, which an API at another URL
+ * refuses, so send the request to the final URL.
  *
  * If a 401 response has a `DPoP` challenge with `use_dpop_nonce` and a `DPoP-Nonce` header
  * (RFC 9449 §9), the call sends the request once more with a proof of that nonce.
@@ -76,11 +80,30 @@ export async function fetch(
       url,
     })
     const headers = Api.requestHeaders(init.headers, { tokenHeaders })
+    const proved = 'dpop' in tokenHeaders
+    // The nonce of the next proof after a redirect. A redirect can name a new nonce (RFC 9449 §8.2).
+    let current = nonce
     const response = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
       init: { ...init, headers, method },
+      // A redirect to the same origin names another URL, and can change the method, so its request
+      // sends a new proof. Only an API that requires a nonce gets the nonce of the redirect, which
+      // the next call to the origin then sends too.
+      sign: proved
+        ? (next) => {
+            if (current !== undefined && next.nonce !== undefined) {
+              current = next.nonce
+              nonces?.set(next.url.origin, next.nonce)
+            }
+            return Api.tokenHeaders(auth, {
+              accessToken,
+              method: next.method,
+              nonce: current,
+              url: next.url,
+            })
+          }
+        : undefined,
       url,
     })
-    const proved = 'dpop' in tokenHeaders
     // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. An API that sends
     // `DPoP-Nonce` without that refusal can refuse the nonce once it expires, so the proofs to it
     // hold none. After the refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2).

@@ -36,6 +36,13 @@ const closed = {
   },
 }
 
+/** The error of the Viem client's sign-in for a new limit that the user denied on Tempo ID's page. */
+const denied = {
+  message:
+    'The user denied the new access key with a new limit. The transaction did not send. Send it again to retry.',
+  name: 'Plugins.viem.RetryClosedError',
+}
+
 /** More than the fee of one transaction of the suite, in the base units of a USD token: 0.02. */
 const fee = 20_000n
 
@@ -551,6 +558,50 @@ test.describe('access keys', () => {
           await Chain.balance({ address: recipient, token: Chain.ousd }),
         ).toBe(7_000_000n)
         await capture('sent again')
+      })
+    })
+
+    test('rejects a transfer above the limit with the closed retry once the user denies the new limit, and sends it after an approval', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const key = await Web.enter_dialog(page, {
+        capture,
+        code,
+        email,
+        name: 'Sign in with a limit of 5',
+      })
+
+      await test.step('rejects 6 OUSD once the user denies the new limit, and keeps the access key', async () => {
+        await Playwright.submit(page, { amount: '6', to: recipient })
+        await Playwright.deny(await Playwright.dialog(page))
+
+        expect(await Playwright.outcome(page, { name: 'Send OUSD' })).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining(denied),
+        })
+        const session = await Playwright.run(page, { name: 'Session' })
+        expect(session.value.key.id).toBe(key.id)
+        expect(
+          await Chain.balance({ address: recipient, token: Chain.ousd }),
+        ).toBe(0n)
+        await capture('denied')
+      })
+
+      await test.step('sends the 6 OUSD with the access key that the user approves', async () => {
+        await Playwright.submit(page, { amount: '6', to: recipient })
+        await Playwright.approve(await Playwright.dialog(page))
+
+        expect(
+          (await Playwright.outcome(page, { name: 'Send OUSD' })).state,
+        ).toBe('fulfilled')
+        expect(
+          await Chain.balance({ address: recipient, token: Chain.ousd }),
+        ).toBe(6_000_000n)
+        await capture('sent after the approval')
       })
     })
 

@@ -103,6 +103,20 @@ export async function start() {
         const account = await accounts.account.upgrade()
         return { address: account.address, owner: account.owner }
       },
+      'Upload an iframe Blob': async () => {
+        const frame = document.createElement('iframe')
+        document.body.append(frame)
+        try {
+          const body = new (frame.contentWindow as typeof window).Blob(['note'])
+          const response = await accounts.session.fetch({
+            init: { body, method: 'POST' },
+            url: '/notes',
+          })
+          return response.status
+        } finally {
+          frame.remove()
+        }
+      },
     },
     fields: ['Email', 'Code'],
   })

@@ -60,28 +60,70 @@ The page's origin is the client ID, and its root is the default redirect URI.
 
 If the app did not request the code, the plugin removes it without a token exchange. It does not add missing query parameters from the redirect URI.
 
+If Tempo ID refuses the return, such as at the user's denial, <SourceLink name="useSession" path="src/react/index.ts">`accounts.useSession`</SourceLink> throws the <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> to the nearest error boundary. Without one, React removes the page. The boundary shows the refusal and the sign-in again.
+
 :::code-group
 
 ```tsx [App.tsx]
+import * as React from 'react'
 import { accounts } from './tempo.config.js'
 
 export function App() {
+  // [!code hl:start]
+  return (
+    <Refusal>
+      <Account />
+    </Refusal>
+  )
+  // [!code hl:end]
+}
+
+function Account() {
   const { isPending, session } = accounts.useSession() // [!code hl]
 
   // The sign-in completes, or the saved session loads.
   if (isPending) return <p>Loading…</p>
 
-  // [!code hl:start]
-  if (!session)
-    return (
-      <button onClick={() => accounts.redirect.signIn()} type="button">
-        Sign in with Tempo
-      </button>
-    )
-  // [!code hl:end]
+  if (!session) return <SignIn /> // [!code hl]
 
   return <p>Signed in as {session.user.email}</p>
 }
+
+function SignIn() {
+  return (
+    <button onClick={() => accounts.redirect.signIn()} type="button">
+      Sign in with Tempo
+    </button>
+  )
+}
+
+// React catches an error of a render only in a class.
+// A restore that fails without a reason throws `undefined`, so `failed` records the catch.
+// [!code hl:start]
+class Refusal extends React.Component<
+  { children: React.ReactNode },
+  { error: unknown; failed: boolean }
+> {
+  static getDerivedStateFromError(error: unknown) {
+    return { error, failed: true }
+  }
+
+  override state = { error: undefined as unknown, failed: false }
+
+  override render() {
+    if (!this.state.failed) return this.props.children
+    const { error } = this.state
+    return (
+      <>
+        <p role="alert">
+          {error instanceof Error ? error.message : 'The sign-in failed.'}
+        </p>
+        <SignIn />
+      </>
+    )
+  }
+}
+// [!code hl:end]
 ```
 
 ```ts [tempo.config.ts]

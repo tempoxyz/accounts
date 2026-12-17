@@ -67,10 +67,12 @@ export default function RedirectBackend() {
     // path of a sign-in that never returned.
     Return.clear()
     // The cookie can name a session of this sign-in, or of an earlier visit. Both handlers settle
-    // the promise. A failed read shows the first step.
+    // the promise. A failed read, such as a 503 of an unavailable store, shows the first step.
     void fetch(`${path}/auth/session`)
-      .then(
-        (response) => response.json() as Promise<{ session: Session | null }>,
+      .then((response) =>
+        response.ok
+          ? (response.json() as Promise<{ session: Session | null }>)
+          : { session: null },
       )
       .then(
         (body) => setSession(body.session),

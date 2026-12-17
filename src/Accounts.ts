@@ -361,6 +361,7 @@ export declare namespace RequestError {
     | 'claim_pending'
     | 'config_conflict'
     | 'configurable_accounts_disabled'
+    | 'configured_passkey'
     | 'connection_mismatch'
     | 'consent_required'
     | 'cross_site_request'
@@ -370,6 +371,7 @@ export declare namespace RequestError {
     | 'employee_required'
     | 'empty_limits'
     | 'empty_scopes'
+    | 'events_expired'
     | 'expiry_exceeds_maximum'
     | 'expiry_passed'
     | 'foreign_account'
@@ -399,15 +401,23 @@ export declare namespace RequestError {
     | 'invalid_scope'
     | 'invalid_session_grant'
     | 'invalid_signature'
+    | 'invalid_sso_provider'
     | 'invalid_target'
     | 'invalid_token'
+    | 'last_owner'
     | 'limit_exceeds_maximum'
     | 'localhost_not_permitted'
     | 'logout_not_permitted'
     | 'malformed_body'
+    | 'member_exists'
     | 'missing_key'
     | 'missing_permissions'
+    | 'name_unavailable'
+    | 'organization_exists'
+    | 'organization_has_providers'
     | 'organization_membership_required'
+    | 'organization_retired'
+    | 'organization_role_required'
     | 'origin_required'
     | 'owner_exists'
     | 'passkey_limit'
@@ -436,6 +446,8 @@ export declare namespace RequestError {
     | 'sign_not_permitted'
     | 'sign_out_link_expired'
     | 'signing_key_in_use'
+    | 'sso_domain_verification_failed'
+    | 'sso_provider_exists'
     | 'sso_required'
     | 'too_many_signing_keys'
     | 'unexpected'
@@ -443,13 +455,18 @@ export declare namespace RequestError {
     | 'unknown_app'
     | 'unknown_code'
     | 'unknown_endpoint'
+    | 'unknown_invitation'
     | 'unknown_key'
+    | 'unknown_member'
     | 'unknown_order'
+    | 'unknown_organization'
+    | 'unknown_passkey'
     | 'unknown_realm'
     | 'unknown_resource'
     | 'unknown_screening'
     | 'unknown_session'
     | 'unknown_signing_key'
+    | 'unknown_sso_provider'
     | 'unknown_user'
     | 'unsupported_call'
     | 'unsupported_token'
@@ -602,7 +619,8 @@ export type Config = {
   guest?: boolean | undefined
   /**
    * The public issuer of Tempo ID when `url` reaches it at a different address.
-   * Sign-in and the token verifiers expect this origin in `iss`. Defaults to the origin of `url`.
+   * Sign-in and the token verifiers expect this origin in `iss`. Each DPoP proof of a request to
+   * Tempo ID names it in `htu`. Defaults to the origin of `url`.
    */
   issuer?: string | undefined
   /**
@@ -1281,6 +1299,9 @@ export type Accounts<
      * plugin sent, throws {@link RequestError} with the reason `invalid_field` and the field `token`.
      * With `challenge`, the call ignores `session`.
      *
+     * If the signal already aborted, the call rejects with its reason before it reads the session
+     * or starts a transfer.
+     *
      * @example
      * ```ts
      * import { Accounts } from 'accounts'
@@ -1455,13 +1476,14 @@ export type Accounts<
        * them too, the call refreshes once more, and sends the request again. Without a readable
        * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refreshes them
        * too. Examples are an access token that expired at the API first, or a Tempo ID session that
-       * ended elsewhere. If the API refuses the new access token too, such as an API of another
-       * audience, later calls to that URL's origin and path with that access token return the
-       * refusal with no refresh, until the API accepts the token.
+       * ended elsewhere. A JSON body can start with a UTF-8 byte order mark, also in React Native.
+       * If the API refuses the new access token too, such as an API of another audience, later
+       * calls to that URL's origin and path with that access token return the refusal with no
+       * refresh, until the API accepts the token.
        *
        * A readable challenge still applies if the response body fails to decode.
        * New tokens send the request again if its body reads twice. Examples include a string,
-       * a `Blob` from the current realm, and an `ArrayBuffer` from the page or an iframe.
+       * a `Blob`, and an `ArrayBuffer`. Both a `Blob` and an `ArrayBuffer` can come from an iframe.
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *
@@ -3390,6 +3412,8 @@ export function create<
     pay: async (
       options: AccountActions.pay.Parameters & Pick<Payment.Payment, 'session'>,
     ) => {
+      if (options.signal?.aborted) throw aborted(options.signal)
+
       const { session: fixed, ...parameters } = options
       // The payment shows the preloaded frame, or loads its own, so a preload that waits loads none.
       payPreloadGeneration += 1

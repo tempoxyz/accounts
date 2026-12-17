@@ -12,7 +12,8 @@ import * as Session from '../Session.js'
 
 /**
  * How long concurrent calls of `passkey.available` share one read, in milliseconds. A call after it
- * sends a new request, so a read without a response holds no later call.
+ * sends a new request, so a read without a response holds no later call. A read that returns `true`
+ * answers later calls for the same `url` and `clientId`, as `passkey.available` describes.
  */
 const sharedReadLifetime = 5_000
 
@@ -49,9 +50,20 @@ export function passkey(options: passkey.Options = {}) {
       // The read that runs, which concurrent calls of `available` and `prepare` share. A settled read
       // clears it, so a later call reads the realms again.
       let reading: { promise: Promise<boolean>; startedAt: number } | undefined
+      // The last read that returned `true`, with the Tempo ID and the app that it read. The page's
+      // origin stays, so a later call for the same `url` and `clientId`, such as the prepared sign-in
+      // of the form after a sign-out, sends no read before its options, also after a switch to another
+      // `url` or `clientId` and back. Only a `true` for another key replaces it. `false` also follows
+      // a failed read, so each later call reads again.
+      let confirmed: { key: string; promise: Promise<boolean> } | undefined
 
-      // Returns the read of `GET /v1/realms` that runs, or starts one.
+      // Returns the read of `GET /v1/realms` that returned `true`, the read that runs, or starts one.
       function read(): Promise<boolean> {
+        // The request reads the `url` and `clientId` of the call, so a change during the import
+        // neither redirects the read nor caches its answer under another key.
+        const { clientId, url } = config
+        const key = JSON.stringify([url, clientId])
+        if (confirmed?.key === key) return confirmed.promise
         // A request without a response never settles, so a call after `sharedReadLifetime`
         // sends its own request, and a stalled read holds no later call.
         const startedAt = Date.now()
@@ -60,7 +72,7 @@ export function passkey(options: passkey.Options = {}) {
 
         const entry = {
           promise: import('../actions/passkey.js').then((PasskeyActions) =>
-            PasskeyActions.available(config),
+            PasskeyActions.available({ ...config, clientId, url }),
           ),
           startedAt,
         }
@@ -70,7 +82,10 @@ export function passkey(options: passkey.Options = {}) {
         const clear = () => {
           if (reading === entry) reading = undefined
         }
-        void entry.promise.then(clear, clear)
+        void entry.promise.then((passkeys) => {
+          if (passkeys) confirmed = { key, promise: entry.promise }
+          clear()
+        }, clear)
         return entry.promise
       }
 
@@ -184,6 +199,14 @@ export function passkey(options: passkey.Options = {}) {
          * Returns whether a passkey sign-in runs on this page, from `GET /v1/realms`. Never rejects.
          * Concurrent calls, such as the two effects of a React StrictMode mount, share one request
          * for up to 5 seconds after it starts, also with `passkey.prepare`.
+         *
+         * A read that returns `true` answers each later call with no request while the instance's
+         * `url` and `clientId` are the ones it read. The sign-in form after a `signOut` then prepares
+         * its options in one round. After `false`, a later call reads again.
+         *
+         * The instance keeps only the last `true`, with the `url` and `clientId` that it read. A
+         * switch to another `url` or `clientId` and back reuses that `true`, unless a read there
+         * also returned `true`.
          *
          * @example
          * ```ts
@@ -476,6 +499,9 @@ export function passkey(options: passkey.Options = {}) {
             available: boolean | Promise<boolean>,
             chainId?: number,
           ) => {
+            // The options request names the Tempo ID and the app of the call, as its realms read
+            // does, so a change during the wait for the chain pairs no answer with another app.
+            const { clientId, url } = config
             const requested = subject()
             // The change commits nothing. It reports a sign-out since the request, here or in
             // another tab, also one between a sign-in and now, whose user before and after is none.
@@ -490,7 +516,7 @@ export function passkey(options: passkey.Options = {}) {
               import('../actions/passkey.js'),
             ]).then(([named, PasskeyActions]) =>
               PasskeyActions.prepare(
-                { ...config, chainId: named },
+                { ...config, chainId: named, clientId, url },
                 {
                   accessKey: resolved.accessKey,
                   account: resolved.account,
@@ -763,17 +789,32 @@ export function passkey(options: passkey.Options = {}) {
           const requestConfig = signal
             ? {
                 ...config,
-                fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+                fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
                   const path = new URL(
                     input instanceof Request ? input.url : input,
                   ).pathname
-                  if (
-                    signal.aborted &&
-                    path.endsWith('/v1/auth/passkey/options')
-                  )
-                    // Identify this cancellation through the transport error, even without a native reason.
-                    throw signal
-                  return (config.fetch ?? fetch)(input, init)
+                  // Verification can commit a sign-in, so only the options request takes the signal.
+                  if (!path.endsWith('/v1/auth/passkey/options'))
+                    return (config.fetch ?? fetch)(input, init)
+                  // Identify this cancellation through the transport error, even without a native reason.
+                  if (signal.aborted) throw signal
+                  // The abort cancels the request until its response arrives. The body reader drops a
+                  // transport error, so an abort during the read ends at the ceremony's check. The
+                  // listener then leaves the app's long-lived signal.
+                  const controller = new AbortController()
+                  const abort = () => controller.abort(signal.reason)
+                  signal.addEventListener('abort', abort, { once: true })
+                  try {
+                    return await (config.fetch ?? fetch)(input, {
+                      ...init,
+                      signal: controller.signal,
+                    })
+                  } catch (error) {
+                    // A fetch can reject an abort with its own error, such as a polyfill's.
+                    throw signal.aborted ? signal : error
+                  } finally {
+                    signal.removeEventListener('abort', abort)
+                  }
                 },
               }
             : config
@@ -792,8 +833,8 @@ export function passkey(options: passkey.Options = {}) {
             select: selecting,
             user: () => SignIn.cancellationUser(context.session),
           }).catch((error: unknown) =>
-            // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
-            // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.
+            // The options request wraps a fetch abort as a network error. Keep the original
+            // reason for that abort and the ceremony, but preserve a refusal from Tempo ID.
             change.fail(
               signal?.aborted &&
                 (!(error instanceof Accounts.RequestError) ||
@@ -918,6 +959,9 @@ export declare namespace passkey {
        * on its own origin. The handle then sends no `GET /v1/realms`. With `true`, it requests the
        * options at once. With `false`, it requests no options until its `signIn`. Absent, the
        * handle shares the read of `passkey.available`, also one that runs.
+       *
+       * Absent, when `passkey.available` answers `true` from an earlier read, the handle requests the
+       * options at once.
        */
       available?: boolean | undefined
     }
@@ -1050,9 +1094,9 @@ export declare namespace passkey {
       /**
        * Cancels the sign-in, such as a `conditional` one before a sign-in from a button, since the
        * browser runs one ceremony at a time. An abort before the ceremony shows no prompt, and sends
-       * no assertion. An abort before the options request also sends none. An abort during the
-       * ceremony ends it, also for a `getFn` that ignores the signal. The call then rejects with
-       * the signal's reason.
+       * no assertion. An abort skips the options request, or cancels it until its response arrives.
+       * An abort during the ceremony ends it, also for a `getFn` that ignores the signal.
+       * The call rejects with the signal's reason.
        */
       signal?: AbortSignal | undefined
       /**
