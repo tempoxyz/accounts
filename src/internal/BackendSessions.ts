@@ -1025,6 +1025,7 @@ export function create(
         accessToken: session.accessToken,
         method: options.method,
         nonce: options.nonce,
+        tempoId: options.tempoId,
         url: options.url,
       })
     },
@@ -1524,6 +1525,11 @@ export declare namespace headers {
      * §9), which the DPoP proof names. Absent for an API that requires no nonce.
      */
     nonce?: string | undefined
+    /**
+     * The request goes to a route of Tempo ID, such as the one of `backend.disconnect`. The DPoP
+     * proof then names the URL's path at Tempo ID's issuer. Absent for an app's own API.
+     */
+    tempoId?: boolean | undefined
     /** The request's URL, which the DPoP proof names. */
     url: string
   }

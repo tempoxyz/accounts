@@ -5,9 +5,15 @@
  * verification.
  * @module
  */
+import { exportJWK, generateKeyPair, SignJWT } from 'jose'
+import { Secp256k1 } from 'ox'
 import { SignatureErc6492 } from 'ox/erc6492'
 import { SignatureErc8010 } from 'ox/erc8010'
-import { SignatureEnvelope, SignaturePreAuthorized } from 'ox/tempo'
+import {
+  KeyAuthorization,
+  SignatureEnvelope,
+  SignaturePreAuthorized,
+} from 'ox/tempo'
 import {
   concat,
   custom,
@@ -26,6 +32,7 @@ import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Guest from '../actions/guest.js'
+import * as Dpop from '../internal/Dpop.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { backend } from './backend.js'
@@ -1166,6 +1173,91 @@ describe('siwe.complete', () => {
       .then(reason, reason)
 
     expect(result).toMatchInlineSnapshot(`"challenge"`)
+  })
+
+  test('verifies the DPoP proof of a sign-in with an access key behind a proxy against `accessTokens.url`', async () => {
+    const issuer = 'https://id.test'
+    const { privateKey: signingKey, publicKey } = await generateKeyPair('RS256')
+    const jwk = { ...(await exportJWK(publicKey)), alg: 'RS256', kid: 'test' }
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: origin,
+      fetch: (() =>
+        Promise.resolve(
+          Response.json({ keys: [jwk] }),
+        )) as unknown as typeof globalThis.fetch,
+      plugins: [
+        backend({ store: Store.memory() }),
+        siwe({ accessTokens: { url: origin }, origin }),
+        viem({ transport: node().transport }),
+      ],
+      url: issuer,
+    })
+    const rootKey = generatePrivateKey()
+    const root = privateKeyToAccount(rootKey)
+    const accessKey = privateKeyToAccount(generatePrivateKey())
+    const dpop = await Dpop.create()
+    const accessToken = await new SignJWT({
+      access_keys: [
+        { account: root.address, address: accessKey.address, chain_id: 4217 },
+      ],
+      client_id: origin,
+      cnf: { jkt: Dpop.thumbprint(dpop) },
+    })
+      .setProtectedHeader({ alg: 'RS256', kid: 'test', typ: 'at+jwt' })
+      .setAudience(issuer)
+      .setExpirationTime('5m')
+      .setIssuedAt()
+      .setIssuer(issuer)
+      .setSubject('user_1')
+      .sign(signingKey)
+    // The page posts to the public URL of the verify route, which its proof names.
+    const verify = `${origin}/api/auth/siwe/verify`
+    const complete = async (url: string) => {
+      const { id, message } = await start(accounts)
+      const authorization = KeyAuthorization.from({
+        address: accessKey.address,
+        chainId: 4217n,
+        type: 'secp256k1',
+        witness: hashMessage(message),
+      })
+      const keyAuthorization = KeyAuthorization.toRpc(
+        KeyAuthorization.from(authorization, {
+          signature: Secp256k1.sign({
+            payload: KeyAuthorization.getSignPayload(authorization),
+            privateKey: rootKey,
+          }),
+        }),
+      )
+      const headers = {
+        authorization: `DPoP ${accessToken}`,
+        dpop: await Dpop.proof(dpop, {
+          accessToken,
+          method: 'POST',
+          url: verify,
+        }),
+      }
+      return accounts.siwe
+        .complete({
+          address: root.address,
+          id,
+          keyAuthorization,
+          message,
+          request: new Request(url, { headers, method: 'POST' }),
+        })
+        .then(reason, reason)
+    }
+
+    const direct = await complete(verify)
+    // Behind a proxy that terminates TLS, the backend receives the internal URL.
+    const proxied = await complete('http://127.0.0.1:8787/api/auth/siwe/verify')
+
+    expect({ direct, proxied }).toMatchInlineSnapshot(`
+      {
+        "direct": "verified",
+        "proxied": "verified",
+      }
+    `)
   })
 })
 
