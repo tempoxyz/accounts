@@ -19274,3 +19274,94 @@ describe('Plugin.Context.session.reload', () => {
     `)
   })
 })
+
+describe('session.refresh (after a sign-in that replaced a session)', () => {
+  test('sends the token request while the revocation of the replaced refresh token waits for its answer', async () => {
+    const store = Store.memory()
+    // The client ID names a session of its own, so no Web Lock that another test holds delays it.
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://replaced.example.com",1337]'
+    await store.setItem(key, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const events: string[] = []
+    let answer = () => {}
+    const answered = new Promise<void>((resolve) => (answer = resolve))
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://replaced.example.com',
+      async fetch(input) {
+        const { pathname } = new URL(String(input))
+        events.push(pathname)
+        if (pathname === '/oauth2/revoke') {
+          await answered
+          return new Response(null)
+        }
+        return Response.json({
+          access_token: 'access-token-2',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-2',
+          token_type: 'Bearer',
+        })
+      },
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            async signIn() {
+              await context.session.change().commit(
+                Session.from({
+                  accessToken: 'access-token-1',
+                  // Later than the replaced session's, so the sign-in's session is the newer one.
+                  expiresAt: Date.now() + 7_200_000,
+                  refreshToken: 'refresh-token-1',
+                  user: { email: 'user@example.com', id: 'user_1' },
+                }),
+              )
+            },
+          }),
+          id: 'probe',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    await accounts.probe.signIn()
+    await expect
+      .poll(() => events, { timeout: 5_000 })
+      .toContain('/oauth2/revoke')
+
+    const refreshing = accounts.session.refresh()
+    await expect
+      .poll(() => events, { timeout: 2_000 })
+      .toContain('/oauth2/token')
+    answer()
+    const session = await refreshing
+    // The answered revocation still records the replaced refresh token, so no context revokes it again.
+    await expect
+      .poll(
+        async () =>
+          ((await store.getItem(`${key}:revoked`)) as unknown[])?.length,
+      )
+      .toBe(1)
+
+    expect({ events, refreshToken: session?.refreshToken })
+      .toMatchInlineSnapshot(`
+        {
+          "events": [
+            "/oauth2/revoke",
+            "/oauth2/token",
+          ],
+          "refreshToken": "refresh-token-2",
+        }
+      `)
+  })
+})

@@ -1557,33 +1557,34 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
-   * Revokes the refresh token of `session`, which a sign-in or a restore replaced, under the lock,
-   * unless a refresh rotated it or a context revoked it. It ends no Tempo ID session. A failed
-   * revocation leaves the token live.
+   * Revokes the refresh token of `session`, which a sign-in or a restore replaced, unless a refresh
+   * rotated it or a context revoked it. The checks and the mark run under the lock, and the
+   * revocation runs after it, so a refresh or a sign-out waits for no answer of the revocation. It
+   * ends no Tempo ID session. A failed revocation leaves the token live.
    */
   async function revokeReplaced(session: Session.Any, since: number) {
     const { refreshToken } = session
     if (!refreshToken) return
-    await exclusive(
-      async () => {
-        if (rotated.has(refreshToken)) return
-        const [digests, entries, stored, earlier] = await Promise.all([
+    const live = await exclusive(
+      async (): Promise<string | undefined> => {
+        if (rotated.has(refreshToken)) return undefined
+        const [digests, entries, stored] = await Promise.all([
           revoked.read(),
           rotations.read(),
           read(),
-          unanswered.read(),
         ])
         // A refresh in another context, such as another tab, can have rotated the token before the
         // sign-in, so the revocation ends the token that replaced it, unless the store holds it.
         // Without the rotations, another context's rotation of the token is unknown.
-        if (!entries) return
+        if (!entries) return undefined
         const live = rotations.successor(entries, refreshToken)
-        if (live === undefined) return
+        if (live === undefined) return undefined
         // A rotation of the token follows the instance's read of it. A full or truncated list that starts
         // after that read can lack the rotation, so the token stays live, as a reuse is worse.
-        if (live === refreshToken && machines.lacks({ entries, since })) return
-        if (live === stored?.refreshToken) return
-        if (revoked.has(digests, { refreshToken: live })) return
+        if (live === refreshToken && machines.lacks({ entries, since }))
+          return undefined
+        if (live === stored?.refreshToken) return undefined
+        if (revoked.has(digests, { refreshToken: live })) return undefined
         // Another context can still hold the token, or the successor that it rotated the token to. It
         // adopts the stored session only as `newer` decides. Otherwise it keeps the token, and a
         // revocation of it counts as a reuse at its next refresh.
@@ -1595,37 +1596,48 @@ export function create(options: create.Options): create.ReturnType {
             stored,
           })
         )
-          return
+          return undefined
         // The list marks the token before its revocation, so another context that still holds it, such
         // as a tab that never read the sign-in, never revokes it again, also after the revoked digests
-        // drop it. A failed write leaves the token live.
+        // drop it. The mark holds once the lock ends, so the revocation needs the lock no more. A
+        // failed write leaves the token live.
         const marked = await rotations.write(entries, { from: live }).then(
           () => true,
           () => false,
         )
-        if (!marked) return
-        // Only a revocation without an answer enters the unanswered entry, so the next sign-out sends
-        // it again. A revocation that an unload aborts can have reached Tempo ID, so it stays out, as
-        // a second revocation counts as a reuse.
-        let answered = false
-        const failed = await signOut(
-          { ...session, refreshToken: live },
-          {
-            logout: false,
-            onRevoked: () => {
-              answered = true
-              return Promise.resolve()
-            },
-          },
-        ).then(
-          () => false,
-          () => true,
-        )
+        return marked ? live : undefined
+      },
+      { counted: false },
+    ).catch(() => undefined)
+    if (live === undefined) return
+
+    // Only a revocation without an answer enters the unanswered entry, so the next sign-out sends
+    // it again. A revocation that an unload aborts can have reached Tempo ID, so it stays out, as
+    // a second revocation counts as a reuse.
+    let answered = false
+    const failed = await signOut(
+      { ...session, refreshToken: live },
+      {
+        logout: false,
+        onRevoked: () => {
+          answered = true
+          return Promise.resolve()
+        },
+      },
+    ).then(
+      () => false,
+      () => true,
+    )
+    if (!answered && !failed) return
+    // The entries can change during the revocation, so the record reads them again under the lock.
+    await exclusive(
+      async () => {
         if (answered) {
-          await revoked.write(digests, [live])
+          await revoked.write(await revoked.read(), [live])
           return
         }
-        if (failed && earlier)
+        const earlier = await unanswered.read()
+        if (earlier)
           await unanswered.write([
             ...earlier.filter((token) => token !== live),
             live,
