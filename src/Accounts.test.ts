@@ -10909,7 +10909,7 @@ describe('session.fetch', () => {
     }
   })
 
-  test('signs the proof after a same-origin redirect with the nonce that the redirect names', async () => {
+  test('signs the proof after a same-origin redirect with the nonce that the redirect names, and sends it at the next call', async () => {
     const dpop = await Dpop.create()
     const jkt = Dpop.thumbprint(dpop)
     const accessToken = [
@@ -10924,8 +10924,8 @@ describe('session.fetch', () => {
     const requests: string[] = []
     let count = 0
     let nonce = 'nonce-0'
-    // The API requires a nonce, and names a new one in each response (RFC 9449 §8.2). It moved
-    // `/notes` to `/v2/notes`.
+    // The API requires a nonce, and names a new one in each refusal and redirect (RFC 9449 §8.2).
+    // It moved `/notes` to `/v2/notes`.
     const server = Http.createServer((request, response) => {
       const proof = String(request.headers.dpop ?? '')
       const sent = (
@@ -10935,6 +10935,8 @@ describe('session.fetch', () => {
       ).nonce
       const valid = sent === nonce
       requests.push(`${request.method} ${request.url} nonce=${sent}`)
+      if (valid && request.url !== '/notes')
+        return response.writeHead(200).end()
       nonce = `nonce-${++count}`
       if (!valid) {
         response.writeHead(401, {
@@ -10943,11 +10945,8 @@ describe('session.fetch', () => {
         })
         return response.end()
       }
-      if (request.url === '/notes') {
-        response.writeHead(308, { 'dpop-nonce': nonce, location: '/v2/notes' })
-        return response.end()
-      }
-      response.writeHead(200, { 'dpop-nonce': nonce }).end()
+      response.writeHead(308, { 'dpop-nonce': nonce, location: '/v2/notes' })
+      response.end()
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const { port } = server.address() as AddressInfo
@@ -10979,15 +10978,25 @@ describe('session.fetch', () => {
         init: { body: 'note', method: 'POST' },
         url: `http://127.0.0.1:${port}/notes`,
       })
+      const next = await accounts.session.fetch({
+        url: `http://127.0.0.1:${port}/v2/notes`,
+      })
 
-      expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+      expect({
+        requests,
+        status: [response.status, next.status],
+      }).toMatchInlineSnapshot(`
         {
           "requests": [
             "POST /notes nonce=undefined",
             "POST /notes nonce=nonce-1",
             "POST /v2/notes nonce=nonce-2",
+            "GET /v2/notes nonce=nonce-2",
           ],
-          "status": 200,
+          "status": [
+            200,
+            200,
+          ],
         }
       `)
     } finally {

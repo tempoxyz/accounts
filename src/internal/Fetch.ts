@@ -86,10 +86,14 @@ export async function fetch(
     const response = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
       init: { ...init, headers, method },
       // A redirect to the same origin names another URL, and can change the method, so its request
-      // sends a new proof. Only an API that requires a nonce gets the nonce of the redirect.
+      // sends a new proof. Only an API that requires a nonce gets the nonce of the redirect, which
+      // the next call to the origin then sends too.
       sign: proved
         ? (next) => {
-            if (current !== undefined) current = next.nonce ?? current
+            if (current !== undefined && next.nonce !== undefined) {
+              current = next.nonce
+              nonces?.set(next.url.origin, next.nonce)
+            }
             return Api.tokenHeaders(auth, {
               accessToken,
               method: next.method,
