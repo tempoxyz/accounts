@@ -3271,7 +3271,10 @@ function create(options: {
 
   /**
    * Returns the receipt read of the transaction of a charge's credential, which reads the chain at
-   * most once. Returns `undefined` for a credential that names no transaction.
+   * most once. A receipt records the registration that the transaction attached, since the chain
+   * applies the key authorization of each transaction that it includes, also of one that reverts.
+   * So the next charge attaches no key authorization, which the node refuses. Returns `undefined`
+   * for a credential that names no transaction.
    */
   function receiptOf(serialized: string): Inclusion | undefined {
     const signed = transaction(serialized)
@@ -3281,7 +3284,12 @@ function create(options: {
     const receipt: Inclusion = {
       read() {
         pending ??= getTransactionReceipt(client, { hash: signed.hash }).then(
-          (value) => ({ receipt: value }),
+          (value) => {
+            // The receipt is the chain's own, so the registration needs no read to confirm it.
+            if (signed.keyAuthorization)
+              landed(signed.serialized, () => Promise.resolve(true))
+            return { receipt: value }
+          },
           (error: unknown) => ({ error }),
         )
         return pending
