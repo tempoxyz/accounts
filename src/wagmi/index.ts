@@ -2450,7 +2450,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             throw new Accounts.SupersededError()
         }
         const held = addressOf(session) ?? address
-        disconnects.send({ type: 'connection.start' })
+        disconnects.send({ action, type: 'connection.start' })
         return {
           accounts: withCapabilities
             ? [{ address: held, capabilities: {} }]
