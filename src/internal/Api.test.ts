@@ -641,6 +641,8 @@ describe('dpopNonce', () => {
   })
 
   for (const challenge of [
+    'Bearer error=use_dpop_nonce',
+    'DPoP realm="api", Bearer realm="other", error=use_dpop_nonce',
     'DPoP error="use_dpop_nonce_later"',
     'DPoP error_description="retry error=use_dpop_nonce"',
     'DPoP x-error=use_dpop_nonce',
@@ -654,6 +656,19 @@ describe('dpopNonce', () => {
       expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`undefined`)
     })
   }
+
+  test('reads the error of a DPoP challenge after another scheme', () => {
+    const response = new Response(null, {
+      headers: {
+        'dpop-nonce': 'next',
+        'www-authenticate':
+          'Bearer realm="api", dPoP realm="other", error = use_dpop_nonce',
+      },
+      status: 401,
+    })
+
+    expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`"next"`)
+  })
 
   test('reads the nonce after a quoted parameter with a comma', () => {
     const response = new Response(null, {

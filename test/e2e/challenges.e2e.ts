@@ -7,8 +7,9 @@
  * @module
  */
 import type { FrameLocator, Page } from '@playwright/test'
+import { AccessKey } from 'accounts/internal'
 import { KeyAuthorization, SignatureEnvelope } from 'ox/tempo'
-import { hashMessage } from 'viem'
+import { createClient, hashMessage, http } from 'viem'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import { parseSiweMessage } from 'viem/siwe'
 import { Account, Addresses } from 'viem/tempo'
@@ -649,8 +650,14 @@ test.describe('challenges', () => {
         const other = privateKeyToAddress(generatePrivateKey())
         const keyAuthorization = await sign({ challenge, signer: root })
         const accessKey = keyAuthorization.keyId
+        const client = createClient({
+          chain: Chain.chain,
+          transport: http(Chain.rpcUrl),
+        })
+        const grant = { account: root.address, keyAuthorization }
 
         await test.step('verifies the root key’s proof with one read of the account’s configuration', async () => {
+          expect(await AccessKey.verifyAuthorization(client, grant)).toBe(true)
           expect(
             await Verify.proof({
               accounts: [root.address],
@@ -693,6 +700,7 @@ test.describe('challenges', () => {
         })
 
         await test.step('refuses the retired root key’s proof, after the same one read', async () => {
+          expect(await AccessKey.verifyAuthorization(client, grant)).toBe(false)
           expect(
             await Verify.proof({
               accounts: [root.address],
@@ -708,6 +716,19 @@ test.describe('challenges', () => {
             upgrade: { owners: [owner], threshold: 1 },
           })
           const proof = await sign({ challenge, signer: configured })
+
+          expect(
+            await AccessKey.verifyAuthorization(client, {
+              account: root.address,
+              keyAuthorization: proof,
+            }),
+          ).toBe(true)
+          expect(
+            await AccessKey.verifyAuthorization(client, {
+              account: root.address,
+              keyAuthorization: { ...proof, expiry: '0x1' },
+            }),
+          ).toBe(false)
 
           expect(
             await Verify.proof({

@@ -539,6 +539,36 @@ describe('relay guard', () => {
     expect((await summary(response)).status).toMatchInlineSnapshot(`503`)
   })
 
+  test('refuses a body that middleware read and unlocked', async () => {
+    const accounts = instance(await issuer(), { verify: false })
+    const base = request()
+    const reader = base.body!.getReader()
+    await reader.read()
+    reader.releaseLock()
+
+    const response = await accounts.relay.fetch(base)
+
+    expect(response.status).toMatchInlineSnapshot(`400`)
+  })
+
+  for (const verify of [false, true])
+    test(`refuses a body that middleware read in Tempo API mode with verify: ${verify}`, async () => {
+      const keys = await issuer()
+      const accounts = instance(keys, { verify })
+      const base = request({ token: await keys.sign() })
+      await base.json()
+
+      const response = await accounts.relay.fetch(base)
+
+      expect(await summary(response)).toMatchInlineSnapshot(`
+        {
+          "message": "Invalid request: the body could not be read. Send the complete request again.",
+          "reason": "invalid_request",
+          "status": 400,
+        }
+      `)
+    })
+
   for (const verify of [false, true])
     test(`refuses an interrupted body with 400 in Tempo API mode with verify: ${verify}`, async () => {
       const keys = await issuer()

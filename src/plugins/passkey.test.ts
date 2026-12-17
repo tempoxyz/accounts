@@ -471,9 +471,9 @@ describe('passkey', () => {
     `)
   })
 
-  test("available and prepare resolve false, and never reject, when the instance's fetch throws at once", async () => {
+  test('returns false for availability and reports unanswered passkey requests when fetch throws at once', async () => {
     const accounts = Accounts.create({
-      chain: 42431,
+      chain: 1337,
       clientId: 'https://app.example.com',
       // An app's fetch wrapper that allows only HTTPS checks its input before it returns a promise, so it throws at once for this http URL.
       fetch: (input, init) => {
@@ -496,6 +496,40 @@ describe('passkey', () => {
       [
         false,
         false,
+      ]
+    `)
+
+    const errors = await Promise.all(
+      [
+        accounts.passkey.signIn({ accessKey: false }),
+        accounts.passkey.prepare({ accessKey: false }).signIn(),
+        accounts.passkey.register(),
+      ].map((call) =>
+        call.catch((error: unknown) =>
+          error instanceof Accounts.RequestError
+            ? [error.code, error.status, error.cause instanceof TypeError]
+            : error,
+        ),
+      ),
+    )
+
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        [
+          "server_error",
+          0,
+          true,
+        ],
+        [
+          "server_error",
+          0,
+          true,
+        ],
+        [
+          "server_error",
+          0,
+          true,
+        ],
       ]
     `)
   })
@@ -953,6 +987,42 @@ describe('passkey', () => {
         "/v1/auth/passkey/options 1337",
         "/v1/auth/passkey/options 1337",
         "/v1/account/passkey/options 1337",
+      ]
+    `)
+  })
+
+  test('register without an access key checks the sign-out of another instance without reading its chain', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        reads.push(key.slice(key.lastIndexOf(':') + 1))
+        return memory.getItem(key)
+      },
+    })
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [passkey()],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await create().signOut()
+    reads.length = 0
+
+    const error = await create()
+      .passkey.register()
+      .catch((error: unknown) => error)
+
+    expect((error as Accounts.RequestError).reason).toMatchInlineSnapshot(
+      `"session_required"`,
+    )
+    expect(reads).toMatchInlineSnapshot(`
+      [
+        "signed-out",
+        "logout",
       ]
     `)
   })

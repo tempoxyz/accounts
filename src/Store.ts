@@ -19,7 +19,7 @@ export type Store = {
    * session posts each saved change through it where no page's `BroadcastChannel` exists, such as in
    * React Native or Node, so another instance's sign-out empties its session at once.
    * `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` of `accounts/cloudflare`, the store of `accounts/expo`, and the default store of a `cli:` client ID set it. Absent, an instance outside a page reads another's sign-out only from
-   * the store.
+   * the store. Without `WeakRef`, `Store.memory` omits it.
    */
   connect?:
     | ((

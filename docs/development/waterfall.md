@@ -84,6 +84,8 @@ A pair is a write if either call is a store's `setItem` or `removeItem`, a trans
 > [!WARNING]
 > A control dependency looks independent, such as a call that runs only when an earlier one found nothing, or a write after a check that refuses. A value that a call derives, such as a hash or a signature, also hides its source. Each pair is a lead, not a proof. Read the action's code before it runs in `Promise.all`.
 
+On a new instance, `accounts.passkey.register()` reads the two sign-out markers in parallel. Without `accessKey`, it does not wait for the stored chain that a page loads at startup.
+
 If the first MPP payment finds an expired access key, the session load reads the session again under the lock. This check protects a newer session that another process saved after the first read.
 
 ## Commands
@@ -111,3 +113,7 @@ pnpm waterfall:report --base base.json --json head.json   # each action's change
 ## Recovery comparisons
 
 Compare each recovered flow with a successful equivalent on the base commit. Record early refusals separately, because a failed flow can make fewer calls than a successful recovery.
+
+## Email sign-in
+
+The code form waits for the response to `email.sendCode`, not for the store reads that `email.signIn` needs. To check that distinction, hold the reads open until the form accepts the code. A count of rounds alone cannot show which calls the form waits for.
