@@ -215,7 +215,7 @@ export function App() {
 
 ### Disconnect
 
-`disconnect.mutate` signs the user out of the app with <SourceLink name="signOut" path="src/Accounts.ts">`accounts.signOut`</SourceLink>.
+`disconnect.mutate` signs the user out of the app with <SourceLink name="signOut" path="src/Accounts.ts">`accounts.signOut`</SourceLink>. If the instance already signed out, the connector emits no second disconnect event for its own config. If several configs reuse one connector object, cleanup can emit again for a listener that may belong to another config.
 
 ```tsx [Disconnect.tsx]
 import { useDisconnect } from 'wagmi'
