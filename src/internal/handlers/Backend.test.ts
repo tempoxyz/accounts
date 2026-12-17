@@ -3353,7 +3353,7 @@ describe('authenticate', () => {
       [
         "307 /notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "signedOut",
-        "307 /notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0,__Host-tempo-id.checked=org_bbbbbbbbbbbbbbbbbbbbbbbb; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600",
+        "307 /notes?tab=1 __Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
       ]
     `)
     expect(
@@ -3363,57 +3363,57 @@ describe('authenticate', () => {
     ).toMatchInlineSnapshot(`"/.//evil.example/path"`)
   })
 
-  test('scopes the mark of a refused silent sign-in to its organization once it ends a session of another', async () => {
+  test('scopes the mark of a refused silent sign-in to its organization, so other organizations sign in silently', async () => {
     const accounts = instance()
-    const member = await accounts.backend.save({
-      session: Session.from({
-        ...session(),
-        user: {
-          email: 'user@example.com',
-          id: 'user_1',
-          organization: { id: 'org_aaaaaaaaaaaaaaaaaaaaaaaa', role: 'admin' },
-        },
-      }),
-    })
     const authenticate = async (cookie: string, organization: string) => {
       const result = await accounts.handler.authenticate(
         new Request(page, { headers: { ...navigate, cookie } }),
         { mode: 'silent', organization },
       )
       if (result.type !== 'response') return result.type
-      const location = result.response.headers.get('location')!
-      const prompt = location.startsWith('/')
-        ? location
-        : `prompt=${new URL(location).searchParams.get('prompt')} organization=${new URL(location).searchParams.get('organization')}`
-      return `${result.response.status} ${prompt} ${result.response.headers
-        .getSetCookie()
-        .filter((value) => value.startsWith('__Host-tempo-id.checked'))
-        .join()}`
+      const location = new URL(result.response.headers.get('location')!)
+      return `prompt=${location.searchParams.get('prompt')} organization=${location.searchParams.get('organization')}`
     }
-
-    // The refused sign-in of org B returns with the browser's mark, over org A's session.
-    const ended = await authenticate(
-      `__Host-tempo-id.sid=${member.id}; __Host-tempo-id.checked=1; tempo-id-signed-in=1`,
-      'org_bbbbbbbbbbbbbbbbbbbbbbbb',
+    const start = await accounts.handler.authenticate(
+      new Request(page, {
+        headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+      }),
+      { mode: 'silent', organization: 'org_bbbbbbbbbbbbbbbbbbbbbbbb' },
     )
-    const scoped =
-      '__Host-tempo-id.checked=org_bbbbbbbbbbbbbbbbbbbbbbbb; tempo-id-signed-in=1'
+    const started = start.type === 'response' ? start.response : undefined
+    const state = new URL(started!.headers.get('location')!).searchParams.get(
+      'state',
+    )
+
+    const callback = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=access_denied&state=${state}`,
+        { headers: { cookie: cookies(started!) } },
+      ),
+    )
+    const cookie = `${cookies(started!, callback)}; tempo-id-signed-in=1`
     const results = [
-      await authenticate(scoped, 'org_bbbbbbbbbbbbbbbbbbbbbbbb'),
-      await authenticate(scoped, 'org_aaaaaaaaaaaaaaaaaaaaaaaa'),
+      await authenticate(cookie, 'org_bbbbbbbbbbbbbbbbbbbbbbbb'),
+      await authenticate(cookie, 'org_aaaaaaaaaaaaaaaaaaaaaaaa'),
       await authenticate(
         '__Host-tempo-id.checked=1; tempo-id-signed-in=1',
         'org_aaaaaaaaaaaaaaaaaaaaaaaa',
       ),
     ]
 
-    expect(ended).toMatchInlineSnapshot(
-      `"307 /notes?tab=1 __Host-tempo-id.checked=org_bbbbbbbbbbbbbbbbbbbbbbbb; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600"`,
-    )
+    expect(
+      callback.headers
+        .getSetCookie()
+        .filter((value) => value.startsWith('__Host-tempo-id.checked')),
+    ).toMatchInlineSnapshot(`
+      [
+        "__Host-tempo-id.checked=org_bbbbbbbbbbbbbbbbbbbbbbbb; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60",
+      ]
+    `)
     expect(results).toMatchInlineSnapshot(`
       [
         "signedOut",
-        "302 prompt=none organization=org_aaaaaaaaaaaaaaaaaaaaaaaa ",
+        "prompt=none organization=org_aaaaaaaaaaaaaaaaaaaaaaaa",
         "signedOut",
       ]
     `)

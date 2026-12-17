@@ -68,6 +68,11 @@ type Pending = {
   /** The session ID of the sign-in. */
   id: string
   /**
+   * The organization that a silent sign-in names, so its refusal marks only that organization's
+   * pages. Absent otherwise.
+   */
+  organization?: string | undefined
+  /**
    * The app's path to return to after a refused silent sign-in, when it differs from `returnTo`,
    * such as the login page of a sign-in whose `returnTo` names the page after it. Absent otherwise.
    */
@@ -316,6 +321,9 @@ export function create(options: create.Options): create.ReturnType {
           ...(options.check ? { check: true } : {}),
           dialog: false,
           id,
+          ...(options.silent && options.organization
+            ? { organization: options.organization }
+            : {}),
           ...(options.refusedTo === undefined
             ? {}
             : { refusedTo: options.refusedTo }),
@@ -472,7 +480,8 @@ export function create(options: create.Options): create.ReturnType {
     // such as a grant of an ended session, falls back to the redirect.
     // A refused sign-in's callback keeps its refusal, so the grant overrides no denial.
     // A silent page that a refused check marked waits for the mark's end, as its own check does.
-    // A mark that names an organization, which `leaveSignedOut` writes, checks only its pages.
+    // A mark that names an organization, which a refused silent sign-in for it writes, checks only
+    // its pages.
     const mark = BackendCookie.get(request, {
       name: BackendCookie.names.checked,
       scope,
@@ -548,18 +557,6 @@ export function create(options: create.Options): create.ReturnType {
         'set-cookie',
         BackendCookie.serialize({ name: BackendCookie.names.session, scope }),
       )
-      // The refused silent sign-in of this organization marked the whole browser. The mark now names
-      // the organization, so its repeat skips the sign-in, and the user's own organization signs in.
-      if (mode === 'silent' && organization && mark === '1')
-        response.headers.append(
-          'set-cookie',
-          BackendCookie.serialize({
-            maxAge: checkedMaxAge,
-            name: BackendCookie.names.checked,
-            scope,
-            value: organization,
-          }),
-        )
       return { response, type: 'response' }
     }
 
@@ -764,7 +761,8 @@ export function create(options: create.Options): create.ReturnType {
             maxAge,
             name: BackendCookie.names.checked,
             scope,
-            value: '1',
+            // A refusal for an organization marks only its pages, so other pages still sign in.
+            value: entry.organization ?? '1',
           }),
         )
       else if (check.id === entry.id && saved)
@@ -1843,6 +1841,9 @@ function entry(options: { id: string; value: string }): Pending[] {
   const silent = path !== undefined && head.endsWith('~')
   const check = silent && head.endsWith('~~')
   const started = head.replace(/(?:!|~~?)$/, '')
+  // A silent sign-in's organization comes fifth, which an earlier release ignores.
+  const organization =
+    silent && organizationId.test(parts[4] ?? '') ? parts[4] : undefined
   if (!sessionId.test(id) || !started) return []
 
   const startedAt = parseInt(started, 36)
@@ -1854,6 +1855,7 @@ function entry(options: { id: string; value: string }): Pending[] {
       ...(check ? { check } : {}),
       dialog,
       id,
+      ...(organization ? { organization } : {}),
       ...(silent && refused ? { refusedTo: decode(refused) } : {}),
       returnTo: decode(path),
       ...(sealed ? { sealed } : {}),
@@ -1889,6 +1891,9 @@ function sessionCookie(
     value: session.id,
   })
 }
+
+/** An organization ID in a sign-in's cookie: `org_` and 24 base62 characters. */
+const organizationId = /^org_[A-Za-z\d]{24}$/
 
 /** A session ID in a sign-in's cookie: URL-safe Base64, as `backend.start` writes it. */
 const sessionId = /^[\w-]{1,128}$/
@@ -1939,7 +1944,12 @@ function pendingCookies(
       if (!entry.silent) return ''
       return entry.check ? '~~' : '~'
     })()
-    return `${head}${mark}:${encodeURIComponent(entry.returnTo ?? '/')}${third}${sealed(entry)}`
+    const path = `${head}${mark}:${encodeURIComponent(entry.returnTo ?? '/')}`
+    // A silent sign-in's organization comes fifth, after empty parts for a missing refusal path or
+    // sealed state.
+    if (entry.silent && entry.organization)
+      return `${path}${refused || ':'}${sealed(entry) || ':'}:${entry.organization}`
+    return `${path}${third}${sealed(entry)}`
   }
   // A value above the budget, which a browser refuses, returns to `/`: first at a refusal, then
   // also after the sign-in.
