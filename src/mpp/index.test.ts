@@ -3,6 +3,7 @@
  * named account outside a page, which the payer refuses before any request.
  * @module
  */
+import { AbortController as NativeAbortController } from 'abort-controller'
 import { PGlite } from '@electric-sql/pglite'
 import Esbuild from 'esbuild'
 import { Challenge, Credential } from 'mppx'
@@ -1938,6 +1939,70 @@ describe('mpp', () => {
       })
     },
   )
+
+  test('reads the store at the next request of a session manager after its first request aborts during the Postgres read of its start', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const reads: string[] = []
+    const store = Store.postgres({
+      query: (text, values) => {
+        reads.push(text)
+        return database.query(text, [...values])
+      },
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const accounts = instance({ store })
+    const manager = accounts.mpp.session()
+    const controller = new AbortController()
+
+    // The transaction holds the connection until the first request rejects.
+    const first = await database.transaction(async () => {
+      reads.length = 0
+      const request = manager
+        .fetch('http://127.0.0.1:9', { signal: controller.signal })
+        .catch((error: unknown) => error)
+      await expect.poll(() => reads.length).toBeGreaterThan(0)
+      controller.abort(new Error('The request timed out.'))
+      return request
+    })
+    // The start's load then reads the session.
+    await expect.poll(() => accounts.session.get()).toBeDefined()
+    // Another process signs out, with no message to this instance.
+    await store.removeItem(name)
+    const second = await manager
+      .fetch('http://127.0.0.1:9')
+      .catch((error: unknown) => error)
+
+    expect({ first, second }).toMatchInlineSnapshot(`
+      {
+        "first": [Error: The request timed out.],
+        "second": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
+  test('rejects the aborted first request of a session manager with an AbortError for a signal without a reason', async () => {
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const accounts = instance({ store })
+    const manager = accounts.mpp.session()
+    // React Native installs this polyfill as its global `AbortController`.
+    const controller =
+      new NativeAbortController() as unknown as globalThis.AbortController
+    controller.abort()
+
+    const error = await manager
+      .fetch('http://127.0.0.1:9', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(`[AbortError: The operation was aborted.]`)
+  })
 
   test('reads the store at the next request of a session manager after its first request aborts', async () => {
     const database = new PGlite()

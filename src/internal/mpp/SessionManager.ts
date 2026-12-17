@@ -13,9 +13,12 @@ export type Manager = ReturnType<typeof tempo.session.manager>
  * top-up, and forwards each call to it. Before then, it reads as a manager without a channel, and
  * `close` settles nothing. A failed `start`, such as without a session, rejects that call, and the
  * next call starts again. An abort of the `signal` of a request or stream rejects its wait for
- * `start` with the signal's reason. The start continues for the other calls.
+ * `start` with the signal's reason, or an `AbortError` without one. The start continues for the
+ * other calls. `start` reads with `waiting` whether a request, stream, or top-up still waits on it.
  */
-export function deferred(start: () => Promise<Manager>): Manager {
+export function deferred(
+  start: (waiting: () => boolean) => Promise<Manager>,
+): Manager {
   // One value of three cases: no start yet, the start in progress, or the manager that it created.
   // A failed start returns to none, so the next call starts again.
   let current:
@@ -27,7 +30,7 @@ export function deferred(start: () => Promise<Manager>): Manager {
   const resolve = () => {
     if (current?.status === 'ready') return Promise.resolve(current.manager)
     if (current?.status === 'starting') return current.promise
-    const promise = start().then(
+    const promise = start(() => waiting > 0).then(
       (value) => {
         current = { manager: value, status: 'ready' }
         return value
@@ -40,16 +43,30 @@ export function deferred(start: () => Promise<Manager>): Manager {
     current = { promise, status: 'starting' }
     return promise
   }
+  // The calls that wait on `start`. A call leaves at its abort or once `start` settles.
+  let waiting = 0
   // A request's `init` can clear the signal of its `Request` with `null`, as `fetch` reads it.
   const resolveFor = (signal: AbortSignal | null | undefined) => {
-    if (!signal) return resolve()
-    if (signal.aborted) return Promise.reject(signal.reason)
+    if (signal?.aborted) return Promise.reject(aborted(signal))
+    waiting++
+    let left = false
+    const leave = () => {
+      if (left) return
+      left = true
+      waiting--
+    }
     return new Promise<Manager>((settle, reject) => {
-      const abort = () => reject(signal.reason)
-      signal.addEventListener('abort', abort, { once: true })
+      const abort = () => {
+        leave()
+        reject(aborted(signal!))
+      }
+      signal?.addEventListener('abort', abort, { once: true })
       resolve()
         .then(settle, reject)
-        .finally(() => signal.removeEventListener('abort', abort))
+        .finally(() => {
+          leave()
+          signal?.removeEventListener('abort', abort)
+        })
     })
   }
   return {
@@ -77,7 +94,7 @@ export function deferred(start: () => Promise<Manager>): Manager {
       return manager()?.state ?? { status: 'idle' }
     },
     async topUp(...args) {
-      return (await resolve()).topUp(...args)
+      return (await resolveFor(undefined)).topUp(...args)
     },
     async ws(...args) {
       return (await resolveFor(args[1]?.signal)).ws(...args)
@@ -95,4 +112,15 @@ export function signalOf(
 ) {
   if (init?.signal !== undefined) return init.signal ?? undefined
   return input instanceof Request ? input.signal : undefined
+}
+
+/**
+ * Returns the reason of an aborted signal, or an `AbortError` for a signal without one, such as
+ * the polyfill of React Native.
+ */
+function aborted(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined) return signal.reason
+  return Object.assign(new Error('The operation was aborted.'), {
+    name: 'AbortError',
+  })
 }

@@ -1577,12 +1577,19 @@ export function mpp(options: mpp.Options = {}) {
               return guarded({ maxDeposit, overrides, parameters })
             // The instance reads its stored session only at `load`, such as after a restart, so the
             // manager loads it at its first request, as `fetch` does.
-            return SessionManager.deferred(async () => {
+            return SessionManager.deferred(async (waiting) => {
               // A session in memory before the load, such as after a read of the session since the
               // manager's creation, returns without a store read, so the first request reads it.
               const loaded = !context.session.get()
               await load()
-              return guarded({ loaded, maxDeposit, overrides, parameters })
+              // Only a call that waits on the load skips its store read. After the aborts of all
+              // waiting calls, a later request reads the store.
+              return guarded({
+                loaded: loaded && waiting(),
+                maxDeposit,
+                overrides,
+                parameters,
+              })
             })
           },
         }
