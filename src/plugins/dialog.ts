@@ -975,5 +975,970 @@ export function create<const options extends dialog.Options = {}>(
       }
       // Each end of the session shows a sign-in: a sign-out here or in another tab, a refused
       // token, an expired access key that no authorization renews, or an end during an
-      // authorization. A renewal, at `reauthorizing`, is a request o
-[stdout cut after its first 49152 bytes: the command printed 91007 bytes in all, stdout and stderr together, and /tmp/nanocode/54ed2577-5236-79ad-897b-73c158db84d1/tasks/bgrasrocz.output holds them]
+      // authorization. A renewal, at `reauthorizing`, is a request of the page, so it loads no
+      // frame. A held frame stays, so a repeated status loads nothing.
+      const follow = () => {
+        context.session.status.subscribe((status) => {
+          if (status.status === 'signedOut') load()
+        })
+      }
+
+      // A browser without IntersectionObserver v2 frames the sign-in only for an app whose loaded
+      // frame reports Tempo ID's trust, so every page loads the frame there, also with a session.
+      if (!visibility()) {
+        // The frame of a signed-in page reports the trust. Only an end of its session loads the
+        // code of a sign-in.
+        frame()
+        follow()
+      }
+      // With `backend`, the backend holds the session and the instance none, so the backend's
+      // session route tells whether the page shows a sign-in. A signed-in page loads no frame, and
+      // a failed read loads it. The instance's status follows no sign-in of the backend, so the
+      // plugin reads none. The preload is an optimization, so the instance waits for no read.
+      else if (backend !== undefined) {
+        // A page that frames no sign-in loads no frame, so it reads no session either.
+        if (!framed(configOf(context))) return {}
+        const actor = createActor(
+          machines.preload.provide({
+            actions: { load },
+            actors: {
+              read: fromPromise<machines.preload.Read>(({ signal }) =>
+                pageSession(configOf(context), { backend, signal }).then(
+                  (session) => ({ at: performance.now(), session }),
+                  (error: unknown) => {
+                    if (signal.aborted) throw error
+                    return { at: performance.now(), error }
+                  },
+                ),
+              ),
+            },
+          }),
+        ).start()
+        preloading.set(context.config, actor)
+        return {}
+      }
+      // A page that restores a session shows no sign-in, so it loads no frame. A failed read loads
+      // it, since the page then shows a sign-in. The preload is an optimization, so the instance
+      // waits for no read.
+      else {
+        // The first load's `signedOut` ends no session: the page's authorization at mount can still
+        // restore one, so the read below decides. Only the ends after the first load load the frame.
+        const loading = context.session.status.subscribe((status) => {
+          if (status.status === 'pending') return
+          loading()
+          follow()
+        })
+        void context.session.reload().then(async (session) => {
+          if (session && !Session.expired(session)) return
+          // An authorization of the browser's Tempo ID session, such as the one of `react` or of a
+          // `session.get` with `reauthorize` at mount, restores a session without one, and renews
+          // an expired one without a sign-in, so the frame waits for an authorization that runs. The
+          // page starts it as it renders, after this read, and can start it after a read of its
+          // own, so the frame waits for the page and for its reads first.
+          await Mount.settled(context.session)
+          // Without an authorization, the instance can keep the expired session, which shows a
+          // sign-in.
+          const current = context.session.get()
+          if (!current || Session.expired(current)) load()
+        }, load)
+      }
+
+      return {}
+    },
+    hooks: {
+      // A sign-in in another tab sets the session that a pending sign-in would replace, so it closes
+      // that sign-in's dialog, as a sign-out does. Only a session of another user than the one that
+      // the instance held once the sign-in's start settled closes it. A refresh, a `switchChain`
+      // update, or an account switch that started once `session` was set keeps the user, so the
+      // dialog stays. The instance's own sign-in runs this hook after its approval arrived, when the
+      // abort ends nothing.
+      afterSignIn(context, session) {
+        for (const entry of pending.get(context.config) ?? [])
+          if (
+            entry.held.status === 'settled' &&
+            !Session.same(entry.held.session, session)
+          )
+            entry.controller.abort(new Accounts.SupersededError())
+      },
+      // Another tab's sign-out runs only this hook.
+      afterSignOut(context) {
+        abort(context)
+      },
+      // A sign-out that rejects, such as for a revocation without an answer, runs no `afterSignOut`,
+      // but it overtakes the sign-ins too. The wait runs beside the sign-out, so the hooks of later
+      // plugins start at once. It never rejects, since `ended` never rejects.
+      beforeSignOut(context) {
+        void (async () => {
+          await Promise.resolve()
+          await context.session.ended()
+          abort(context)
+        })()
+      },
+    },
+    id: 'dialog',
+  })
+}
+
+/** A sign-in in progress of the dialog plugin on the page. */
+type Entry = {
+  /** Aborts the sign-in, and closes its dialog or its popup. */
+  controller: AbortController
+  /**
+   * The session that the instance held once the authorizations that ran as the sign-in started
+   * settled and the store loaded, with `undefined` for none. `restoring` until then, when no
+   * sign-in closes the dialog.
+   */
+  held:
+    | { status: 'restoring' }
+    | { session: Session.Any | undefined; status: 'settled' }
+  /** Returns whether a change that overtakes the sign-in completed. */
+  overtaken: () => boolean
+}
+
+export declare namespace dialog {
+  type Options = {
+    /**
+     * The path where the app mounts `accounts.handler` on the page's origin: the server's
+     * `handler.basePath`, under whose `/auth` the `backend` plugin serves its sign-in routes.
+     * `true` names the default, `/api`. The backend then builds each request, redeems its code, and
+     * sets the session cookie, so the page holds no token. `signIn` returns the session that the
+     * page reads, and sets no session of the instance. Absent, the page holds the session.
+     *
+     * Each sign-in runs through the backend:
+     *
+     * 1. `POST {backend}/auth/login` builds the request, and returns its URL. The backend keeps the
+     *    PKCE verifier.
+     * 2. The frame or the popup shows the request.
+     * 3. The page sends the callback URL to `POST {backend}/auth/callback`, which redeems the code
+     *    and sets the session cookie.
+     *
+     * The page's instance names the backend's `clientId`, since the frame shows the requests of
+     * that app. The redirect URI is the instance's `redirectUri`, or else
+     * `{backend}/auth/callback`. If the page's `Cross-Origin-Opener-Policy` severs the popup's
+     * handle, the popup returns to `GET {backend}/auth/callback`, whose page posts the callback to
+     * the page. The page reads the session from `GET {backend}/auth/session`, and calls its API
+     * with the cookie.
+     *
+     * The backend never pushes the dialog's request, since the dialog chooses the frame or the
+     * popup before the request exists. An app that
+     * [requires pushed requests](https://github.com/tempoxyz/id/blob/main/docs/pushed-authorization-requests.md#required-pushed-requests)
+     * signs in through the backend's `GET /auth/login` redirect instead.
+     *
+     * The backend's instance names the request's `resource`, after the dialog chooses the frame or
+     * the popup. The dialog takes the frame for a resource only if the frame reports that it
+     * issues tokens for one. So if the backend's instance names a `resource`, the page's instance
+     * names the same `resource`.
+     */
+    backend?: string | true | undefined
+    /**
+     * `same-origin` for an app whose pages send `Cross-Origin-Opener-Policy: same-origin`, which
+     * severs the popup's handle to the page, so the popup cannot post the authorization. Each
+     * sign-in then sends a PKCE challenge, and the page redeems the code at `/oauth2/token`.
+     * Absent, each sign-in asks for the
+     * [web message mode](https://github.com/tempoxyz/id/blob/main/docs/authentication.md#web-message-mode):
+     * Tempo ID redeems the code, and its page in the frame or the popup posts the authorization,
+     * which saves the page's token request.
+     *
+     * An instance with `dpop` or `par`, and a sign-in with `funding`, always redeem on the page. A
+     * page that severs the handle without this option receives `web_message_unavailable`, and the
+     * sign-in starts again with `same-origin`. A sign-in through `backend` with `method: 'siwe'`,
+     * and `signMessage`, take the option too.
+     */
+    crossOriginOpenerPolicy?: 'same-origin' | undefined
+    /**
+     * Whether each request goes to `POST /oauth2/par` first
+     * ([RFC 9126](https://www.rfc-editor.org/rfc/rfc9126)), as
+     * [Pushed authorization requests](https://github.com/tempoxyz/id/blob/main/docs/pushed-authorization-requests.md)
+     * describes. A pushed request signs in with a popup only. Defaults to the instance's `par`,
+     * which is `true` with `clientSecret` or `clientAssertion`, and `false` otherwise.
+     */
+    par?: boolean | undefined
+  } & (Options.Iframe | Options.Popup)
+
+  namespace Options {
+    /** The options of a plugin whose sign-ins show in a frame in a dialog on the page. */
+    type Iframe = {
+      /**
+       * Each sign-in shows in a frame in a dialog on the page, unless its own `mode` names the
+       * popup. The default.
+       */
+      mode?: 'iframe' | undefined
+      /**
+       * Whether a browser page loads the dialog's frame, hidden, before a sign-in. A page without a
+       * saved session, or with an expired one, first waits for an authorization in progress, such
+       * as the one of `react` at mount, and loads it only if no live session follows. A page that
+       * restores a session loads it once the session ends: at a sign-out here or in another tab, a
+       * refused token, or an expired access key that no authorization renews. With
+       * `backend`, a page loads it only if `GET {backend}/auth/session` returns no session, and a
+       * sign-in after a sign-out without a reload loads it at the click. A page
+       * that holds a frame that has not failed, such as one that a sign-in kept, loads no other.
+       * Defaults to `true`, so a hidden page can learn which resources the frame accepts before a click.
+       * With `'visible'`, an app that signs in without per-call resources can wait until the page shows.
+       * An instance resource or a browser without IntersectionObserver v2 still loads the frame at once.
+       */
+      preload?: boolean | 'visible' | undefined
+    }
+
+    /** The options of a plugin whose sign-ins show in a popup window, which loads no frame. */
+    type Popup = {
+      /** Each sign-in shows in a popup window, unless its own `mode` names the frame. */
+      mode: 'popup'
+      /** Absent, since a page preloads no frame for a popup. Only the `iframe` `mode` takes it. */
+      preload?: undefined
+    }
+  }
+
+  namespace signMessage {
+    type Parameters = Pick<signIn.WithPage, 'mode' | 'signal'> & {
+      /**
+       * The message to sign, such as a SIWE message, or a function that returns it, such as from a
+       * request to the app's backend. The function runs after the dialog opens, so a popup opens
+       * within the gesture, which iOS requires. The account signs the EIP-191 hash, as
+       * `personal_sign` does, on the instance's chain. Tempo ID's page shows the message. The
+       * function's signal aborts once the sign-in ends, such as when a later sign-in replaces it.
+       */
+      message: string | ((signal: AbortSignal) => Promise<string>)
+    }
+
+    type ReturnType = {
+      /** The Tempo Account that signed. */
+      address: `0x${string}`
+      /** The message that the account signed, also when a function returned it. */
+      message: string
+      /** The account's signature of the message, which Viem's `verifyMessage` verifies on the instance's chain. */
+      signature: `0x${string}`
+    }
+  }
+
+  /**
+   * The access key that an approval page changes or revokes. Each absent member takes the session's
+   * access key on `chainId`, or the session's entry of `accessKey`, from `accessKey` or `accessKeys`.
+   */
+  type AccessKeyTarget = {
+    /**
+     * The address of one of the app's own access keys, one that Tempo ID signed for the app's
+     * client ID. Another app's access key reads as `unknown_key`. Defaults to the session's access
+     * key on `chainId`, or on the instance's chain. With `backend`, the page holds no access key,
+     * so each call names `accessKey`, `account`, and `chainId`.
+     */
+    accessKey?: `0x${string}` | undefined
+    /**
+     * The Tempo Account that the access key acts for. Defaults to the account of the session's
+     * access key.
+     */
+    account?: `0x${string}` | undefined
+    /**
+     * The access key's chain ID. Defaults to the instance's chain, or for `accessKey` with no entry
+     * there, the chain of its only entry in the session, of `account` when given. An access key on
+     * several other chains needs `chainId`, else Tempo ID refuses the approval on the instance's
+     * chain.
+     */
+    chainId?: number | undefined
+  }
+
+  namespace revokeAccessKey {
+    type Parameters = AccessKeyTarget & {
+      /**
+       * Whether the approval page shows in a frame or in a popup window. Defaults to the plugin's
+       * `mode`, or to the frame with `crossOriginOpenerPolicy`. A popup opens only within a click.
+       */
+      mode?: AccountActions.revokeAccessKey.Dialog | undefined
+      /**
+       * One of the app's registered redirect URIs, on the page's origin, since Tempo ID posts the
+       * page's return only to its origin. Defaults to the instance's, or with `backend`, to the
+       * backend's callback route, as `signIn` uses.
+       */
+      redirectUri?: string | undefined
+      /** Rejects the revocation with the signal's reason, and closes the dialog or the popup. */
+      signal?: AbortSignal | undefined
+    }
+
+    /** The hash of the revoking transaction, or `null` for an access key revoked already. */
+    type ReturnType =
+      AccountActions.revokeAccessKey.ReturnType<AccountActions.revokeAccessKey.Dialog>
+  }
+
+  namespace session {
+    /**
+     * With `backend`, the session that the backend's `GET /auth/session` returns, or `null`.
+     * Without it, the instance's stored session, or `null`.
+     */
+    type ReturnType<options extends Options = {}> = options extends {
+      backend: string | true
+    }
+      ? PageSession | null
+      : options extends { backend?: undefined }
+        ? Session.Session | null
+        : // A widened `backend`, such as of `dialog.Options`, can hold either.
+          PageSession | Session.Session | null
+  }
+
+  namespace signIn {
+    type Parameters<options extends Options = {}> = options extends {
+      backend: string | true
+    }
+      ? Backend
+      : WithPage
+
+    /**
+     * The session, or with `backend`, the Tempo ID session that the page reads. With a plugin's
+     * challenge, such as the `siwe` plugin's `auth`, the session holds the verification's result as
+     * `auth`, which the instance does not store. An instance with `guest` also returns a guest
+     * session, as its type of `signIn` states.
+     */
+    type ReturnType<options extends Options = {}> = options extends {
+      backend: string | true
+    }
+      ? PageSession.TempoId
+      : Session.Session & {
+          /** The verify route's JSON object, such as `{ token }`. Absent without a plugin's challenge. */
+          auth?: Plugin.Challenge.Result | undefined
+        }
+
+    /**
+     * `signIn`, whose sign-in through `backend` returns the session that the page reads: a SIWE
+     * session with `method: 'siwe'`, a Tempo ID session by default, and either for a `method` that
+     * the type does not name. The last signature is the general one, which `ReturnType` reads.
+     */
+    type Fn<options extends Options = {}> = {
+      (
+        parameters: options extends { backend: string | true }
+          ? Backend & { method: 'siwe' }
+          : never,
+      ): Promise<PageSession.Siwe>
+      (
+        parameters: options extends { backend: string | true }
+          ? Backend & { method?: 'tempo-id' | undefined }
+          : never,
+      ): Promise<PageSession.TempoId>
+      (
+        parameters: options extends { backend: string | true }
+          ? Backend
+          : never,
+      ): Promise<PageSession>
+      (parameters?: Parameters<options>): Promise<ReturnType<options>>
+    }
+
+    /** The parameters of a sign-in whose backend holds the session. */
+    type Backend = Pick<WithPage, 'mode' | 'signal'> & {
+      /**
+       * `siwe` to sign in with a SIWE message of the backend's `siwe` plugin: the dialog requests
+       * the message from `POST /siwe/challenge` after it opens, the account signs it, and
+       * `POST /siwe/verify` sets the session cookie. Defaults to `tempo-id`. A `method` whose type
+       * is `'siwe' | 'tempo-id'` returns either session, so a read of `user` needs a narrowing on
+       * `method` first.
+       */
+      method?: 'siwe' | 'tempo-id' | undefined
+    }
+
+    /** The parameters of a sign-in whose page holds the session. */
+    type WithPage = {
+      /**
+       * The access key to request: what it may do, a function that returns it, or `false` for a
+       * sign-in without an access key. Defaults to the instance's `accessKey`.
+       */
+      accessKey?: SignIn.AccessKeyOption
+      /**
+       * A message, as [Challenges](https://github.com/tempoxyz/id/blob/main/docs/challenges.md)
+       * describes, which the session's `challengeSignature` signs as `address`. Without an access
+       * key, the signature is over its EIP-191 hash, as `personal_sign` signs it. With one, the key
+       * authorization's `witness` binds that hash, and the signature is the key authorization's,
+       * also for an access key that another party holds, named by its `address`. Tempo ID's page
+       * shows the message, from any app, with or without an access key. A function returns the
+       * message, such as from the app's server, and runs after the dialog or the popup opens. Its
+       * signal aborts once the call ends. Absent, a plugin's challenge, such as the `siwe`
+       * plugin's `auth`, signs the user in to the app too.
+       */
+      challenge?:
+        | string
+        | ((signal: AbortSignal) => Promise<string>)
+        | undefined
+      /**
+       * The amount that the app needs in the user's Tempo Account. After the approval, an account
+       * that holds less opens Tempo ID's funding page before the callback, as
+       * [Funding hints](https://github.com/tempoxyz/id/blob/main/docs/funding-hints.md#popup-and-embedded-sign-in)
+       * describes. In the frame, the sign-in completes first. The deposit page then opens in a
+       * frame, as `funding.open` does, and the call resolves once that page returns or closes.
+       *
+       * For a hint of `MACH` on Tempo mainnet, the frame shows Buy MACH's amount step, and Pay by
+       * card continues in a popup from that click. On iOS and iPadOS, whose Apple Pay runs only on
+       * a top-level page, that sign-in runs in a popup.
+       */
+      funding?: Funding.Funding | undefined
+      /**
+       * The address that Tempo ID's sign-in fills in its email field, as OpenID Connect's
+       * `login_hint`, such as the email of a session whose refresh Tempo ID refused. The field stays
+       * editable. A browser with a Tempo ID session ignores it.
+       */
+      loginHint?: string | undefined
+      /**
+       * Whether the sign-in shows in a frame or in a popup window. Defaults to the plugin's `mode`.
+       * A popup opens only within a click. Outside a secure context, on a page on `http:` such as
+       * `http://localhost`, for a pushed request, for a request with a `resource` that the preloaded
+       * frame does not take, and with `funding` for a hint of `MACH` on Tempo mainnet on iOS or
+       * iPadOS, `iframe` runs as `popup`. A page on
+       * `http:` keeps the frame only for a Tempo ID on `http:`, such as a local one.
+       */
+      mode?: 'iframe' | 'popup' | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member fails with `access_denied` and no `reason`.
+       *
+       * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+       * `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
+      /**
+       * The [registered resources](https://github.com/tempoxyz/id/blob/main/docs/resources.md)
+       * (RFC 8707) that the tokens are for, such as `https://mercator.sh/mcp`. Each access token
+       * names them as `aud`, and each refresh keeps them. A pushed request, with `par`, names at
+       * most one. An unknown or disabled resource fails with
+       * [`invalid_target`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_target).
+       * The sign-in runs in the frame if the preloaded frame reports that it issues tokens for a
+       * resource, and in a popup otherwise. A frame that cannot serve the request offers the popup,
+       * such as for an app that no resource's scopes link, or for an access key or a `challenge`
+       * beside the resource's scopes. After the sign-in,
+       * `accounts.session.accessToken()` returns the resource's access token. Defaults to the
+       * instance's `resource`, or else Tempo ID's origin.
+       */
+      resource?: Accounts.Config['resource']
+      /**
+       * The space-separated scopes of the tokens beyond the instance's `scope`, such as a
+       * resource's own scopes, `rpc-relay:read rpc-relay:sponsor`. The call adds them to the
+       * instance's `scope`. An unknown scope, or a resource's scope without its `resource`, fails
+       * with [`invalid_scope`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_scope).
+       * Absent, the tokens hold the instance's `scope`.
+       */
+      scope?: string | undefined
+      /**
+       * Rejects the sign-in with the signal's reason, such as on a cancel button, and closes the
+       * dialog or the popup.
+       */
+      signal?: AbortSignal | undefined
+    }
+  }
+
+  namespace updateAccessKey {
+    type Parameters = AccessKeyTarget &
+      Pick<AccountActions.updateAccessKey.Options, 'limits' | 'scopes'> & {
+        /**
+         * Whether the approval page shows in a frame or in a popup window. Defaults to the plugin's
+         * `mode`, or to the frame with `crossOriginOpenerPolicy`. A popup opens only within a click.
+         */
+        mode?: AccountActions.updateAccessKey.Dialog | undefined
+        /**
+         * One of the app's registered redirect URIs, on the page's origin, since Tempo ID posts the
+         * page's return only to its origin. Defaults to the instance's, or with `backend`, to the
+         * backend's callback route, as `signIn` uses.
+         */
+        redirectUri?: string | undefined
+        /** Rejects the change with the signal's reason, and closes the dialog or the popup. */
+        signal?: AbortSignal | undefined
+      }
+
+    /** The hash of the transaction that changed the access key. */
+    type ReturnType =
+      AccountActions.updateAccessKey.ReturnType<AccountActions.updateAccessKey.Dialog>
+  }
+}
+
+/**
+ * Returns the session that the backend's `GET /auth/session` returns for the page's cookie, or
+ * `null`.
+ * @throws {Accounts.RequestError} For a failed read, such as a 503 `temporarily_unavailable`.
+ * @throws {DOMException} With the name `AbortError`, when `signal` aborts, such as at a sign-in.
+ */
+async function pageSession(
+  config: Plugin.Context['config'],
+  options: { backend: string | true; signal?: AbortSignal | undefined },
+): Promise<PageSession | null> {
+  const basePath = (
+    options.backend === true ? Handler.basePath : options.backend
+  ).replace(/\/+$/, '')
+  const response = await (config.fetch ?? fetch)(
+    new URL(`${basePath}${Handler.authPath}/session`, window.location.origin),
+    { credentials: 'same-origin', signal: options.signal ?? null },
+  ).catch((error: unknown) => {
+    if (error instanceof DOMException && error.name === 'AbortError')
+      throw error
+    throw new Accounts.RequestError({
+      cause: error,
+      code: 'server_error',
+      message:
+        'The session read received no response. Check the connection, and read the session again.',
+      status: 0,
+    })
+  })
+  const body = await Api.json<unknown>(response).catch((error: unknown) => {
+    // An abort while the body arrives rejects the parse, which reads as the abort.
+    if (options.signal?.aborted) throw options.signal.reason
+    throw error
+  })
+  // A body without a session, such as one of an app's own route or `null`, reads as signed out.
+  const session =
+    typeof body === 'object' && body !== null && 'session' in body
+      ? body.session
+      : null
+  if (session === null || session === undefined) return null
+  if (isPageSession(session)) return session
+  throw new Accounts.RequestError({
+    code: 'server_error',
+    message:
+      'The session route returned a session without its method or account. Return the session of the session route of the backend.',
+    status: response.status,
+  })
+}
+
+/** Returns whether `value` holds the members of a `PageSession`. */
+function isPageSession(value: unknown): value is PageSession {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return false
+  const session = value as Record<string, unknown>
+  if (session.method === 'siwe') return typeof session.account === 'string'
+  if (session.method !== 'tempo-id') return false
+  const user = session.user as Record<string, unknown> | null | undefined
+  return (
+    (typeof session.account === 'string' || session.account === null) &&
+    typeof user === 'object' &&
+    user !== null &&
+    typeof user.email === 'string' &&
+    typeof user.id === 'string'
+  )
+}
+
+/**
+ * Returns whether the page frames Tempo ID's sign-in, as `Actions.dialog.preload` checks before it
+ * loads a frame: a secure context on the redirect URI's origin, not on `http:` for a Tempo ID on
+ * `https:`, for an instance that pushes no request.
+ */
+function framed(config: Plugin.Context['config']) {
+  const redirectUri = config.redirectUri ?? `${window.location.origin}/`
+  return (
+    window.isSecureContext &&
+    new URL(redirectUri, window.location.origin).origin ===
+      window.location.origin &&
+    !Popup.http({ page: window.location.href, url: config.url }) &&
+    !(config.par ?? Boolean(config.clientSecret || config.clientAssertion))
+  )
+}
+
+/**
+ * Returns whether the browser reports whether anything covers an element, with IntersectionObserver
+ * v2, which the frame of an app that Tempo ID does not trust needs.
+ */
+function visibility() {
+  return (
+    typeof IntersectionObserverEntry !== 'undefined' &&
+    'isVisible' in IntersectionObserverEntry.prototype
+  )
+}
+
+export namespace machines {
+  /**
+   * The preload of a page with `backend`. The page reads the backend's session, and loads the frame
+   * only if the backend holds none, or the read fails. A response of the read deletes the cookie of
+   * an ended session, so a sign-in cancels the read, and a late response deletes no newer cookie.
+   *
+   * The page loads no frame for a session. It holds the read's session, its `null`, or its error for
+   * the first `session` call for 10 seconds, since a sign-out or a sign-in through the app's own
+   * routes changes the session that it read.
+   *
+   * | State       | Meaning                                                                    |
+   * | ----------- | -------------------------------------------------------------------------- |
+   * | `reading`   | The read of the backend's session runs.                                    |
+   * | `signedIn`  | The backend holds a session, which the page holds. The page loads no frame. |
+   * | `released`  | A `session` call took the session, its time ran out, or a sign-in started. |
+   * | `signedOut` | The backend holds no session, which the page holds. The frame loads.        |
+   * | `failed`    | The read failed, and the page holds its error. The frame loads.            |
+   * | `loaded`    | The page released `signedOut` or `failed`. The frame loaded.                |
+   * | `cancelled` | A sign-in started during the read, and loads its own frame.                |
+   */
+  export const preload = setup({
+    actions: {
+      /** Drops the held result. */
+      drop: assign({ at: undefined, error: undefined, session: null }),
+      /** Holds the error of the read, and the time at which it settled. */
+      fail: assign({
+        at: (args) =>
+          (args.event as unknown as DoneActorEvent<preload.Read>).output.at,
+        error: (args) => {
+          const output = (args.event as unknown as DoneActorEvent<preload.Read>)
+            .output
+          return 'error' in output ? output.error : undefined
+        },
+      }),
+      /** Holds the session that the read returns, or its `null`, and the time at which it settled. */
+      hold: assign({
+        at: (args) =>
+          (args.event as unknown as DoneActorEvent<preload.Read>).output.at,
+        session: (args) => {
+          const output = (args.event as unknown as DoneActorEvent<preload.Read>)
+            .output
+          return 'session' in output ? output.session : null
+        },
+      }),
+      /** Loads the hidden frame. `dialog` provides it. */
+      load: () => {},
+    },
+    actors: {
+      /**
+       * Returns the read's session or error, and the time at which it settled. `dialog` provides it.
+       * It rejects only at an abort.
+       */
+      read: fromPromise<preload.Read>(() =>
+        Promise.resolve({ at: 0, session: null }),
+      ),
+    },
+    delays: {
+      /** The time in milliseconds for which the page holds the read's result. */
+      heldFor,
+    },
+    guards: {
+      /** Whether the read failed. */
+      failed: (args) =>
+        'error' in
+        (args.event as unknown as DoneActorEvent<preload.Read>).output,
+      /** Whether the read found a session of the backend. */
+      signedIn: (args) => {
+        const output = (args.event as unknown as DoneActorEvent<preload.Read>)
+          .output
+        return 'session' in output && output.session !== null
+      },
+    },
+    types: {
+      context: {} as preload.Context,
+      events: {} as preload.Event,
+    },
+  }).createMachine({
+    context: { at: undefined, error: undefined, session: null },
+    id: 'preload',
+    initial: 'reading',
+    states: {
+      cancelled: { type: 'final' },
+      // The first `session` call takes the read's error too, so a failed read sends no second
+      // request. A later call reads again.
+      failed: {
+        after: { heldFor: { actions: 'drop', target: 'loaded' } },
+        on: {
+          'session.take': { actions: 'drop', target: 'loaded' },
+          'signIn.start': { actions: 'drop', target: 'loaded' },
+        },
+        tags: ['held'],
+      },
+      loaded: { type: 'final' },
+      reading: {
+        invoke: {
+          onDone: [
+            { actions: ['fail', 'load'], guard: 'failed', target: 'failed' },
+            { actions: 'hold', guard: 'signedIn', target: 'signedIn' },
+            { actions: ['hold', 'load'], target: 'signedOut' },
+          ],
+          id: 'read',
+          // The read rejects only at an abort, which a sign-in's transition starts.
+          onError: { actions: 'load', target: 'loaded' },
+          src: 'read',
+        },
+        // The transition stops the invoked read, which aborts its request.
+        on: { 'signIn.start': { target: 'cancelled' } },
+      },
+      released: { type: 'final' },
+      signedIn: {
+        after: { heldFor: { actions: 'drop', target: 'released' } },
+        on: {
+          'session.take': { actions: 'drop', target: 'released' },
+          'signIn.start': { actions: 'drop', target: 'released' },
+        },
+        tags: ['held'],
+      },
+      // The first `session` call takes the read's `null` too, so a signed-out page reads once.
+      signedOut: {
+        after: { heldFor: { actions: 'drop', target: 'loaded' } },
+        on: {
+          'session.take': { actions: 'drop', target: 'loaded' },
+          'signIn.start': { actions: 'drop', target: 'loaded' },
+        },
+        tags: ['held'],
+      },
+    },
+  })
+
+  /**
+   * The read of the backend's session that a `session` call starts. A sign-in that starts during
+   * the read cancels it, which aborts its request.
+   */
+  export const read = setup({
+    actions: {
+      /** Holds the error of the read. */
+      fail: assign({
+        error: (args) => (args.event as unknown as ErrorActorEvent).error,
+      }),
+      /** Holds the session that the read returns. */
+      resolve: assign({
+        session: (args) =>
+          (args.event as unknown as DoneActorEvent<PageSession | null>).output,
+      }),
+    },
+    actors: {
+      /** Returns the backend's session, or `null`. `dialog` provides it. */
+      read: fromPromise<PageSession | null>(() => Promise.resolve(null)),
+    },
+    types: {
+      context: {} as read.Context,
+      events: {} as read.Event,
+    },
+  }).createMachine({
+    context: { error: undefined, session: null },
+    id: 'read',
+    initial: 'reading',
+    states: {
+      cancelled: { type: 'final' },
+      failed: { type: 'final' },
+      reading: {
+        invoke: {
+          id: 'read',
+          onDone: { actions: 'resolve', target: 'resolved' },
+          onError: { actions: 'fail', target: 'failed' },
+          src: 'read',
+        },
+        // The transition stops the invoked read, which aborts its request.
+        on: { 'signIn.start': { target: 'cancelled' } },
+      },
+      resolved: { type: 'final' },
+    },
+  })
+
+  export namespace read {
+    /** The machine's context. */
+    export type Context = {
+      /** The error of a failed read. Absent until the read fails. */
+      error: unknown
+      /** The session that the read returns, or `null` without one. */
+      session: PageSession | null
+    }
+
+    /** The events of the machine. */
+    export type Event = {
+      /** A sign-in through the backend started. */
+      type: 'signIn.start'
+    }
+
+    /** The running machine. */
+    export type Actor = ActorRefFrom<typeof read>
+
+    /** A snapshot of the machine. */
+    export type Snapshot = SnapshotFrom<typeof read>
+  }
+
+  /**
+   * The sign-ins and `session` reads of an instance with `backend`. Each `session` call reads through
+   * a child `read`. A sign-in that starts cancels each read, since a read that the sign-in overtakes
+   * can clear the cookie that the sign-in sets, and the machine refuses reads until every sign-in
+   * ends.
+   *
+   * | State       | Meaning                                                        |
+   * | ----------- | -------------------------------------------------------------- |
+   * | `idle`      | No sign-in runs. A `session` call starts a child read.          |
+   * | `signingIn` | At least one sign-in runs. A `session` call is refused.         |
+   */
+  export const backend = setup({
+    actions: {
+      /** Counts a sign-in that started. */
+      begin: assign({ signIns: (args) => args.context.signIns + 1 }),
+      /** Cancels each child read, which aborts its request. */
+      cancel: enqueueActions((args) => {
+        for (const id of args.context.reads)
+          args.enqueue.sendTo(id, { type: 'signIn.start' })
+      }),
+      /** Counts a sign-in that ended. */
+      end: assign({ signIns: (args) => args.context.signIns - 1 }),
+      /** Stops the child read that ended. */
+      release: stopChild(
+        (args) =>
+          (args.event as Extract<backend.Event, { type: 'session.done' }>).id,
+      ),
+      /** Drops the ID of the child read that ended. */
+      forget: assign({
+        reads: (args) => {
+          const event = args.event as Extract<
+            backend.Event,
+            { type: 'session.done' }
+          >
+          return args.context.reads.filter((id) => id !== event.id)
+        },
+      }),
+      /** Holds the ID of the child read that starts. */
+      remember: assign({
+        reads: (args) => [
+          ...args.context.reads,
+          (args.event as Extract<backend.Event, { type: 'session.read' }>).id,
+        ],
+      }),
+      /** Starts a child read with the event's ID. */
+      spawn: spawnChild('read', {
+        id: (args) =>
+          (args.event as Extract<backend.Event, { type: 'session.read' }>).id,
+      }),
+    },
+    actors: {
+      /** The read of a `session` call. `dialog` provides its `read`. */
+      read,
+    },
+    guards: {
+      /** Whether the sign-in that ends is the last that runs. */
+      last: (args) => args.context.signIns === 1,
+    },
+    types: {
+      context: {} as backend.Context,
+      events: {} as backend.Event,
+    },
+  }).createMachine({
+    context: { reads: [], signIns: 0 },
+    id: 'backend',
+    initial: 'idle',
+    states: {
+      idle: {
+        on: {
+          'session.done': { actions: ['release', 'forget'] },
+          'session.read': { actions: ['spawn', 'remember'] },
+          'signIn.start': { actions: ['begin', 'cancel'], target: 'signingIn' },
+        },
+      },
+      signingIn: {
+        on: {
+          'session.done': { actions: ['release', 'forget'] },
+          'signIn.end': [
+            { actions: 'end', guard: 'last', target: 'idle' },
+            { actions: 'end' },
+          ],
+          'signIn.start': { actions: ['begin', 'cancel'] },
+        },
+      },
+    },
+  })
+
+  export namespace backend {
+    /** The machine's context. */
+    export type Context = {
+      /** The IDs of the child reads that run. */
+      reads: readonly string[]
+      /** The number of sign-ins that run. `0` in `idle`. */
+      signIns: number
+    }
+
+    /** The events of the machine. */
+    export type Event =
+      | {
+          /** The ID of the child read that ended. */
+          id: string
+          /** A `session` call's read ended, and the call took its result. */
+          type: 'session.done'
+        }
+      | {
+          /** The ID of the child read to start. */
+          id: string
+          /** A `session` call starts a read. */
+          type: 'session.read'
+        }
+      | {
+          /** A sign-in through the backend ended. */
+          type: 'signIn.end'
+        }
+      | {
+          /** A sign-in through the backend started. */
+          type: 'signIn.start'
+        }
+
+    /** The running machine. */
+    export type Actor = ActorRefFrom<typeof backend>
+
+    /** A snapshot of the machine. */
+    export type Snapshot = SnapshotFrom<typeof backend>
+  }
+
+  /** Returns the child read with `id`. */
+  export function reader(snapshot: backend.Snapshot, options: { id: string }) {
+    return snapshot.children[options.id] as read.Actor
+  }
+
+  /** Returns whether a sign-in runs, so the machine refuses a `session` read. */
+  export function signingIn(snapshot: backend.Snapshot) {
+    return snapshot.matches('signingIn')
+  }
+
+  /**
+   * Returns the session of a read that ended.
+   * @throws {Accounts.RequestError} For a failed read.
+   * @throws {DOMException} With the name `AbortError`, for a read that a sign-in cancelled.
+   */
+  export function session(snapshot: read.Snapshot) {
+    if (snapshot.matches('failed')) throw snapshot.context.error
+    if (snapshot.matches('cancelled')) throw cancelled()
+    return snapshot.context.session
+  }
+
+  /**
+   * Returns whether the preload holds a result for the first `session` call at `now`, in
+   * milliseconds of `performance.now()`. The monotonic clock moves with no change of the wall
+   * clock, and a late timer, such as of a background tab, extends no held result.
+   */
+  export function held(snapshot: preload.Snapshot, options: { now: number }) {
+    const at = snapshot.context.at
+    return (
+      snapshot.hasTag('held') && at !== undefined && options.now - at < heldFor
+    )
+  }
+
+  /** Returns the error of a `session` read that a sign-in stops. */
+  export function cancelled() {
+    return new DOMException(
+      'The session read stopped at a sign-in. Read the session after the sign-in.',
+      'AbortError',
+    )
+  }
+
+  export namespace preload {
+    /** The machine's context. */
+    export type Context = {
+      /** The time of `performance.now()` at which the held read settled. Absent outside a held state. */
+      at: number | undefined
+      /** The error of the read, which `failed` holds. Absent in every other state. */
+      error: unknown
+      /** The session that the read returns, which `signedIn` holds. `null` in every other state. */
+      session: PageSession | null
+    }
+
+    /** The result of the read, with the time of `performance.now()` at which it settled. */
+    export type Read =
+      | {
+          /** The time at which the read settled. */
+          at: number
+          /** The error of the failed read. */
+          error: unknown
+        }
+      | {
+          /** The time at which the read settled. */
+          at: number
+          /** The backend's session, or `null` without one. */
+          session: PageSession | null
+        }
+
+    /** The events of the machine. */
+    export type Event =
+      | {
+          /** A `session` call took the held result. */
+          type: 'session.take'
+        }
+      | {
+          /** A sign-in through the backend started. */
+          type: 'signIn.start'
+        }
+
+    /** The running machine. */
+    export type Actor = ActorRefFrom<typeof preload>
+
+    /** A snapshot of the machine. */
+    export type Snapshot = SnapshotFrom<typeof preload>
+  }
+}

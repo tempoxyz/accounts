@@ -1406,5 +1406,26 @@ test.describe('dialog', () => {
     page,
   }) => {
     await page.goto(url)
-    // A reset of this
-[stdout cut after its first 49152 bytes: the command printed 50036 bytes in all, stdout and stderr together, and /tmp/nanocode/54ed2577-5236-79ad-897b-73c158db84d1/tasks/bc2y2v0ha.output holds them]
+    // A reset of this shape, such as Tailwind's preflight, overrides the browser's margin of a modal dialog.
+    await page.addStyleTag({
+      content: '@layer reset { *, ::backdrop { margin: 0; } }',
+    })
+
+    await test.step('opens the dialog as a 400-pixel card in the middle of the viewport', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.dialog(page)
+
+      const box = await page
+        .locator('dialog[data-tempo-id-dialog][open]:not([data-closing])')
+        .boundingBox()
+      const viewport = page.viewportSize()
+      expect(box).not.toBeNull()
+      expect(viewport).not.toBeNull()
+      if (!box || !viewport) return
+      expect(box.width).toBe(400)
+      expect(Math.round(box.x * 2 + box.width)).toBe(viewport.width)
+      expect(Math.round(box.y * 2 + box.height)).toBe(viewport.height)
+      await capture('centered')
+    })
+  })
+})
