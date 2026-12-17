@@ -23,8 +23,11 @@ const grantType = 'urn:tempo:params:oauth:grant-type:session'
  *
  * @throws {Accounts.RequestError} With `invalid_client` and status 0, before any request, when the
  *   instance holds no `clientSecret` or `clientAssertion`. With `invalid_session_grant` for a
- *   grant that does not open, expired, or names an ended session. Sign the browser in through a
- *   redirect then.
+ *   grant that does not open, expired, or names an ended session. With `sso_required` for an
+ *   `organization` that requires enterprise SSO, and `organization_membership_required` for a user
+ *   who is not its member. Both name it in `meta.organization`. Tokens that name no membership of
+ *   it, such as from an earlier Tempo ID, also fail with `organization_membership_required`, after
+ *   the revocation of their refresh token. Sign the browser in through a redirect then.
  *
  * @example
  * ```ts
@@ -38,17 +41,19 @@ export async function signIn<
   auth: Config,
   options: signIn.Options<accessKey>,
 ): Promise<signIn.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>> {
-  const { userIp } = options
+  const { organization, userIp } = options
   return BackendGrant.redeem(auth, {
     accessKey: options.accessKey,
     challenge: options.challenge,
     fields: {
       grant_type: grantType,
+      ...(organization === undefined ? {} : { organization }),
       session_grant: options.grant,
       ...(userIp ? { user_ip: userIp } : {}),
     },
     message:
       'The sign-in received no response. Check the connection, and sign in again.',
+    organization,
   })
 }
 
@@ -65,6 +70,12 @@ export declare namespace signIn {
     challenge?: string | undefined
     /** The value of the browser's {@link cookie}. */
     grant: string
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. Tempo ID checks
+     * the membership and the organization's SSO, and the tokens name it as `org_id`, with the
+     * user's role as `org_role`. Absent, the sign-in names no organization.
+     */
+    organization?: string | undefined
     /** The end user's IP address, which rate limits count in place of the server's. */
     userIp?: string | undefined
   }

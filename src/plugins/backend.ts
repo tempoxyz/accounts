@@ -289,8 +289,11 @@ export function backend(options: backend.Options) {
          *   open, expired, or names an ended session, also one that a logout token ends during the
          *   exchange. With `invalid_target` and status 0, before any request, for an instance with
          *   `resource`, and `backend_sign_in_not_permitted` for an
-         *   app without backend sign-in. Sign the browser in through a redirect then. Also as
-         *   `Actions.backend.session.signIn` lists.
+         *   app without backend sign-in. With `sso_required` and `organization_membership_required`
+         *   for an `organization` that the user cannot sign in to through the grant, and for tokens
+         *   that name no membership of it, such as from an earlier Tempo ID, after the revocation of
+         *   their refresh token. Sign the browser in through a redirect then, with the same
+         *   `organization`. Also as `Actions.backend.session.signIn` lists.
          *
          * @example
          * ```ts
@@ -300,7 +303,7 @@ export function backend(options: backend.Options) {
         async exchange(
           parameters: backend.exchange.Parameters,
         ): Promise<backend.exchange.ReturnType> {
-          const { grant, userIp } = parameters
+          const { grant, organization, userIp } = parameters
           // The grant's tokens name Tempo ID's own audience. A refusal sends `handler.authenticate`
           // to the redirect, which requests each resource.
           if (config.resource !== undefined)
@@ -315,6 +318,7 @@ export function backend(options: backend.Options) {
           const session = await BackendSessionActions.signIn(config, {
             ...(accessKey ? { accessKey } : {}),
             grant,
+            organization,
             userIp,
           })
           const tag = crypto.randomUUID()
@@ -1265,6 +1269,16 @@ export declare namespace backend {
       accessKey?: SignIn.AccessKeyOption
       /** The value of the browser's `__Secure-tempo-id-grant` cookie. */
       grant: string
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. Tempo ID checks
+       * the membership and the organization's SSO, as for a headless sign-in. The ID token and the
+       * access token then name it as `org_id`, with the user's role as `org_role`.
+       *
+       * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+       * `organization_membership_required`.
+       * Absent, the exchange names no organization.
+       */
+      organization?: string | undefined
       /** The end user's IP address, which rate limits count in place of the server's. */
       userIp?: string | undefined
     }

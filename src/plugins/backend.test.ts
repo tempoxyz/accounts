@@ -147,6 +147,96 @@ describe('backend', () => {
     `)
   })
 
+  test('sends organization with a session grant, and rejects tokens without its org_id with organization_membership_required, after the revocation of their refresh token', async () => {
+    const organization = 'org_0123456789abcdefghijklmn'
+    const requests: string[] = []
+    const url = await listen((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        const fields = new URLSearchParams(body)
+        if (request.url === '/oauth2/revoke') {
+          requests.push(`revoke ${fields.get('token')}`)
+          response.end('{}')
+          return
+        }
+        const grant = fields.get('session_grant')
+        requests.push(
+          `token ${fields.get('grant_type')} ${fields.get('organization')} ${grant}`,
+        )
+        const claims = Base64.fromString(
+          JSON.stringify({
+            aud: 'https://app.example.com',
+            email: 'user@example.org',
+            exp: Math.floor(Date.now() / 1000) + 60,
+            iss: url,
+            sub: 'user_1',
+            ...(grant === 'member'
+              ? { org_id: organization, org_role: 'member' }
+              : {}),
+          }),
+          { pad: false, url: true },
+        )
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token',
+            expires_in: 60,
+            id_token: `e30.${claims}.signature`,
+            refresh_token: `refresh-${grant}`,
+          }),
+        )
+      })
+    })
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      clientSecret: 'secret',
+      plugins: [backend({ store: Store.memory() })],
+      url,
+    })
+
+    const member = await accounts.backend.exchange({
+      accessKey: false,
+      grant: 'member',
+      organization,
+    })
+    const error = await accounts.backend
+      .exchange({ accessKey: false, grant: 'earlier', organization })
+      .then(() => undefined)
+      .catch((error: Accounts.RequestError) => error)
+
+    expect(
+      member.session.method === 'tempo-id' && member.session.user.organization,
+    ).toMatchInlineSnapshot(`
+      {
+        "id": "org_0123456789abcdefghijklmn",
+        "role": "member",
+      }
+    `)
+    expect({
+      code: error?.code,
+      meta: error?.meta,
+      reason: error?.reason,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "access_denied",
+        "meta": {
+          "organization": "org_0123456789abcdefghijklmn",
+        },
+        "reason": "organization_membership_required",
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "token urn:tempo:params:oauth:grant-type:session org_0123456789abcdefghijklmn member",
+        "token urn:tempo:params:oauth:grant-type:session org_0123456789abcdefghijklmn earlier",
+        "revoke refresh-earlier",
+      ]
+    `)
+  })
+
   test('returns a session whose access key holds', async () => {
     const accounts = instance({ store: Store.memory() })
     const { id } = await accounts.backend.save({
