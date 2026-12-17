@@ -12,6 +12,7 @@ import { TokenId } from 'ox/tempo'
 import { decodeFunctionData, formatUnits, type Hex, type Transport } from 'viem'
 import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
+import { RequestError } from '../../Accounts.js'
 import * as FeeAllowance from '../FeeAllowance.js'
 
 /** What a failure needs before its transaction can send again. */
@@ -172,6 +173,8 @@ export function create(): create.ReturnType {
   /** Returns the node's error of a refusal that the transport marked, or `undefined` without one. */
   function refusal(error: unknown) {
     if (!marked(error)) return undefined
+    const name = bare(error)
+    if (name) return { errorName: name }
     return ExecutionError.from(error as Error)
   }
 
@@ -566,6 +569,34 @@ export declare namespace attempt {
      */
     surface?: ((error: unknown) => unknown) | undefined
   }
+}
+
+/**
+ * Returns the error name of the node's bare refusal in `error` or its causes, or `undefined` for
+ * another error, such as a refusal with revert data. The node's transaction pool refuses a raw
+ * transaction with the bare name of the error and no revert data, such as `SpendingLimitExceeded`
+ * for a fee that the limit of the fee token lacks.
+ *
+ * @example
+ * ```ts
+ * const name = Retry.bare(error) // 'SpendingLimitExceeded'
+ * ```
+ */
+export function bare(error: unknown): keyof typeof kinds | undefined {
+  if (ExecutionError.from(error as Error).errorName in kinds) return undefined
+  const seen = new Set<unknown>()
+  for (
+    let cause: unknown = error;
+    cause && typeof cause === 'object' && !seen.has(cause);
+    cause = (cause as { cause?: unknown }).cause
+  ) {
+    seen.add(cause)
+    const details = (cause as { details?: unknown }).details
+    if (typeof details !== 'string') continue
+    const name = details.trim()
+    if (Object.hasOwn(kinds, name)) return name as keyof typeof kinds
+  }
+  return undefined
 }
 
 /**
@@ -1039,6 +1070,35 @@ export declare namespace accepts {
     original: Omit<keeps.Holder, 'account'>
     /** The holder of the replacement's access key. */
     replacement: keeps.Holder
+  }
+}
+
+/**
+ * Returns whether the refusal of a retry's sign-in on a page is the user's denial, which closes the
+ * retry with `RetryClosedError`. Tempo ID refuses a user who is not a member of the sign-in's
+ * organization with the same `access_denied` and no `reason`, so a retry that names an
+ * organization keeps the refusal. A refusal with `signedIn` ends the session, so it keeps its error.
+ *
+ * @example
+ * ```ts
+ * const closes = Retry.denied(error, { organization: undefined })
+ * // true for the user's denial
+ * ```
+ */
+export function denied(error: unknown, options: denied.Options): boolean {
+  if (options.organization !== undefined) return false
+  return (
+    error instanceof RequestError &&
+    error.code === 'access_denied' &&
+    error.reason === undefined &&
+    !error.signedIn
+  )
+}
+
+export declare namespace denied {
+  type Options = {
+    /** The organization ID that the retry's sign-in names. Absent for a session of no organization. */
+    organization: string | undefined
   }
 }
 
@@ -1541,7 +1601,11 @@ export async function abortable<value>(
 ): Promise<value> {
   const { signal } = options
   if (!signal) return await value
-  if (signal.aborted) throw aborted(signal)
+  if (signal.aborted) {
+    // The caller stops waiting, so a later rejection of `value` would otherwise go unhandled.
+    value.catch(() => undefined)
+    throw aborted(signal)
+  }
   let abort: (() => void) | undefined
   try {
     return await Promise.race([

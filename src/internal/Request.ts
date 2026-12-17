@@ -336,7 +336,8 @@ export function request(
  * expiry of 0 never expires. Throws `empty_limits` for empty limits, `empty_scopes` for empty scopes,
  * `invalid_field` for a limit outside the uint256 range, `invalid_period` for a period, as a number or a duration,
  * that is not a whole number of seconds from 0 to `Number.MAX_SAFE_INTEGER`, `duplicate_limit` for
- * two limits on one token, `duplicate_scope` for two scopes of one call on a target,
+ * two limits on one token, `unsupported_call` for a malformed selector,
+ * `duplicate_scope` for two scopes of one call on a target,
  * `invalid_recipients` for the zero address or a repeated address in `spenders` or a scope's
  * `recipients`, and `scope_without_limit` for a scope on a listed token that the limits leave out. A dialog calls it before its popup opens, so a refused request opens no window.
  */
@@ -489,10 +490,20 @@ export function permissions(
       const { address } = item.scope
       if (!Address.validate(address, { strict: false })) return false
       const key = address.toLowerCase()
-      const call =
+      const parsed =
         item.scope.selector === undefined
           ? undefined
           : selector(item.scope.selector)
+      if (parsed === null)
+        throw new RequestError({
+          code: 'invalid_authorization_details',
+          field: `accessKey.scopes.${item.index}.selector`,
+          message:
+            'Invalid `selector`: the call does not parse. Use a 4-byte selector or a function signature, such as `transfer(address,uint256)`.',
+          reason: 'unsupported_call',
+          status: 0,
+        })
+      const call = parsed
       const named = rules.get(key)
       if (
         named &&
@@ -762,14 +773,17 @@ export function pushes(auth: Config) {
 
 /**
  * Returns a scope's selector as the 4-byte form that two scopes compare by, from a selector or a
- * function signature. A signature that does not parse stays as written, for Tempo ID to refuse.
+ * function signature. Returns `null` for a malformed selector or signature.
  */
 function selector(value: string) {
-  if (value.startsWith('0x')) return value.toLowerCase()
+  if (value.startsWith('0x'))
+    return value.length === 10 && Hex.validate(value, { strict: true })
+      ? value.toLowerCase()
+      : null
   try {
     return AbiFunction.getSelector(value)
   } catch {
-    return value
+    return null
   }
 }
 

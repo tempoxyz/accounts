@@ -109,12 +109,12 @@ export const accounts = Accounts.create({
 
 :::
 
-| Route                    | Result                                                                      |
-| ------------------------ | --------------------------------------------------------------------------- |
-| `GET /api/auth/login`    | Starts a sign-in, and redirects the browser to Tempo ID                     |
-| `GET /api/auth/callback` | Completes the sign-in, sets the session cookie, and redirects to `returnTo` |
-| `GET /api/auth/session`  | Returns the session without its tokens, or `null`                           |
-| `POST /api/auth/logout`  | Ends the session, and deletes the session cookie                            |
+| Route                    | Result                                                                                                  |
+| ------------------------ | ------------------------------------------------------------------------------------------------------- |
+| `GET /api/auth/login`    | Starts a sign-in, and redirects the browser to Tempo ID                                                 |
+| `GET /api/auth/callback` | Completes the sign-in, sets the session cookie, and redirects to `returnTo`                             |
+| `GET /api/auth/session`  | Returns the session without its tokens, or `null`. If the store fails, returns 503 and keeps the cookie |
+| `POST /api/auth/logout`  | Ends the session, and deletes the session cookie                                                        |
 
 ### Name the redirect URI
 

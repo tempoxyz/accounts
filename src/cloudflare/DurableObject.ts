@@ -396,6 +396,12 @@ export function sessions<env>(
       )
     }
 
+    // The holds of each key run one at a time, also of the instances of other isolates. A hold ends
+    // when `hold` settles, or when the call of its isolate ends, which rejects `hold`.
+    lock(options: { key: string }, hold: () => Promise<void>) {
+      return Rpc.wrap(() => this.#store.lock!(options.key, () => hold()))
+    }
+
     removeItem(options: { key: string }) {
       return Rpc.wrap(() => this.#store.removeItem(options.key))
     }
@@ -622,7 +628,7 @@ export declare namespace sessions {
    * The Durable Object class, whose instances serve the RPC methods of {@link Instance}. The
    * Worker's entry exports the class under the name of its binding. The Worker deploys the class
    * with the package, since an object of an earlier release lacks `discard`, `getItem`, `issue`,
-   * `removeItem`, `setItem`, and `take`.
+   * `lock`, `removeItem`, `setItem`, and `take`.
    */
   type Class<env> = new (
     ctx: never,
@@ -712,6 +718,15 @@ export declare namespace sessions {
     link: (
       options: Call<BackendSessions.link.Options>,
     ) => Promise<Rpc.Result<BackendSessions.link.ReturnType>>
+    /**
+     * Calls `hold` once each earlier hold of `key` in the object settles, and resolves when
+     * `hold` settles. A hold whose isolate ends releases the lock, since its call of `hold`
+     * rejects.
+     */
+    lock: (
+      options: { key: string },
+      hold: () => Promise<void>,
+    ) => Promise<Rpc.Result<void>>
     /** Deletes the object's entry at `key`. */
     removeItem: (options: { key: string }) => Promise<Rpc.Result<void>>
     /** Stores a session from a sign-in without a redirect, such as a SIWE session. */

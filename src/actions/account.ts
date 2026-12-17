@@ -286,6 +286,7 @@ export async function connection(
       headers: await Api.tokenHeaders(auth, {
         accessToken: options.accessToken,
         method: 'GET',
+        tempoId: true,
         url,
       }),
       // A redirect would send the access token to another origin.
@@ -369,6 +370,7 @@ export async function disconnect(
       headers: await Api.tokenHeaders(auth, {
         accessToken: options.accessToken,
         method: 'POST',
+        tempoId: true,
         url: new URL(path, auth.url),
       }),
       json: { client_id: auth.clientId },
@@ -479,6 +481,7 @@ export async function get(
             headers: await Api.tokenHeaders(auth, {
               accessToken: options.accessToken,
               method: 'GET',
+              tempoId: true,
               url,
             }),
           }

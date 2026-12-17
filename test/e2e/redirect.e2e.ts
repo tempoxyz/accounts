@@ -5,6 +5,7 @@
  * in place of a system browser.
  * @module
  */
+import { Json } from 'ox'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -778,6 +779,40 @@ test.describe('redirect', () => {
       expect(page.url()).toBe(url)
       expect(exchanges).toEqual([])
       await capture('session stays')
+    })
+  })
+
+  test('refuses a malformed OUSD selector without a redirect', async ({
+    capture,
+    page,
+  }) => {
+    const query = new URLSearchParams({
+      accessKey: Json.stringify({
+        limits: [{ limit: '10', token: Chain.ousd }],
+        scopes: [{ address: Chain.ousd, selector: '0xa9059c' }],
+      }),
+      reauthorize: '0',
+    })
+    const target = `${url}?${query}`
+    await page.goto(target)
+
+    await test.step('keeps the app on its page and names the refusal', async () => {
+      const requests: string[] = []
+      page.on('request', (request) => {
+        if (
+          request.isNavigationRequest() &&
+          request.frame() === page.mainFrame()
+        )
+          requests.push(new URL(request.url()).pathname)
+      })
+
+      expect(await Playwright.run(page, { name: 'Sign in' })).toMatchObject({
+        state: 'rejected',
+        value: { reason: 'unsupported_call', status: 0 },
+      })
+      expect(page.url()).toBe(target)
+      expect(requests).toEqual([])
+      await capture('refused')
     })
   })
 

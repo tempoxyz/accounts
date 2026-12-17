@@ -48,6 +48,50 @@ describe('resources', () => {
 })
 
 describe('authorizeUrl', () => {
+  test('refuses a malformed selector on a local OUSD limit before it builds a redirect URL', async () => {
+    const auth = Accounts.from({ chain: 1337, clientId: 'client_1' })
+    const address = '0x20c0000000000000000000006a37da5c996874be'
+
+    const results = await Promise.all(
+      ['0xa9059c', 'transfer', 'transfer(address,uint256)', '0xA9059CBB'].map(
+        (selector) =>
+          Request.authorizeUrl(auth, {
+            accessKey: {
+              expiry: '1h',
+              limits: [{ limit: '10', token: 'ousd' }],
+              scopes: [{ address, selector }],
+            },
+            redirectUri: 'https://app.example/callback',
+          }).then(
+            () => 'redirect',
+            (error: unknown) => {
+              if (!(error instanceof Accounts.RequestError)) throw error
+              return [error.code, error.field, error.reason, error.status]
+            },
+          ),
+      ),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        [
+          "invalid_authorization_details",
+          "accessKey.scopes.0.selector",
+          "unsupported_call",
+          0,
+        ],
+        [
+          "invalid_authorization_details",
+          "accessKey.scopes.0.selector",
+          "unsupported_call",
+          0,
+        ],
+        "redirect",
+        "redirect",
+      ]
+    `)
+  })
+
   test('names no resource without one', async () => {
     const auth = Accounts.from({ clientId: 'client_1' })
 
