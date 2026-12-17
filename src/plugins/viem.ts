@@ -1428,6 +1428,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const own = {
         chain: chainOf,
         chains,
+        drop,
         registrations: {
           hydrate,
           landed(signed: string, confirm: () => Promise<boolean>) {
@@ -4401,6 +4402,20 @@ export declare namespace viem {
     chain: (chainId: number) => Chain | undefined
     /** Tempo's chains, with the instance's chain first when it is another, each from its options. */
     chains: readonly [Chain, ...Chain[]]
+    /**
+     * Drops the material of the instance session's access key `accessKey` of `account` on chain
+     * `chainId`, once the chain holds it revoked, and keeps the access key as data. Resolves once
+     * the store holds the change. The `mpp` plugin calls it for a charge that the chain refuses as
+     * revoked.
+     */
+    drop: (options: {
+      /** The access key's address. */
+      accessKey: `0x${string}`
+      /** The access key's Tempo Account. */
+      account: `0x${string}`
+      /** The chain that holds the access key revoked. */
+      chainId: number
+    }) => Promise<void>
     /**
      * The access keys that the chain registered, which the clients and the `mpp` plugin's payers
      * share, and which the instance's store keeps across runs.

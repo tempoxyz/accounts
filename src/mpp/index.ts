@@ -500,6 +500,7 @@ export function mpp(options: mpp.Options = {}) {
       // run's charge or transfer attaches no key authorization, which the chain refuses.
       const {
         chain: chainOf,
+        drop,
         registrations,
         retry,
         transport,
@@ -1218,6 +1219,16 @@ export function mpp(options: mpp.Options = {}) {
             ? new Accounts.AccessKeyRequiredError()
             : new Accounts.SignedOutError()
         if (AccessKey.expired(current.accessKey)) throw expired(guest)
+        // A refusal as revoked drops the material of the instance session's access key, so its next
+        // charge rejects as revoked, not for the missing material.
+        const dropped =
+          !overrides.session &&
+          !overrides.signer &&
+          !AccessKey.held(current.accessKey)
+            ? revocations.get(revocationName(current.accessKey))
+            : undefined
+        if (dropped)
+          throw new Accounts.AccessKeyRequiredError({ cause: dropped.error })
         const { clientId, maxAmount, maxDeposit, mode } = settings
         const accessKey = AccessKey.from(current.accessKey)
         // The store read of the access key's registration runs beside the request, and the access
@@ -1384,6 +1395,7 @@ export function mpp(options: mpp.Options = {}) {
               verify,
             }),
             accessKey,
+            { instance: held !== undefined },
           )
         let byAccessKey = payers.get(current.accessKey)
         if (!byAccessKey)
@@ -1426,6 +1438,7 @@ export function mpp(options: mpp.Options = {}) {
             verify,
           }),
           accessKey,
+          { instance: held !== undefined },
         )
         byAccessKey.set(name, created)
         return created
@@ -1444,13 +1457,20 @@ export function mpp(options: mpp.Options = {}) {
 
       /**
        * Returns `payer`, which records the node's refusal of a charge of `accessKey` as revoked.
-       * Only a refusal that the transport marks counts, so no endpoint's response records one.
+       * Only a refusal that the transport marks counts, so no endpoint's response records one. With
+       * `options.instance`, the refusal also drops the access key's material from the instance's
+       * session before it rejects, so a later sign-in, such as `local.signIn`, keeps no revoked
+       * access key, and authorizes a new one.
        */
       function recording(
         payer: mpp.Payer,
         accessKey: AccessKey.AccessKey,
+        options: {
+          /** Whether `accessKey` is the instance session's, not a fixed session's. */
+          instance: boolean
+        },
       ): mpp.Payer {
-        const record = (error: unknown): never => {
+        const record = async (error: unknown): Promise<never> => {
           if (retry.errorName(error) === 'KeyAlreadyRevoked') {
             for (const [name, entry] of revocations)
               if (AccessKey.expired(entry.accessKey)) revocations.delete(name)
@@ -1458,6 +1478,14 @@ export function mpp(options: mpp.Options = {}) {
               accessKey,
               error: error as Error,
             })
+            // The chain refused the access key, so a failed write of the session rejects with the
+            // refusal still.
+            if (options.instance)
+              await drop({
+                accessKey: accessKey.keyAuthorization.keyId,
+                account: accessKey.account,
+                chainId: Number(accessKey.chainId),
+              }).catch(() => undefined)
           }
           throw error
         }
@@ -2184,7 +2212,9 @@ export declare namespace mpp {
      *   request waits for its 402 challenge. For a charge that the chain refuses, since it holds the access key revoked, with the chain's refusal as
      *   `cause`, after a retry of the `accessKey` kind, if one runs. If no such retry, payment page,
      *   or dialog pays it, a later charge of the same access key throws it at its challenge, before
-     *   the access key signs or any read of the chain. In a browser,
+     *   the access key signs or any read of the chain. Before it throws, the instance's session drops
+     *   the access key's private key, so a later sign-in, such as `local.signIn`, authorizes a new
+     *   access key. In a browser,
      *   Tempo ID's payment page pays a charge of such an instance's session, if one transfer in
      *   `push` mode pays the charge. The error is then thrown only once a challenge needs an access
      *   key.

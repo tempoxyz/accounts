@@ -452,7 +452,9 @@ export function local(options: local.Options = {}) {
         },
         /**
          * Signs in with the stored owner key. A live access key of the session on the instance's
-         * chain serves a sign-in without `accessKey`. Otherwise the owner signs a new one.
+         * chain serves a sign-in without `accessKey`. Otherwise the owner signs a new one, such as
+         * after the chain refused a charge of `mpp` as revoked, which drops the access key's private
+         * key.
          *
          * @throws {MissingError} While the store holds no owner key.
          * @throws {Accounts.RequestError} `invalid_expiry`, `expiry_passed`, or another refusal of the

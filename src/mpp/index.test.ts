@@ -40,6 +40,7 @@ import * as Payer from '../internal/mpp/Payer.js'
 import * as Plugin from '../Plugin.js'
 import { backend } from '../plugins/backend.js'
 import { device } from '../plugins/device.js'
+import { local } from '../plugins/local.js'
 import { viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -297,6 +298,111 @@ describe('mpp', () => {
       )
     },
   )
+
+  test('behavior: a sign-in after the chain refuses a charge of the access key as revoked authorizes a new access key', async () => {
+    // The node holds every access key revoked, as after a revocation on Tempo ID's connections page,
+    // and refuses each fill of it.
+    const node = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk: Buffer) => (body += chunk))
+      request.on('end', () => {
+        const { id, method } = JSON.parse(body) as {
+          id: number
+          method: string
+        }
+        response.setHeader('content-type', 'application/json')
+        if (method === 'eth_call') {
+          const result = encodeFunctionResult({
+            abi: Abis.accountKeychain,
+            functionName: 'getKey',
+            result: {
+              enforceLimits: true,
+              expiry: BigInt(Math.floor(Date.now() / 1000) + 3600),
+              isRevoked: true,
+              keyId: zeroAddress,
+              signatureType: 0,
+            },
+          })
+          response.end(JSON.stringify({ id, jsonrpc: '2.0', result }))
+          return
+        }
+        response.end(
+          JSON.stringify({
+            error: {
+              code: 3,
+              message:
+                'execution reverted: Account keychain error: KeyAlreadyRevoked(KeyAlreadyRevoked)',
+            },
+            id,
+            jsonrpc: '2.0',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => node.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => node.close(() => resolve())),
+    )
+    const address = node.address()
+    if (!address || typeof address === 'string') throw new Error('No port.')
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:mpp-test',
+      plugins: [
+        local(),
+        viem({
+          transport: http(`http://127.0.0.1:${address.port}`, {
+            retryCount: 0,
+          }),
+        }),
+        mpp({
+          // The endpoint challenges each request for a charge in the access key's token.
+          fetch: (): Promise<Response> =>
+            Promise.resolve(
+              new Response(null, {
+                headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+                status: 402,
+              }),
+            ),
+        }),
+      ],
+      store,
+    })
+    const revoked = (await accounts.local.create()).accessKey!
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'revoked',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: revoked.keyAuthorization.limits![0]!.token,
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+
+    const error = await accounts
+      .fetch('https://mpp.test/paid')
+      .catch((error: unknown) => error)
+    const saved = (await accounts.session.get())?.accessKey
+    const again = await accounts
+      .fetch('https://mpp.test/paid')
+      .catch((error: unknown) => error)
+    const signedIn = (await accounts.local.signIn()).accessKey!
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.AccessKeyRequiredError: The call needs an access key, but the client's account holds no live access key on the chain. Sign in with an access key on the chain.]`,
+    )
+    expect(AccessKey.held(saved)).toMatchInlineSnapshot(`false`)
+    expect(again).toMatchInlineSnapshot(
+      `[Accounts.AccessKeyRequiredError: The call needs an access key, but the client's account holds no live access key on the chain. Sign in with an access key on the chain.]`,
+    )
+    expect(
+      signedIn.keyAuthorization.keyId === revoked.keyAuthorization.keyId,
+    ).toMatchInlineSnapshot(`false`)
+    expect(AccessKey.held(signedIn)).toMatchInlineSnapshot(`true`)
+  })
 
   test('preserves inherited payment opt-outs before creating a credential', async () => {
     const resolveAccount = vi.fn()
