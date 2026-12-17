@@ -16,6 +16,14 @@ describe('machines.dialog', () => {
     test('reaches each pair of states along its shortest paths, and holds an entry only while preloaded', () => {
       const paths = getShortestPaths(machines.dialog, {
         events: (snapshot) => [
+          ...(machines.running(snapshot)
+            ? [
+                {
+                  call: snapshot.context.call ?? 0,
+                  type: 'authorize' as const,
+                },
+              ]
+            : []),
           ...(snapshot.matches({ frame: 'empty' }) &&
           !machines.running(snapshot)
             ? [{ options: {}, type: 'defer' as const }]
@@ -65,9 +73,12 @@ describe('machines.dialog', () => {
           "{"call":"idle","frame":"deferred"}",
           "{"call":"idle","frame":"empty"}",
           "{"call":"idle","frame":"preloaded"}",
-          "{"call":"running","frame":"deferred"}",
-          "{"call":"running","frame":"empty"}",
-          "{"call":"running","frame":"preloaded"}",
+          "{"call":{"running":"authorized"},"frame":"deferred"}",
+          "{"call":{"running":"authorized"},"frame":"empty"}",
+          "{"call":{"running":"authorized"},"frame":"preloaded"}",
+          "{"call":{"running":"pending"},"frame":"deferred"}",
+          "{"call":{"running":"pending"},"frame":"empty"}",
+          "{"call":{"running":"pending"},"frame":"preloaded"}",
         ]
       `)
       expect(
@@ -114,7 +125,6 @@ describe('machines.dialog', () => {
       actor.send({ type: 'start' })
 
       const { keep } = machines.ending(actor.getSnapshot(), {
-        authorized: false,
         call: 1,
         framed: true,
         visible: true,
@@ -155,13 +165,11 @@ describe('machines.dialog', () => {
 
       actor.send({ options: { redirectUri: 'a' }, type: 'queue' })
       const kept = machines.ending(actor.getSnapshot(), {
-        authorized: false,
         call: 1,
         framed: true,
         visible: true,
       })
       const replaced = machines.ending(actor.getSnapshot(), {
-        authorized: false,
         call: 0,
         framed: true,
         visible: true,
@@ -203,7 +211,6 @@ describe('machines.dialog', () => {
       actor.send({ type: 'replace' })
       actor.send({ type: 'start' })
       const ended = machines.ending(actor.getSnapshot(), {
-        authorized: false,
         call: 1,
         framed: true,
         visible: true,
@@ -230,7 +237,6 @@ describe('machines.dialog', () => {
 
       expect(
         machines.ending(actor.getSnapshot(), {
-          authorized: false,
           call: 1,
           framed: true,
           visible: true,
@@ -267,14 +273,12 @@ describe('machines.dialog', () => {
       actor.send({ entry: entry('preload'), type: 'preload' })
 
       const during = machines.ending(actor.getSnapshot(), {
-        authorized: false,
         call: 1,
         framed: true,
         visible: true,
       })
       actor.send({ type: 'discard' })
       const after = machines.ending(actor.getSnapshot(), {
-        authorized: false,
         call: 1,
         framed: true,
         visible: true,
@@ -364,7 +368,7 @@ describe('machines.dialog', () => {
   describe('ending', () => {
     const rows = [
       {
-        authorized: false,
+        authorize: undefined,
         call: 1,
         expected: { keep: true, owned: true, preloads: true },
         framed: true,
@@ -372,7 +376,7 @@ describe('machines.dialog', () => {
         visible: true,
       },
       {
-        authorized: false,
+        authorize: undefined,
         call: 1,
         expected: { keep: false, owned: true, preloads: true },
         framed: false,
@@ -380,31 +384,39 @@ describe('machines.dialog', () => {
         visible: true,
       },
       {
-        authorized: true,
+        authorize: 1,
         call: 1,
         expected: { keep: false, owned: true, preloads: false },
         framed: false,
-        name: 'preloads no frame after a sign-in in a popup that returned a session',
+        name: 'preloads no frame after a sign-in in a popup that set a session of the instance',
         visible: true,
       },
       {
-        authorized: true,
+        authorize: 1,
         call: 1,
         expected: { keep: true, owned: true, preloads: false },
         framed: true,
-        name: 'keeps the frame of a sign-in that returned a session, and preloads no other',
+        name: 'keeps the frame of a sign-in that set a session of the instance, and preloads no other',
         visible: true,
       },
       {
-        authorized: true,
+        authorize: 1,
         call: 1,
         expected: { keep: false, owned: true, preloads: true },
         framed: false,
-        name: 'preloads a frame after a sign-in that returned a session in a browser without IntersectionObserver v2',
+        name: 'preloads a frame after a sign-in that set a session of the instance in a browser without IntersectionObserver v2',
         visible: false,
       },
       {
-        authorized: false,
+        authorize: 0,
+        call: 1,
+        expected: { keep: false, owned: true, preloads: true },
+        framed: false,
+        name: 'preloads a frame after a sign-in in a popup, when only a replaced sign-in set a session',
+        visible: true,
+      },
+      {
+        authorize: undefined,
         call: 0,
         expected: { keep: false, owned: false, preloads: false },
         framed: true,
@@ -417,9 +429,10 @@ describe('machines.dialog', () => {
       test(row.name, () => {
         const actor = createActor(machines.dialog).start()
         actor.send({ type: 'start' })
+        if (row.authorize !== undefined)
+          actor.send({ call: row.authorize, type: 'authorize' })
 
         const result = machines.ending(actor.getSnapshot(), {
-          authorized: row.authorized,
           call: row.call,
           framed: row.framed,
           visible: row.visible,

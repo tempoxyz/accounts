@@ -816,11 +816,10 @@ async function authorize<
     (redirectModule ?? import('./redirect.js')).catch(
       () => import('./redirect.js'),
     )
-  // Whether the call set a session of the instance, so the page shows the session and preloads no
+  // Whether the call sets a session of the instance, so the page shows the session and preloads no
   // frame. The plugin loads one once that session ends. It follows no session of a backend, and
   // `signMessage` sets none, so their ends still preload one.
   const sets = backend === undefined && session !== false
-  let authorized = false
   try {
     // Tempo ID's pages in a popup window show their compact screens, as OpenID Connect's
     // `display=popup` asks. Better Auth signs it into the query of each page, and a pushed request
@@ -1003,7 +1002,7 @@ async function authorize<
           replaced,
         ])
       dropped(auth, { authorization, signal })
-      authorized = sets
+      if (sets) actor.send({ call, type: 'authorize' })
       return { authorization, funding }
     }
     const callbackUrl = new URL(callback.url)
@@ -1041,7 +1040,7 @@ async function authorize<
       ])
     // A signal that aborts as the redemption settles still rejects the call.
     dropped(auth, { authorization, signal })
-    authorized = sets
+    if (sets) actor.send({ call, type: 'authorize' })
     return { authorization, funding }
   } finally {
     ending.abort()
@@ -1055,7 +1054,6 @@ async function authorize<
     // request too, whether it preloaded or not, unless it failed and the dialog offers a popup in
     // its place, or another preload replaced it.
     const { keep, preloads, queued } = machines.ending(actor.getSnapshot(), {
-      authorized,
       call,
       framed: sheet !== undefined,
       visible: visibility(),
@@ -1622,14 +1620,16 @@ export namespace machines {
    * The machine. Two regions run in parallel: `frame`, the preloaded frame, and `call`, the sign-in
    * that holds the dialog.
    *
-   * | State               | Meaning                                                              |
-   * | ------------------- | -------------------------------------------------------------------- |
-   * | `frame.deferred`    | The preload waits for a visibility change, unless another supersedes it. |
-   * | `frame.empty`       | No frame is preloaded. A sign-in that holds one owns it.             |
-   * | `frame.preloaded`   | A hidden frame waits for the next sign-in, in `context.entry`.       |
-   * | `call.idle`         | No sign-in holds the dialog.                                         |
-   * | `call.running`      | The sign-in of `context.call` holds the dialog. A preload waits in  |
-   * |                     | `context.queued` until it ends, which loads it if it kept no frame. |
+   * | State                     | Meaning                                                                  |
+   * | ------------------------- | ------------------------------------------------------------------------ |
+   * | `frame.deferred`          | The preload waits for a visibility change, unless another supersedes it. |
+   * | `frame.empty`             | No frame is preloaded. A sign-in that holds one owns it.                 |
+   * | `frame.preloaded`         | A hidden frame waits for the next sign-in, in `context.entry`.           |
+   * | `call.idle`               | No sign-in holds the dialog.                                             |
+   * | `call.running`            | The sign-in of `context.call` holds the dialog. A preload waits in       |
+   * |                           | `context.queued` until it ends, which loads it if it kept no frame.      |
+   * | `call.running.pending`    | The sign-in has set no session of the instance.                          |
+   * | `call.running.authorized` | The sign-in set a session of the instance, which the page shows.         |
    */
   export const dialog = setup({
     actions: {
@@ -1684,9 +1684,11 @@ export namespace machines {
     guards: {
       /** Whether the sign-in that ended kept its frame loaded for the next one. */
       kept: ({ event }) => event.type === 'end' && event.kept !== undefined,
-      /** Whether the sign-in that ended still holds the dialog. */
+      /** Whether the sign-in of the event still holds the dialog. */
       owned: ({ context, event }) =>
-        (event.type === 'dismiss' || event.type === 'end') &&
+        (event.type === 'authorize' ||
+          event.type === 'dismiss' ||
+          event.type === 'end') &&
         event.call === context.call,
       /**
        * Whether the sign-in closes a frame that failed to load, to load a new one in its place. A
@@ -1724,6 +1726,13 @@ export namespace machines {
             on: { start: { actions: 'start', target: 'running' } },
           },
           running: {
+            initial: 'pending',
+            states: {
+              authorized: {},
+              pending: {
+                on: { authorize: { guard: 'owned', target: 'authorized' } },
+              },
+            },
             on: {
               dismiss: {
                 actions: ['dismiss', 'finish'],
@@ -1838,6 +1847,12 @@ export namespace machines {
     /** An event of the machine. */
     export type Event =
       | {
+          /** The token of the sign-in that set the session. */
+          call: number
+          /** A sign-in set a session of the instance. */
+          type: 'authorize'
+        }
+      | {
           /** The options to use once the page shows. */
           options: preload.Options
           /** The hidden page requested a deferred preload. */
@@ -1937,8 +1952,8 @@ export namespace machines {
    * - `keep`: whether it hides its frame and keeps it for the next sign-in, which it does while it
    *   holds the dialog and no other preload took the instance's place. `dialog.ts` then hides the
    *   frame, which a failed frame refuses.
-   * - `preloads`: whether it loads a new frame if it keeps none. It still holds the dialog, and
-   *   set no session of the instance, since the page then shows that session and loads the frame
+   * - `preloads`: whether it loads a new frame if it keeps none. It still holds the dialog, and is
+   *   not at `call.running.authorized`, since the page then shows that session and loads the frame
    *   once it ends.
    *   A browser without IntersectionObserver v2 loads the frame also with a session.
    * - `queued`: the options of the preload that waited for it, which loads if it keeps no frame.
@@ -1952,15 +1967,18 @@ export namespace machines {
       keep:
         owned && options.framed && !snapshot.matches({ frame: 'preloaded' }),
       owned,
-      preloads: owned && !(options.authorized && options.visible),
+      preloads:
+        owned &&
+        !(
+          snapshot.matches({ call: { running: 'authorized' } }) &&
+          options.visible
+        ),
       queued: owned ? snapshot.context.queued : undefined,
     }
   }
 
   export declare namespace ending {
     type Options = {
-      /** Whether the sign-in set a session of the instance, whose end loads a frame. */
-      authorized: boolean
       /** The token of the sign-in that ends. */
       call: number
       /** Whether the sign-in holds a frame. */
