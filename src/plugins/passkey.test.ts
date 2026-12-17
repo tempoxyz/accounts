@@ -200,6 +200,77 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn rejects with the abort reason when the fetch rejects the abort of the options request with its own error', async () => {
+    const controller = new AbortController()
+    const reason = new Error('The page closed.')
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      // Rejects an abort with a new error, as a polyfill such as whatwg-fetch does.
+      fetch: (_input, init) =>
+        new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('Aborted', 'AbortError')),
+          )
+          controller.abort(reason)
+        }),
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error === reason).toMatchInlineSnapshot(`true`)
+  })
+
+  test('signIn rejects with the abort reason when the app aborts while the options response body reads', async () => {
+    const controller = new AbortController()
+    const reason = new Error('The page closed.')
+    const body = JSON.stringify({
+      options: { challenge: `0x${'00'.repeat(16)}` },
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      // As a fetch does, an abort of the request's signal errors the body that still reads.
+      fetch: (_input, init) =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream<Uint8Array>(
+              {
+                pull(stream) {
+                  let errored = false
+                  init?.signal?.addEventListener('abort', () => {
+                    errored = true
+                    stream.error(init.signal?.reason)
+                  })
+                  controller.abort(reason)
+                  if (errored) return
+                  stream.enqueue(new TextEncoder().encode(body))
+                  stream.close()
+                },
+              },
+              // The body reads only after the response arrives.
+              { highWaterMark: 0 },
+            ),
+            { headers: { 'content-type': 'application/json' } },
+          ),
+        ),
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error === reason).toMatchInlineSnapshot(`true`)
+  })
+
   test('signIn rejects with the reason of a signal that aborted, before any request or prompt, and keeps the user signed out', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({
