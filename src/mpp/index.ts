@@ -918,9 +918,16 @@ export function mpp(options: mpp.Options = {}) {
         options: { resend?: boolean | undefined } = {},
       ) {
         if (!scope) return undefined
-        const read = async () => {
+        // An abort of `signal` rejects the wait at once, also while the access token waits for its
+        // refresh, as `session.fetch` does. The refresh continues for other calls. An aborted
+        // signal starts no read, whose rejection no caller would handle.
+        const read = async (signal?: AbortSignal) => {
+          if (signal?.aborted) throw Retry.aborted(signal)
           if (ended()) throw new Accounts.SignedOutError()
-          const accessToken = await instance.session.accessToken()
+          const accessToken = await Retry.abortable(
+            instance.session.accessToken(),
+            { signal },
+          )
           if (ended()) throw new Accounts.SignedOutError()
           return accessToken
         }
@@ -957,12 +964,21 @@ export function mpp(options: mpp.Options = {}) {
             // identity.
             const held = context.session.get()
             if (held && !Session.tempoId(held) && !ended()) return request
-            const accessToken = await read().catch((error: unknown) => {
-              // A request with a credential, such as the paid retry of a pushed transfer or a
-              // session manager's close, still goes out, without the tokens it can no longer read.
-              if (attempt.challenge || paid(request)) return undefined
-              throw error
-            })
+            const accessToken = await read(request.signal).catch(
+              (error: unknown) => {
+                // A request with a credential, such as the paid retry of a pushed transfer or a
+                // session manager's close, still goes out, without the tokens it can no longer
+                // read. An aborted request goes out in no case. It rejects with the abort's reason
+                // and cancels its body, as `fetch` does, so a streamed body releases its source.
+                if (request.signal.aborted) {
+                  const reason = Retry.aborted(request.signal)
+                  request.body?.cancel(reason).catch(() => {})
+                  throw reason
+                }
+                if (attempt.challenge || paid(request)) return undefined
+                throw error
+              },
+            )
             if (accessToken === undefined) return request
             // mppx signs without a nonce. With a nonce, let it attach the ID token but leave
             // the signature to Api.tokenHeaders, so each request signs only once.
