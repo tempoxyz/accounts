@@ -820,6 +820,9 @@ test.describe('popup', () => {
         await Playwright.start(page, {
           name: 'Sign in with duplicate token alias limits',
         })
+        await Playwright.start(page, {
+          name: 'Sign in with a malformed selector',
+        })
         // Only the loaded chunk knows that pathUSD is a listed token, so this sign-in reserves its
         // popup but replaces no earlier sign-in until the chunk refuses it.
         const scopeWindow = await Playwright.popup(page, {
@@ -864,6 +867,17 @@ test.describe('popup', () => {
           value: expect.objectContaining({
             name: 'Accounts.RequestError',
             reason: 'duplicate_limit',
+          }),
+        })
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Sign in with a malformed selector',
+          }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            name: 'Accounts.RequestError',
+            reason: 'unsupported_call',
           }),
         })
         expect(
