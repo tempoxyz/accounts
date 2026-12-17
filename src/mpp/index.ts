@@ -48,10 +48,10 @@ import * as AccountActions from '../actions/account.js'
 import * as Guest from '../actions/guest.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
-import * as DefaultStore from '../internal/DefaultStore.js'
 import * as FeeAllowance from '../internal/FeeAllowance.js'
 import * as Charge from '../internal/mpp/Charge.js'
 import * as Payer from '../internal/mpp/Payer.js'
+import * as PaymentSession from '../internal/mpp/PaymentSession.js'
 import * as SessionManager from '../internal/mpp/SessionManager.js'
 import * as Retry from '../internal/viem/Retry.js'
 import * as Token from '../internal/viem/Token.js'
@@ -426,9 +426,11 @@ type Turn = {
  * Concurrent charges of one instance for an access key that the chain does not hold attach its key
  * authorization once: each later charge waits until the earlier one settles, then signs without it. A turn lasts
  * at most 5 seconds, then one waiting charge takes it, so an endpoint that stalls blocks no other
- * charge for longer. Instances on one `store`, such as the processes of a server, take no shared
- * turn. If another instance registers the access key first, the endpoint refuses the charge. The
- * payer then reads the chain, and sends the request once more without the key authorization.
+ * charge for longer. Instances on one `store` with `lock`, such as the processes of a server on
+ * `Store.redis` or the instances of its requests on one `Store.memory`, take one turn through the
+ * `viem` plugin's hold of the store's lock. If another instance registers the access key first, the
+ * endpoint refuses the charge. The payer then reads the chain, and sends the request once more
+ * without the key authorization.
  *
  * On a page, a payment that fails for a low balance shows Tempo ID's deposit page in a frame, and
  * pays again once a deposit arrives, as `retry` describes. A charge also signs in for a new access
@@ -505,6 +507,7 @@ export function mpp(options: mpp.Options = {}) {
       // A client without an account reads the chain and broadcasts. The access key signs. The
       // clients of a fixed session, whose relay route receives no access token, have keys of their own.
       const clients = new Map<string, Client<Transport, Chain>>()
+      const requestClients = new WeakMap<AbortSignal, typeof clients>()
       // The payers of each access key, one for each setting of the charges.
       const payers = new WeakMap<AccessKey.AccessKey, Map<string, mpp.Payer>>()
       // The node's refusal of a charge of each access key that the chain holds revoked, with the
@@ -616,13 +619,19 @@ export function mpp(options: mpp.Options = {}) {
       function getClient(
         parameters: {
           chainId?: number | undefined
+          signal?: AbortSignal | undefined
           token?: boolean | undefined
         } = {},
       ) {
-        const { token = true } = parameters
+        const { signal, token = true } = parameters
         const chainId = parameters.chainId ?? instance.config.chainId
         const key = `${chainId}:${token}`
-        const existing = clients.get(key)
+        const cache = signal
+          ? (requestClients.get(signal) ??
+            new Map<string, Client<Transport, Chain>>())
+          : clients
+        if (signal) requestClients.set(signal, cache)
+        const existing = cache.get(key)
         if (existing) return existing
         const chain = chainOf(chainId)
         if (!chain)
@@ -636,10 +645,10 @@ export function mpp(options: mpp.Options = {}) {
         const client = createClient({
           chain,
           transport: retry.transport(
-            registrations.watch(transport(chainId, { token }), chainId),
+            registrations.watch(transport(chainId, { token }), chainId, signal),
           ),
         }).extend(() => ({ getChainId: () => Promise.resolve(chain.id) }))
-        clients.set(key, client)
+        cache.set(key, client)
         return client
       }
 
@@ -1107,10 +1116,7 @@ export function mpp(options: mpp.Options = {}) {
         }
 
         const current = overrides.session ?? context.session.get()
-        if (!current)
-          throw new Accounts.SignedOutError({
-            stateless: DefaultStore.none(context.config.store),
-          })
+        if (!current) throw PaymentSession.signedOut(context)
         // A guest session's key pair signs each charge as the root account, with no access key and
         // no identity, since Tempo ID issued it no tokens.
         const guest = overrides.session ? undefined : context.session.get()
@@ -1331,10 +1337,15 @@ export function mpp(options: mpp.Options = {}) {
         })()
         // A fixed session's client sends no access token of the instance's session to the relay
         // route, as the viem plugin's client of a fixed session does.
-        const getClient_payer = overrides.session
-          ? (parameters: { chainId?: number | undefined }) =>
-              getClient({ ...parameters, token: false })
-          : getClient
+        const getClient_payer =
+          overrides.session || signing.signal
+            ? (parameters: { chainId?: number | undefined }) =>
+                getClient({
+                  ...parameters,
+                  signal: signing.signal,
+                  token: !overrides.session,
+                })
+            : getClient
         // The payment page pays a charge outside the access key's limits.
         const remote = paged
           ? (transfer: Charge.Transfer) =>
@@ -1343,7 +1354,7 @@ export function mpp(options: mpp.Options = {}) {
         // A payer of an app's own access key is not cached, since the session's access key does not
         // name it. Nor is a payer of a call's own `autoSwap`, `orderChallenges`, or
         // `resolveAccount`, which no name holds, a payer whose access key runs a check, a payer
-        // whose payment page closes at a request's abort, or a payer of an untyped `maxAmount` that
+        // whose registration hold ends at a request's abort, or a payer of an untyped `maxAmount` that
         // is not a string, whose name could match a valid payer's.
         if (
           overrides.signer ||
@@ -1351,7 +1362,7 @@ export function mpp(options: mpp.Options = {}) {
           overrides.orderChallenges ||
           overrides.resolveAccount ||
           signing.check ||
-          (paged && signing.signal) ||
+          signing.signal ||
           (maxAmount !== undefined && typeof maxAmount !== 'string')
         )
           return recording(
@@ -1471,9 +1482,8 @@ export function mpp(options: mpp.Options = {}) {
        * for the second read. A session that the read adopts runs the sign-in hooks of plugins.
        */
       async function load(options: { signal?: AbortSignal | undefined } = {}) {
-        const loaded = context.session.status.get().status !== 'pending'
-        await context.session.load()
-        if (!loaded || context.session.get()) return
+        if ((await PaymentSession.empty(context)) || context.session.get())
+          return
         if (messaged(instance.config.store)) return
         await Retry.abortable(
           context.session.reload({ hooks: true }).catch(() => undefined),
@@ -1495,7 +1505,10 @@ export function mpp(options: mpp.Options = {}) {
               await load({ signal: signalOf(input, init) })
             // A fixed session signs for a backend, which shows no screen.
             if (overrides.session)
-              return payer(overrides, { resend: copyable(input, init) })
+              return payer(overrides, {
+                resend: copyable(input, init),
+                signal: signalOf(input, init),
+              })
                 .fetch(input, init)
                 .catch((error: unknown) => {
                   throw revoked(error)
@@ -1548,7 +1561,7 @@ export function mpp(options: mpp.Options = {}) {
             async callTool(params, resultSchema, options) {
               if (!overrides.session && !overrides.account)
                 await load({ signal: options?.signal })
-              return payer(overrides)
+              return payer(overrides, { signal: options?.signal })
                 .mcp(client)
                 .callTool(params, resultSchema, options)
                 .catch((error: unknown) => {
@@ -2136,9 +2149,9 @@ export declare namespace mpp {
      * each charge offer on another chain, and pays the first offer on the access key's chain. A 402
      * response without such an offer rejects before the access key signs. Without a fixed
      * `session`, it loads the instance's stored session first, and, outside a browser, reads the
-     * store again before the access key signs a charge. An instance without a session there reads
-     * the store again before it refuses, so it pays with another process's later sign-in. A
-     * browser's tabs, and the instances on a `local` store with `connect`, such as
+     * store again before the access key signs a charge. If the first load finds no usable session,
+     * the payer refuses without another load. Outside a browser, later calls check the store for
+     * another process's sign-in. A browser's tabs and instances on a `local` store with `connect`, such as
      * `Store.durableObject`, receive each sign-out and sign-in as a message, and read nothing. If
      * the session ends while the request waits for its 402 challenge, the access key
      * signs nothing, also if this instance signs the same user in again. If another instance signs

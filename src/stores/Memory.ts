@@ -25,6 +25,8 @@ import type * as Store from '../Store.js'
  * On a page, another tab's `signOut` with `everywhere` empties the tab's session and its store at
  * once, since that logout revoked the tokens of the browser's Tempo ID session.
  *
+ * Without `WeakRef`, the store omits `connect`. Instances read sign-outs from the store instead of a message.
+ *
  * @example
  * ```ts
  * import { Accounts, Store } from 'accounts'
@@ -50,7 +52,7 @@ export function create(): Store.Store {
       : (value) => value
   return {
     // The instances on the store hear the saved changes of each other through it.
-    connect: Broadcast.create(),
+    ...(typeof WeakRef === 'function' ? { connect: Broadcast.create() } : {}),
     getItem(key) {
       const entry = entries.get(key)
       if (!entry || Expiry.expired(entry)) return Promise.resolve(undefined)

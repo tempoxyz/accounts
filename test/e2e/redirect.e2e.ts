@@ -569,6 +569,30 @@ test.describe('redirect', () => {
     })
   })
 
+  test('loads no redirect actions for the app’s error and guest parameters', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() =>
+      sessionStorage.setItem('tempo-id-test:store', 'redis'),
+    )
+
+    await test.step('reads the store without a callback', async () => {
+      await page.goto(`${url}?error=app_notice&guest=1&reauthorize=0`)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+
+      const requests = await page.evaluate(
+        () =>
+          performance
+            .getEntriesByType('resource')
+            .filter((entry) => /\/redirect-[\w-]+\.js$/.test(entry.name))
+            .length,
+      )
+      expect(requests).toBe(0)
+      await capture('no callback')
+    })
+  })
+
   test('drops a code that the page did not request', async ({
     capture,
     page,
@@ -580,13 +604,120 @@ test.describe('redirect', () => {
     })
 
     await test.step('removes the code from the URL, and redeems nothing', async () => {
+      await page.addInitScript(() => {
+        history.replaceState({ route: 'checkout' }, '')
+      })
       await page.goto(`${url}?code=forged&state=forged`)
 
       await expect(page.locator('#status')).toHaveText('signedOut')
       expect(page.url()).toBe(url)
+      expect(await page.evaluate(() => history.state)).toEqual({
+        route: 'checkout',
+      })
       expect(exchanges).toEqual([])
       expect((await Playwright.run(page, { name: 'Session' })).value).toBeNull()
       await capture('signed out')
+    })
+  })
+
+  test('cleans the visible and internal Pages Router URLs before Back replays them', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      history.replaceState(
+        {
+          __N: true,
+          as: location.pathname + location.search + location.hash,
+          key: 'checkout',
+          url: '/[tab]?tab=send&guest=preview&guest=preview&code=forged&code=forged&iss=id&state=app&state=forged#amount',
+        },
+        '',
+      )
+    })
+    await page.goto(`${url}?code=forged&iss=id&state=forged#amount`)
+
+    await test.step('returns to the clean entry with its internal route intact', async () => {
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await page.evaluate(() => history.pushState(null, '', '?next'))
+      await page.goBack()
+      expect(page.url()).toBe(`${url}#amount`)
+      expect(await page.evaluate(() => history.state)).toEqual({
+        __N: true,
+        as: Apps.web.paths.redirect + '#amount',
+        key: 'checkout',
+        url: '/[tab]?tab=send&guest=preview&guest=preview&state=app#amount',
+      })
+      await capture('clean history entry')
+    })
+  })
+
+  test('falls back to the clean visible URL for an invalid Pages Router route', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() =>
+      history.replaceState({ __N: true, key: 'checkout', url: 'http://[' }, ''),
+    )
+    await page.goto(`${url}?tab=send&code=forged&state=forged#amount`)
+
+    await test.step('keeps the route key and finishes cleanup', async () => {
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      const path = Apps.web.paths.redirect + '?tab=send#amount'
+      expect(page.url()).toBe(`${url}?tab=send#amount`)
+      expect(await page.evaluate(() => history.state)).toEqual({
+        __N: true,
+        as: path,
+        key: 'checkout',
+        url: path,
+      })
+      await capture('clean history entry')
+    })
+  })
+
+  test('finishes sign-in when the App Router cannot restore custom history state', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      if (!new URL(location.href).searchParams.has('code')) return
+      history.replaceState({ __NA: true, route: 'checkout' }, '')
+      const replace = history.replaceState.bind(history)
+      history.replaceState = (data, title, url) => {
+        if (data?.route === 'checkout')
+          throw new DOMException('History write limit', 'SecurityError')
+        replace(data, title, url)
+      }
+    })
+    await page.goto(url)
+    await Playwright.start(page, { name: 'Sign in' })
+    await Playwright.signIn(page, { code, email })
+
+    await test.step('completes the exchange after the URL is clean', async () => {
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      expect(page.url()).toBe(url)
+      await capture('signed in')
+    })
+  })
+
+  test('cleans the callback URL when live history state is not cloneable', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      history.replaceState({ route: 'checkout' }, '')
+      history.state.callback = () => {}
+    })
+
+    await test.step('drops the code and the unusable state', async () => {
+      await page.goto(`${url}?code=forged&state=forged`)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(page.url()).toBe(url)
+      expect(await page.evaluate(() => history.state)).toBeNull()
+      await capture('clean URL')
     })
   })
 

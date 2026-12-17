@@ -8,11 +8,12 @@ import {
   SignatureEnvelope,
   SignaturePreAuthorized,
 } from 'ox/tempo'
-import type { OneOf } from 'viem'
+import type { Chain, Client, OneOf, Transport } from 'viem'
 import { Account, Secp256k1 } from 'viem/tempo'
 import { RequestError } from '../Accounts.js'
 import type { WithAccount } from '../Permissions.js'
 import * as AccessKeyMeta from './AccessKeyMeta.js'
+import * as KeyProof from './KeyProof.js'
 
 /** The expiry of a sign-in's access key that names none. */
 export const defaultExpiry = AccessKeyMeta.defaultExpiry
@@ -286,6 +287,43 @@ export declare namespace toAccount {
      * key without material.
      */
     signer?: Account.Account | undefined
+  }
+}
+
+/**
+ * Checks whether the current owner of `account` signed a key authorization on the client's chain.
+ * A root signature counts only until the account upgrades. A configurable account's signature
+ * must meet the current configuration's threshold. A failed chain read rejects the promise.
+ *
+ * This checks the signature, not whether the key is registered, unexpired or unrevoked. Check the
+ * key ID, permissions and expiry against the app's request separately. For sign-in, use
+ * `Challenge.verify` with the app's challenge and verified access token instead.
+ *
+ * @example
+ * ```ts
+ * import { AccessKey } from 'accounts/internal'
+ * import { createClient, http } from 'viem'
+ * import { tempo } from 'viem/chains'
+ *
+ * const client = createClient({ chain: tempo, transport: http() })
+ * const valid = await AccessKey.verifyAuthorization(client, { account, keyAuthorization })
+ * ```
+ */
+export async function verifyAuthorization(
+  client: Client<Transport, Chain>,
+  options: verifyAuthorization.Options,
+): Promise<boolean> {
+  const proof = KeyProof.read(options.keyAuthorization)
+  if (!proof) return false
+  return KeyProof.verify(client, { account: options.account, proof })
+}
+
+export declare namespace verifyAuthorization {
+  type Options = {
+    /** The expected Tempo Account, from the app's authenticated session. */
+    account: Address.Address
+    /** The signed key authorization in the node's RPC format. */
+    keyAuthorization: KeyAuthorization.Rpc
   }
 }
 

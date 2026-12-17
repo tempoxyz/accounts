@@ -11,6 +11,7 @@
  * @module
  */
 import { Accounts } from 'accounts'
+import { Actions } from 'accounts/internal'
 import { Accounts as Lite } from 'accounts/lite'
 import { dialog } from 'accounts/plugins'
 import { react } from 'accounts/react'
@@ -42,6 +43,9 @@ export async function start() {
                 ? { par: App.query.get('par') === '1' }
                 : {}),
               ...(App.query.get('preload') === '0' ? { preload: false } : {}),
+              ...(App.query.get('preload') === 'visible'
+                ? { preload: 'visible' as const }
+                : {}),
             }),
           ]),
       ...App.plugins(),
@@ -70,6 +74,15 @@ export async function start() {
     actions: {
       'Count live readers': () =>
         Promise.resolve(readers.filter((reader) => reader.deref()).length),
+      'Defer the isolated callback': () => {
+        const options = {
+          redirectUri: new URL('/isolated/', location.origin).href,
+          whenVisible: true,
+        }
+        Actions.dialog.preload(accounts.config, options)
+        options.redirectUri = '/callback'
+        return Promise.resolve()
+      },
       'Drop instances': async () => {
         const options = await App.options()
         for (let i = 0; i < 20; i++) {
@@ -97,6 +110,16 @@ export async function start() {
       // The payment page of 150 OUSD, in a hidden frame.
       'Preload the payment of 150 OUSD': async () => {
         preloaded = await accounts.pay.preload({ ...payment, amount: '150' })
+      },
+      'Preload a relative callback': () => {
+        Actions.dialog.preload(accounts.config, { redirectUri: '/callback' })
+        return Promise.resolve()
+      },
+      'Preload the isolated callback': () => {
+        Actions.dialog.preload(accounts.config, {
+          redirectUri: new URL('/isolated/', location.origin).href,
+        })
+        return Promise.resolve()
       },
       'Revoke the access key': () => accounts.dialog.revokeAccessKey(),
       // Second transfers, which a spec starts while the sign-in of a first one shows.

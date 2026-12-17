@@ -197,6 +197,37 @@ describe('authorization', () => {
 })
 
 describe('withoutAccessKey', () => {
+  test('throws server_error for a non-string ID token in a headless response', () => {
+    const body = {
+      tokens: {
+        access_token: 'access-token',
+        expires_in: 300,
+        id_token: {},
+        refresh_token: 'refresh-token',
+      },
+    } as unknown as Parameters<typeof Api.withoutAccessKey>[0]
+
+    const error = (() => {
+      try {
+        return Api.withoutAccessKey(body, {
+          clientId: 'app',
+          issuer: 'https://id.example.com',
+        })
+      } catch (error) {
+        const { code, name, status } = error as RequestError
+        return { code, name, status }
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "name": "Accounts.RequestError",
+        "status": 200,
+      }
+    `)
+  })
+
   test('throws server_error with status 200 for a response without tokens', () => {
     const body = {} as unknown as Parameters<typeof Api.withoutAccessKey>[0]
 
@@ -580,6 +611,78 @@ describe('audience', () => {
   })
 })
 
+describe('dpopNonce', () => {
+  for (const space of [' ', '\t']) {
+    test(`reads use_dpop_nonce with ${JSON.stringify(space)} around the challenge separator`, () => {
+      const response = new Response(null, {
+        headers: {
+          'dpop-nonce': 'nonce-1',
+          'www-authenticate': `DPoP error${space}=${space}"use_dpop_nonce"`,
+        },
+        status: 401,
+      })
+
+      const nonce = Api.dpopNonce(response)
+
+      expect(nonce).toMatchInlineSnapshot(`"nonce-1"`)
+    })
+  }
+
+  test('accepts a mixed-case nonce error', () => {
+    const response = new Response(null, {
+      headers: {
+        'dpop-nonce': 'next',
+        'www-authenticate': 'DPoP error=Use_DPoP_Nonce',
+      },
+      status: 401,
+    })
+
+    expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`"next"`)
+  })
+
+  for (const challenge of [
+    'Bearer error=use_dpop_nonce',
+    'DPoP realm="api", Bearer realm="other", error=use_dpop_nonce',
+    'DPoP error="use_dpop_nonce_later"',
+    'DPoP error_description="retry error=use_dpop_nonce"',
+    'DPoP x-error=use_dpop_nonce',
+  ]) {
+    test(`ignores ${challenge}`, () => {
+      const response = new Response(null, {
+        headers: { 'dpop-nonce': 'next', 'www-authenticate': challenge },
+        status: 401,
+      })
+
+      expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`undefined`)
+    })
+  }
+
+  test('reads the error of a DPoP challenge after another scheme', () => {
+    const response = new Response(null, {
+      headers: {
+        'dpop-nonce': 'next',
+        'www-authenticate':
+          'Bearer realm="api", dPoP realm="other", error = use_dpop_nonce',
+      },
+      status: 401,
+    })
+
+    expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`"next"`)
+  })
+
+  test('reads the nonce after a quoted parameter with a comma', () => {
+    const response = new Response(null, {
+      headers: {
+        'dpop-nonce': 'next',
+        'www-authenticate': 'DPoP realm="one, two", error=use_dpop_nonce',
+      },
+      status: 401,
+    })
+
+    expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`"next"`)
+  })
+})
+
 describe('resendable', () => {
   test('accepts an ArrayBuffer from another realm, such as an iframe', () => {
     const body: ArrayBuffer = Vm.runInNewContext('new ArrayBuffer(8)')
@@ -596,6 +699,133 @@ describe('resendable', () => {
 })
 
 describe('refusesToken', () => {
+  test('ignores a padded error and an unterminated parameter with escaped quotes', async () => {
+    const response = new Response(null, {
+      headers: {
+        'www-authenticate': `DPoP error =${' '.repeat(15_000)}"invalid_dpop_proof", realm="${String.raw`\"`.repeat(2_000)}, error=invalid_token`,
+      },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('skips a comma-filled quoted realm before a padded error parameter', async () => {
+    const response = new Response(null, {
+      headers: {
+        'www-authenticate': `Bearer realm="${','.repeat(15_000)}error=insufficient_scope", error =${' '.repeat(1_000)}invalid_token`,
+      },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
+  test('reads quoted pairs and ignores error text inside other parameters', async () => {
+    const results = []
+    for (const challenge of [
+      String.raw`Bearer error="invalid\_token"`,
+      'Bearer realm="error = invalid_token"',
+      'Bearer error_description="not closed, error=invalid_token',
+      'Bearer x-error = invalid_token',
+      'Bearer error=invalid_token_suffix',
+    ]) {
+      const response = new Response(null, {
+        headers: { 'www-authenticate': challenge },
+        status: 401,
+      })
+      results.push(await Api.refusesToken(response))
+    }
+    expect(results).toMatchInlineSnapshot(`
+      [
+        true,
+        false,
+        false,
+        false,
+        false,
+      ]
+    `)
+  })
+
+  test('reads the JSON refusal when another parameter contains error text', async () => {
+    const response = Response.json(
+      { error: 'invalid_token' },
+      {
+        headers: { 'www-authenticate': 'Bearer realm="error = another"' },
+        status: 401,
+      },
+    )
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
+  for (const space of [' ', '\t']) {
+    test(`reads invalid_token with ${JSON.stringify(space)} around the challenge separator`, async () => {
+      const response = new Response(null, {
+        headers: {
+          'www-authenticate': `DPoP error${space}=${space}"invalid_token"`,
+        },
+        status: 401,
+      })
+
+      const refused = await Api.refusesToken(response)
+
+      expect(refused).toMatchInlineSnapshot(`true`)
+    })
+
+    test(`keeps another challenge error with ${JSON.stringify(space)} around the separator over the body`, async () => {
+      const response = Response.json(
+        { error: 'invalid_token' },
+        {
+          headers: {
+            'www-authenticate': `DPoP error${space}=${space}"insufficient_scope"`,
+          },
+          status: 401,
+        },
+      )
+
+      const refused = await Api.refusesToken(response)
+
+      expect(refused).toMatchInlineSnapshot(`false`)
+    })
+  }
+
+  test('accepts a mixed-case token error', async () => {
+    const response = new Response(null, {
+      headers: { 'www-authenticate': 'Bearer error="Invalid_Token"' },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
+  for (const challenge of [
+    'Bearer error=invalid_token_format',
+    'DPoP error="invalid_token_type"',
+    'DPoP error_description="error=invalid_token, try again"',
+    'DPoP x-error=invalid_token',
+  ]) {
+    test(`keeps the access token for ${challenge}`, async () => {
+      const response = new Response(null, {
+        headers: { 'www-authenticate': challenge },
+        status: 401,
+      })
+
+      expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+    })
+  }
+
+  test('reads the error of a second challenge', async () => {
+    const response = new Response(null, {
+      headers: {
+        'www-authenticate':
+          'Bearer error="insufficient_scope", DPoP error=invalid_token',
+      },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
   test('refuses for a 401 whose challenge names invalid_token', async () => {
     const response = Response.json(
       { error: 'invalid_token' },
@@ -1037,6 +1267,23 @@ describe('user', () => {
 })
 
 describe('tokens', () => {
+  test('keeps the rotated refresh token and omits a non-string ID token', () => {
+    const response = {
+      access_token: 'access-token',
+      expires_in: 300,
+      id_token: {},
+      refresh_token: 'rotated',
+    } as unknown as Api.TokenResponse
+    const { idToken, refreshToken } = Api.tokens(response)
+
+    expect({ idToken, refreshToken }).toMatchInlineSnapshot(`
+      {
+        "idToken": undefined,
+        "refreshToken": "rotated",
+      }
+    `)
+  })
+
   test('counts expires_in from sentAt, the start of the request that issued the tokens', () => {
     const sentAt = Date.now() - 1_000
 

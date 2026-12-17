@@ -22,6 +22,7 @@ import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Claim from '../internal/Claim.js'
 import * as DeviceCode from '../internal/DeviceCode.js'
+import * as DeviceResponse from '../internal/DeviceResponse.js'
 import * as AccountActions from './account.js'
 import {
   fundingParameters,
@@ -53,6 +54,8 @@ import type {
  * key. The signature and its submission end at the code's expiry or an abort of `signal`, as a poll
  * does.
  *
+ * @throws {RequestError} With `server_error` and the HTTP response status, when the code response holds no device
+ *   code, user code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `invalid_claim` and status 0, before any request, for a `claim`
  *   without exactly one local secp256k1 owner that meets its threshold. `wait` throws it for a
  *   claim transaction that does more than the claim asks, or outlives it, and signs nothing.
@@ -67,7 +70,8 @@ import type {
  *   the claimed one. Their refresh token is revoked. Start a new grant.
  * @throws {RequestError} From `wait` of a grant with `claim`, with `expired_token` once the code
  *   expires. When Tempo ID accepted the claim before the expiry, the account belongs to the user's
- *   passkey, and `meta` holds its `account` and the `transactionHash` of the handover.
+ *   passkey, and `meta` holds its `account` and the `transactionHash` of the handover. `meta` has
+ *   no `transactionHash` when Tempo ID recovered a claim whose transaction the chain does not hold.
  *
  * @example
  * ```ts
@@ -156,6 +160,25 @@ export async function authorize<
     Object.assign(new Error('The code request was aborted.'), {
       name: 'AbortError',
     })
+  const response = await (auth.fetch ?? fetch)(
+    new URL('/device/code', auth.url),
+    {
+      body,
+      method: 'POST',
+      // A redirect would post the request to another origin, and each poll refuses it.
+      redirect: 'manual',
+      signal: options.signal ?? null,
+    },
+  ).catch((error: unknown) => {
+    if (options.signal?.aborted) throw aborted()
+    throw new RequestError({
+      cause: error,
+      code: 'server_error',
+      message:
+        'The code request received no response. Check the connection, and request a new code.',
+      status: 0,
+    })
+  })
   const code = await Api.json<{
     device_code: string
     expires_in: number
@@ -163,29 +186,20 @@ export async function authorize<
     user_code: string
     verification_uri: string
     verification_uri_complete: string
-  }>(
-    await (auth.fetch ?? fetch)(new URL('/device/code', auth.url), {
-      body,
-      method: 'POST',
-      // A redirect would post the request to another origin, and each poll refuses it.
-      redirect: 'manual',
-      signal: options.signal ?? null,
-    }).catch((error: unknown) => {
-      if (options.signal?.aborted) throw aborted()
-      throw new RequestError({
-        cause: error,
-        code: 'server_error',
-        message:
-          'The code request received no response. Check the connection, and request a new code.',
-        status: 0,
-      })
-    }),
-  ).catch((error: unknown) => {
+  }>(response).catch((error: unknown) => {
     // An abort while the body arrives fails the read of the body, which is no network failure.
     if (options.signal?.aborted) throw aborted()
     throw error
   })
+  DeviceResponse.check(code, {
+    fields: ['device_code', 'user_code', 'verification_uri'],
+    status: response.status,
+  })
 
+  // Each wait shares the expiry, including the time that the app spends in `onCode`.
+  const now = auth.deviceCodeNow ?? Date.now
+  const deadline = now() + code.expires_in * 1000
+  const remaining = () => deadline - now()
   // RFC 8628 §3.2 makes `interval` optional, so a response without it waits 5 seconds
   // between polls, and never polls without a wait.
   const interval_code = DeviceCode.interval(code.interval)
@@ -204,14 +218,18 @@ export async function authorize<
     // React Native's `AbortSignal` has neither `reason` nor `throwIfAborted`, and Hermes has no
     // `DOMException`.
     const aborted = () =>
-      signal?.reason ??
-      Object.assign(new Error('The wait was aborted.'), { name: 'AbortError' })
+      signal?.reason !== undefined
+        ? signal.reason
+        : Object.assign(new Error('The wait was aborted.'), {
+            name: 'AbortError',
+          })
+    if (signal?.aborted) throw aborted()
+
     let interval = interval_code
     // Doubles at each transient failure in a row, and returns to 1 once a poll is answered.
     let backoff = 1
     let failure: unknown
-    const deadline = Date.now() + code.expires_in * 1000
-    while (Date.now() < deadline) {
+    while (remaining() > 0) {
       if (signal?.aborted) throw aborted()
       // A wait never outlasts the code, so a doubled interval ends at its expiry. An abort ends the
       // wait at once, so no poll follows it.
@@ -225,17 +243,13 @@ export async function authorize<
             signal?.removeEventListener('abort', abort)
             resolve()
           },
-          Math.min(
-            interval * backoff * 1000,
-            deadline - Date.now(),
-            2 ** 31 - 1,
-          ),
+          Math.min(interval * backoff * 1000, remaining(), 2 ** 31 - 1),
         )
         signal?.addEventListener('abort', abort, { once: true })
       })
       // No poll follows the expiry, since none redeems the code. So `cause` keeps the failure of the
       // last poll.
-      if (Date.now() >= deadline) break
+      if (remaining() <= 0) break
       failure = undefined
       // A poll without a response by the code's expiry ends then, since no later poll redeems the
       // code. So a stalled connection never holds the wait past the expiry.
@@ -246,7 +260,7 @@ export async function authorize<
       // still reaches the caller, which revokes its tokens.
       const timer: { handle?: ReturnType<typeof setTimeout> | undefined } = {}
       const arm = () => {
-        const left = deadline - Date.now()
+        const left = remaining()
         if (left <= 0) return signal?.aborted ? undefined : expiry.abort()
         timer.handle = setTimeout(arm, Math.min(left, 2 ** 31 - 1))
       }
@@ -299,8 +313,7 @@ export async function authorize<
       if (!result) continue
       backoff = 1
       if (result.status === 'claim_pending') {
-        if (claimed)
-          await submit(claimed, result.claim, { aborted, deadline, signal })
+        if (claimed) await submit(claimed, result.claim, { aborted, signal })
         if (signal?.aborted) throw aborted()
         continue
       }
@@ -312,21 +325,27 @@ export async function authorize<
   /**
    * Returns the `expired_token` refusal of the wait. A handover that Tempo ID accepted gave the
    * account to the user's passkey, even though the code expired before a poll returned the tokens,
-   * so the refusal names the account and the transaction in its message and `meta`.
+   * so the refusal names the account, and its transaction if any, in its message and `meta`.
    */
   function expired(cause: unknown) {
     const handover = machines.handover(lifecycle.getSnapshot())
+    // A claim that Tempo ID recovered without a transaction of its signature has no hash to name.
+    const transaction = handover?.transactionHash
+      ? ` in transaction ${handover.transactionHash}`
+      : ''
     return new RequestError({
       cause,
       code: 'expired_token',
       message: handover
-        ? `Device code expired after the claim handed the account ${handover.account} to the user's passkey in transaction ${handover.transactionHash}. The grant issued no tokens. Request a new code.`
+        ? `Device code expired after the claim handed the account ${handover.account} to the user's passkey${transaction}. The grant issued no tokens. Request a new code.`
         : 'Device code expired. Request a new code.',
       ...(handover
         ? {
             meta: {
               account: handover.account,
-              transactionHash: handover.transactionHash,
+              ...(handover.transactionHash
+                ? { transactionHash: handover.transactionHash }
+                : {}),
             },
           }
         : {}),
@@ -338,7 +357,7 @@ export async function authorize<
    * Checks a pending claim's transaction, signs its digest with the owner key, and submits it, so
    * the next poll returns the tokens. An expired claim and a submission without a response leave the
    * next poll to return a fresh claim. Other refusals end the wait. The check and the signature end
-   * at `deadline`, the code's expiry, and the submission aborts then, so the wait never outlasts
+   * at the code's expiry, and the submission aborts then, so the wait never outlasts
    * the code. An abort of `signal` rejects at once, and aborts the submission.
    */
   async function submit(
@@ -346,24 +365,23 @@ export async function authorize<
     pending: Claim.Pending,
     options: {
       aborted: () => unknown
-      deadline: number
       signal?: AbortSignal | undefined
     },
   ) {
-    const { deadline, signal } = options
+    const { signal } = options
     const signature = await bounded(
       (async () => {
         const digest = await Claim.verify(pending, grant.claim)
         return grant.owner.sign!({ hash: digest })
       })(),
-      options,
+      { ...options, remaining },
     )
     if (!signature) return
     const controller = new AbortController()
     const abort = () => controller.abort()
     const timer = setTimeout(
       abort,
-      Math.max(0, Math.min(deadline - Date.now(), 2 ** 31 - 1)),
+      Math.max(0, Math.min(remaining(), 2 ** 31 - 1)),
     )
     signal?.addEventListener('abort', abort, { once: true })
     // A submission without a response may have reached Tempo ID, so an approval may follow it.
@@ -516,7 +534,7 @@ export declare namespace authorize {
      * token, since its poll returns the approved key authorization.
      */
     deviceCode: string
-    /** Seconds until the code expires. */
+    /** Seconds from receipt of the code until it expires. */
     expiresIn: number
     /**
      * Seconds to wait between polls, as Tempo ID sets them. Defaults to 5 for a response without a positive
@@ -530,9 +548,11 @@ export declare namespace authorize {
     /** Where the user approves the code, with the code filled in. */
     verificationUriComplete: string
     /**
-     * Resolves with the authorization once the user approves, and throws on a denial or expiry. A
-     * poll that fails with a network error, a rate limit, or a server error doubles the wait until a
-     * poll is answered, and the poll continues until the code expires. A poll without a response
+     * Resolves with the authorization once the user approves. A denial or expiry rejects the wait,
+     * even if the code expired before the wait began.
+     *
+     * A poll that fails with a network error, a rate limit, or a server error doubles the wait
+     * until a poll is answered. The poll continues until the code expires. A poll without a response
      * by the expiry ends then, and the wait throws `expired_token`. If `options.signal` aborts,
      * it sends no further poll. A poll in flight finishes, and an approval that it carries resolves.
      */
@@ -556,6 +576,8 @@ export declare namespace authorize {
  * @throws {RequestError} When Tempo ID refuses the code request, or with `server_error` and status 0
  *   when it receives no response. A malformed `funding` throws `invalid_field` with status 0, before
  *   any request.
+ * @throws {RequestError} With `server_error` and the HTTP response status, when the code response holds no user
+ *   code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `upstream_unavailable` and status 503 when Tempo ID cannot read the
  *   guest account's balance. The request moves no funds, so a retry later is safe.
  *
@@ -589,33 +611,39 @@ export async function fund(
       : Object.assign(new Error('The funding code request was aborted.'), {
           name: 'AbortError',
         })
+  const response = await (auth.fetch ?? fetch)(
+    new URL('/device/code', auth.url),
+    {
+      body,
+      method: 'POST',
+      // A redirect would post the request to another origin.
+      redirect: 'manual',
+      signal: options.signal ?? null,
+    },
+  ).catch((error: unknown) => {
+    if (options.signal?.aborted) throw aborted()
+    throw new RequestError({
+      cause: error,
+      code: 'server_error',
+      message:
+        'The funding code request received no response. Check the connection, and request a new code.',
+      status: 0,
+    })
+  })
   const code = await Api.json<{
     expires_in: number
     interval?: number | undefined
     user_code: string
     verification_uri: string
     verification_uri_complete: string
-  }>(
-    await (auth.fetch ?? fetch)(new URL('/device/code', auth.url), {
-      body,
-      method: 'POST',
-      // A redirect would post the request to another origin.
-      redirect: 'manual',
-      signal: options.signal ?? null,
-    }).catch((error: unknown) => {
-      if (options.signal?.aborted) throw aborted()
-      throw new RequestError({
-        cause: error,
-        code: 'server_error',
-        message:
-          'The funding code request received no response. Check the connection, and request a new code.',
-        status: 0,
-      })
-    }),
-  ).catch((error: unknown) => {
+  }>(response).catch((error: unknown) => {
     // An abort while the body arrives fails the read of the body, which is no network failure.
     if (options.signal?.aborted) throw aborted()
     throw error
+  })
+  DeviceResponse.check(code, {
+    fields: ['user_code', 'verification_uri'],
+    status: response.status,
   })
   return {
     expiresIn: code.expires_in,
@@ -913,18 +941,18 @@ declare namespace request {
 }
 
 /**
- * Settles with `promise`, or with `undefined` at `deadline`, or rejects with `aborted()` once
+ * Settles with `promise`, or with `undefined` when no time remains, or rejects with `aborted()` once
  * `signal` aborts, so a step of the wait, such as the signature of a claim, never outlasts the code.
  */
 function bounded<value>(
   promise: Promise<value>,
   options: {
     aborted: () => unknown
-    deadline: number
+    remaining: () => number
     signal?: AbortSignal | undefined
   },
 ): Promise<value | undefined> {
-  const { aborted, deadline, signal } = options
+  const { aborted, remaining, signal } = options
   return new Promise((resolve, reject) => {
     const settle = () => {
       clearTimeout(timer)
@@ -939,7 +967,7 @@ function bounded<value>(
         settle()
         resolve(undefined)
       },
-      Math.max(0, Math.min(deadline - Date.now(), 2 ** 31 - 1)),
+      Math.max(0, Math.min(remaining(), 2 ** 31 - 1)),
     )
     // The promise's rejection is handled also after an abort, so it never goes unhandled.
     promise.then(

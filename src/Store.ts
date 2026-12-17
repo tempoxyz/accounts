@@ -19,7 +19,7 @@ export type Store = {
    * session posts each saved change through it where no page's `BroadcastChannel` exists, such as in
    * React Native or Node, so another instance's sign-out empties its session at once.
    * `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` of `accounts/cloudflare`, the store of `accounts/expo`, and the default store of a `cli:` client ID set it. Absent, an instance outside a page reads another's sign-out only from
-   * the store.
+   * the store. Without `WeakRef`, `Store.memory` omits it.
    */
   connect?:
     | ((
@@ -76,6 +76,13 @@ export type Store = {
   /** Deletes the value at `key`. */
   removeItem: (key: string) => Promise<void>
   /**
+   * Deletes the value at `key` only if it still matches. Resolves with the value it kept, or
+   * `undefined` if none remains. A concurrent write can run `matches` again.
+   */
+  removeItemIf?:
+    | ((key: string, matches: (value: unknown) => boolean) => Promise<unknown>)
+    | undefined
+  /**
    * Writes `value` at `key`, without serializing it. A store that expires entries deletes it after
    * `options.expiresAt`, such as with a Durable Object's alarm.
    */
@@ -116,6 +123,13 @@ export type Store = {
 
 export declare namespace lock {
   type Options = {
+    /**
+     * How long the call may hold an in-memory lock, in milliseconds from acquisition. A waiter
+     * can retire an expired owner even when its Worker request no longer runs. Omit for an
+     * operation that must finish before the next call starts. Other lock implementations may
+     * ignore this option.
+     */
+    lease?: number | undefined
     /**
      * Ends the wait for the lock once it aborts. The `viem` plugin aborts its wait for the lock of a
      * registration once the chain registered its access key.

@@ -104,6 +104,16 @@ export declare namespace accessKey {
   }
 }
 
+/** Reads the current user when a passkey prompt closes, without emptying an expired session. */
+export async function cancellationUser(
+  session: Pick<Plugin.Context['session'], 'get' | 'load'>,
+) {
+  // Join the first store read, not the expiry cleanup under another tab's lock.
+  await session.load({ expired: 'keep' })
+  const current = session.get()
+  return current && Session.tempoId(current) ? current.user.id : null
+}
+
 /**
  * Returns whether a sign-in returns the user's Tempo Account: its own `account`, else `true` for a
  * sign-in that names an access key, else the instance's `account`.

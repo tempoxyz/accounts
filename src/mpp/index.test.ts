@@ -1103,6 +1103,82 @@ describe('mpp', () => {
     expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
   })
 
+  test.each(['default', 'explicit'] as const)(
+    'adopts a session saved before a %s payer joins an earlier hydration',
+    async (plugin) => {
+      const memory = Store.memory()
+      const started = Promise.withResolvers<void>()
+      const gate = Promise.withResolvers<void>()
+      const store = Store.from({
+        getItem: async (key) => {
+          const snapshot = await memory.getItem(key)
+          if (key === name) {
+            started.resolve()
+            await gate.promise
+          }
+          return snapshot
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      })
+      const accounts =
+        plugin === 'explicit'
+          ? instance({ store })
+          : DefaultAccounts.create({
+              chain: 42431,
+              clientId: 'https://app.example.com',
+              store,
+              url: 'http://127.0.0.1:9',
+            })
+
+      const first = accounts
+        .fetch('data:text/plain,first')
+        .catch((error: Error) => error.name)
+      await started.promise
+      await memory.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const second = accounts.fetch('data:text/plain,second')
+      gate.resolve()
+
+      expect(await first).toMatchInlineSnapshot(`"Accounts.SignedOutError"`)
+      expect(await (await second).text()).toMatchInlineSnapshot(`"second"`)
+    },
+  )
+
+  test('reads the session only at load and under the lock when the first payment finds an expired access key', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      getItem: (key) => {
+        if (key === name) reads.push(key)
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value, options) => memory.setItem(key, value, options),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: -60 }) },
+      version: 0,
+    })
+    const accounts = DefaultAccounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts
+      .fetch('http://127.0.0.1:9/content')
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+    expect(reads.length).toMatchInlineSnapshot(`2`)
+  })
+
   test('reads the stored session once before the first request of a session manager of a new instance', async () => {
     const memory = Store.memory()
     const reads: string[] = []
