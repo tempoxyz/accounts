@@ -1432,6 +1432,34 @@ describe('fetch', () => {
     `)
   })
 
+  test('GET /session throws, and answers no 503, for a stored session that holds no valid JSON', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    await database.exec(
+      'create table tempo_id_store (key text primary key, value text not null, expires_at bigint);',
+    )
+    const accounts = instance({
+      store: Store.postgres({
+        query: (text, values) => database.query(text, [...values]),
+      }),
+    })
+    const { id } = await accounts.backend.save({ session: session() })
+    await database.exec(`update tempo_id_store set value = '{'`)
+
+    const result = await accounts.handler
+      .fetch(
+        new Request(`${origin}/accounts/auth/session`, {
+          headers: { cookie: `__Host-tempo-id.sid=${id}` },
+        }),
+      )
+      .then(
+        (response) => response.status,
+        (error: Error) => error.name,
+      )
+
+    expect(result).toMatchInlineSnapshot(`"Store.InvalidValueError"`)
+  })
+
   test('GET /session returns the user and Tempo Account, without tokens', async () => {
     const accounts = instance()
     const { id } = await accounts.backend.save({ session: session() })

@@ -16,6 +16,7 @@ import * as BackendSessions from '../BackendSessions.js'
 import * as Handler from '../Handler.js'
 import * as LogoutToken from '../../LogoutToken.js'
 import * as SignIn from '../SignIn.js'
+import * as StoreValue from '../StoreValue.js'
 import type { User } from '../User.js'
 
 /** The session that the page reads, without tokens: a Tempo ID session, or a SIWE session. */
@@ -1377,6 +1378,8 @@ export function create(options: create.Options): create.ReturnType {
     const read = id
       ? await backend.get({ id }).catch((error: unknown) => {
           if (error instanceof RequestError) return error
+          // A stored value that holds no valid JSON fails at each read, so it reaches the host.
+          if (error instanceof StoreValue.InvalidValueError) throw error
           return unavailable()
         })
       : undefined
