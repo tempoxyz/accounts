@@ -58,7 +58,10 @@ export function passkey(options: passkey.Options = {}) {
 
       // Returns the read of `GET /v1/realms` that returned `true`, the read that runs, or starts one.
       function read(): Promise<boolean> {
-        const key = JSON.stringify([config.url, config.clientId])
+        // The request reads the `url` and `clientId` of the call, so a change during the import
+        // neither redirects the read nor caches its answer under another key.
+        const { clientId, url } = config
+        const key = JSON.stringify([url, clientId])
         if (confirmed?.key === key) return confirmed.promise
         // A request without a response never settles, so a call after `sharedReadLifetime`
         // sends its own request, and a stalled read holds no later call.
@@ -68,7 +71,7 @@ export function passkey(options: passkey.Options = {}) {
 
         const entry = {
           promise: import('../actions/passkey.js').then((PasskeyActions) =>
-            PasskeyActions.available(config),
+            PasskeyActions.available({ ...config, clientId, url }),
           ),
           startedAt,
         }

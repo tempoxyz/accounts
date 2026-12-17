@@ -586,6 +586,51 @@ describe('passkey', () => {
     `)
   })
 
+  test('available reads the realms of the url and clientId at its call, also after a change during its read', async () => {
+    const clientIds: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      const clientId = new URL(
+        request.url!,
+        'http://localhost',
+      ).searchParams.get('client_id')
+      clientIds.push(clientId)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({ passkeys: clientId === 'https://b.example' }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://a.example',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    const result = await (async () => {
+      try {
+        // The app of the read offers no passkey, though the app of the change does.
+        const pending = accounts.passkey.available()
+        accounts.config.clientId = 'https://b.example'
+        return await pending
+      } finally {
+        server.close()
+      }
+    })()
+
+    expect({ clientIds, result }).toMatchInlineSnapshot(`
+      {
+        "clientIds": [
+          "https://a.example",
+        ],
+        "result": false,
+      }
+    `)
+  })
+
   test('prepare with available sends no GET /v1/realms, and with true requests the options at once', async () => {
     const paths: string[] = []
     const accounts = Accounts.create({
