@@ -255,7 +255,8 @@ describe('Actions.device.authorize.wait', () => {
         Response.json({
           device_code: 'device_1',
           expires_in: 60,
-          interval: 0,
+          // An interval of 0 falls back to 5 seconds, as RFC 8628 sets the default.
+          interval: 0.01,
           user_code: 'ABCD-EFGH',
           verification_uri: 'https://id.tempo.xyz/device',
           verification_uri_complete:
