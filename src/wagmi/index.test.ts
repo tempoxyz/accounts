@@ -459,6 +459,13 @@ describe('tempoId', () => {
     c.close()
     d.close()
     await Promise.all([c.call, d.call])
+    // The second call selects the original chain while the first switch still waits.
+    const original = create().connectors[0]!
+    const away = pending(original)
+    const back = pending(original, tempo.id)
+    away.close()
+    back.close()
+    await Promise.all([away.call, back.call])
     // Three calls that start together, two of them on the same chain, fail.
     const repeated = create().connectors[0]!
     const calls = [
@@ -508,6 +515,7 @@ describe('tempoId', () => {
       later: await later.getChainId(),
       direct: await direct.getChainId(),
       left,
+      original: await original.getChainId(),
       overlapping: await overlapping.getChainId(),
       redirected: await redirected.getChainId(),
       repeated: await repeated.getChainId(),
@@ -519,6 +527,7 @@ describe('tempoId', () => {
         "direct": 31318,
         "later": 42431,
         "left": "wagmi.SignInIncompleteError",
+        "original": 4217,
         "overlapping": 4217,
         "redirected": 42431,
         "repeated": 4217,

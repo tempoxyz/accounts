@@ -435,8 +435,10 @@ export declare namespace tempoId {
      *   as wagmi's other connectors throw it. Its `cause` holds the sign-in's `AbortError`, or the
      *   denial's `Accounts.RequestError` with `access_denied` and no `reason`. wagmi stays
      *   disconnected. A failed `connect` with `chainId` selects the earlier chain again, also in
-     *   the store, unless the session changed during it. A sign-in that set no session, such as a
-     *   redirect, keeps the selected chain.
+     *   the store, unless the session changed during it. If the switch of an earlier `connect`
+     *   still waits, an explicit `chainId` selects its chain after that switch, even for the current
+     *   chain.
+     *   A sign-in that set no session, such as a redirect, keeps the selected chain.
      *
      * @example
      * ```ts
@@ -2240,7 +2242,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             : await restored()
                 .catch(rethrowRejection)
                 .then(() => getInstance().chain.get())
-        const target = chainId === previous ? undefined : chainId
+        // The queued switch of an earlier `connect` can move the instance off the requested chain
+        // before sign-in.
+        const target =
+          chainId === previous && !connects.getSnapshot().context.pending.length
+            ? undefined
+            : chainId
         // Each call starts an attempt, so a failed earlier call never selects its chain again under
         // a later call. The attempt starts before the switch, so the switch ends no earlier call.
         connects.send({
@@ -2266,7 +2273,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           connects.send({ attempt, type: 'connect.end' })
           // The rollback replaces only the call's chain, so a switch of the instance that was still
           // queued at the failure keeps its chain.
-          if (earlier !== undefined)
+          if (earlier !== undefined && earlier !== target)
             await getInstance()
               .switchChain({ chainId: earlier, from: target })
               .catch(() => undefined)
