@@ -197,6 +197,7 @@ export function passkey(options: passkey.Options = {}) {
          * Registers a new passkey for the signed-in user, with the plugin's `createFn` and `getFn`, and returns
          * its `address` and `id`. The new passkey owns an account of its own. Leaves the session as
          * it is. Call it from a click, since the user approves two prompts.
+         * Without `accessKey`, the call uses the optional `chain` and does not wait for the stored chain.
          *
          * After a `signOut` without `everywhere`, or one with it that rejects or whose logout has
          * no answer yet, such as after a reload during it, and before the next sign-in, the call throws `session_required` before any request or prompt, also in a new
@@ -312,13 +313,14 @@ export function passkey(options: passkey.Options = {}) {
                 'Invalid account: a passkey registration creates a Tempo Account, which `account: false` creates none of. Create the instance without `account`.',
               status: 0,
             })
-          // The access key names the instance's chain, so the stored selection loads beside the read
-          // of the mark. A failed read keeps the chain. The change starts before both reads, so a
-          // sign-out that completes during a read or a prompt overtakes the registration.
-          const reading = context.chain.load().then(
-            () => undefined,
-            (error: unknown) => ({ error }),
-          )
+          // Only an access key needs the stored chain. Load it beside the sign-out mark.
+          const reading =
+            parameters.accessKey === undefined
+              ? Promise.resolve(undefined)
+              : context.chain.load().then(
+                  () => undefined,
+                  (error: unknown) => ({ error }),
+                )
           const loading = reading.then(() => undefined)
           const change = context.session.change({ loading })
           const [signedOut, read] = await Promise.all([
@@ -765,15 +767,13 @@ export function passkey(options: passkey.Options = {}) {
                   const path = new URL(
                     input instanceof Request ? input.url : input,
                   ).pathname
-                  // Verification can commit a sign-in, so only the options request takes the signal.
-                  if (!path.endsWith('/v1/auth/passkey/options'))
-                    return (config.fetch ?? fetch)(input, init)
-                  if (signal.aborted) throw reason()
-                  // Keep the transport's listeners off the app's long-lived signal.
-                  return (config.fetch ?? fetch)(input, {
-                    ...init,
-                    signal: AbortSignal.any?.([signal]) ?? signal,
-                  })
+                  if (
+                    signal.aborted &&
+                    path.endsWith('/v1/auth/passkey/options')
+                  )
+                    // Identify this cancellation through the transport error, even without a native reason.
+                    throw signal
+                  return (config.fetch ?? fetch)(input, init)
                 },
               }
             : config
@@ -792,12 +792,12 @@ export function passkey(options: passkey.Options = {}) {
             select: selecting,
             user: () => SignIn.cancellationUser(context.session),
           }).catch((error: unknown) =>
-            // The options request wraps a fetch abort as a network error. Keep the original
-            // reason for that abort and the ceremony, but preserve a refusal from Tempo ID.
+            // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
+            // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.
             change.fail(
               signal?.aborted &&
                 (!(error instanceof Accounts.RequestError) ||
-                  (error.status === 0 && error.cause === signal.reason))
+                  error.cause === signal)
                 ? reason()
                 : error,
             ),
@@ -1050,9 +1050,9 @@ export declare namespace passkey {
       /**
        * Cancels the sign-in, such as a `conditional` one before a sign-in from a button, since the
        * browser runs one ceremony at a time. An abort before the ceremony shows no prompt, and sends
-       * no assertion. An abort skips the options request or cancels its fetch if it started.
-       * An abort during the ceremony ends it, also for a `getFn` that ignores the signal.
-       * The call rejects with the signal's reason.
+       * no assertion. An abort before the options request also sends none. An abort during the
+       * ceremony ends it, also for a `getFn` that ignores the signal. The call then rejects with
+       * the signal's reason.
        */
       signal?: AbortSignal | undefined
       /**
