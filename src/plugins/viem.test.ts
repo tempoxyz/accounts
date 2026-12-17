@@ -10,6 +10,8 @@ import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Esbuild from 'esbuild'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { Address, Base64, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
@@ -3702,6 +3704,138 @@ describe('viem', () => {
   }
 })
 
+describe('viem on a Worker', () => {
+  test('recovers a local registration hold after its owner and queued Worker requests end', async () => {
+    const bundle = await Esbuild.build({
+      bundle: true,
+      conditions: ['workerd', 'worker', 'browser'],
+      external: ['cloudflare:workers'],
+      format: 'esm',
+      platform: 'browser',
+      stdin: {
+        contents: `
+          import { createActor, waitFor } from 'xstate'
+          import * as Lock from '../internal/Lock.ts'
+          import { memory } from '../Store.ts'
+          import { machines } from './viem.ts'
+          const queues = new Map()
+          const idleLock = Lock.create(queues)
+          const store = memory()
+          let first
+          let fresh = 0
+          const names = ['unused', 'revisit', 'queued', 'live']
+          const abandon = (name, lease) => {
+            void idleLock(name, () => new Promise(() => {}), { lease })
+          }
+          const arrivals = () => {
+            for (let i = 0; i < 64; i++) abandon(String(++fresh), 10)
+          }
+          export default {
+            async fetch(request) {
+              const path = new URL(request.url).pathname
+              if (path === '/idle') {
+                abandon('unused', 10)
+                abandon('revisit', 2000)
+                abandon('queued', 10)
+                abandon('queued', 10)
+                abandon('live', 60_000)
+                arrivals()
+                return Response.json(names.filter((name) => queues.has(name)))
+              }
+              if (path === '/sweep') {
+                await idleLock('unrelated', async () => {})
+                // Add a batch after each sweep, even if the previous pass never wrapped.
+                if (!queues.has('unused')) arrivals()
+                return Response.json(names.filter((name) => queues.has(name)))
+              }
+              const entered = Promise.withResolvers()
+              const lock = (...args) => {
+                const result = store.lock(...args)
+                entered.resolve()
+                return result
+              }
+              const machine = machines.hold.provide({ actors: { lock: machines.locked({ ...store, lock }, 'key:hold') } })
+              const start = () => {
+                const actor = createActor(machine, { input: { shared: true } }).start()
+                actor.send({ type: 'fill.start' })
+                return actor
+              }
+              const held = (actor) => waitFor(actor, (state) => state.matches('filling'), { timeout: 15_000 })
+              const actor = start()
+              if (!first) {
+                await held(actor)
+                first = actor
+                return Response.json(first.getSnapshot().value)
+              }
+              if (new URL(request.url).pathname === '/queue') {
+                // End the request after the lock invocation has joined the shared queue.
+                await entered.promise
+                return Response.json(actor.getSnapshot().value)
+              }
+              // The first request ended before its timer ran. The waiter acquired on its own.
+              const later = start()
+              await held(actor)
+              const states = [first.getSnapshot().value, actor.getSnapshot().value, later.getSnapshot().value]
+              actor.stop()
+              await held(later)
+              states.push(later.getSnapshot().value)
+              later.stop()
+              return Response.json(states)
+            },
+          }
+        `,
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const worker = new Miniflare(
+      convertV4MiniflareOptions({
+        compatibilityDate: '2026-10-01',
+        compatibilityFlags: ['nodejs_compat'],
+        modules: true,
+        script: bundle.outputFiles[0]!.text,
+      }),
+    )
+    onTestFinished(() => worker.dispose())
+
+    const idle = await worker.dispatchFetch('http://localhost/idle')
+    expect(await idle.json()).toMatchInlineSnapshot(`
+      [
+        "unused",
+        "revisit",
+        "queued",
+        "live",
+      ]
+    `)
+    // Each new request resumes the sweep on an unrelated name. Arrivals outpace each batch.
+    await expect
+      .poll(
+        async () => {
+          const swept = await worker.dispatchFetch('http://localhost/sweep')
+          return swept.json()
+        },
+        { interval: 100, timeout: 10_000 },
+      )
+      .toEqual(['live'])
+
+    const first = await worker.dispatchFetch('http://localhost/first')
+    expect(await first.json()).toMatchInlineSnapshot(`"filling"`)
+    for (let i = 0; i < 3; i++) {
+      const queued = await worker.dispatchFetch('http://localhost/queue')
+      expect(await queued.json()).toMatchInlineSnapshot(`"locking"`)
+    }
+    const next = await worker.dispatchFetch('http://localhost/next')
+    expect(await next.json()).toMatchInlineSnapshot(`
+      [
+        "filling",
+        "filling",
+        "locking",
+        "filling",
+      ]
+    `)
+  }, 30_000)
+})
+
 describe('members', () => {
   test("keeps each action's helpers, such as `token.transfer.estimateGas`", () => {
     const accounts = Accounts.create({
@@ -3958,7 +4092,9 @@ describe('machines.hold', () => {
           ]
         : [],
     'fill.refused': (snapshot) =>
-      snapshot.matches('filling')
+      snapshot.matches('locking') ||
+      snapshot.matches('filling') ||
+      snapshot.matches('filled')
         ? [
             { hold: snapshot.context.holds, type: 'fill.refused' },
             { hold: snapshot.context.holds - 1, type: 'fill.refused' },

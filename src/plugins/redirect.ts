@@ -45,7 +45,7 @@ import * as Session from '../Session.js'
  * Without `open`, the plugin's `restore` hook completes the redirect at the first `session.get()`
  * of a page load. It checks the callback's state, redeems its code once, and removes `code`, `iss`,
  * and `state` from the address bar. An app calls `session.get()` before any routing that reads the
- * URL.
+ * URL. Without `code` or `state`, the app’s `error` and `guest` parameters load no redirect actions.
  *
  * @example
  * ```ts
@@ -1057,11 +1057,8 @@ export function redirect(options: redirect.Options = {}) {
               // store has not already started completing a callback on this page.
               const store = DefaultStore.get(context.config.store)
               const params = new URLSearchParams(location.search)
-              const hasCallback =
-                params.has('code') ||
-                params.has('error') ||
-                params.has('guest') ||
-                params.has('state')
+              // A denial or guest selection needs state. An unsolicited code still needs cleanup.
+              const hasCallback = params.has('code') || params.has('state')
               if (!hasCallback && (!store || !completedStores.has(store)))
                 return Promise.resolve()
               if (store) completedStores.add(store)

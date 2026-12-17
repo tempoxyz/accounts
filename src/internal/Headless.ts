@@ -29,81 +29,63 @@ export type Result = (Authorization | Api.WithoutAccessKey) & {
 }
 
 /**
- * Sends `POST /v1/authorize`. Each refusal is marked `signedIn`. An authorization for a user other
- * than `userId` throws `session_changed`.
+ * Sends the separate authorization request of a headless sign-in. An authorization for a user
+ * other than `userId` throws `session_changed`.
  */
-export async function authorize(
+async function authorize(
   auth: Config,
   options: authorize.Options,
 ): Promise<Result> {
   const { accessKey, challenge, getFn, organization } = options
-  // The user is signed in already, so every failure from here on, access key generation included, is marked.
-  try {
-    const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
-    const json = request(auth, {
-      accessKey: resolved &&
-        accessKey && { ...accessKey, account: resolved.signer },
-      challenge,
-      organization,
-    })
-    // The access key's lifetime counts from the request, so a slow response leaves it whole.
-    const span = lifetime(json)
-    // Tempo ID issues the tokens during the request that returns them, so their lifetime counts
-    // from its start.
-    const { response, sentAt } = await post(auth, { getFn, json })
-    const body = await Api.json<Api.Headless>(response)
-    const authorization = await revoking(auth, {
-      body,
-      fn: () => {
-        const authorization = resolved
-          ? ApiAccount.authorization(body, {
-              ...resolved,
-              challenged: challenge !== undefined,
-              clientId: auth.clientId,
-              issuer: Api.issuer(auth),
-              sentAt,
-            })
-          : Api.withoutAccessKey(body, {
-              challenged: challenge !== undefined,
-              clientId: auth.clientId,
-              issuer: Api.issuer(auth),
-              sentAt,
-            })
-        if (authorization.user.id !== options.userId) throw sessionChanged()
-        User.assertOrganization(authorization.user, organization)
-        return authorization
-      },
-    })
-    return {
-      ...withLifetime(authorization, { lifetime: span }),
-      upgradeAvailable: body.upgrade_available === true,
-    }
-  } catch (error) {
-    return Api.signedIn(error)
+  const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
+  const json = request(auth, {
+    accessKey: resolved &&
+      accessKey && { ...accessKey, account: resolved.signer },
+    challenge,
+    organization,
+  })
+  // The access key's lifetime counts from the request, so a slow response leaves it whole.
+  const span = lifetime(json)
+  // Tempo ID issues the tokens during the request that returns them, so their lifetime counts
+  // from its start.
+  const { response, sentAt } = await post(auth, {
+    getFn,
+    json,
+    signStep: options.signStep,
+  })
+  const body = await Api.json<Api.Headless>(response)
+  const authorization = await revoking(auth, {
+    body,
+    fn: () => {
+      const authorization = resolved
+        ? ApiAccount.authorization(body, {
+            ...resolved,
+            challenged: challenge !== undefined,
+            clientId: auth.clientId,
+            issuer: Api.issuer(auth),
+            sentAt,
+          })
+        : Api.withoutAccessKey(body, {
+            challenged: challenge !== undefined,
+            clientId: auth.clientId,
+            issuer: Api.issuer(auth),
+            sentAt,
+          })
+      if (authorization.user.id !== options.userId) throw sessionChanged()
+      User.assertOrganization(authorization.user, organization)
+      return authorization
+    },
+  })
+  return {
+    ...withLifetime(authorization, { lifetime: span }),
+    upgradeAvailable: body.upgrade_available === true,
   }
 }
 
-export declare namespace authorize {
-  type Options = {
-    /**
-     * The access key to request, with the app's own access key as `account`, which defaults to a new
-     * access key. Without it, the sign-in authorizes no access key.
-     */
-    accessKey?: WithAccount | undefined
-    /**
-     * A message, which `challengeSignature` signs as `address`. Without an access key, the
-     * signature is over its EIP-191 hash, as `personal_sign` signs it. With one, the key
-     * authorization's `witness` binds that hash, and the signature is the key authorization's.
-     * A sign-in on the app's page needs the `tempo-id:sign` scope.
-     */
-    challenge?: string | undefined
-    /** Runs the ceremony of the passkey that owns the account. Defaults to `navigator.credentials.get`. */
-    getFn?: Authentication.sign.Options['getFn'] | undefined
-    /**
-     * The organization ID, `org_` and 24 base62 characters, whose member signs in. Needs the `openid`
-     * scope. Absent, the request names no organization.
-     */
-    organization?: string | undefined
+declare namespace authorize {
+  type Options = prepare.Options & {
+    /** Signs the step of this sign-in, checking the current user if its prompt closes. */
+    signStep: typeof sign
     /** The user that the sign-in verified. */
     userId: string
   }
@@ -112,24 +94,44 @@ export declare namespace authorize {
 /**
  * Returns the authorization that a sign-in returned in its own response. For a response whose
  * `result` holds none, such as a sign-in that creates the account's passkey first, it calls
- * {@link authorize}. Each refusal is marked `signedIn`.
+ * {@link authorize}. Each refusal is marked `signedIn`. A closed prompt of the passkey step for
+ * `options.credential` throws an `AbortError` instead, if `options.user` permits it.
  */
 export async function complete(
   auth: Config,
   options: complete.Options,
 ): Promise<Result> {
   const { accessKey: resolved, body } = options
-  if (body.result.type !== 'authorization')
-    // The request's own `accessKey.account`, so an access key that the library generates keeps its
-    // material.
-    return await authorize(auth, { ...options.request, userId: body.user.id })
+  // Only the cancellation from this sign-in's ceremony skips the signed-in refusal.
+  let aborted: unknown
+  const signStep: typeof sign = (config, request) =>
+    sign(config, request).catch(async (error: unknown) => {
+      const held =
+        options.credential !== undefined &&
+        (request.step.next.options.publicKey?.allowCredentials ?? []).some(
+          (entry) => entry.id === options.credential,
+        )
+      aborted = await closedStep(error, {
+        held,
+        user: options.user,
+        verified: body.user.id,
+      })
+      throw aborted ?? error
+    })
+
   try {
+    if (body.result.type !== 'authorization')
+      return await authorize(auth, {
+        ...options.request,
+        signStep,
+        userId: body.user.id,
+      })
     const pending = body.result.authorization
     // A passkey step's tokens come from its own request, which starts after the ceremony.
     const { sentAt, signed } = await (async () => {
       if (!('next' in pending))
         return { sentAt: options.sentAt, signed: pending }
-      const { response, sentAt } = await sign(auth, {
+      const { response, sentAt } = await signStep(auth, {
         getFn: options.request.getFn,
         json: options.authorize,
         step: pending,
@@ -166,6 +168,7 @@ export async function complete(
       upgradeAvailable: signed.upgrade_available === true,
     }
   } catch (error) {
+    if (aborted !== undefined && error === aborted) throw error
     return Api.signedIn(error)
   }
 }
@@ -184,6 +187,11 @@ export declare namespace complete {
       user: { id: string }
     }
     /**
+     * The ID of the passkey whose assertion verified the sign-in, which the device holds. Absent
+     * for a sign-in without a passkey, such as with an emailed code.
+     */
+    credential?: string | undefined
+    /**
      * The lifetime of the access key of `authorize`, from {@link prepare}. Absent, the session counts
      * it from the response.
      */
@@ -195,6 +203,16 @@ export declare namespace complete {
      * response counts from then.
      */
     sentAt: number
+    /**
+     * The user of the instance's session, or `null` for an instance without a session. A closed
+     * passkey step throws an `AbortError` only for this user, or for `null`. Absent, every closed
+     * step throws `webauthn_required` with `signedIn`. A callback reads the user after the prompt closes.
+     */
+    user?:
+      | string
+      | null
+      | (() => Promise<string | null | undefined>)
+      | undefined
   }
 }
 
@@ -289,7 +307,27 @@ export declare namespace withLifetime {
 }
 
 export declare namespace prepare {
-  type Options = Omit<authorize.Options, 'userId'>
+  type Options = {
+    /**
+     * The access key to request, with the app's own access key as `account`, which defaults to a new
+     * access key. Without it, the sign-in authorizes no access key.
+     */
+    accessKey?: WithAccount | undefined
+    /**
+     * A message, which `challengeSignature` signs as `address`. Without an access key, the
+     * signature is over its EIP-191 hash, as `personal_sign` signs it. With one, the key
+     * authorization's `witness` binds that hash, and the signature is the key authorization's.
+     * A sign-in on the app's page needs the `tempo-id:sign` scope.
+     */
+    challenge?: string | undefined
+    /** Runs the ceremony of the passkey that owns the account. Defaults to `navigator.credentials.get`. */
+    getFn?: Authentication.sign.Options['getFn'] | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. Needs the `openid`
+     * scope. Absent, the request names no organization.
+     */
+    organization?: string | undefined
+  }
 }
 
 /**
@@ -347,7 +385,7 @@ export async function post(
   auth: Config,
   options: post.Options,
 ): Promise<post.ReturnType> {
-  const { getFn, json, passkey = true } = options
+  const { getFn, json, passkey = true, signStep = sign } = options
   const sentAt = Date.now()
   const response = await Api.post(auth, '/v1/authorize', {
     // The states of the page's handoffs take the session that a handoff's finish kept pending.
@@ -362,7 +400,7 @@ export async function post(
   // body that does not arrive throws `server_error` with status 0, as an unanswered request does.
   const body = await Api.json<Api.Headless | Step>(response.clone())
   if (!('next' in body)) return { response, sentAt }
-  const signed = await sign(auth, { getFn, json, step: body })
+  const signed = await signStep(auth, { getFn, json, step: body })
   if (signed.response.ok) return signed
   // A session that ended during the ceremony reads as a missing session, as on the first request.
   // Any other refusal, such as `webauthn_rejected`, which also has status 401, throws its reason.
@@ -382,6 +420,8 @@ export declare namespace post {
     json: globalThis.ReturnType<typeof request>
     /** Whether a passkey-owned account signs the access key on the page. Defaults to `true`. */
     passkey?: boolean | undefined
+    /** Signs the returned step; a sign-in checks its own credential on cancellation. */
+    signStep?: typeof sign | undefined
   }
 
   type ReturnType = sign.ReturnType
@@ -395,6 +435,11 @@ export declare namespace post {
  * `DOMException`.
  */
 export function closed(error: unknown): never {
+  throw closedError(error) ?? error
+}
+
+/** Returns the cancellation of a closed or pending prompt, not of an unrelated refusal. */
+function closedError(error: unknown) {
   const cause = (
     error as
       | { cause?: { message?: unknown; name?: unknown } | undefined }
@@ -402,7 +447,7 @@ export function closed(error: unknown): never {
   )?.cause
   const name = cause?.name
   if (name === 'NotAllowedError' || name === 'AbortError')
-    throw Object.assign(new Error('The user closed the passkey prompt.'), {
+    return Object.assign(new Error('The user closed the passkey prompt.'), {
       cause: error,
       name: 'AbortError',
     })
@@ -414,13 +459,46 @@ export function closed(error: unknown): never {
     typeof cause?.message === 'string' &&
     /\bpending\b/i.test(cause.message)
   )
-    throw Object.assign(
+    return Object.assign(
       new Error(
         'Another passkey prompt is pending on the page. Complete or close it, then try again.',
       ),
       { cause: error, name: 'AbortError' },
     )
-  throw error
+}
+
+/**
+ * A closed step of the sign-in credential can keep the session. Decide against the current user
+ * after the prompt closes; other errors need no session read and keep the original refusal.
+ */
+export async function closedStep(error: unknown, options: closedStep.Options) {
+  if (
+    !options.held ||
+    !(error instanceof RequestError) ||
+    error.reason !== 'webauthn_required'
+  )
+    return undefined
+  const abort = closedError(error.cause)
+  if (!abort) return undefined
+  try {
+    const user =
+      typeof options.user === 'function' ? await options.user() : options.user
+    return user === null || user === options.verified ? abort : undefined
+  } catch {
+    // An unreadable session cannot establish that the prompt belonged to the current user.
+    return undefined
+  }
+}
+
+export declare namespace closedStep {
+  type Options = {
+    /** Whether the options of the step allow the credential used for sign-in. */
+    held: boolean
+    /** The current session user, read only for a closed prompt of the sign-in credential. */
+    user?: complete.Options['user']
+    /** The user verified by the sign-in. */
+    verified: string
+  }
 }
 
 /**

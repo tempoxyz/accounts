@@ -3,11 +3,22 @@
  * Web Locks, such as React Native.
  * @module
  */
+import {
+  type ActorRefFrom,
+  assertEvent,
+  assign,
+  createActor,
+  setup,
+  type SnapshotFrom,
+} from 'xstate'
+
 import type * as Store from '../Store.js'
+import * as Clock from './Clock.js'
 
 /**
  * Returns a lock that runs each call of a name after the earlier calls of that name settle, in the
- * order of the calls. A rejected call releases the lock too. An aborted `options.signal` ends a
+ * order of the calls. A rejected call releases the lock too. A waiter can retire a hold past its
+ * optional lease even if its owner no longer runs. An aborted `options.signal` ends a
  * call's wait, which then rejects with the signal's reason and runs no `fn`. It serves the callers that share the
  * returned function, such as the instances on one store.
  *
@@ -20,31 +31,280 @@ import type * as Store from '../Store.js'
  * await store.lock?.('session', async () => 'value')
  * ```
  */
-export function create(): NonNullable<Store.Store['lock']> {
-  const runs = new Map<string, Promise<unknown>>()
-  return (name, fn, options) => {
-    const signal = options?.signal
-    if (signal?.aborted) return Promise.reject(signal.reason)
-    // An abort during the wait rejects the call at once, and its turn then runs no `fn`. An abort
-    // after `fn` starts changes nothing.
-    let abort = () => {}
-    const aborted = new Promise<never>((_, reject) => {
-      abort = () => reject(signal!.reason)
-    })
-    signal?.addEventListener('abort', abort, { once: true })
-    const run = (runs.get(name) ?? Promise.resolve())
-      .catch(() => undefined)
-      .then(() => {
-        signal?.removeEventListener('abort', abort)
-        if (signal?.aborted) throw signal.reason
-        return fn()
-      })
-    runs.set(name, run)
-    const release = () => {
-      if (runs.get(name) === run) runs.delete(name)
+export function create(
+  queues = new Map<string, Queue>(),
+): NonNullable<Store.Store['lock']> {
+  const expiring = new Set<Queue>()
+  let pass: Generator<Queue> | undefined
+  let scheduled: { at: number } | undefined
+
+  function schedule(delay: number) {
+    const ticket = { at: performance.now() + delay }
+    scheduled = ticket
+    Clock.unref.setTimeout(() => {
+      if (scheduled === ticket) sweep()
+    }, delay)
+  }
+
+  function sweep() {
+    const now = performance.now()
+    pass ??= sweepPass(expiring)
+    for (let i = 0; i < 64; i++) {
+      const entry = pass.next()
+      if (entry.done) {
+        pass = undefined
+        break
+      }
+      const queue = entry.value
+      release(queue, queue.head!, { at: now, type: 'lease.checked' })
     }
-    // The caller awaits `run`. This handler only removes the settled run of the name.
-    void run.then(release, release)
-    return signal ? Promise.race([run, aborted]) : run
+    if (expiring.size) schedule(pass ? 1 : 1000)
+    else pass = scheduled = undefined
+  }
+
+  function grantOwner(queue: Queue, owner: Turn) {
+    owner.lease?.send({ at: performance.now(), type: 'turn.granted' })
+    if (owner.lease) {
+      expiring.add(queue)
+      if (!scheduled) schedule(1000)
+    } else expiring.delete(queue)
+  }
+
+  function release(queue: Queue, held: Turn, event: machines.lease.Event) {
+    if (held.lease) {
+      if (held.lease.getSnapshot().status === 'done') return
+      held.lease.send(event)
+      if (held.lease.getSnapshot().status !== 'done') return
+    }
+    const owner = queue.head
+    if (held.previous) held.previous.next = held.next
+    else if (held === owner) queue.head = held.next
+    else return
+    if (held.next) held.next.previous = held.previous
+    else queue.tail = held.previous
+    held.previous = held.next = undefined
+    queue.waiters.delete(held)
+    const next = queue.head
+    if (!next) {
+      queues.delete(queue.name)
+      expiring.delete(queue)
+    } else if (held === owner) {
+      grantOwner(queue, next)
+      queue.waiters.delete(next)
+      next.wake?.()
+      const state = next.lease?.getSnapshot()
+      if (!state || machines.duration(state) >= queue.longest) return
+      if (state.context.lease < queue.longest) wakeFollowers()
+      else {
+        // A live successor claims its turn in the microtask scheduled by wake(). If it
+        // did not resume, let the followers observe the shorter handoff deadline.
+        queueMicrotask(() => {
+          if (next.lease?.getSnapshot().matches('granted')) wakeFollowers()
+        })
+      }
+
+      function wakeFollowers() {
+        // Only a request that resumes and waits again needs another notification.
+        queue.longest = 0
+        for (const pending of queue.waiters) pending.wake?.()
+        queue.waiters.clear()
+      }
+    }
+  }
+
+  return async function lock(name, fn, options) {
+    const signal = options?.signal
+    if (signal?.aborted) throw signal.reason
+
+    // A Worker may drop the scheduled timer with its request. Any name can resume its sweep.
+    if (scheduled && performance.now() >= scheduled.at) sweep()
+    const queue: Queue = queues.get(name) ?? {
+      longest: 0,
+      name,
+      waiters: new Set<Turn>(),
+    }
+    queues.set(name, queue)
+    const lease = options?.lease
+    const turn: Turn = {
+      lease:
+        lease !== undefined && Number.isFinite(lease)
+          ? createActor(machines.lease, { input: lease }).start()
+          : undefined,
+      previous: queue.tail,
+    }
+    if (queue.tail) queue.tail.next = turn
+    else queue.head = turn
+    queue.tail = turn
+    if (queue.head === turn) grantOwner(queue, turn)
+
+    try {
+      // Reserve the place synchronously, but allow cancellation before the callback starts.
+      await Promise.resolve()
+      while (true) {
+        if (signal?.aborted) throw signal.reason
+        // This request might resume after its own grant expired without running its callback.
+        if (turn.lease?.getSnapshot().status === 'done')
+          return lock(name, fn, options)
+        const owner = queue.head!
+        if (owner === turn) {
+          turn.lease?.send({ at: performance.now(), type: 'turn.claimed' })
+          return await fn()
+        }
+        // A Worker's time is sampled per request. No waiter arms a timer beyond the full lease.
+        const state = owner.lease?.getSnapshot()
+        const now = performance.now()
+        const duration = state && machines.duration(state)
+        const left = state && Math.min(duration!, state.context.expiresAt - now)
+        if (left !== undefined && left <= 0)
+          release(queue, owner, { at: now, type: 'lease.checked' })
+        else {
+          queue.longest = Math.max(queue.longest, duration ?? Infinity)
+          queue.waiters.add(turn)
+          const waiting = wait(turn, { left, signal })
+          try {
+            await waiting.promise
+          } finally {
+            queue.waiters.delete(turn)
+            waiting.dispose()
+          }
+        }
+      }
+    } finally {
+      release(queue, turn, { type: 'call.ended' })
+    }
+  }
+}
+
+/**
+ * Walks at most the initial number of names without copying the index. New names can extend a
+ * native Set iterator forever, preventing the next pass from revisiting an earlier owner.
+ */
+export function* sweepPass<T>(entries: ReadonlySet<T>) {
+  let remaining = entries.size
+  for (const entry of entries) {
+    if (!remaining) return
+    remaining--
+    yield entry
+  }
+}
+
+/** The FIFO and the requests still waiting for a deadline change. */
+type Queue = {
+  head?: Turn | undefined
+  /** Upper bound on the lease durations observed since the last notification. */
+  longest: number
+  name: string
+  tail?: Turn | undefined
+  waiters: Set<Turn>
+}
+
+/** A queued or granted call. Only a granted call with a lease has a deadline. */
+type Turn = {
+  lease: machines.lease.Actor | undefined
+  next?: Turn | undefined
+  previous?: Turn | undefined
+  wake?: (() => void) | undefined
+}
+
+/** Waits for a grant, a cancellation, or the current owner's deadline in the waiter's request. */
+function wait(turn: Turn, options: wait.Options) {
+  const { left, signal } = options
+  const promise = new Promise<void>((resolve) => {
+    turn.wake = resolve
+  })
+  const wake = () => turn.wake?.()
+  const timer = left === undefined ? undefined : setTimeout(wake, left)
+  signal?.addEventListener('abort', wake, { once: true })
+  return {
+    dispose() {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', wake)
+      turn.wake = undefined
+    },
+    promise,
+  }
+}
+declare namespace wait {
+  type Options = { left: number | undefined; signal: AbortSignal | undefined }
+}
+
+/** The lifecycle of a call with a finite lease. */
+export namespace machines {
+  const handoff = 50
+
+  /** A grant reserves a short window for the waiting request to claim its full lease. */
+  export const lease = setup({
+    actions: {
+      claim: assign((args) => {
+        assertEvent(args.event, 'turn.claimed')
+        return { expiresAt: args.event.at + args.context.lease }
+      }),
+      grant: assign((args) => {
+        assertEvent(args.event, 'turn.granted')
+        return {
+          expiresAt: args.event.at + Math.min(handoff, args.context.lease),
+        }
+      }),
+    },
+    guards: {
+      expired: (args) => {
+        assertEvent(args.event, 'lease.checked')
+        return (
+          args.context.lease <= 0 || args.event.at >= args.context.expiresAt
+        )
+      },
+    },
+    types: {
+      context: {} as lease.Context,
+      events: {} as lease.Event,
+      input: {} as number,
+    },
+  }).createMachine({
+    context: (args) => ({ expiresAt: Infinity, lease: args.input }),
+    initial: 'queued',
+    on: { 'call.ended': '.retired' },
+    states: {
+      granted: {
+        on: {
+          'lease.checked': { guard: 'expired', target: 'retired' },
+          'turn.claimed': { actions: 'claim', target: 'owned' },
+        },
+      },
+      owned: {
+        on: { 'lease.checked': { guard: 'expired', target: 'retired' } },
+      },
+      queued: {
+        on: { 'turn.granted': { actions: 'grant', target: 'granted' } },
+      },
+      retired: { type: 'final' },
+    },
+  })
+
+  /** Types of the leased turn. */
+  export declare namespace lease {
+    /** The actor of one finite turn. */
+    type Actor = ActorRefFrom<typeof lease>
+    /** The deadline the runner observes in its own request. */
+    type Context = {
+      /** The instant the current grant or ownership expires. */
+      expiresAt: number
+      /** The full duration from the claim. */
+      lease: number
+    }
+    /** The input from the request that runs, cancels, or checks a call. */
+    type Event =
+      | { type: 'call.ended' }
+      | { at: number; type: 'lease.checked' }
+      | { at: number; type: 'turn.claimed' }
+      | { at: number; type: 'turn.granted' }
+    /** The state of one call. */
+    type Snapshot = SnapshotFrom<typeof lease>
+  }
+
+  /** The longest a waiter needs to wait in its own request. */
+  export function duration(snapshot: lease.Snapshot) {
+    if (snapshot.matches('granted'))
+      return Math.min(handoff, snapshot.context.lease)
+    return snapshot.context.lease
   }
 }
