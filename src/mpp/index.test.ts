@@ -27,6 +27,7 @@ import {
   encodeEventTopics,
   encodeFunctionResult,
   http,
+  RpcRequestError,
   type Transport,
   zeroAddress,
 } from 'viem'
@@ -44,7 +45,13 @@ import { device } from '../plugins/device.js'
 import { viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
-import { ChainError, LimitError, MaxAmountRequiredError, mpp } from './index.js'
+import {
+  BalanceError,
+  ChainError,
+  LimitError,
+  MaxAmountRequiredError,
+  mpp,
+} from './index.js'
 
 describe('mpp', () => {
   test.each([
@@ -3142,6 +3149,61 @@ describe('mpp', () => {
         ],
         "error": true,
         "message": "The charge is on chain 4217, but the payer acts on chain 42431. Pay on chain 42431.",
+      }
+    `)
+  })
+
+  test('rejects a charge of a fixed session that the node refuses for a low balance with mpp.BalanceError, which names the amount and the token that the account lacks', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const methods: string[] = []
+    // The node refuses the charge's fill: the account holds 0.25 of the 0.5 that the charge costs.
+    const transport = custom({
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string }) {
+        methods.push(request.method)
+        throw new RpcRequestError({
+          body: request,
+          error: {
+            code: 3,
+            data: encodeErrorResult({
+              abi: Abis.tip20,
+              args: [250_000n, 500_000n, token],
+              errorName: 'InsufficientBalance',
+            }),
+            message: 'execution reverted',
+          },
+          url: 'http://127.0.0.1:9',
+        })
+      },
+    })
+    const endpoint = server({ amount: '0.5' })
+
+    const error = await instance({ fetch: endpoint.fetch, transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect({
+      amount: (error as BalanceError).amount,
+      cause: (error as Error).cause instanceof Error,
+      credentials: endpoint.credentials,
+      error: error instanceof BalanceError,
+      message: (error as Error).message,
+      methods,
+      token: (error as BalanceError).token,
+    }).toMatchInlineSnapshot(`
+      {
+        "amount": "0.25",
+        "cause": true,
+        "credentials": [
+          false,
+        ],
+        "error": true,
+        "message": "The Tempo Account holds 0.25 less of the token 0x20C0000000000000000000000000000000000000 than the payment costs. Deposit 0.25 of the token, then pay again.",
+        "methods": [
+          "eth_fillTransaction",
+        ],
+        "token": "0x20C0000000000000000000000000000000000000",
       }
     `)
   })
