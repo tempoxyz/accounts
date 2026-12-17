@@ -393,7 +393,7 @@ const clientAssertionType =
 /**
  * Returns the headers that send `accessToken` to `url`: the `DPoP` scheme and a new proof for a
  * DPoP token (RFC 9449 §7.1), and the Bearer scheme otherwise. The token's own `cnf` decides, so a
- * Bearer token from before the instance held a key still works. With `issuer`, the proof names the
+ * Bearer token from before the instance held a key still works. With `tempoId`, the proof names the
  * URL's path at Tempo ID's issuer, as Tempo ID checks it. Throws `invalid_dpop_proof` for a
  * DPoP token that the instance's key does not bind, which every API refuses, as {@link checkBound}
  * does, so the caller sends no request.
@@ -402,13 +402,13 @@ export async function tokenHeaders(
   auth: Accounts.Config,
   options: {
     accessToken: string
+    method: string
+    nonce?: string | undefined
     /**
      * The request goes to a route of Tempo ID. An app's own URL, such as of `session.fetch`, never
      * sets it, also at the origin of `url`.
      */
-    issuer?: boolean | undefined
-    method: string
-    nonce?: string | undefined
+    tempoId?: boolean | undefined
     url: string | URL
   },
 ): Promise<Record<string, string>> {
@@ -425,7 +425,7 @@ export async function tokenHeaders(
       method,
       nonce,
       // Tempo ID compares `htu` with its public issuer, which `url` can reach at another address.
-      url: options.issuer ? issuerUrl(auth, new URL(url).pathname) : url,
+      url: options.tempoId ? issuerUrl(auth, new URL(url).pathname) : url,
     }),
   }
 }

@@ -1439,8 +1439,8 @@ describe('tokenHeaders', () => {
       ].map((url) =>
         Api.tokenHeaders(auth, {
           accessToken,
-          issuer: true,
           method: 'POST',
+          tempoId: true,
           url,
         }),
       ),

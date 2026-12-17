@@ -200,8 +200,8 @@ export async function userInfo(
   const response = await offline.fetch!(url, {
     headers: await Api.tokenHeaders(auth, {
       accessToken: options.accessToken,
-      issuer: true,
       method: 'GET',
+      tempoId: true,
       url,
     }),
     // A redirect would send the access token to another origin.
