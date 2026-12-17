@@ -547,8 +547,13 @@ const integrityAlgorithms = [
  * The `init.integrity` metadata applies only to the final response. After a redirect, the final
  * response has `redirected` set.
  *
- * In a page, the browser follows the redirects, since `manual` hides `Location`. An
- * `init.redirect` other than `follow` goes to `fn` as it is.
+ * With `sign`, a redirect to the same origin replaces the headers that `sign` returns, such as a
+ * new `DPoP` proof for the URL and method of the next request (RFC 9449 §4.3). Only a request that
+ * still holds its `DPoP` header calls `sign`, so no hop after one to another origin sends the
+ * access token.
+ *
+ * In a page, the browser follows the redirects, since `manual` hides `Location`. Each request then
+ * sends the first request's headers. An `init.redirect` other than `follow` goes to `fn` as it is.
  *
  * @throws {TypeError} For a redirect to a URL other than `http:` or `https:`, to a URL with a
  * username or password, to another origin with `init.mode` `same-origin`, or after 20 redirects.
@@ -643,6 +648,18 @@ export async function tokenFetch(
         'proxy-authorization',
       ])
         headers.delete(name)
+    // A DPoP proof names one URL and method, and an API accepts each proof once, so the next request
+    // at the same origin sends a new one. After a hop to another origin, the request holds no proof,
+    // and no later hop restores the access token.
+    else if (options.sign && headers.has('dpop'))
+      for (const [name, value] of Object.entries(
+        await options.sign({
+          method,
+          nonce: response.headers.get('dpop-nonce') || undefined,
+          url: next,
+        }),
+      ))
+        headers.set(name, value)
     if (referring) {
       // The referrer that a request sends is the referrer of the next (Fetch standard, "main
       // fetch"), so a later policy never restores what an earlier policy removed.
@@ -677,6 +694,19 @@ export declare namespace tokenFetch {
   type Options = {
     /** The request's options, with the headers of the access token. */
     init: Init
+    /**
+     * Returns the headers of the access token for a request after a redirect to the same origin,
+     * such as a new `DPoP` proof for its method and URL. Absent, each request sends the headers of
+     * `init`.
+     */
+    sign?:
+      | ((options: {
+          method: string
+          /** The `DPoP-Nonce` header of the redirect, or `undefined` if it has none. */
+          nonce: string | undefined
+          url: URL
+        }) => Promise<Record<string, string>>)
+      | undefined
     /** The URL of the request. */
     url: URL
   }
