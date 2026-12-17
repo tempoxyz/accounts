@@ -565,8 +565,14 @@ export function create(options: create.Options): create.ReturnType {
     }
 
     // A request with its own credentials, such as a bearer access token, reaches the route, which
-    // reads it with `session.get(request)`.
-    if (!navigation(request) && request.headers.has('authorization'))
+    // reads it with `session.get(request)`. A cookie that names a session of another organization
+    // stops it, since `session.get` would read that session.
+    const refused = read !== undefined && !(read instanceof RequestError)
+    if (
+      !navigation(request) &&
+      request.headers.has('authorization') &&
+      !refused
+    )
       return { type: 'signedOut' }
     if (!navigation(request))
       return {
@@ -792,10 +798,14 @@ export function create(options: create.Options): create.ReturnType {
         if (entry.check && held === 'unknown') return 'unknown'
         // A sign-out in another tab, or a check of a page with an access key, ended the held session.
         if (entry.check && (held === undefined || !previous)) return 'ended'
+        // A sign-in for another organization replaces the user's session. The switch check names no
+        // organization, so the user's session of any organization stays.
         if (
           held !== 'unknown' &&
           held?.method === 'tempo-id' &&
-          held.user.id === result.session.user.id
+          held.user.id === result.session.user.id &&
+          (entry.check ||
+            held.user.organization?.id === result.session.user.organization?.id)
         )
           return 'same'
         if (check.id === entry.id && check.keyed) return 'keyed'
@@ -1557,8 +1567,9 @@ export declare namespace authenticate {
      * A refused exchange, such as with `sso_required`, falls back to the redirect. A session that
      * the cookie names returns only if it names `organization`. A session of another organization,
      * or of none, signs in again as a browser without a session does, and the new session replaces
-     * it. The check that follows a switch of the Tempo ID session names no organization. Absent, the
-     * sign-in names no organization.
+     * it. The check that follows a switch of the Tempo ID session names no organization. A store of an
+     * earlier release, such as a Durable Object not yet deployed, drops `organization` from the
+     * redirect, so deploy the store before a page passes it. Absent, the sign-in names no organization.
      */
     organization?: string | undefined
     /**

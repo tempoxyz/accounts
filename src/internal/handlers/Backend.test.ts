@@ -3297,6 +3297,19 @@ describe('authenticate', () => {
         'org_aaaaaaaaaaaaaaaaaaaaaaaa',
       ),
     ])
+    // A request with its own credentials reaches the route only without another organization's
+    // cookie, which `session.get` would read.
+    const bearer = await Promise.all(
+      [`__Host-tempo-id.sid=${member.id}`, ''].map(async (cookie) => {
+        const result = await accounts.handler.authenticate(
+          new Request(page, {
+            headers: { authorization: 'Bearer token', cookie },
+          }),
+          { organization: 'org_bbbbbbbbbbbbbbbbbbbbbbbb' },
+        )
+        return result.type === 'response' ? result.response.status : result.type
+      }),
+    )
 
     expect(
       results.map((result) => {
@@ -3310,6 +3323,12 @@ describe('authenticate', () => {
         "/oauth2/authorize organization=org_bbbbbbbbbbbbbbbbbbbbbbbb prompt=null",
         "/oauth2/authorize organization=org_aaaaaaaaaaaaaaaaaaaaaaaa prompt=null",
         "/oauth2/authorize organization=null prompt=none",
+      ]
+    `)
+    expect(bearer).toMatchInlineSnapshot(`
+      [
+        401,
+        "signedOut",
       ]
     `)
   })
