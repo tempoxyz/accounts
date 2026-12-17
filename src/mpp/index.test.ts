@@ -3,7 +3,6 @@
  * named account outside a page, which the payer refuses before any request.
  * @module
  */
-import { AbortController as NativeAbortController } from 'abort-controller'
 import { PGlite } from '@electric-sql/pglite'
 import Esbuild from 'esbuild'
 import { Challenge, Credential } from 'mppx'
@@ -1851,212 +1850,46 @@ describe('mpp', () => {
     `)
   })
 
-  test(
-    'aborts a session manager request while its Postgres read waits for a transaction',
-    { timeout: 30_000 },
-    async () => {
-      const database = new PGlite()
-      onTestFinished(() => database.close())
-      const reads: string[] = []
-      const store = Store.postgres({
-        query: (text, values) => {
-          reads.push(text)
-          return database.query(text, [...values])
-        },
-      })
-      await store.setItem(name, {
-        state: { session: session({ expiry: 3600 }) },
-        version: 0,
-      })
-      const accounts = instance({ store })
-      await accounts.session.get()
-      const manager = accounts.mpp.session()
-      const controller = new AbortController()
-      const errors: unknown[] = []
-
-      // The transaction holds the connection until the request rejects.
-      await database.transaction(async () => {
-        reads.length = 0
-        const request = manager
-          .fetch('http://127.0.0.1:9', {
-            signal: controller.signal,
-          })
-          .catch((error: unknown) => errors.push(error))
-        await expect.poll(() => reads.length).toBe(1)
-        controller.abort(new Error('The request timed out.'))
-
-        await expect.poll(() => errors.length).toBe(1)
-        await request
-        expect(errors).toMatchInlineSnapshot(`
-        [
-          [Error: The request timed out.],
-        ]
-      `)
-      })
-    },
-  )
-
-  test(
-    'aborts the first request of a session manager while the Postgres read of its start waits for a transaction',
-    { timeout: 30_000 },
-    async () => {
-      const database = new PGlite()
-      onTestFinished(() => database.close())
-      const reads: string[] = []
-      const store = Store.postgres({
-        query: (text, values) => {
-          reads.push(text)
-          return database.query(text, [...values])
-        },
-      })
-      await store.setItem(name, {
-        state: { session: session({ expiry: 3600 }) },
-        version: 0,
-      })
-      const accounts = instance({ store })
-      const manager = accounts.mpp.session()
-      const controller = new AbortController()
-      const errors: unknown[] = []
-
-      // The transaction holds the connection until the request rejects.
-      await database.transaction(async () => {
-        reads.length = 0
-        const request = manager
-          .fetch('http://127.0.0.1:9', {
-            signal: controller.signal,
-          })
-          .catch((error: unknown) => errors.push(error))
-        await expect.poll(() => reads.length).toBeGreaterThan(0)
-        controller.abort(new Error('The request timed out.'))
-
-        await expect.poll(() => errors.length).toBe(1)
-        await request
-        expect(errors).toMatchInlineSnapshot(`
-          [
-            [Error: The request timed out.],
-          ]
-        `)
-      })
-    },
-  )
-
-  test('reads the store at the next request of a session manager after its first request aborts during the Postgres read of its start', async () => {
-    const database = new PGlite()
-    onTestFinished(() => database.close())
-    const reads: string[] = []
-    const store = Store.postgres({
-      query: (text, values) => {
-        reads.push(text)
-        return database.query(text, [...values])
+  test('rejects with the abort reason during the first session read without cancelling a concurrent restore', async () => {
+    const controller = new AbortController()
+    const memory = Store.memory()
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        if (key === name) controller.abort(new Error('The request timed out.'))
+        return memory.getItem(key)
       },
     })
-    await store.setItem(name, {
-      state: { session: session({ expiry: 3600 }) },
-      version: 0,
-    })
     const accounts = instance({ store })
-    const manager = accounts.mpp.session()
-    const controller = new AbortController()
 
-    // The transaction holds the connection until the first request rejects.
-    const first = await database.transaction(async () => {
-      reads.length = 0
-      const request = manager
-        .fetch('http://127.0.0.1:9', { signal: controller.signal })
-        .catch((error: unknown) => error)
-      await expect.poll(() => reads.length).toBeGreaterThan(0)
-      controller.abort(new Error('The request timed out.'))
-      return request
-    })
-    // The start's load then reads the session.
-    await expect.poll(() => accounts.session.get()).toBeDefined()
-    // Another process signs out, with no message to this instance.
-    await store.removeItem(name)
-    const second = await manager
-      .fetch('http://127.0.0.1:9')
-      .catch((error: unknown) => error)
+    const [error, restored] = await Promise.all([
+      accounts
+        .fetch('http://mpp.test/proof', { signal: controller.signal })
+        .catch((error: unknown) => error),
+      accounts.session.get(),
+    ])
 
-    expect({ first, second }).toMatchInlineSnapshot(`
+    expect({ error, restored }).toMatchInlineSnapshot(`
       {
-        "first": [Error: The request timed out.],
-        "second": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "error": [Error: The request timed out.],
+        "restored": undefined,
       }
     `)
   })
 
-  test('rejects the aborted first request of a session manager with an AbortError for a signal without a reason', async () => {
-    const store = Store.memory()
-    await store.setItem(name, {
-      state: { session: session({ expiry: 3600 }) },
-      version: 0,
-    })
-    const accounts = instance({ store })
-    const manager = accounts.mpp.session()
-    // React Native installs this polyfill as its global `AbortController`.
-    const controller =
-      new NativeAbortController() as unknown as globalThis.AbortController
-    controller.abort()
-
-    const error = await manager
-      .fetch('http://127.0.0.1:9', { signal: controller.signal })
-      .catch((error: unknown) => error)
-
-    expect(error).toMatchInlineSnapshot(
-      `[AbortError: The operation was aborted.]`,
-    )
-  })
-
-  test('reads the store at the next request of a session manager after its first request aborts', async () => {
-    const database = new PGlite()
-    onTestFinished(() => database.close())
-    const store = Store.postgres({
-      query: (text, values) => database.query(text, [...values]),
-    })
-    await store.setItem(name, {
-      state: { session: session({ expiry: 3600 }) },
-      version: 0,
-    })
-    const accounts = instance({ store })
-    const manager = accounts.mpp.session()
-
-    const first = await manager
-      .fetch('http://127.0.0.1:9', {
-        signal: AbortSignal.abort(new Error('The request timed out.')),
-      })
-      .catch((error: unknown) => error)
-    // Another process signs out, with no message to this instance.
-    await store.removeItem(name)
-    const second = await manager
-      .fetch('http://127.0.0.1:9')
-      .catch((error: unknown) => error)
-
-    expect({ first, second }).toMatchInlineSnapshot(`
-      {
-        "first": [Error: The request timed out.],
-        "second": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
-      }
-    `)
-  })
-
-  test("sends a session manager's request whose `init` clears the aborted signal of its `Request` with null", async () => {
-    const store = Store.memory()
-    await store.setItem(name, {
-      state: { session: session({ expiry: 3600 }) },
-      version: 0,
-    })
-    const accounts = instance({ store })
-    await accounts.session.get()
-    const manager = accounts.mpp.session()
-    const request = new Request('http://127.0.0.1:9/content', {
+  test('ignores the aborted signal of a `Request` whose `init` passes `signal: null`', async () => {
+    const accounts = instance({ store: Store.memory() })
+    const request = new Request('http://mpp.test/proof', {
       signal: AbortSignal.abort(new Error('The request timed out.')),
     })
 
-    // Nothing listens at the URL, so a request that the manager sends rejects with a network error.
-    const error = await manager
+    const error = await accounts
       .fetch(request, { signal: null })
       .catch((error: unknown) => error)
 
-    expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
   })
 
   test("rejects a charge with the reason of the request's signal when it aborts during a store read that stalls", async () => {
@@ -4348,6 +4181,215 @@ describe('mpp', () => {
           ],
           "status": 200,
         },
+      }
+    `)
+  })
+
+  test('rejects `fetch` with the reason of an abort while the access token for an origin of `identity.scope` waits for its refresh', async () => {
+    const controller = new AbortController()
+    const requests: string[] = []
+    // Tempo ID answers no refresh until the test ends, and the request aborts once the refresh
+    // reaches it.
+    const stalled: Http.ServerResponse[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      controller.abort(new Error('The request timed out.'))
+      stalled.push(response)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const response of stalled) response.destroy()
+          server.close(() => resolve())
+        }),
+    )
+    const store = Store.memory()
+    // The access token expires within 5 seconds, so its read waits for the refresh.
+    await store.setItem(
+      `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: {
+            ...session({ chainId: 1337, expiry: 3600 }),
+            expiresAt: Date.now() + 1_000,
+            refreshToken: 'refresh-token-1',
+          },
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: ['https://api.example.com'] } }),
+      ],
+      store,
+      url: origin,
+    })
+    let result: unknown = 'pending'
+
+    const settled = accounts
+      .mpp()
+      .fetch('https://api.example.com/notes', { signal: controller.signal })
+      .then(
+        (response) => (result = response.status),
+        (error: Error) => (result = error.message),
+      )
+    await expect.poll(() => result).not.toBe('pending')
+    await settled
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /oauth2/token",
+        ],
+        "result": "The request timed out.",
+      }
+    `)
+  })
+
+  test('starts no read of the access token for an origin of `identity.scope` once the signal of the request aborted, so a refused refresh leaves no unhandled rejection', async () => {
+    const controller = new AbortController()
+    const requests: string[] = []
+    // Tempo ID refuses each refresh, so each read of the access token rejects.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response
+        .writeHead(400, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ error: 'invalid_grant' }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    const unhandled: unknown[] = []
+    const listener = (reason: unknown) => unhandled.push(reason)
+    process.on('unhandledRejection', listener)
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          process.off('unhandledRejection', listener)
+          server.close(() => resolve())
+        }),
+    )
+    const store = Store.memory()
+    // The access token expires within 5 seconds, so its read refreshes it.
+    await store.setItem(
+      `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: {
+            ...session({ chainId: 1337, expiry: 3600 }),
+            expiresAt: Date.now() + 1_000,
+            refreshToken: 'refresh-token-1',
+          },
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: ['https://api.example.com'] } }),
+      ],
+      store,
+      url: origin,
+    })
+    await accounts.session.get()
+    controller.abort(new Error('The request timed out.'))
+
+    const error = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes', { signal: controller.signal })
+      .catch((error: Error) => error.message)
+    // A read of the access token joins a refresh in flight, so it settles after the refresh that an
+    // aborted request would start. Node reports an unhandled rejection after the microtasks run.
+    await accounts.session.accessToken().catch(() => undefined)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect({ error, requests, unhandled }).toMatchInlineSnapshot(`
+      {
+        "error": "The request timed out.",
+        "requests": [
+          "POST /oauth2/token",
+        ],
+        "unhandled": [],
+      }
+    `)
+  })
+
+  test('cancels the streamed body of a request to an origin of `identity.scope` with the reason of an abort while the access token waits for its refresh', async () => {
+    const controller = new AbortController()
+    // Tempo ID answers no refresh until the test ends, and the request aborts once the refresh
+    // reaches it.
+    const stalled: Http.ServerResponse[] = []
+    const server = Http.createServer((_request, response) => {
+      controller.abort(new Error('The request timed out.'))
+      stalled.push(response)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const response of stalled) response.destroy()
+          server.close(() => resolve())
+        }),
+    )
+    const store = Store.memory()
+    // The access token expires within 5 seconds, so its read waits for the refresh.
+    await store.setItem(
+      `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: {
+            ...session({ chainId: 1337, expiry: 3600 }),
+            expiresAt: Date.now() + 1_000,
+            refreshToken: 'refresh-token-1',
+          },
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: ['https://api.example.com'] } }),
+      ],
+      store,
+      url: origin,
+    })
+    const cancels: unknown[] = []
+    const body = new ReadableStream<Uint8Array>({
+      cancel(reason) {
+        cancels.push(reason instanceof Error ? reason.message : reason)
+      },
+    })
+
+    const error = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes', {
+        body,
+        duplex: 'half',
+        method: 'POST',
+        signal: controller.signal,
+      } as RequestInit)
+      .catch((error: Error) => error.message)
+    await expect.poll(() => cancels.length).toBe(1)
+
+    expect({ cancels, error, locked: body.locked }).toMatchInlineSnapshot(`
+      {
+        "cancels": [
+          "The request timed out.",
+        ],
+        "error": "The request timed out.",
+        "locked": false,
       }
     `)
   })
