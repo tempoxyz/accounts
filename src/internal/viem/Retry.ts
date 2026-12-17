@@ -173,6 +173,8 @@ export function create(): create.ReturnType {
   /** Returns the node's error of a refusal that the transport marked, or `undefined` without one. */
   function refusal(error: unknown) {
     if (!marked(error)) return undefined
+    const name = bare(error)
+    if (name) return { errorName: name }
     return ExecutionError.from(error as Error)
   }
 
@@ -567,6 +569,34 @@ export declare namespace attempt {
      */
     surface?: ((error: unknown) => unknown) | undefined
   }
+}
+
+/**
+ * Returns the error name of the node's bare refusal in `error` or its causes, or `undefined` for
+ * another error, such as a refusal with revert data. The node's transaction pool refuses a raw
+ * transaction with the bare name of the error and no revert data, such as `SpendingLimitExceeded`
+ * for a fee that the limit of the fee token lacks.
+ *
+ * @example
+ * ```ts
+ * const name = Retry.bare(error) // 'SpendingLimitExceeded'
+ * ```
+ */
+export function bare(error: unknown): keyof typeof kinds | undefined {
+  if (ExecutionError.from(error as Error).errorName in kinds) return undefined
+  const seen = new Set<unknown>()
+  for (
+    let cause: unknown = error;
+    cause && typeof cause === 'object' && !seen.has(cause);
+    cause = (cause as { cause?: unknown }).cause
+  ) {
+    seen.add(cause)
+    const details = (cause as { details?: unknown }).details
+    if (typeof details !== 'string') continue
+    const name = details.trim()
+    if (Object.hasOwn(kinds, name)) return name as keyof typeof kinds
+  }
+  return undefined
 }
 
 /**

@@ -336,6 +336,38 @@ describe('create', () => {
       }
     `)
   })
+
+  test("reads the node's refusal of a raw transaction that names only the error, such as a fee above the limit of the fee token, as a spent limit", async () => {
+    const retry = Retry.create()
+    // The node's transaction pool refuses the send with the bare error name and no revert data.
+    const transport = retry.transport(
+      custom(
+        {
+          request() {
+            return Promise.reject(
+              Object.assign(new Error('SpendingLimitExceeded'), {
+                code: -32000,
+              }),
+            )
+          },
+        },
+        { retryCount: 0 },
+      ),
+    )
+
+    const error = await transport({})
+      .request({ method: 'eth_sendRawTransactionSync', params: ['0x76'] })
+      .catch((error: unknown) => error)
+
+    expect(retry.errorName(error)).toMatchInlineSnapshot(
+      `"SpendingLimitExceeded"`,
+    )
+    expect(retry.classify(error)).toMatchInlineSnapshot(`
+      {
+        "kind": "limit",
+      }
+    `)
+  })
 })
 
 describe('refused', () => {
