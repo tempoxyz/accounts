@@ -74,6 +74,11 @@ const cases = {
     import { react } from 'accounts/react'
     export const accounts = Accounts.create({ plugins: [react()] })
   `,
+  'accounts/wagmi': `
+    import { Accounts } from 'accounts'
+    import { wagmi } from 'accounts/wagmi'
+    export const accounts = Accounts.create({ plugins: [wagmi()] })
+  `,
 } as const
 
 /** A case's name. */
@@ -138,8 +143,12 @@ const external = ['react', 'react/jsx-runtime', ...values.external]
 
 /** Bundles a case. */
 async function bundle(options: bundle.Options): Promise<Bundle> {
-  const input = Path.join(root, 'node_modules', '.size', 'app.js')
-  Fs.mkdirSync(Path.dirname(input), { recursive: true })
+  // Each bundle writes its own folder, so runs in one checkout, such as `pnpm size` beside
+  // `pnpm test`, neither read nor delete the entry of another.
+  const input = Path.join(
+    Fs.mkdtempSync(Path.join(root, 'node_modules', '.size-')),
+    'app.js',
+  )
   Fs.writeFileSync(input, cases[options.name])
 
   try {
