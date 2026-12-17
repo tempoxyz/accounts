@@ -14,6 +14,7 @@ import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Url from 'node:url'
 import * as Util from 'node:util'
 import {
   afterEach,
@@ -3431,49 +3432,62 @@ describe('pay', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
-  test('rejects a memo over 32 bytes with `invalid_request`, before it reads the account', async () => {
-    const requests: string[] = []
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'client_1',
-      fetch: (input, init) => {
-        requests.push(
-          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
-        )
-        return globalThis.fetch(input, init)
-      },
-      store: Store.memory(),
-      url: 'http://127.0.0.1:9',
-    })
-
-    const error = await accounts
-      .pay({
-        account: '0x7a3f0000000000000000000000000000000000aa',
-        amount: '5',
-        memo: 'an order number that is longer than 32 bytes',
-        to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
-        token: 'ousd',
+  test.each([
+    '',
+    '0x',
+    'an order number that is longer than 32 bytes',
+    // An app without types can pass the order number itself.
+    123 as never,
+  ])(
+    'rejects the memo %j with `invalid_field` before it reads the account',
+    async (memo) => {
+      const requests: string[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'client_1',
+        fetch: (input, init) => {
+          requests.push(
+            `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+          )
+          return globalThis.fetch(input, init)
+        },
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
       })
-      .then(
-        () => undefined,
-        (error: Accounts.RequestError) => error,
-      )
 
-    expect({
-      code: error?.code,
-      field: error?.field,
-      message: error?.message,
-      name: error?.name,
-    }).toMatchInlineSnapshot(`
-      {
-        "code": "invalid_request",
-        "field": "memo",
-        "message": "Invalid \`memo\`: it holds no byte, or more than 32 bytes. Pass text or hex of 1 to 32 bytes.",
-        "name": "Accounts.RequestError",
-      }
-    `)
-    expect(requests).toMatchInlineSnapshot(`[]`)
-  })
+      const error = await accounts
+        .pay({
+          account: '0x7a3f0000000000000000000000000000000000aa',
+          amount: '5',
+          memo,
+          to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+          token: 'ousd',
+        })
+        .then(
+          () => undefined,
+          (error: Accounts.RequestError) => error,
+        )
+
+      expect({
+        code: error?.code,
+        field: error?.field,
+        message: error?.message,
+        name: error?.name,
+        reason: error?.reason,
+        status: error?.status,
+      }).toMatchInlineSnapshot(`
+        {
+          "code": "invalid_request",
+          "field": "memo",
+          "message": "Invalid \`memo\`: expected a string of 1 to 32 bytes. Pass text or hex, or omit the memo.",
+          "name": "Accounts.RequestError",
+          "reason": "invalid_field",
+          "status": 0,
+        }
+      `)
+      expect(requests).toMatchInlineSnapshot(`[]`)
+    },
+  )
 
   test('rejects a `to` that is no address with `invalid_field`, before it opens a page', async () => {
     const requests: string[] = []
@@ -3616,6 +3630,145 @@ describe('pay', () => {
       }
     `)
     expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test("rejects a payment of a token that the access key's limits leave out outside a page with a PageRequiredError whose message names the token, and sends no request", async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const privateKey =
+      '0x0123456789012345678901234567890123456789012345678901234567890124'
+    const accessKey = Account.fromSecp256k1(privateKey, { access: owner })
+    const requests: string[] = []
+    const session = Session.from({
+      accessKey: {
+        account: owner.address,
+        chainId: 1337,
+        keyAuthorization: KeyAuthorization.toRpc(
+          await owner.signKeyAuthorization(accessKey, {
+            chainId: 1337n,
+            expiry: Math.floor(Date.now() / 1000) + 86_400,
+            limits: [
+              {
+                limit: 100_000_000n,
+                token: '0x20c0000000000000000000000000000000000000',
+              },
+            ],
+          }),
+        ),
+        privateKey,
+      },
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+      {
+        state: { session },
+        version: 0,
+      },
+    )
+    // A native app's instance, such as an Expo app's, whose access key sends up to 100 pathUSD.
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      plugins: [viem()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    // 1 alphaUSD, a listed token that the limits leave out, is below the limit of pathUSD.
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        token: '0x20c0000000000000000000000000000000000001',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      )
+
+    expect({ message: error?.message, name: error?.name })
+      .toMatchInlineSnapshot(`
+        {
+          "message": "No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, and its limits leave out the payment's token, so this payment needs a sign-in for an access key whose limits name the token.",
+          "name": "Actions.account.PageRequiredError",
+        }
+      `)
+    const payment = {
+      amount: '1',
+      to: owner.address,
+      token: '0x20c0000000000000000000000000000000000001',
+    } as const
+    const failures = await Promise.all(
+      [
+        accounts.pay({
+          ...payment,
+          account: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        }),
+        accounts.pay({
+          ...payment,
+          session: {
+            ...session,
+            accessKey: { ...session.accessKey!, privateKey: undefined },
+          },
+        }),
+      ].map((result) => result.catch((error: Error) => error.name)),
+    )
+    expect(failures).toMatchInlineSnapshot(`
+      [
+        "Accounts.AccessKeyRequiredError",
+        "Accounts.AccessKeyRequiredError",
+      ]
+    `)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('reports the missing access key of a session that signs in between payment hooks', async () => {
+    const account = '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326'
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            pay: async (context) => {
+              await context.session.change().commit(
+                Session.from({
+                  accessToken: 'access-token',
+                  expiresAt: Date.now() + 3_600_000,
+                  user: { email: 'user@example.com', id: 'user_1' },
+                }),
+              )
+              return undefined
+            },
+          },
+          id: 'test',
+        }),
+        viem(),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .pay({ account, amount: '1', to: account, token: 'pathusd' })
+      .catch((error: Error) => error.name)
+
+    expect(error).toMatchInlineSnapshot(`"Accounts.AccessKeyRequiredError"`)
   })
 
   test("rejects a backend session's payment of a token that the chain does not list with invalid_field on `token`, rather than a sign-in, and sends no request", async () => {
@@ -4826,11 +4979,13 @@ describe('RequestError', () => {
       'relying_party_taken',
       'resource_exists',
       'scope_without_limit',
+      'sentinel_unavailable',
       'session_changed',
       'session_required',
       'sign_not_permitted',
       'sign_out_link_expired',
       'signing_key_in_use',
+      'sso_required',
       'too_many_signing_keys',
       'unexpected',
       'unknown_allowance',
@@ -4860,6 +5015,112 @@ describe('RequestError', () => {
 })
 
 describe('session.fetch', () => {
+  // Read a copy as a diagnostics client would. The 401 body fails to decompress
+  // before the SDK discards it, but the challenge headers remain readable.
+  const readRefusal = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await fetch(input, init)
+    if (response.status === 401)
+      await expect(
+        response.clone().text(),
+      ).rejects.toThrowErrorMatchingInlineSnapshot(`[TypeError: terminated]`)
+    return response
+  }) as typeof globalThis.fetch
+
+  test('loads no chunk at the first call, so the request waits for no download', async () => {
+    // The program runs the package split into chunks, as an app's bundler splits it. A resolve hook
+    // records each chunk that the program loads, so the program prints the chunks of the first call.
+    // The real path, as Node reports the URL of each chunk, such as under `/private` on macOS.
+    const directory = Fs.realpathSync(
+      Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      metafile: true,
+      outdir: directory,
+      platform: 'node',
+      splitting: true,
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          'const store = Store.memory()',
+          'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\', {',
+          "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          'const accounts = Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'https://app.example.com',",
+          '  fetch: async () => Response.json({ ok: true }),',
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'await accounts.session.get()',
+          'const before = new Set(globalThis.chunks)',
+          "const response = await accounts.session.fetch({ url: 'https://api.example.com/notes' })",
+          'const loaded = [...new Set(globalThis.chunks)].filter((url) => !before.has(url))',
+          'console.log(JSON.stringify({ loaded, status: response.status }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: true,
+    })
+    const hook = [
+      "import { registerHooks } from 'node:module'",
+      'globalThis.chunks = []',
+      'registerHooks({',
+      '  resolve(specifier, context, next) {',
+      '    const result = next(specifier, context)',
+      '    globalThis.chunks.push(result.url)',
+      '    return result',
+      '  },',
+      '})',
+    ].join('\n')
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      [
+        '--import',
+        `data:text/javascript,${encodeURIComponent(hook)}`,
+        Path.join(directory, 'stdin.js'),
+      ],
+      { encoding: 'utf8' },
+    )
+    const { loaded, status } = JSON.parse(result.stdout) as {
+      loaded: string[]
+      status: number
+    }
+    // The modules of each loaded chunk: the package's own, and the name of each dependency.
+    const modules = new Set<string>()
+    for (const url of loaded) {
+      // A file path, so a directory with a space, such as `%20` in the URL, still matches.
+      const path = Url.fileURLToPath(url)
+      const file = Path.relative(process.cwd(), path)
+      const chunk = output.metafile.outputs[file]
+      // A loaded chunk of the build without an entry would hide its modules, so it fails the test.
+      if (!chunk && path.startsWith(directory + Path.sep))
+        throw new Error(`No metafile entry for ${path}`)
+      for (const input of Object.keys(chunk?.inputs ?? {}))
+        modules.add(
+          /node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?((?:@[^/]+\/)?[^/]+)\//.exec(
+            input,
+          )?.[1] ?? input,
+        )
+    }
+    Fs.rmSync(directory, { force: true, recursive: true })
+
+    expect({ modules: [...modules].sort(), status }).toMatchInlineSnapshot(`
+      {
+        "modules": [],
+        "status": 200,
+      }
+    `)
+  }, 20_000)
+
   test('refreshes once, and sends the request again with the new access token, when the API refuses the live access token', async () => {
     const store = Store.memory()
     const name =
@@ -5554,18 +5815,19 @@ describe('session.fetch', () => {
     `)
   })
 
-  test('keeps the refusal of a newer token, when a call resumes from the cancel of its first body after another call refreshed', async () => {
+  test('keeps the refusal of a newer token when the first resend finishes later, without waiting for body cancellation', async () => {
     const store = Store.memory()
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
     const requests: string[] = []
     let refreshes = 0
-    // The cancel of the first response body waits, so another call refreshes in between.
+    // Hold the first resend until another call refreshes. Its discarded body is still cancelling.
     let release = () => {}
     const released = new Promise<void>((resolve) => {
       release = resolve
     })
     let cancels = 0
+    let resends = 0
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
@@ -5607,6 +5869,12 @@ describe('session.fetch', () => {
               { headers, status: 401 },
             ),
           )
+        if (requests.length === 3) {
+          resends++
+          return released.then(
+            () => new Response(null, { headers, status: 401 }),
+          )
+        }
         return Promise.resolve(
           new Response(JSON.stringify({ error: 'invalid_token' }), {
             headers,
@@ -5632,7 +5900,7 @@ describe('session.fetch', () => {
 
     const url = 'https://app.example.com/api'
     const pending = accounts.session.fetch({ url })
-    await expect.poll(() => cancels).toBe(1)
+    await expect.poll(() => [cancels, resends]).toEqual([1, 1])
     // Another call refreshes, and the API refuses the token of its refresh.
     const statuses = [(await accounts.session.fetch({ url })).status]
     await new Promise((resolve) => setTimeout(resolve))
@@ -5648,9 +5916,9 @@ describe('session.fetch', () => {
           "GET /api Bearer access-token",
           "POST /oauth2/token",
           "GET /api Bearer access-token-1",
+          "GET /api Bearer access-token-1",
           "POST /oauth2/token",
           "GET /api Bearer access-token-2",
-          "GET /api Bearer access-token-1",
           "GET /api Bearer access-token-2",
         ],
         "statuses": [
@@ -10445,7 +10713,7 @@ describe('session.fetch', () => {
     `)
   })
 
-  test('sends the DPoP nonce of the last refusal of the API in the proof of the next request, so the next request needs no second round trip', async () => {
+  test('retries with the DPoP nonce despite a corrupt refusal body and reuses it on the next request', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.
     const jkt = Dpop.thumbprint(dpop)
@@ -10480,6 +10748,7 @@ describe('session.fetch', () => {
             return response.end('{"ok":true}')
           }
           response.writeHead(401, {
+            'content-encoding': 'gzip',
             'content-type': 'application/json',
             'dpop-nonce': 'nonce-1',
             'www-authenticate': 'DPoP error="use_dpop_nonce"',
@@ -10500,6 +10769,7 @@ describe('session.fetch', () => {
       chain: 42431,
       clientId: 'https://app.example.com',
       dpop,
+      fetch: readRefusal,
       store,
       url: 'http://127.0.0.1:9',
     })
@@ -10689,6 +10959,7 @@ describe('session.fetch', () => {
       calls.push(auth === `Bearer ${firstToken}` ? 'first' : 'refreshed')
       if (auth === `Bearer ${firstToken}`) {
         response.writeHead(401, {
+          'content-encoding': 'gzip',
           'content-type': 'application/json',
           'www-authenticate': 'Bearer error="invalid_token"',
         })
@@ -10714,6 +10985,7 @@ describe('session.fetch', () => {
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'cli:mcp-example',
+      fetch: readRefusal,
       resource: 'https://mcp.example/mcp',
       store,
       url: origin,

@@ -3,6 +3,8 @@
  * Miniflare, which runs workerd.
  * @module
  */
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
@@ -72,6 +74,84 @@ async function run(
 // Each test bundles a Worker and starts workerd for it, several at once, which outlasts the default
 // timeout on a loaded machine.
 describe('Sessions.durableObject', { timeout: 30_000 }, () => {
+  test('POST /logout ends a session once when a pending cookie still names its ID', async () => {
+    const result = await run([
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, user: { email: "user@example.com", id: "user_1" } }',
+      'const { id } = await accounts.backend.save({ session })',
+      'const origin = "https://app.example.com"',
+      'const cookie = `__Host-tempo-id.sid=${id}; __Host-tempo-id.pending=${id}`',
+      'names.length = 0',
+      'const response = await accounts.handler.fetch(new Request(`${origin}/api/auth/logout`, { headers: { cookie, origin }, method: "POST" }))',
+      'return Response.json({ calls: names.length, signedIn: !!(await accounts.backend.get({ id })), status: response.status })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "calls": 1,
+        "signedIn": false,
+        "status": 204,
+      }
+    `)
+  })
+
+  test('redeems with the Worker issuer and revokes once for concurrent sign-outs across issuer settings', async () => {
+    const issuer = 'https://public.example.com'
+    const revocations: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/oauth2/revoke') {
+        revocations.push(request.url)
+        response.end('{}')
+        return
+      }
+      const claims = Buffer.from(
+        JSON.stringify({
+          aud: 'app',
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: issuer,
+          sub: 'user',
+        }),
+      ).toString('base64url')
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          access_token: 'access',
+          expires_in: 600,
+          id_token: `e30.${claims}.signature`,
+          refresh_token: 'refresh',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const result = await run([
+      'const create = (issuer) => Accounts.create({',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  issuer,',
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      "  redirectUri: 'https://app.example.com/callback',",
+      `  url: 'http://127.0.0.1:${port}',`,
+      '})',
+      `const worker = create('${issuer}')`,
+      'const { id, url } = await worker.backend.start({ accessKey: false, par: false })',
+      "const state = new URL(url).searchParams.get('state')",
+      'const session = await worker.backend.complete({ id, url: `https://app.example.com/callback?code=1&state=${state}` })',
+      "const other = create('https://other.example.com')",
+      'await Promise.all([worker.backend.end({ id }), other.backend.end({ id })])',
+      'return Response.json(session.user.id)',
+    ])
+    expect(result).toMatchInlineSnapshot(`"user"`)
+    expect(revocations).toMatchInlineSnapshot(`
+      [
+        "/oauth2/revoke",
+      ]
+    `)
+  })
+
   test('behavior: redeems the callback of a sealed start in the object, which holds no stored sign-in', async () => {
     const result = await run([
       'const sealing = Accounts.create({',

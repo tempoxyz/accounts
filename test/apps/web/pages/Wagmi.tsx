@@ -34,6 +34,7 @@ import {
   WagmiProvider,
 } from 'wagmi'
 import { Hooks } from 'wagmi/tempo'
+import { App as Example } from '../../../../examples/wagmi/App.js'
 import * as App from '../App.js'
 
 /** The members of the instance that the page calls with no hook of wagmi. */
@@ -49,7 +50,11 @@ export async function start() {
     <React.StrictMode>
       <WagmiProvider config={config}>
         <QueryClientProvider client={new QueryClient()}>
-          <Page instance={instance} />
+          {App.query.get('example') === '1' ? (
+            <Example />
+          ) : (
+            <Page instance={instance} />
+          )}
         </QueryClientProvider>
       </WagmiProvider>
     </React.StrictMode>,

@@ -35,9 +35,13 @@ import type {
  * otherwise. It redeems the code once, however often the page calls it. With the default store,
  * it sends the code exchange at once, from the tab's copy of the verifier, before IndexedDB returns
  * the rest of the redirect's state. It removes the redirect's state beside the code exchange, and a
- * failed removal rejects. A callback that denies the
+ * failed removal rejects. It removes the callback parameters from the URL and keeps the app’s
+ * `history.state`. A callback that denies the
  * redirect, such as `error=access_denied`, throws a `RequestError` with that `code` and status 0.
- * The result carries an access key when `start` received `accessKey`.
+ * For an unsolicited code, cleanup keeps only the registered callback parameters present in the URL.
+ * A callback with stored state but no code, error, or guest selection throws a `RequestError` with
+ * `invalid_request` and the `field` `code`. The result carries an access key when `start`
+ * received `accessKey`.
  *
  * If the tab redeemed its code and `store` holds no state of the redirect, such as after another
  * tab completed it, it revokes the code's refresh token and throws a `RequestError` with
@@ -183,16 +187,113 @@ export function complete(
     ]
     if (mine || url.searchParams.has('code')) {
       const clean = new URL(url)
+      // Count only registered values, in one pass over the incoming query.
+      const received = new Map<string, Map<string, number>>()
+      if (!mine) {
+        for (const [name, value] of registered) {
+          if (!callback.includes(name)) continue
+          const counts = received.get(name)
+          if (counts) counts.set(value, 0)
+          else received.set(name, new Map([[value, 0]]))
+        }
+        if (received.size > 0)
+          for (const [name, value] of url.searchParams) {
+            const counts = received.get(name)
+            if (!counts) continue
+            const count = counts.get(value)
+            if (count !== undefined) counts.set(value, count + 1)
+          }
+      }
       for (const name of callback) {
         clean.searchParams.delete(name)
-        for (const value of registered.getAll(name))
+        const counts = received.get(name)
+        for (const value of registered.getAll(name)) {
+          // An issuer can replace a registered value. On an unsolicited return, restore
+          // at most the number of copies of each registered value the page received.
+          if (counts) {
+            const count = counts.get(value)
+            if (!count) continue
+            counts.set(value, count - 1)
+          }
           clean.searchParams.append(name, value)
+        }
       }
-      window.history.replaceState(
-        null,
-        '',
-        clean.pathname + clean.search + clean.hash,
-      )
+      const path = clean.pathname + clean.search + clean.hash
+      try {
+        let state: unknown = window.history.state
+        // The Pages Router replays both URLs on Back. Its internal route can differ from the visible path.
+        if (
+          state &&
+          typeof state === 'object' &&
+          '__N' in state &&
+          state.__N === true
+        ) {
+          let route = clean
+          if ('url' in state && typeof state.url === 'string') {
+            try {
+              route = new URL(state.url, url)
+            } catch {
+              // An unusable internal route falls back to the clean visible URL.
+            }
+          }
+          if (route !== clean) {
+            for (const name of callback) {
+              // Only remove values the visible URL lost. Rewrites can add their own route parameters.
+              const removed = new Map<string, number>()
+              for (const value of url.searchParams.getAll(name))
+                removed.set(value, (removed.get(value) ?? 0) + 1)
+              const kept = new Map<string, number>()
+              for (const value of clean.searchParams.getAll(name)) {
+                kept.set(value, (kept.get(value) ?? 0) + 1)
+                const n = removed.get(value)
+                if (n === 1) removed.delete(value)
+                else if (n) removed.set(value, n - 1)
+              }
+              if (!removed.size) continue
+              const values = route.searchParams.getAll(name)
+              route.searchParams.delete(name)
+              for (const value of values) {
+                // A rewrite can repeat a callback value. Keep only its registered copies.
+                if (removed.has(value)) {
+                  const n = kept.get(value)
+                  if (!n) continue
+                  kept.set(value, n - 1)
+                }
+                route.searchParams.append(name, value)
+              }
+            }
+          }
+          state = {
+            ...state,
+            as: path,
+            url: route.pathname + route.search + route.hash,
+          }
+        }
+        // The App Router treats its own state as an internal update. Let it adopt the URL first.
+        const appRouter =
+          state &&
+          typeof state === 'object' &&
+          '__NA' in state &&
+          state.__NA === true
+        if (appRouter) window.history.replaceState(null, '', path)
+        try {
+          window.history.replaceState(state, '', path)
+        } catch (error) {
+          // Once the URL is clean, restoring custom fields is best effort.
+          if (!appRouter) {
+            // Same-origin code can mutate the in-memory state after the browser stored its copy.
+            if (
+              !(error instanceof DOMException) ||
+              error.name !== 'DataCloneError'
+            )
+              throw error
+            window.history.replaceState(null, '', path)
+          }
+        }
+      } catch (error) {
+        await discard(auth, early)
+        throw error
+      }
     }
 
     // A denial of this page's redirect throws, so the app never mistakes it for a page load
@@ -210,7 +311,7 @@ export function complete(
       if (silent && SignIn.interactive(error)) SignIn.markSilent(error)
       throw error
     }
-    if (!url.searchParams.has('code') || !stored) {
+    if (!stored) {
       await removed
       // The code of a redirect of an earlier version stays unredeemed, so the app signs in again.
       if (legacy && url.searchParams.has('code')) {
@@ -226,11 +327,7 @@ export function complete(
       // A callback of a redirect that this tab started, whose state the store lost, such as a store
       // in memory that the page load emptied, is a sign-in that no session keeps. A crafted link
       // carries no such mark. The code stays unredeemed, so the session stays as it was.
-      if (
-        started !== undefined &&
-        stored == null &&
-        url.searchParams.has('code')
-      )
+      if (started !== undefined && url.searchParams.has('code'))
         throw new RequestError({
           code: 'invalid_request',
           field: 'state',
@@ -422,6 +519,8 @@ export declare namespace createUrl {
       : addressed extends true
         ? Pending.Addressed
         : Pending.Pending
+    /** @internal Rebuilds a request whose saved login hint expired before navigation. */
+    refresh?: (() => Promise<string> | undefined) | undefined
     /** Where to send the browser. */
     url: string
   }
@@ -732,10 +831,13 @@ async function redeem(auth: Config, options: redeem.Options) {
       throw new RequestError({
         cause: error,
         code: error.code,
+        field: error.field,
         message:
           'Invalid code: the code is wrong, expired, or already redeemed. Start sign-in again.',
+        meta: error.meta,
         signedIn: true,
         status: error.status,
+        uri: error.uri,
       })
     // The issuer refuses the client authentication of a confidential app, such as a rotated secret,
     // with `invalid_client` and a description that names no fix.
@@ -809,7 +911,7 @@ declare namespace redeem {
  */
 async function finish_revoke(auth: Config, options: finish.Options) {
   try {
-    return finish(options)
+    return finish({ ...options, auth })
   } catch (error) {
     // A failed revocation leaves a refresh token that nothing holds, so the refusal stays the error.
     const { refresh_token } = options.body
@@ -844,9 +946,9 @@ function finish(
       accessKey: latest,
       chainId: _chainId,
       challenge: challenged,
-      clientId,
+      clientId: pendingClient,
       configured: _configured,
-      issuer: _issuer,
+      issuer: pendingIssuer,
       key: earlier,
       lifetime,
       organization,
@@ -855,6 +957,7 @@ function finish(
       responseMode: _responseMode,
       silent: _silent,
       state: _state,
+      tokenIssuer,
       verifier: _verifier,
       ...material
     } = options.pending as finish.Options['pending'] & {
@@ -862,6 +965,10 @@ function finish(
       key?: 'address' | false | undefined
       resources?: readonly string[] | undefined
     }
+    const clientId = options.auth?.clientId ?? pendingClient
+    const issuer = options.auth
+      ? Api.issuer(options.auth)
+      : (tokenIssuer ?? pendingIssuer)
     const kind = latest ?? earlier
     const authorization = ((): ReturnType<typeof finish> => {
       // `pending.accessKey` decides both the type and the runtime value of the result.
@@ -870,7 +977,7 @@ function finish(
         return {
           ...tokens,
           ...Api.challengeSignature(body, { challenged }),
-          user: Api.user(tokens, { clientId }),
+          user: Api.user(tokens, { clientId, issuer }),
         }
       }
       if (!body.account || !body.key_authorization)
@@ -895,7 +1002,7 @@ function finish(
             account: body.account,
             keyAuthorization: body.key_authorization,
           }),
-          user: Api.user(tokens, { clientId }),
+          user: Api.user(tokens, { clientId, issuer }),
         }
       }
       const authorization = ApiAccount.authorization(
@@ -910,6 +1017,7 @@ function finish(
         {
           challenged,
           clientId,
+          issuer,
           material,
           signer: AccessKey.own(options.accessKey),
         },
@@ -950,6 +1058,8 @@ declare namespace finish {
   type Options = {
     /** The access key that the app passed to `createUrl`, if any. */
     accessKey?: handleCallback.Supplied | undefined
+    /** The instance that exchanged the code. Posted results use the pending request. */
+    auth?: Config | undefined
     /** The token response of the redeemed code. */
     body: Api.TokenResponse
     /** The redirect's state, whose material the authorization's access key holds. */
@@ -1039,7 +1149,7 @@ export async function start(
   // Each redirect has its own entry, so the index of pending redirects removes the expired ones that
   // no callback completed. The URL's request runs before the lock, so a stalled request in one tab
   // never holds the lock that every other tab's start waits for.
-  const { pending, url } = await createUrl(auth, options)
+  const { pending, refresh, url } = await createUrl(auth, options)
   // The default store never expires an entry, so an entry without its index row stays. Tabs that
   // start at once each rewrite the index, so the browser's lock runs the rewrites of the default
   // store one at a time. A custom store, which may expire entries, takes no lock, so a stalled
@@ -1087,8 +1197,10 @@ export async function start(
     const failed = results.find((result) => result.status === 'rejected')
     if (failed) throw failed.reason
   })
+  const refreshed = refresh?.()
+  const target = refreshed ? await refreshed : url
   Verifier.save(auth, pending)
-  window.location.assign(url)
+  window.location.assign(target)
 }
 
 export declare namespace start {

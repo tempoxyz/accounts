@@ -421,8 +421,16 @@ export function create(options: create.Options): create.ReturnType {
       await hooks?.()
     })().catch(() => undefined)
   }
-  if (channel)
-    channel.onmessage = (event: MessageEvent<Message>) => receive(event.data)
+  // The instance keeps its listener alive through the connection. The browser keeps the channel
+  // alive while it has a listener, so the channel must not hold the connection back.
+  const connection = channel && { channel, receive }
+  if (connection) {
+    if (typeof WeakRef === 'function')
+      listen(connection.channel, { ref: new WeakRef(connection) })
+    else
+      connection.channel.onmessage = (event: MessageEvent<Message>) =>
+        receive(event.data)
+  }
   // Without a page's channel, other instances in the process on the same store hear each saved
   // change directly, so one instance's sign-out empties the others' sessions at once, as across tabs.
   // The store holds `receive` weakly, and the `post` that it returns holds `receive` while the
@@ -433,7 +441,7 @@ export function create(options: create.Options): create.ReturnType {
       : undefined
   /** Posts `message` to the instance's other tabs, and to the other instances on the store. */
   const broadcast = (message: Message) => {
-    channel?.postMessage(message)
+    connection?.channel.postMessage(message)
     post?.(message)
   }
   const actor = enabled
@@ -688,15 +696,17 @@ export function create(options: create.Options): create.ReturnType {
   function startHydrate(
     actor: machines.session.Actor,
     writes: ReturnType<typeof queue>,
+    onRead?: () => void,
   ): Promise<Session.Any | undefined> {
     if (hydrating === 'read') return Promise.resolve(undefined)
+    if (hydrating) return hydrating
     // After a change, such as a sign-in, `hydrate` keeps the instance's newer session, so a read
     // that starts then sets nothing, and none runs.
-    if (!hydrating && actor.getSnapshot().context.version > 0) {
+    if (actor.getSnapshot().context.version > 0) {
       hydrating = 'read'
       return Promise.resolve(undefined)
     }
-    hydrating ??= (async () => {
+    hydrating = (async () => {
       // The stored chain selection loads beside the session, so the session selects the access
       // key of the instance's chain. After a failed read of the selection, the chain can still
       // change, so the session stays as the store holds it.
@@ -739,6 +749,7 @@ export function create(options: create.Options): create.ReturnType {
       hydrating = 'read'
       return stored?.session
     })()
+    onRead?.()
     return hydrating
   }
 
@@ -749,13 +760,13 @@ export function create(options: create.Options): create.ReturnType {
    * the stored session when the call awaited the read, which then holds the store's latest copy, or
    * `undefined` otherwise.
    */
-  async function hydrate(): Promise<
-    { stored: Session.Any | undefined } | undefined
-  > {
+  async function hydrate(
+    onRead?: () => void,
+  ): Promise<{ stored: Session.Any | undefined } | undefined> {
     if (!actor) return undefined
     if (!writes) return undefined
     if (hydrating === 'read') return undefined
-    const attempt = startHydrate(actor, writes)
+    const attempt = startHydrate(actor, writes, onRead)
     return await attempt.then(
       (stored) => ({ stored }),
       (error: unknown) => {
@@ -2241,7 +2252,7 @@ export function create(options: create.Options): create.ReturnType {
     if (!actor) return undefined
     // A failed read rejects, so the status stays `pending`. A device's secure store fails while
     // the device is locked, and a returning user never shows as signed out.
-    await hydrate()
+    await hydrate(options.onRead)
     const session = context().session
     // Another context can save the user's newer session after `load` emptied an expired one here,
     // and that session can expire too. It then replaces the session that the next authorization renews.
@@ -4131,6 +4142,8 @@ export declare namespace create {
        */
       expired?: 'empty' | 'keep' | 'show' | undefined
       locked?: boolean | undefined
+      /** Runs only when this load starts the initial store read. */
+      onRead?: (() => void) | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * Runs `fn` while no other run of the same session's `exclusive` does, also in another tab of a
@@ -4491,6 +4504,33 @@ async function fromSaved(
     ...(accessKeys ? { accessKeys } : {}),
     ...(deserialized ? { account: deserialized } : {}),
   } as Session.Any)
+}
+
+/**
+ * Listens outside the instance's scope, so the callback holds only a weak reference to it.
+ * A message can arrive after collection but before the finalizer runs.
+ */
+function listen(channel: BroadcastChannel, options: listen.Options) {
+  const { ref } = options
+  const registry =
+    typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry<BroadcastChannel>((channel) => channel.close())
+      : undefined
+  // The caller just made the weak reference, so its target lives through this job.
+  registry?.register(ref.deref()!, channel, channel)
+  channel.onmessage = (event: MessageEvent<Message>) => {
+    const connection = ref.deref()
+    if (connection) return connection.receive(event.data)
+    registry?.unregister(channel)
+    channel.close()
+  }
+}
+
+declare namespace listen {
+  type Options = {
+    /** The connection that the instance keeps alive while it can receive messages. */
+    ref: WeakRef<{ receive: (data: unknown) => void }>
+  }
 }
 
 /**

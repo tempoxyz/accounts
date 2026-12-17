@@ -197,6 +197,7 @@ export function passkey(options: passkey.Options = {}) {
          * Registers a new passkey for the signed-in user, with the plugin's `createFn` and `getFn`, and returns
          * its `address` and `id`. The new passkey owns an account of its own. Leaves the session as
          * it is. Call it from a click, since the user approves two prompts.
+         * Without `accessKey`, the call uses the optional `chain` and does not wait for the stored chain.
          *
          * After a `signOut` without `everywhere`, or one with it that rejects or whose logout has
          * no answer yet, such as after a reload during it, and before the next sign-in, the call throws `session_required` before any request or prompt, also in a new
@@ -259,7 +260,9 @@ export function passkey(options: passkey.Options = {}) {
          *     token the call revokes. Sign in with the new passkey.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. If the last request receives no response, Tempo
-         *   ID can hold the passkey, so the authenticator keeps it.
+         *   ID can hold the passkey, so the authenticator keeps it. A page of no first-party app
+         *   receives no CORS grant, so its options request also receives no response, and the
+         *   message names that cause.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out, or when another passkey prompt of the page is pending. The session
          *   does not change.
@@ -310,13 +313,14 @@ export function passkey(options: passkey.Options = {}) {
                 'Invalid account: a passkey registration creates a Tempo Account, which `account: false` creates none of. Create the instance without `account`.',
               status: 0,
             })
-          // The access key names the instance's chain, so the stored selection loads beside the read
-          // of the mark. A failed read keeps the chain. The change starts before both reads, so a
-          // sign-out that completes during a read or a prompt overtakes the registration.
-          const reading = context.chain.load().then(
-            () => undefined,
-            (error: unknown) => ({ error }),
-          )
+          // Only an access key needs the stored chain. Load it beside the sign-out mark.
+          const reading =
+            parameters.accessKey === undefined
+              ? Promise.resolve(undefined)
+              : context.chain.load().then(
+                  () => undefined,
+                  (error: unknown) => ({ error }),
+                )
           const loading = reading.then(() => undefined)
           const change = context.session.change({ loading })
           const [signedOut, read] = await Promise.all([
@@ -497,6 +501,7 @@ export function passkey(options: passkey.Options = {}) {
                   mediation: parameters.mediation,
                   organization: parameters.organization,
                   select: selecting,
+                  user: () => SignIn.cancellationUser(context.session),
                 },
               ),
             )
@@ -598,14 +603,16 @@ export function passkey(options: passkey.Options = {}) {
          *   - `passkey_not_permitted`: No realm's relying party covers both the page and Tempo ID.
          *   - `invalid_origin`: The page's origin is missing, or is no redirect URI's origin.
          *   - `rejected`: The app is not a first-party app, or is a native app, which signs in
-         *     through `redirect.signIn`.
+         *     through `redirect.signIn`. On a page, the browser refuses the response of an app
+         *     that is not first-party, so the call throws with `status` 0 instead.
          * @throws {Accounts.RequestError} When Tempo ID refuses the authorization. The user is
          *   signed in, and `signedIn` is `true`.
          *   - `foreign_account`: The access key names a Tempo Account that is not the user's.
          *   - `invalid_origin`: The request came from an origin other than the redirect URI's.
          *   - `rejected`: Tempo ID refused the app or its request, or the user holds no Tempo
          *     Account.
-         *   - `webauthn_required`: Another passkey owns the Tempo Account. Authorize through
+         *   - `webauthn_required`: Another passkey owns the Tempo Account, or the prompt that
+         *     signs the access key failed while the session holds another user. Authorize through
          *     `redirect.signIn`.
          * @throws {Accounts.RequestError} When Tempo ID refuses the access key.
          *   - `invalid_chain`, `missing_key`, `missing_permissions`, `invalid_public_key`,
@@ -619,7 +626,7 @@ export function passkey(options: passkey.Options = {}) {
          *     carries the access key.
          *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
          *     33658.
-         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative. The call
+         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits. The call
          *     throws before the request that carries the access key.
          *   - `duplicate_scope` or `invalid_recipients` with status 0: Two `accessKey.scopes`
          *     name one call on a target, or `spenders` or a scope's `recipients` hold the zero
@@ -639,6 +646,7 @@ export function passkey(options: passkey.Options = {}) {
          *     scope.
          *   - `organization_membership_required`: The user is not a member of `organization`,
          *     which `meta.organization` names.
+         *   - `sso_required`: The organization in `meta.organization` requires enterprise SSO.
          * @throws {Accounts.RequestError} With `invalid_field`, `rate_limited`,
          *   `upstream_unavailable`, or `unexpected`, when a field is missing or malformed, such as
          *   a padded `credentialId`, or a retry later may succeed.
@@ -648,10 +656,14 @@ export function passkey(options: passkey.Options = {}) {
          *   authorization, saves no new session, and empties the current one.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. Before the sign-in verifies, `signedIn` is
-         *   `false` and the session does not change.
+         *   `false` and the session does not change. A page of no first-party app receives no
+         *   CORS grant, so its options request also receives no response, and the message names
+         *   that cause.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out, or when another passkey prompt of the page is pending, such as at a
-         *   second click. That prompt continues. The session does not change.
+         *   second click. That prompt continues. The session does not change. This also applies to
+         *   the prompt that signs the access key with the passkey of the sign-in, unless the
+         *   session holds another user.
          * @throws {Error} With the reason of `signal`, or an `AbortError` where the signal has no
          *   reason, when `signal` aborts before or during the passkey prompt. The session does
          *   not change.
@@ -759,7 +771,8 @@ export function passkey(options: passkey.Options = {}) {
                     signal.aborted &&
                     path.endsWith('/v1/auth/passkey/options')
                   )
-                    throw reason()
+                    // Identify this cancellation through the transport error, even without a native reason.
+                    throw signal
                   return (config.fetch ?? fetch)(input, init)
                 },
               }
@@ -777,11 +790,14 @@ export function passkey(options: passkey.Options = {}) {
             mediation: parameters.mediation,
             organization: parameters.organization,
             select: selecting,
+            user: () => SignIn.cancellationUser(context.session),
           }).catch((error: unknown) =>
             // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
             // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.
             change.fail(
-              signal?.aborted && !(error instanceof Accounts.RequestError)
+              signal?.aborted &&
+                (!(error instanceof Accounts.RequestError) ||
+                  error.cause === signal)
                 ? reason()
                 : error,
             ),
@@ -912,8 +928,10 @@ export declare namespace passkey {
       available: Promise<boolean>
       /**
        * Signs in as `passkey.signIn` does, with the handle's options, and sets the instance's
-       * session. Requests new options if the handle holds none, or if they are older than 4 minutes. A
-       * call during the passkey prompt of the handle's sign-in returns that sign-in's promise.
+       * session. Requests new options if the handle holds none, after 4 minutes, or when the
+       * access key's duration ends. A call during the prompt returns the same sign-in promise.
+       *
+       * @throws {Accounts.RequestError} With `expiry_passed` if the access key's Unix expiry has passed.
        *
        * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request receives
        *   no response, as `passkey.signIn` throws it.

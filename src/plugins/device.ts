@@ -168,6 +168,8 @@ export function device(options: device.Options = {}) {
          *
          * @throws {Accounts.RequestError} When Tempo ID refuses the code request, or the code request
          *   receives no response, as `device.signIn` lists.
+         * @throws {Accounts.RequestError} With `server_error` and the HTTP response status, when the code response holds
+         *   no device code, user code, verification URI, or positive lifetime. Check `url`.
          * @throws {Accounts.RequestError} With `invalid_public_key` and status 0, before any request,
          *   when `accessKey.publicKey` holds no uncompressed public key, such as a private key in its
          *   place. The error quotes none of the value.
@@ -375,9 +377,12 @@ export function device(options: device.Options = {}) {
          *
          * If a poll fails with a network error, a rate limit, or a server error, the wait doubles
          * until a poll is answered, and the poll continues until the code expires. The code expires
-         * after 10 minutes. If the instance signs out first, the sign-in sends no further poll. A
-         * poll in flight finishes, and the sign-out revokes the tokens of an approval that it
-         * carries. If `signal` aborts, such as at a timeout or a Ctrl+C, the sign-in sends no
+         * after 10 minutes, including the time in `onCode`.
+         *
+         * If the instance signs out first, the sign-in sends no further poll. A poll in flight
+         * finishes, and the sign-out revokes the tokens of an approval that it carries.
+         *
+         * If `signal` aborts, such as at a timeout or a Ctrl+C, the sign-in sends no
          * further poll, changes no session, and rejects with the signal's reason. A poll in flight
          * finishes, and an approval that it carries signs in.
          *
@@ -403,7 +408,7 @@ export function device(options: device.Options = {}) {
          *     carries the access key.
          *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
          *     33658.
-         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative, or a `funding`
+         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits, or a `funding`
          *     amount, currency, or token is malformed, with the `field`, such as `funding.amount`. The
          *     call throws before the request that carries the access key.
          *   - `empty_limits` or `empty_scopes` with status 0: `accessKey.limits` or
@@ -422,14 +427,17 @@ export function device(options: device.Options = {}) {
          *   receives no response, such as offline. `cause` holds the platform's error.
          * @throws {Accounts.RequestError} With `redirect_refused` and status 0, before `onCode`, when
          *   `url` answers the code request with a redirect. Set `url` to the origin of Tempo ID.
+         * @throws {Accounts.RequestError} With `server_error` and the HTTP response status, before `onCode`, when the
+         *   code response holds no device code, user code, verification URI, or positive lifetime.
+         *   Check `url`.
          * @throws {Accounts.RequestError} While the call polls, with one of the `code` values of
          *   `device.poll` from the token endpoint: `access_denied`, `expired_token`, or
          *   `invalid_grant`.
          * @throws {Accounts.RequestError} With `server_error` and status 200, after the approval, when
          *   the token response holds a key authorization that does not parse, such as of a newer
          *   signature type. The error quotes none of it. Update the package, then sign in again.
-         * @throws {Accounts.RequestError} With `expired_token`, when the call polled until
-         *   `expiresIn` passed. A poll without a response by then ends at the expiry. If the last
+         * @throws {Accounts.RequestError} With `expired_token`, when the code expires, even during `onCode` before the
+         *   first poll. A poll without a response by then ends at the expiry. If the last
          *   poll failed with a network error, a rate limit, or a server error, `cause` holds that
          *   error. Request a new code.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while this

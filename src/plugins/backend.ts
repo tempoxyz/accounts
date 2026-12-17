@@ -138,6 +138,7 @@ export function backend(options: backend.Options) {
           sessions: options.sessions({
             clientId: config.clientId,
             dpop: config.dpop,
+            issuer: config.issuer,
             scope: config.scope,
             url: config.url,
           }),
@@ -471,7 +472,7 @@ export function backend(options: backend.Options) {
                 !Api.sameAudience(firstToken, { other: provedToken }))
             )
               return first
-            await response.body?.cancel()
+            void response.body?.cancel().catch(() => undefined)
             return { response: await send(proved), sent: proved }
           }
           const tokenHeaders = await abortable(() => headers(), signal)
@@ -502,7 +503,7 @@ export function backend(options: backend.Options) {
             !Api.resendable(init.body)
           )
             return response
-          await response.body?.cancel()
+          void response.body?.cancel().catch(() => undefined)
           return (await attempt(renewed)).response
         },
         /**
@@ -518,6 +519,9 @@ export function backend(options: backend.Options) {
          * within that day still revokes the refresh token, and a later one returns `undefined`
          * without a revocation. A SIWE session returns until its `expiresAt`, without a refresh,
          * and then `undefined`.
+         *
+         * With a store that has `update`, such as `Store.memory`, expiry of a session without a
+         * refresh token keeps a new session that another instance saves under the same ID.
          *
          * With a `store` that has `lock`, such as `Store.file` or `Store.redis`, the instances on
          * the store refresh a session one at a time, so they send one refresh. With `store`, if
@@ -1210,6 +1214,8 @@ export declare namespace backend {
          * to the DPoP key of that process, which must be the same. Absent without a DPoP key.
          */
         dpop?: Accounts.Config['dpop']
+        /** Public issuer of tokens when different from the transport origin. */
+        issuer?: string | undefined
         /**
          * The scopes of the instance's tokens, separated by spaces, such as
          * `openid email offline_access`. A sign-in requests them.

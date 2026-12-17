@@ -13,6 +13,7 @@ import {
 import { Address, Base64, Bytes, Hash } from 'ox'
 import { type Config, RequestError } from './Accounts.js'
 import * as Dpop from './internal/Dpop.js'
+import * as Handler from './internal/Handler.js'
 import * as KeySet from './internal/KeySet.js'
 import * as User from './internal/User.js'
 
@@ -100,11 +101,7 @@ const screeningStates = ['blocked', 'clear', 'exit_only', 'pending'] as const
  * @example
  * ```ts
  * const verifier = AccessToken.create(Accounts.from({ clientId: 'tempo-wallet' }))
- * const [scheme, accessToken] = request.headers.get('authorization')!.split(' ')
- * const token = await verifier.verify({
- *   accessToken: accessToken!,
- *   dpop: { method: request.method, proof: request.headers.get('dpop'), scheme, url: request.url },
- * })
+ * const token = await AccessToken.verifyRequest(verifier, { request })
  * // { accessKeys: [{ account: '0x…', address: '0x…', chainId: 4217 }], accounts: ['0x…'], apiAccessKeys: [], boundTo: undefined, clientId: 'tempo-wallet', compliance: { '0x…': 'clear' }, expiresAt: 1767225600000, issuedAt: 1767225300000, proof: { expiresAt: 1767225661000, id: 'Zm9v…' }, scope: ['openid', 'email'], userId: 'user_…' }
  * ```
  */
@@ -118,7 +115,7 @@ export function create(
     throw new Error(
       'Missing `clientIds`: the configuration names no `clientId`. Name the client IDs, or set `clientId`.',
     )
-  const issuer = new URL(options.issuer ?? auth.url).origin
+  const issuer = new URL(options.issuer ?? auth.issuer ?? auth.url).origin
   // Every app can request a token for the issuer's origin, so `'any'` needs a registered resource.
   if (clientIds === 'any' && !options.audience)
     throw new Error(
@@ -256,7 +253,7 @@ export declare namespace create {
    * The configuration of Tempo ID: an instance's `config`, `Accounts.from`'s result, or only its
    * `url`, such as for an API that is no OAuth app and names `clientIds`.
    */
-  type Auth = Pick<Config, 'url'> &
+  type Auth = Pick<Config, 'issuer' | 'url'> &
     Partial<Pick<Config, 'clientId' | 'fetch' | 'keySet'>>
 
   type Options = {
@@ -498,9 +495,7 @@ export async function verifyRequest(
   options: verifyRequest.Options,
 ): Promise<create.Token | undefined> {
   const { request } = options
-  const [scheme, accessToken] = (
-    request.headers.get('authorization') ?? ''
-  ).split(' ')
+  const [scheme, accessToken] = Handler.credentials(request)
   if (!scheme || !accessToken) return undefined
   if (!['bearer', 'dpop'].includes(scheme.toLowerCase())) return undefined
 

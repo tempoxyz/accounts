@@ -1733,8 +1733,9 @@ describe('fetch', () => {
     ).toMatchInlineSnapshot(`"200 null"`)
   })
 
-  test('POST /logout answers 503, and deletes the cookies, when the end of the session that a sign-in in progress stored fails', async () => {
+  test('POST /logout ends the active session, deletes the cookies, and answers 503 when revocation of a pending session fails', async () => {
     const accounts = instance()
+    const { id } = await accounts.backend.save({ session: session() })
     const login = await accounts.handler.fetch(
       new Request(`${origin}/accounts/auth/login?returnTo=/notes`),
     )
@@ -1752,7 +1753,10 @@ describe('fetch', () => {
 
     const logout = await accounts.handler.fetch(
       new Request(`${origin}/accounts/auth/logout`, {
-        headers: { cookie: cookies(login), origin },
+        headers: {
+          cookie: `${cookies(login)}; __Host-tempo-id.sid=${id}`,
+          origin,
+        },
         method: 'POST',
       }),
     )
@@ -1768,6 +1772,9 @@ describe('fetch', () => {
         "__Host-tempo-id.return=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
       ]
     `)
+    expect(await accounts.backend.get({ id })).toMatchInlineSnapshot(
+      `undefined`,
+    )
     expect(
       Boolean(await accounts.backend.get({ id: pending })),
     ).toMatchInlineSnapshot(`true`)

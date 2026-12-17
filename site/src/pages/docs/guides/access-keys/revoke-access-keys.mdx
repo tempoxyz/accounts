@@ -59,7 +59,9 @@ export const accounts = Accounts.create({
 
 ### Change the limits
 
-<SourceLink name="updateAccessKey" path="src/plugins/dialog.ts">`dialog.updateAccessKey`</SourceLink> returns the hash of the change's transaction. Each limit sets the amount that the access key can still spend, in base units, and keeps its period. A token that the list leaves out keeps its limit. A negative limit, or two limits on one token, throws `Accounts.RequestError` with `invalid_field` before the dialog opens.
+<SourceLink name="updateAccessKey" path="src/plugins/dialog.ts">`dialog.updateAccessKey`</SourceLink> returns the hash of the change's transaction. Each limit sets the amount that the access key can still spend, in base units, and keeps its period. A token that the list leaves out keeps its limit.
+
+Pass `limits`, `scopes`, or both. If the app omits both, the call throws <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> with `invalid_field` before the dialog opens. A negative limit or a repeated token causes the same error.
 
 :::code-group
 

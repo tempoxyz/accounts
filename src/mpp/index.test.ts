@@ -1001,7 +1001,7 @@ describe('mpp', () => {
     )
   })
 
-  test("reads the registration mark of a fixed session's access key from the store of `backend({ store })` without the `viem` plugin", async () => {
+  test("reads only the fixed session's active registration mark from the store of `backend({ store })` without the `viem` plugin", async () => {
     const memory = Store.memory()
     const reads: string[] = []
     const store = Store.from({
@@ -1018,16 +1018,17 @@ describe('mpp', () => {
       url: 'http://127.0.0.1:9',
     })
 
-    // Nothing listens at the URL, so a request that the payer sends rejects with a network error.
-    await accounts
-      .mpp({ session: session({ expiry: 3600 }) })
-      .fetch('http://127.0.0.1:9/fortune')
-      .catch(() => undefined)
+    const owner = Secp256k1.randomPrivateKey()
+    const fixed = Session.from({
+      ...session({ expiry: 3600, owner }),
+      accessKeys: [session({ chainId: 4217, expiry: 3600, owner }).accessKey!],
+    })
 
-    expect(reads.map((key) => key.split(':').slice(0, 2).join(':')))
-      .toMatchInlineSnapshot(`
+    await accounts.mpp({ session: fixed }).fetch('data:text/plain,fortune')
+
+    expect(reads.map((key) => key.split(',')[0])).toMatchInlineSnapshot(`
       [
-        "tempo-id:registered",
+        "tempo-id:registered:[42431",
       ]
     `)
   })
@@ -1100,6 +1101,82 @@ describe('mpp', () => {
     )
 
     expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
+  })
+
+  test.each(['default', 'explicit'] as const)(
+    'adopts a session saved before a %s payer joins an earlier hydration',
+    async (plugin) => {
+      const memory = Store.memory()
+      const started = Promise.withResolvers<void>()
+      const gate = Promise.withResolvers<void>()
+      const store = Store.from({
+        getItem: async (key) => {
+          const snapshot = await memory.getItem(key)
+          if (key === name) {
+            started.resolve()
+            await gate.promise
+          }
+          return snapshot
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      })
+      const accounts =
+        plugin === 'explicit'
+          ? instance({ store })
+          : DefaultAccounts.create({
+              chain: 42431,
+              clientId: 'https://app.example.com',
+              store,
+              url: 'http://127.0.0.1:9',
+            })
+
+      const first = accounts
+        .fetch('data:text/plain,first')
+        .catch((error: Error) => error.name)
+      await started.promise
+      await memory.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const second = accounts.fetch('data:text/plain,second')
+      gate.resolve()
+
+      expect(await first).toMatchInlineSnapshot(`"Accounts.SignedOutError"`)
+      expect(await (await second).text()).toMatchInlineSnapshot(`"second"`)
+    },
+  )
+
+  test('reads the session only at load and under the lock when the first payment finds an expired access key', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      getItem: (key) => {
+        if (key === name) reads.push(key)
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value, options) => memory.setItem(key, value, options),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: -60 }) },
+      version: 0,
+    })
+    const accounts = DefaultAccounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts
+      .fetch('http://127.0.0.1:9/content')
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+    expect(reads.length).toMatchInlineSnapshot(`2`)
   })
 
   test('reads the stored session once before the first request of a session manager of a new instance', async () => {
@@ -3900,6 +3977,41 @@ describe('mpp', () => {
           200,
           200,
         ],
+      }
+    `)
+  })
+
+  test('signs once per request after the API supplies a DPoP nonce', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    let reads = 0
+    const accounts = instance({
+      dpop: {
+        ...dpop,
+        get privateKey() {
+          reads++
+          return dpop.privateKey
+        },
+      },
+      fetch: api.fetch,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+    const payer = accounts.mpp()
+    await payer.fetch('https://api.example.com/notes')
+
+    const before = reads
+    const response = await payer.fetch('https://api.example.com/notes')
+
+    expect({
+      privateKeyReads: reads - before,
+      requests: api.requests.length,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "privateKeyReads": 1,
+        "requests": 3,
+        "status": 200,
       }
     `)
   })

@@ -225,8 +225,8 @@ export function post(
 
 /**
  * Returns `auth` with a `fetch` that throws {@link RequestError} with status 0 and `message`
- * when the request receives no response, such as offline. The original error is its `cause`. A caller
- * after the user signs in, such as the code exchange, marks the error `signedIn` itself.
+ * when `fetch` throws synchronously or rejects. The original error is its `cause`. A caller after
+ * the user signs in, such as the code exchange, marks the error `signedIn` itself.
  */
 export function answered(
   auth: Accounts.Config,
@@ -234,15 +234,18 @@ export function answered(
 ): Accounts.Config {
   return {
     ...auth,
-    fetch: ((input, init) =>
-      (auth.fetch ?? globalThis.fetch)(input, init).catch((error: unknown) => {
+    fetch: (async (input, init) => {
+      try {
+        return await (auth.fetch ?? globalThis.fetch)(input, init)
+      } catch (error) {
         throw new RequestError({
           cause: error,
           code: 'server_error',
           message: options.message,
           status: 0,
         })
-      })) satisfies typeof globalThis.fetch,
+      }
+    }) satisfies typeof globalThis.fetch,
   }
 }
 
@@ -264,7 +267,7 @@ export async function clientAuthentication(
   if (auth.clientAssertion)
     return {
       client_assertion: await auth.clientAssertion({
-        audience: auth.url.replace(/\/+$/, ''),
+        audience: auth.issuer ? issuer(auth) : auth.url.replace(/\/+$/, ''),
         clientId: auth.clientId,
       }),
       client_assertion_type: clientAssertionType,
@@ -421,14 +424,64 @@ export async function tokenHeaders(
 }
 
 /**
+ * Reads an error parameter (RFC 9110 §11.2). A comma in a quoted value never
+ * starts another parameter. Without an error, the caller can inspect the body.
+ */
+function challengeError(response: Response, expected: string) {
+  const header = response.headers.get('www-authenticate') ?? ''
+  const delimiters = /[",]/g
+  const quotedDelimiters = /["\\]/g
+  let found = false
+  let scheme: string | undefined
+  let start = 0
+  while (start < header.length) {
+    const index = delimiters.test(header)
+      ? delimiters.lastIndex - 1
+      : header.length
+    if (header[index] === '"') {
+      // Skip quoted pairs and commas until the closing quote.
+      quotedDelimiters.lastIndex = index + 1
+      while (quotedDelimiters.test(header)) {
+        if (header[quotedDelimiters.lastIndex - 1] === '"') break
+        quotedDelimiters.lastIndex++
+      }
+      if (!quotedDelimiters.lastIndex) break
+      delimiters.lastIndex = quotedDelimiters.lastIndex
+      continue
+    }
+    const part = header.slice(start, index).trim()
+    start = index + 1
+    // A parameter continues the last challenge. Only a scheme starts a new one, even
+    // when the parameter has spaces before its equals sign.
+    const challenge = /^([!#$%&'*+.^_\x60|~\w-]+)(?:[ \t]+(?=[^= \t])|$)/.exec(
+      part,
+    )
+    if (challenge) scheme = challenge[1]!.toLowerCase()
+    if (expected === 'use_dpop_nonce' && scheme !== 'dpop') continue
+    const parameter = part.slice(challenge?.[0].length ?? 0)
+    const prefix = /^error[ \t]*=[ \t]*/i.exec(parameter)
+    if (!prefix) continue
+    const match = /^(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_\x60|~\w-]+))$/.exec(
+      parameter.slice(prefix[0].length),
+    )
+    if (match) {
+      found = true
+      const value = match[2] ?? match[1]!.replace(/\\(.)/g, '$1')
+      if (value.toLowerCase() === expected) return true
+    }
+  }
+  return found ? false : undefined
+}
+
+/**
  * Returns the nonce that the response requires in the next DPoP proof: the `DPoP-Nonce` header of
- * a status 401 with a `WWW-Authenticate` challenge that names `use_dpop_nonce` (RFC 9449 §9).
+ * a status 401 with a `DPoP` challenge that names `use_dpop_nonce` (RFC 9449 §9).
+ * Permits spaces and tabs around the challenge separator (RFC 9110 §11.2).
  * Returns `undefined` for any other response.
  */
 export function dpopNonce(response: Response) {
   if (response.status !== 401) return undefined
-  const challenge = response.headers.get('www-authenticate') ?? ''
-  if (!/\berror="?use_dpop_nonce"?/i.test(challenge)) return undefined
+  if (!challengeError(response, 'use_dpop_nonce')) return undefined
   return response.headers.get('dpop-nonce') || undefined
 }
 
@@ -542,7 +595,7 @@ export async function tokenFetch(
       (!changes && !resendable(body))
     )
       return final(response, { integrity, redirected: redirects > 0 })
-    await response.body?.cancel()
+    void response.body?.cancel().catch(() => undefined)
     // The message never names the URL: its userinfo, query, or fragment can hold a token.
     const next = (() => {
       try {
@@ -990,7 +1043,8 @@ export function expired(token: string) {
 
 /**
  * Returns whether the response refuses its request's access token: status 401, with a
- * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1). Without a readable
+ * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1).
+ * Permits spaces and tabs around the challenge separator (RFC 9110 §11.2). Without a readable
  * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refuses it too,
  * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`, and so does a JSON-RPC
  * error whose `data.reason` is `invalid_token`, as the relay route answers. The read takes a clone, so
@@ -1002,9 +1056,8 @@ export async function refusesToken(response: Response) {
   // A page reads no header of a cross-origin response that the API does not expose, but it reads
   // the body. A challenge without `error`, such as `Bearer resource_metadata="…"`, leaves the
   // decision to the body.
-  const challenge = response.headers.get('www-authenticate') ?? ''
-  if (/\berror=/i.test(challenge))
-    return /\berror="?invalid_token"?/i.test(challenge)
+  const challenge = challengeError(response, 'invalid_token')
+  if (challenge !== undefined) return challenge
   if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
     return false
   const body = await readBody(response)
@@ -1090,7 +1143,7 @@ async function readBody(response: Response): Promise<unknown> {
  * once.
  */
 export function resendable(body: RequestInit['body']) {
-  return (
+  if (
     body === undefined ||
     body === null ||
     typeof body === 'string' ||
@@ -1100,6 +1153,16 @@ export function resendable(body: RequestInit['body']) {
     body instanceof FormData ||
     body instanceof URLSearchParams
   )
+    return true
+
+  // An iframe has its own ArrayBuffer constructor. The getter checks the buffer itself, unlike
+  // a string tag, which a stream can also supply.
+  try {
+    Reflect.get(ArrayBuffer.prototype, 'byteLength', body)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -1159,9 +1222,13 @@ export async function dpop(
  * authentication, and returns the `request_uri` that `/oauth2/authorize` takes in their place. A push
  * without a response, such as offline, throws `Accounts.RequestError` with status 0.
  */
-export async function par(auth: Accounts.Config, parameters: URLSearchParams) {
-  const body = new URLSearchParams(parameters)
-  for (const [name, value] of Object.entries(await clientAuthentication(auth)))
+export async function par(
+  auth: Accounts.Config,
+  parameters: () => URLSearchParams,
+) {
+  const authentication = await clientAuthentication(auth)
+  const body = new URLSearchParams(parameters())
+  for (const [name, value] of Object.entries(authentication))
     body.set(name, value)
 
   // Only a fetch that rejects is a push without a response. A fault in the client assertion keeps
@@ -1400,12 +1467,33 @@ export type TokenResponse = {
 }
 
 /**
+ * Pins the client and issuer through issuance, validation and revocation. Keep the
+ * instance's live chain getter, configured chain symbol and redaction hooks.
+ */
+export function grantConfig(instance: Accounts.Config): Accounts.Config {
+  return Object.defineProperties(
+    {},
+    {
+      ...Object.getOwnPropertyDescriptors(instance),
+      clientId: { enumerable: true, value: instance.clientId },
+      issuer: { enumerable: true, value: instance.issuer },
+      url: { enumerable: true, value: instance.url },
+    },
+  ) as Accounts.Config
+}
+
+/** Returns the public issuer origin, which can differ from the instance's transport URL. */
+export function issuer(auth: Pick<Accounts.Config, 'issuer' | 'url'>) {
+  return new URL(auth.issuer ?? auth.url).origin
+}
+
+/**
  * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse, whose
- * `exp` passed more than `expirySkew` ago, or whose `aud` names an app other than
+ * issuer, audience or expiry does not match the sign-in, or whose `aud` names an app other than
  * `options.clientId` throws `server_error` with status 200, since the response arrived.
  */
 export function user(tokens: Tokens, options: user.Options = {}): User {
-  const { clientId } = options
+  const { clientId, issuer } = options
   // The parser's error quotes the claims, which are part of the token, so the refusal quotes none
   // of them and has no `cause`.
   const claims = (() => {
@@ -1416,7 +1504,8 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
           'Invalid ID token: the response holds no ID token whose claims parse. Sign in again.',
         status: 200,
       })
-    const payload = tokens.idToken?.split('.')[1] ?? ''
+    if (typeof tokens.idToken !== 'string') throw refusal()
+    const payload = tokens.idToken.split('.')[1] ?? ''
     if (!segment.test(payload)) throw refusal()
     const parsed = (() => {
       try {
@@ -1429,9 +1518,26 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
     if (
       typeof parsed !== 'object' ||
       parsed === null ||
-      typeof (parsed as { sub?: unknown }).sub !== 'string'
+      typeof (parsed as { sub?: unknown }).sub !== 'string' ||
+      (issuer !== undefined &&
+        (!('exp' in parsed) ||
+          typeof parsed.exp !== 'number' ||
+          !Number.isFinite(parsed.exp) ||
+          !('aud' in parsed) ||
+          !clientId))
     )
       throw refusal()
+    if (issuer !== undefined) {
+      if (!('iss' in parsed) || typeof parsed.iss !== 'string') throw refusal()
+      if (parsed.iss !== issuer)
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            'Invalid ID token: the issuer differs from the expected origin. Check the `issuer` and `url` settings.',
+          status: 200,
+        })
+    }
+
     return parsed as Record<string, unknown> & {
       aud?: unknown
       email: string
@@ -1441,12 +1547,12 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
   })()
 
   // Tempo ID sets `exp` and `aud` in each ID token. A token that names another app, or that
-  // expired, names no user of this sign-in. A device clock that runs fast keeps a fresh token
-  // for `expirySkew`, as in `expired`.
+  // expired, names no user of this sign-in. Only a local read outside sign-in allows clock skew.
   if (
     claims.exp !== undefined &&
     (typeof claims.exp !== 'number' ||
-      claims.exp * 1_000 + expirySkew <= Date.now())
+      claims.exp * 1_000 + (issuer === undefined ? expirySkew : 0) <=
+        Date.now())
   )
     throw new RequestError({
       code: 'server_error',
@@ -1503,6 +1609,8 @@ export declare namespace user {
      * Absent, `user` reads an ID token of any `aud`.
      */
     clientId?: string | undefined
+    /** Expected origin at sign-in. Requires an unexpired token for this issuer and app. */
+    issuer?: string | undefined
   }
 }
 
@@ -1538,7 +1646,9 @@ export function tokens(
   return {
     accessToken: response.access_token,
     expiresAt: start + response.expires_in * 1000,
-    idToken: response.id_token,
+    // A refresh can omit the ID token. Only a string can replace the session's earlier token.
+    idToken:
+      typeof response.id_token === 'string' ? response.id_token : undefined,
     receivedAt,
     refreshToken: response.refresh_token,
   }
@@ -1614,13 +1724,13 @@ export declare namespace signedIn {
  */
 export function withoutAccessKey(
   body: Omit<Headless, 'type'>,
-  options: challengeSignature.Options & tokens.Options = {},
+  options: challengeSignature.Options & tokens.Options & user.Options = {},
 ): WithoutAccessKey {
   const tokens_ = headlessTokens(body.tokens, { sentAt: options.sentAt })
   return {
     ...tokens_,
     ...challengeSignature(body, options),
-    user: user(tokens_),
+    user: user(tokens_, options),
   }
 }
 

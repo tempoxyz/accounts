@@ -5,6 +5,7 @@
  * A virtual authenticator of the browser holds each passkey, and answers each ceremony.
  * @module
  */
+import * as Assert from 'node:assert/strict'
 import type { Page } from '@playwright/test'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
@@ -81,6 +82,11 @@ async function sent(page: Page) {
   expect(await Chain.balance({ address: recipient, token: Chain.ousd })).toBe(
     2_500_000n,
   )
+}
+
+/** Compares one JSON value with its inline snapshot. Playwright stores text snapshots in separate files. */
+function snapshot(value: unknown, expected: string) {
+  Assert.strictEqual(JSON.stringify(value), expected)
 }
 
 /** Returns the number of assertions that the one passkey of `authenticator` signed. */
@@ -425,6 +431,76 @@ test.describe('custom', () => {
       })
     })
 
+    for (const kind of ['duration', 'timestamp'] as const)
+      test(`discards prepared options when the access key's ${kind} expires`, async ({
+        authenticator,
+        capture,
+        code,
+        email,
+        page,
+      }) => {
+        await Web.enroll(page, { authenticator, capture, code, email })
+        await Playwright.run(page, { name: 'Sign out everywhere' })
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await page.goto(
+          Web.url({
+            accessKey: {
+              expiry:
+                kind === 'duration' ? '5s' : Math.floor(Date.now() / 1000) + 12,
+            },
+            clientId: Apps.web.clientIdSign,
+          }),
+        )
+        const requests = ceremonies(page)
+        const before = await signed(authenticator)
+
+        await test.step('waits for the requested access key to expire', async () => {
+          const [response, prepared] = await Promise.all([
+            page.waitForResponse(
+              (response) =>
+                response.request().method() === 'POST' &&
+                response.url() ===
+                  new URL('/v1/auth/passkey/options', TempoId.url).href,
+            ),
+            Playwright.run(page, { name: 'Prepare a passkey sign-in' }),
+          ])
+          snapshot(prepared.state, '"fulfilled"')
+          snapshot(prepared.value.available, 'true')
+          snapshot(response.ok(), 'true')
+          const request = response.request().postDataJSON()
+          const expiry = Number(
+            request.continue.authorize.key_authorization.expiry,
+          )
+          snapshot(Number.isFinite(expiry), 'true')
+          await expect
+            .poll(() => Date.now(), { timeout: 20_000 })
+            .toBeGreaterThanOrEqual(expiry * 1000)
+          snapshot(requests.splice(0), '["POST /v1/auth/passkey/options"]')
+          await capture('prepared access key expired')
+        })
+
+        await test.step('signs in only with a fresh expiry', async () => {
+          const result = await Playwright.run(page, {
+            name: 'Sign in with the prepared passkey',
+          })
+          if (kind === 'duration') {
+            snapshot(result.state, '"fulfilled"')
+            snapshot(result.value.email === email, 'true')
+            snapshot(
+              requests,
+              '["POST /v1/auth/passkey/options","POST /v1/auth/passkey/verify"]',
+            )
+            expect(await signed(authenticator)).toBeGreaterThan(before!)
+          } else {
+            snapshot(result.state, '"rejected"')
+            snapshot(result.value.reason, '"expiry_passed"')
+            snapshot(requests, '[]')
+            snapshot((await signed(authenticator)) === before, 'true')
+          }
+          await capture('sign-in result')
+        })
+      })
+
     test('offers every passkey after a sign-out that keeps the session of Tempo ID, also through a prepared sign-in', async ({
       authenticator,
       capture,
@@ -549,6 +625,111 @@ test.describe('custom', () => {
         await capture('signed in')
       })
     })
+
+    for (const [authorization, switched] of [
+      ['inline', false],
+      ['inline', true],
+      ['separate', false],
+      ['separate', true],
+    ] as const) {
+      test(`closes the access key prompt of the ${authorization} authorization after the session user ${switched ? 'changes' : 'stays the same'}`, async ({
+        authenticator,
+        capture,
+        code,
+        email,
+        page,
+      }) => {
+        await Web.enroll(page, { authenticator, capture, code, email })
+        await page.reload()
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        const original = await Playwright.run(page, { name: 'Session' })
+
+        await page.route(`${TempoId.url}/v1/auth/passkey/options`, (route) => {
+          const body = route.request().postDataJSON()
+          const { authorize } = body.continue
+          // An app-only sign-in returns signed_in, so the SDK posts its authorization separately.
+          // For the inline route, a witness asks Tempo ID for a second assertion instead.
+          if (authorization === 'separate')
+            body.continue = { client_id: authorize.client_id, type: 'app' }
+          else authorize.key_authorization.witness = `0x${'11'.repeat(32)}`
+          return route.continue({ postData: JSON.stringify(body) })
+        })
+        await page.route(
+          `${TempoId.url}/v1/auth/passkey/verify`,
+          async (route) => {
+            await authenticator.presence(false)
+            await route.continue()
+          },
+        )
+
+        // Both ceremonies run in Chromium. Give the second native request a cancel signal so
+        // the test can leave it open across a sign-in and then dismiss it.
+        await page.evaluate(() => {
+          const get = navigator.credentials.get.bind(navigator.credentials)
+          let count = 0
+          navigator.credentials.get = (options) => {
+            if (++count !== 2) return get(options)
+            const controller = new AbortController()
+            window.addEventListener('close-passkey', () => controller.abort(), {
+              once: true,
+            })
+            const pending = get({ ...options, signal: controller.signal })
+            document.documentElement.dataset.passkey = 'pending'
+            return pending
+          }
+        })
+        const name = switched
+          ? 'Sign in with the prepared passkey'
+          : 'Sign in with a passkey'
+        await test.step('verifies the sign-in passkey and opens the access key prompt', async () => {
+          if (switched)
+            expect(
+              (
+                await Playwright.run(page, {
+                  name: 'Prepare a passkey sign-in',
+                })
+              ).state,
+            ).toBe('fulfilled')
+          await Playwright.start(page, { name })
+          await expect(page.locator('html')).toHaveAttribute(
+            'data-passkey',
+            'pending',
+          )
+          await capture('access key prompt pending')
+        })
+
+        const kept = switched
+          ? await test.step('signs another user in while the prompt is open', async () => {
+              const other = email.replace('@', '+other@')
+              const session = await Playwright.signIn_custom(page, {
+                code,
+                email: other,
+                name: 'Sign in without an access key',
+              })
+              expect(session).toMatchObject({
+                state: 'fulfilled',
+                value: { email: other },
+              })
+              await capture('session switched')
+              return session
+            })
+          : original
+
+        await test.step('dismisses the prompt and keeps the current session', async () => {
+          await page.evaluate(() =>
+            window.dispatchEvent(new Event('close-passkey')),
+          )
+          expect(await Playwright.outcome(page, { name })).toMatchObject({
+            state: 'rejected',
+            value: switched
+              ? { name: 'Accounts.RequestError', reason: 'webauthn_required' }
+              : closed,
+          })
+          expect(await Playwright.run(page, { name: 'Session' })).toEqual(kept)
+          await capture('current session kept')
+        })
+      })
+    }
 
     test('refuses a passkey registration with an access key for an app without `tempo-id:sign`', async ({
       authenticator,

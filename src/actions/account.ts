@@ -95,6 +95,8 @@ export class PageRequiredError extends Error {
           return "No browser window, and no plugin sends payments: the payment page opens only from a page. Outside a page, add the `viem` plugin, so the session's access key sends the payment."
         if (options.scopes === false)
           return "No browser window: the payment page opens only from a page. Outside a page, the session's access key makes only the calls that its scopes allow, so this payment needs a sign-in for an access key whose scopes allow it."
+        if (options.token === false)
+          return "No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, and its limits leave out the payment's token, so this payment needs a sign-in for an access key whose limits name the token."
         return "No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, within its limits and before its expiry, so a payment above them needs a sign-in for an access key that holds it."
       })(),
       options.cause === undefined ? undefined : { cause: options.cause },
@@ -126,6 +128,12 @@ export declare namespace PageRequiredError {
      * payment. Defaults to `true`.
      */
     sender?: boolean | undefined
+    /**
+     * Whether the access key's limits name the payment's token. If they do not, the message of the
+     * payment page names a sign-in for an access key whose limits name the token, since no amount
+     * of the token sends. Defaults to `true`.
+     */
+    token?: boolean | undefined
   }
 }
 
@@ -202,7 +210,7 @@ export async function claim(
     accessKey: body.access_key ?? undefined,
     account: body.account,
     chainId: body.chain_id,
-    transactionHash: body.transaction_hash,
+    transactionHash: body.transaction_hash ?? undefined,
   }
 }
 
@@ -224,7 +232,7 @@ export declare namespace claim {
     access_key: { address: `0x${string}`; expiry: number } | null
     account: `0x${string}`
     chain_id: number
-    transaction_hash: `0x${string}`
+    transaction_hash: `0x${string}` | null
   }
 
   type ReturnType = {
@@ -234,8 +242,11 @@ export declare namespace claim {
     account: `0x${string}`
     /** The chain of the account. */
     chainId: number
-    /** The hash of the transaction that handed over the account. */
-    transactionHash: `0x${string}`
+    /**
+     * The hash of the transaction that handed over the account. `undefined` when the chain holds no
+     * transaction of this signature, such as for a sponsored claim that Tempo ID recovered.
+     */
+    transactionHash: `0x${string}` | undefined
   }
 }
 
@@ -532,10 +543,10 @@ export declare namespace get {
  * popup opens only within one. A page that sends `Cross-Origin-Opener-Policy: same-origin` severs
  * its handle to the popup, so a popup's call stays pending until `signal` aborts.
  *
- * @throws {RequestError} `invalid_request` with the reason `invalid_field` and the field `amount`
- * for an `amount` that is not a decimal above 0 with at most 6 decimal places, and with the field
- * `to` for a `to` that is no address, before any page opens. `invalid_request` for a `memo` over
- * 32 bytes, before any page opens, for a `challenge`
+ * @throws {RequestError} Before any page opens, `invalid_request` with the reason `invalid_field`
+ * names the first invalid field. The `amount` must be a decimal above 0 with at most 6 decimal
+ * places. The recipient `to` must be an address. The optional `memo` must be a string that encodes
+ * 1 to 32 bytes. The call also throws `invalid_request` for a `challenge`
  * that is no Sign-In with Ethereum message for the redirect URI's origin and the payment's chain
  * without resources, and for a return without a transaction hash, an account, or the challenge's
  * signature. `access_denied` when the user rejects the payment. `server_error` with status 0 in a
@@ -544,7 +555,8 @@ export declare namespace get {
  * does not send, such as one above its limits without the `device` plugin's retry, or after its
  * expiry, also when the node refuses it,
  * with the refusal as its `cause`. Its message names that fix: a sign-in for an access key that
- * holds the payment, since the payment page has no redirect.
+ * holds the payment, since the payment page has no redirect. For a token that the access key's
+ * limits leave out, the message names the token.
  * @throws {Accounts.AccessKeyRequiredError} Outside a browser page, when the node refuses the
  *   payment since it holds the session's access key revoked, with the refusal as its `cause`.
  * @throws {OriginError} For a redirect URI on another origin than the page.
@@ -1446,9 +1458,9 @@ export declare namespace revokeAccessKeys {
  *     names.
  *   - `invalid_field`: The access key is revoked, with `field: "address"`. Or a token of `limits`
  *     is one that the access key has no limit of, or appears twice, with `field` on that token. Or
- *     the request names neither `limits` nor `scopes`, or a field is malformed. A negative limit,
- *     with `field` on that limit, and a token that appears twice throw before any request in every
- *     `mode`, so a dialog opens no window.
+ *     a field is malformed. If the request names neither `limits` nor `scopes`, the error names
+ *     `field: "update"`. This omission, a negative limit, and a token that appears twice throw
+ *     before any request in every `mode`, so a dialog opens no window.
  *   - An [access key rule](https://github.com/tempoxyz/id/blob/main/docs/errors.md#access-key-rules),
  *     such as `invalid_recipients`, with `field` on the scope, such as `scopes.0.recipients`.
  *   - `access_key_changing`: Another request changes the same limit or the scopes of the access
@@ -1494,6 +1506,15 @@ export async function updateAccessKey<const mode extends updateAccessKey.Mode>(
     const { accessKey, account, chainId } = options
     // The type parameter follows the caller's `mode`. The union of every mode narrows on it.
     const delivery: updateAccessKey.Options = options
+
+    if (options.limits === undefined && options.scopes === undefined)
+      throw new RequestError({
+        code: 'invalid_request',
+        field: 'update',
+        message: 'Missing access key change. Pass `limits`, `scopes`, or both.',
+        reason: 'invalid_field',
+        status: 0,
+      })
 
     // Tempo ID refuses a negative limit and two limits on one token, so they are refused before any
     // request, and a dialog opens no window, as a sign-in refuses them.
