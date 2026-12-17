@@ -880,6 +880,21 @@ describe('refusesToken', () => {
     expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
   })
 
+  test('reads a JSON refusal with a UTF-8 byte order mark without a body stream', async () => {
+    const body = '\uFEFF{"error":"invalid_token"}'
+    const response = new Polyfill.Response(body, {
+      headers: { 'content-type': 'application/json' },
+      status: 401,
+    })
+
+    const refused = await Api.refusesToken(response)
+
+    expect(refused).toMatchInlineSnapshot(`true`)
+    expect(await response.text()).toMatchInlineSnapshot(
+      `"\uFEFF{"error":"invalid_token"}"`,
+    )
+  })
+
   test('refuses for a 401 whose JSON body names invalid_token, without a body stream', async () => {
     // React Native's fetch gives the `Response` of whatwg-fetch, which has no body stream.
     const response = new Polyfill.Response(

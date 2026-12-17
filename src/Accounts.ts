@@ -1472,9 +1472,10 @@ export type Accounts<
        * them too, the call refreshes once more, and sends the request again. Without a readable
        * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refreshes them
        * too. Examples are an access token that expired at the API first, or a Tempo ID session that
-       * ended elsewhere. If the API refuses the new access token too, such as an API of another
-       * audience, later calls to that URL's origin and path with that access token return the
-       * refusal with no refresh, until the API accepts the token.
+       * ended elsewhere. A JSON body can start with a UTF-8 byte order mark, also in React Native.
+       * If the API refuses the new access token too, such as an API of another audience, later
+       * calls to that URL's origin and path with that access token return the refusal with no
+       * refresh, until the API accepts the token.
        *
        * A readable challenge still applies if the response body fails to decode.
        * New tokens send the request again if its body reads twice. Examples include a string,
