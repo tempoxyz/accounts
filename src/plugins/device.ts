@@ -144,17 +144,37 @@ export function device(options: device.Options = {}) {
               signal: controller.signal,
             }),
           )
-          await until(
-            Promise.resolve(
-              onCode({
-                expiresIn: grant.expiresIn,
-                funding: parameters.funding,
-                userCode: grant.userCode,
-                verificationUri: grant.verificationUri,
-                verificationUriComplete: grant.verificationUriComplete,
-              }),
-            ),
-          )
+          const now = context.config.deviceCodeNow ?? Date.now
+          const deadline = now() + grant.expiresIn * 1000
+          const shown = onCode({
+            expiresIn: grant.expiresIn,
+            funding: parameters.funding,
+            userCode: grant.userCode,
+            verificationUri: grant.verificationUri,
+            verificationUriComplete: grant.verificationUriComplete,
+          })
+          if (shown) {
+            // At expiry, let the grant report its own error without sending a poll. The timer reads
+            // the clock again at each interval, as the grant's wait does, so a jump of the clock,
+            // such as after a sleep, ends the race.
+            let timer: ReturnType<typeof setTimeout> | undefined
+            const expiry = new Promise<void>((resolve) => {
+              const arm = () => {
+                const left = deadline - now()
+                if (left <= 0) return resolve()
+                timer = setTimeout(
+                  arm,
+                  Math.min(left, grant.interval * 1000, 2 ** 31 - 1),
+                )
+              }
+              arm()
+            })
+            try {
+              await until(Promise.race([shown, expiry]))
+            } finally {
+              clearTimeout(timer)
+            }
+          }
           return await grant.wait({ signal })
         } finally {
           if (abort_signal) signal?.removeEventListener('abort', abort_signal)
@@ -634,7 +654,8 @@ export declare namespace device {
     /**
      * Shows the user code and the page to approve it on, such as in a terminal. `device.signIn`
      * needs it, and so does the `viem` plugin's retry outside a page. Absent, only
-     * `device.authorize` and `device.poll` run.
+     * `device.authorize` and `device.poll` run. If the code expires while the callback is pending,
+     * the sign-in rejects without waiting for the callback or sending a poll.
      */
     onCode?: ((code: Code) => Promise<void> | void) | undefined
   }

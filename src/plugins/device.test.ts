@@ -488,6 +488,117 @@ describe('device', () => {
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
   })
 
+  test('signIn rejects at expiry without a poll when onCode stays pending', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
+    const paths: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      paths.push(request.url ?? '')
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          device_code: 'code',
+          expires_in: 1,
+          user_code: 'BCDF-GHJK',
+          verification_uri: 'https://id.tempo.xyz/device',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const accounts = Accounts.create({
+      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: () => new Promise<void>(() => {}) })],
+      store: Store.file(Path.join(directory, 'session.json')),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      const error = await accounts.device
+        .signIn({ signal: AbortSignal.timeout(3_000) })
+        .catch((error: unknown) => error)
+
+      expect(error).toMatchInlineSnapshot(
+        `[Accounts.RequestError: Device code expired. Request a new code.]`,
+      )
+      expect((error as Accounts.RequestError).code).toMatchInlineSnapshot(
+        `"expired_token"`,
+      )
+      expect(paths).toMatchInlineSnapshot(`
+        [
+          "/device/code",
+        ]
+      `)
+      expect(await accounts.session.get()).toMatchInlineSnapshot(`undefined`)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test('signIn rejects at expiry without a poll when the clock jumps while onCode stays pending', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
+    const paths: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      paths.push(request.url ?? '')
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          device_code: 'code',
+          expires_in: 600,
+          interval: 1,
+          user_code: 'BCDF-GHJK',
+          verification_uri: 'https://id.tempo.xyz/device',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    // The clock jumps past the code's expiry after `onCode` starts, as a sleep of the machine does.
+    let skipped = 0
+    const accounts = Accounts.create({
+      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      deviceCodeNow: () => Date.now() + skipped,
+      plugins: [
+        device({
+          onCode: () => {
+            setTimeout(() => {
+              skipped = 600_000
+            }, 100)
+            return new Promise<void>(() => {})
+          },
+        }),
+      ],
+      store: Store.file(Path.join(directory, 'session.json')),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      const error = await accounts.device
+        .signIn({ signal: AbortSignal.timeout(4_000) })
+        .catch((error: unknown) => error)
+
+      expect(error).toMatchInlineSnapshot(
+        `[Accounts.RequestError: Device code expired. Request a new code.]`,
+      )
+      expect(paths).toMatchInlineSnapshot(`
+        [
+          "/device/code",
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
   test('signIn throws expired_token once the code expires, while a poll receives no response', async () => {
     // The server answers the code request with a code that expires in 2 seconds, and holds each poll
     // open without a response, as a stalled network does.
