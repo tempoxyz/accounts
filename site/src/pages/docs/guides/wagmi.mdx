@@ -238,11 +238,11 @@ export function Disconnect() {
 
 ## Use cases
 
-Each use case sets an option of the <SourceLink name="wagmi" path="src/wagmi/index.ts">`wagmi`</SourceLink> plugin or of its config, or uses the <SourceLink name="tempoId" path="src/connector/Connector.ts">`tempoId`</SourceLink> connector.
+Each use case sets an option of the <SourceLink name="wagmi" path="src/wagmi/index.ts">`wagmi`</SourceLink> plugin or of its config, or uses the <SourceLink name="tempoId" path="src/wagmi/index.ts">`tempoId`</SourceLink> connector.
 
 ### Connect without an access key
 
-<SourceLink name="tempoId.accessKey" path="src/connector/Connector.ts">`accessKey`</SourceLink> of wagmi's `connect` overrides the instance's access key for one connection. `false` connects with no access key, and signs in again over a held session.
+<SourceLink name="connector.accessKey" path="src/tempo-id/Connector.ts">`accessKey`</SourceLink> of wagmi's `connect` overrides the instance's access key for one connection. `false` connects with no access key, and signs in again over a held session.
 
 :::code-group
 
@@ -338,7 +338,7 @@ export const accounts = Accounts.create({
 
 ### Add Tempo ID to an existing config
 
-An app with its own wagmi config adds the <SourceLink name="tempoId" path="src/connector/Connector.ts">`tempoId`</SourceLink> connector, which takes the options of <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> but <SourceLink name="from.chain" path="src/Accounts.ts">`chain`</SourceLink>. It creates the instance on the config's first chain, unless its options name another chain of the config.
+An app with its own wagmi config adds the <SourceLink name="tempoId" path="src/wagmi/index.ts">`tempoId`</SourceLink> connector, which takes the options of <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> but <SourceLink name="from.chain" path="src/Accounts.ts">`chain`</SourceLink>. It creates the instance on the config's first chain, unless its options name another chain of the config.
 
 ```ts [config.ts]
 import { tempoId } from 'accounts/wagmi'

@@ -343,7 +343,7 @@ The Uphill rules hold the commit message rules. These add the rules of this repo
 
 ## Repository Layout
 
-- `src/` is the published package `accounts`. Its entries are in `package.json` `exports`: `.`, `./cloudflare`, `./connector`, `./expo`, `./internal`, `./lite`, `./mpp`, `./plugins`, `./react`, `./test`, and `./wagmi`.
+- `src/` is the published package `accounts`. Its entries are in `package.json` `exports`: `.`, `./cloudflare`, `./expo`, `./internal`, `./lite`, `./mpp`, `./plugins`, `./react`, `./tempo-id`, `./test`, and `./wagmi`.
 - `src/actions/` holds the actions that `Actions` exports. `src/plugins/` holds the plugins.
 - `src/stores/` holds each store that `Store` exports, such as `Store.memory`. `Store.ts` holds only the `Store` type and `Store.from`.
 - `src/internal/handlers/` holds each route handler, such as `Relay.ts`, the relay route. `src/internal/Handler.ts` holds the `Handler` type that each returns.

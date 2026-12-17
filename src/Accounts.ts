@@ -44,6 +44,7 @@ import * as Fetch from './internal/Fetch.js'
 import * as Hint from './internal/Hint.js'
 import * as Login from './internal/Login.js'
 import * as InstanceChain from './internal/InstanceChain.js'
+import * as InstanceContext from './internal/InstanceContext.js'
 import * as InternalSession from './internal/Session.js'
 import type * as KeySet from './internal/KeySet.js'
 import type * as Payment from './internal/Payment.js'
@@ -2232,6 +2233,8 @@ export function create<
       () => undefined,
     )
   }
+  // The sign-out listeners of the controllers over the instance, which `TempoId.create` adds.
+  const signOutListeners = new Set<() => void>()
   const session = InternalSession.create({
     chainId: chain.get,
     enabled,
@@ -2248,6 +2251,7 @@ export function create<
       // The preloaded payment frame shows the payment of the session that loaded it.
       discardPay()
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
+      for (const fn of signOutListeners) fn()
     },
     onUnanswered(error) {
       if (typeof error === 'object' && error) unanswered.add(error)
@@ -4650,6 +4654,7 @@ export function create<
       )
       await before
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
+      for (const fn of signOutListeners) fn()
       // Without `returnTo`, the call resolves `undefined`, as its type states. An empty one names no
       // page, and resolves an object without `signInUrl`.
       if (options.returnTo === undefined) return undefined
@@ -4718,6 +4723,18 @@ export function create<
       })
       return preloaded
     },
+  })
+
+  Object.defineProperty(instance, InstanceContext.key, {
+    value: {
+      context,
+      reads: {
+        pending: new WeakMap(),
+        recovered: new WeakSet(),
+        started: new WeakMap(),
+      },
+      signOuts: signOutListeners,
+    } satisfies InstanceContext.Value,
   })
 
   for (const plugin of plugins) {

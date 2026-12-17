@@ -93,11 +93,6 @@
       "types": "./dist/cloudflare/index.d.ts",
       "default": "./dist/cloudflare/index.js"
     },
-    "./connector": {
-      "src": "./src/connector/index.ts",
-      "types": "./dist/connector/index.d.ts",
-      "default": "./dist/connector/index.js"
-    },
     "./expo": {
       "src": "./src/expo/index.ts",
       "types": "./dist/expo/index.d.ts",
@@ -150,6 +145,11 @@
       "src": "./src/react/index.ts",
       "types": "./dist/react/index.d.ts",
       "default": "./dist/react/index.js"
+    },
+    "./tempo-id": {
+      "src": "./src/tempo-id/index.ts",
+      "types": "./dist/tempo-id/index.d.ts",
+      "default": "./dist/tempo-id/index.js"
     },
     "./test": {
       "src": "./src/test/index.ts",
