@@ -279,7 +279,8 @@ export declare namespace prepare {
  * passkey is stored.
  *
  * A user who holds 10 passkeys throws `passkey_limit`, and a page that the relying party does not
- * cover throws `passkey_not_permitted`.
+ * cover throws `passkey_not_permitted`. With `sessionId`, a browser whose Tempo ID session is another,
+ * such as after a sign-in in another tab, throws `session_changed` before any prompt.
  *
  * @example
  * ```ts
@@ -337,6 +338,7 @@ export async function register<
           Api.answered(auth, unregisteredOptions),
           {
             authorize: headless?.authorize,
+            sessionId: options.sessionId,
           },
         )
   const deserialized = Registration.deserializeOptions(prepared.options)
@@ -630,6 +632,13 @@ export declare namespace register {
      * registration with `accessKey` requests its own.
      */
     registration?: Registration | undefined
+    /**
+     * The ID of the Tempo ID session that signed the app in, the `sid` of its access token. If the
+     * browser's Tempo ID session is another, the options request throws `session_changed`, so the
+     * passkey never belongs to another user. Absent, the passkey belongs to the user of the browser's
+     * session. Requested options only.
+     */
+    sessionId?: string | undefined
   } & (Options.WithAccessKey<accessKey> | Options.WithoutAccessKey)
 
   namespace Options {

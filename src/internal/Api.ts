@@ -962,6 +962,22 @@ export function jkt(token: string) {
 }
 
 /**
+ * Returns the ID of the Tempo ID session that issued the access token `token`, its `sid`, or
+ * `undefined` for a token without one.
+ */
+export function sessionId(token: string) {
+  try {
+    const payload = token.split('.')[1] ?? ''
+    if (!segment.test(payload)) return undefined
+    const claims = JSON.parse(Base64.toString(payload)) as { sid?: unknown }
+    return typeof claims.sid === 'string' ? claims.sid : undefined
+  } catch {
+    // A token that does not decode names no session.
+    return undefined
+  }
+}
+
+/**
  * Returns the sorted unique string `aud` entries of a JWT access token, or `undefined` when the
  * token does not decode as a JWT or carries no string `aud` claim.
  */

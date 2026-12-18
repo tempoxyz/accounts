@@ -180,6 +180,59 @@ describe('register', () => {
       }
     `)
   })
+
+  test("names `sessionId` in the options request, and throws Tempo ID's session_changed before any prompt", async () => {
+    const bodies: unknown[] = []
+    const ceremonies: string[] = []
+    const auth = {
+      chainId: 42431,
+      clientId: 'example',
+      fetch: ((_input: RequestInfo | URL, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body)))
+        return Promise.resolve(
+          Response.json(
+            {
+              error: 'invalid_request',
+              error_description:
+                'Changed session: the signed-in account differs from the one that this page showed. Reload the page, and check the account before the decision.',
+              field: 'session_id',
+              reason: 'session_changed',
+            },
+            { status: 409 },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      redirectUri: 'https://app.example.com/',
+      scope: 'openid email offline_access',
+      url: 'https://id.example.com',
+    } as Config
+
+    const error = (await Passkey.register(auth, {
+      createFn: (() => {
+        ceremonies.push('create')
+        return Promise.reject(new Error('Unexpected ceremony.'))
+      }) as never,
+      sessionId: 'session_1',
+    }).catch((error: unknown) => error)) as RequestError
+
+    expect({
+      bodies,
+      ceremonies,
+      reason: error.reason,
+      status: error.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "bodies": [
+          {
+            "session_id": "session_1",
+          },
+        ],
+        "ceremonies": [],
+        "reason": "session_changed",
+        "status": 409,
+      }
+    `)
+  })
 })
 
 describe('prepare', () => {

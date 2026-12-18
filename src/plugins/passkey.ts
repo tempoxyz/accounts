@@ -4,6 +4,7 @@
  */
 import * as Accounts from '../Accounts.js'
 import type * as PasskeyActions from '../actions/passkey.js'
+import * as Api from '../internal/Api.js'
 import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
@@ -255,6 +256,10 @@ export function passkey(options: passkey.Options = {}) {
          *   - `session_required`: The user is not signed in to Tempo ID. With `status` 0 and no
          *     request, the user signed out of the app with `signOut` without `everywhere`, or with
          *     `everywhere` and a rejection or a logout without an answer yet, and did not sign in again.
+         *   - `session_changed`: The browser's Tempo ID session is not the one that signed the app in,
+         *     such as after a sign-in of another user in another tab. The call throws after the
+         *     options request, before any prompt, so the passkey never belongs to another user. Sign
+         *     in again.
          *   - `passkey_limit`: The user holds 10 passkeys.
          *   - `passkey_register_not_permitted`: No app at the page's origin holds the
          *     `tempo-id:sign` scope.
@@ -359,6 +364,11 @@ export function passkey(options: passkey.Options = {}) {
               status: 0,
             })
 
+          // The options name the Tempo ID session that signed the app in, so Tempo ID refuses them
+          // where another user's sign-in, such as in another tab, replaced the browser's session.
+          const accessToken = context.session.get()?.accessToken
+          const sessionId = accessToken ? Api.sessionId(accessToken) : undefined
+
           // The type parameter follows the caller's parameters. The union narrows on `accessKey`.
           const input: passkey.register.Parameters = parameters
           const ceremonies = {
@@ -376,6 +386,7 @@ export function passkey(options: passkey.Options = {}) {
             return (await PasskeyActions.register(config, {
               ...input,
               ...ceremonies,
+              sessionId,
             }).catch(superseded)) as passkey.register.ReturnType<parameters>
           }
 
@@ -387,6 +398,7 @@ export function passkey(options: passkey.Options = {}) {
             return (await PasskeyActions.register(config, {
               ...rest,
               ...ceremonies,
+              sessionId,
             } as PasskeyActions.register.Options<undefined>).catch(
               superseded,
             )) as passkey.register.ReturnType<parameters>
@@ -403,6 +415,7 @@ export function passkey(options: passkey.Options = {}) {
             ...rest,
             accessKey,
             ...ceremonies,
+            sessionId,
           }).catch(change.fail)
           // The registration's response lists the new passkey's account, so the session holds it.
           const session = SignIn.toSession({
