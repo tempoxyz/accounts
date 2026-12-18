@@ -428,9 +428,10 @@ type Turn = {
  * at most 5 seconds, then one waiting charge takes it, so an endpoint that stalls blocks no other
  * charge for longer. Instances on one `store` with `lock`, such as the processes of a server on
  * `Store.redis` or the instances of its requests on one `Store.memory`, take one turn through the
- * `viem` plugin's hold of the store's lock. If another instance registers the access key first, the
- * endpoint refuses the charge. The payer then reads the chain, and sends the request once more
- * without the key authorization.
+ * `viem` plugin's hold of the store's lock. The hold ends once the store holds the registration, so
+ * the charge of the next instance attaches no key authorization. If another instance registers the
+ * access key outside that hold, the endpoint refuses the charge. The payer then reads the chain, and
+ * sends the request once more without the key authorization.
  *
  * On a page, a payment that fails for a low balance shows Tempo ID's deposit page in a frame, and
  * pays again once a deposit arrives, as `retry` describes. A charge also signs in for a new access

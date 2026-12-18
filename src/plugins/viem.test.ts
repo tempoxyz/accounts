@@ -235,7 +235,7 @@ describe('viem', () => {
       `)
   })
 
-  test('holds the first fill of an access key, which carries its authorization, across two instances on one shared store, such as two runs of a CLI on `Store.file`, until its transaction lands', async () => {
+  test('holds the first fill of an access key, which carries its authorization, across two instances on one shared store, such as two runs of a CLI on `Store.file`, until its transaction lands, and fills the second without it', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     onTestFinished(() =>
       Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
@@ -272,7 +272,7 @@ describe('viem', () => {
         "b:lock",
         "a:receipt",
         "b:locked",
-        "b:fill:authorization",
+        "b:fill:none",
         "b:send",
         "b:receipt",
       ]

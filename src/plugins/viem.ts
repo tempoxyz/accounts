@@ -244,7 +244,10 @@ export declare namespace RetryClosedError {
  * waits until the first transaction's receipt or failure, for up to 5 seconds. A fill that no
  * signature follows within 1 second, such as a preview, holds no later fill. Once the first lands,
  * the node refuses the second fill as registered, and Viem fills it again without the key
- * authorization. A receipt of a transaction that attaches
+ * authorization. On a `store` with `lock`, the wait spans the instances on the store, and ends once
+ * the store holds the mark of the registration. A fill of another instance then reads the mark, and
+ * fills again without the key authorization, with no request that the node refuses. A receipt of a
+ * transaction that attaches
  * it, or a fill that the node refuses for a registered access key, marks the access key in the
  * instance and in its `store`, or else in the `store` of `backend({ store })`. The next
  * transaction of the session after a synchronous send, such as `token.transferSync`, and of a
@@ -704,21 +707,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       function mark(registration: Registration) {
         const { expiresAt, name } = registration
         // The chain holds the access key, so no later fill carries its authorization.
-        filling.get(name)?.send({ type: 'registered' })
+        const actor = filling.get(name)
         filling.delete(name)
-        if (expiresAt && expiresAt <= Date.now()) return
+        const release = () => actor?.send({ type: 'registered' })
         // A transaction in flight when its access key left the session lands later, and would write
         // the mark that `follow` deleted back for good.
-        if (departed.has(name)) return
+        if ((expiresAt && expiresAt <= Date.now()) || departed.has(name))
+          return release()
         remember(name)
         if (registeredHere.size >= registeredLimit)
           registeredHere.delete(registeredHere.values().next().value!)
         registeredHere.add(name)
         // The write only saves a request of a later instance, and a remote store such as Redis
-        // takes a round trip, so nothing awaits it, and a failed write changes nothing else.
-        write(name, async () =>
+        // takes a round trip, so no transaction awaits it, and a failed write changes nothing else.
+        const run = write(name, async () =>
           store()?.setItem(name, { expiresAt }, expiresAt ? { expiresAt } : {}),
         )
+        // Another instance on the store reads the mark once it takes the store's lock, so a hold of
+        // the store's lock ends after the write. The fills of this instance read `registeredHere`.
+        if (actor?.getSnapshot().context.shared) void run.then(release)
+        else release()
       }
 
       // The last store write of each mark in progress, which the next write of the same mark follows,
@@ -727,10 +735,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
 
       /**
        * Runs `fn`, a store write of the mark `name`, after the earlier writes of the mark, and
-       * keeps it running after a Worker's response through `config.keySet.defer` when set.
+       * keeps it running after a Worker's response through `config.keySet.defer` when set. Returns
+       * the write, which never rejects.
        */
       function write(name: string, fn: () => Promise<void>) {
-        const run = (writes.get(name) ?? Promise.resolve())
+        const run: Promise<void> = (writes.get(name) ?? Promise.resolve())
           .then(fn)
           .catch(() => undefined)
           .finally(() => {
@@ -742,6 +751,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         try {
           config.keySet?.defer?.(run)
         } catch {}
+        return run
       }
 
       /**
@@ -752,7 +762,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         registrations.delete(name)
         registeredHere.delete(name)
         // The next fill attaches the authorization whether the deletion lands or not.
-        write(name, async () => store()?.removeItem(name))
+        void write(name, async () => store()?.removeItem(name))
       }
 
       /**
@@ -991,7 +1001,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           hold: holds,
           settle: (type: 'fill.done' | 'fill.refused') =>
             actor.send({ hold: holds, type }),
+          shared: actor.getSnapshot().context.shared,
         }
+      }
+
+      /**
+       * Reads the store's mark `name` into `registrations`, and returns whether the store holds it.
+       * A failed read returns `false`, so the node decides the fill.
+       */
+      async function stored(name: string) {
+        const held = (await Promise.resolve(store()?.getItem(name)).catch(
+          () => undefined,
+        )) as Partial<Registration> | null | undefined
+        if (!held) return false
+        if (held.expiresAt && held.expiresAt <= Date.now()) return false
+        remember(name)
+        return true
       }
 
       /**
@@ -1277,10 +1302,16 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // authorization without a hold, and none refuses it once the mark went.
               while (carried && !held && !registeredHere.has(carried))
                 held = await hold(carried, signal)
-              // A transaction of this instance registered the access key while this fill waited for
-              // its hold, so the node would refuse the authorization. The fill refuses it as the node
-              // does, without the request, and Viem's recovery fills it again without it.
-              if (carried && registeredHere.has(carried)) {
+              // Another instance on the store can register the access key while this fill waits for
+              // the store's lock. It writes the mark before it ends its hold, so a fill that takes the
+              // lock reads the mark again, which a remote store answers in one round trip.
+              const registeredThere =
+                !!carried && !!held?.shared && (await stored(carried))
+              // A transaction of this instance or of another instance on the store registered the
+              // access key while this fill waited for its hold, so the node would refuse the
+              // authorization. The fill refuses it as the node does, without the request, and Viem's
+              // recovery fills it again without it.
+              if (carried && (registeredHere.has(carried) || registeredThere)) {
                 // A hold taken before the registration ends, so it keeps no store lock.
                 held?.settle('fill.refused')
                 if (recovering.size >= registeredLimit)
