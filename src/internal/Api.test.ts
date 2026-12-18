@@ -1196,6 +1196,11 @@ describe('user', () => {
           current,
           tokens(idToken({ org_id: id, org_role: 'admin', sub: 'user_2' })),
         ) === current,
+      unknownRole:
+        Api.refreshed(
+          current,
+          tokens(idToken({ org_id: id, org_role: 'billing' })),
+        ) === current,
       unparsed:
         Api.refreshed(current, tokens('header.@.signature')) === current,
     }
@@ -1217,6 +1222,7 @@ describe('user', () => {
         },
         "other": true,
         "otherUser": true,
+        "unknownRole": true,
         "unparsed": true,
       }
     `)
