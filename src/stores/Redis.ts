@@ -30,9 +30,9 @@ import type * as Store from '../Store.js'
  * with the same `EVAL` on the key alone, so a holder whose lease expired overwrites no later write.
  * So the `backend` plugin's replicas write the logout index of each `sid` in a read and a write, without the lock, and a
  * logout token ends every session of the `sid`. The store needs Redis 6.2 or later. The instances on
- * one store hear each other's saved changes in memory through `connect`, so a sign-out empties the
- * session of every instance in the process at once. An instance in another process reads the
- * sign-out from Redis at its next refresh.
+ * one store hear each other's saved changes in memory through `connect`, also through another store
+ * of the same `client`, so a sign-out empties the session of every such instance in the process at
+ * once. An instance in another process reads the sign-out from Redis at its next refresh.
  *
  * `client` is any client with `sendCommand(args)`, such as a `redis` client.
  *
@@ -273,10 +273,10 @@ export function create(client: create.Client): Store.Store {
   }
 
   return {
-    // The instances on the store in this process hear the saved changes of each other through it.
-    // A runtime without `WeakRef`, such as a Worker with a compatibility date before 2025-05-05,
-    // has no `connect`, so its instances read sign-outs from Redis instead.
-    ...(typeof WeakRef === 'function' ? { connect: Broadcast.create() } : {}),
+    // The instances on the stores of the client in this process hear the saved changes of each other
+    // through it. A runtime without `WeakRef`, such as a Worker with a compatibility date before
+    // 2025-05-05, has no `connect`, so its instances read sign-outs from Redis instead.
+    ...(typeof WeakRef === 'function' ? { connect: connection(client) } : {}),
     getItem,
     json: true,
     lock,
@@ -318,6 +318,30 @@ export function create(client: create.Client): Store.Store {
     },
     update,
   }
+}
+
+/**
+ * The property of a client that holds the `connect` of its stores. The client owns it, so a client
+ * that the app drops frees it.
+ */
+const connections = Symbol('redis.connections')
+
+/**
+ * Returns the `connect` of `client`, which each store of the client shares. A client that holds no
+ * new property, such as a frozen wrapper, gives each store its own `connect`.
+ */
+function connection(client: create.Client) {
+  const owner = client as {
+    [connections]?: NonNullable<Store.Store['connect']>
+  }
+  // `Reflect.defineProperty` reports a refusal instead of throwing. A configurable property lets a
+  // Proxy's `get` trap return another value without breaking the Proxy's invariants.
+  if (!owner[connections])
+    Reflect.defineProperty(client, connections, {
+      configurable: true,
+      value: Broadcast.create(),
+    })
+  return owner[connections] ?? Broadcast.create()
 }
 
 /** The refusal of an `ioredis` Cluster client for a command whose keys occupy two hash slots. */
@@ -376,7 +400,8 @@ const release =
 export declare namespace create {
   /**
    * A Redis client that sends a raw command, such as a `redis` client. For `ioredis`, pass
-   * `{ sendCommand: (args) => client.call(...args) }`.
+   * `{ sendCommand: (args) => client.call(...args) }`, and share that object between the stores of
+   * the app, so they share `connect`.
    */
   type Client = {
     /** Sends one command, such as `['GET', key]`, and resolves with its reply. */

@@ -986,6 +986,91 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: a sign-out of one instance empties the session of an instance on another store of the same client at once', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const connection = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    const client = {
+      sendCommand: (args: string[]) =>
+        connection.call(...(args as [string, ...string[]])),
+    }
+    await Redis.create(client).setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // Each instance creates its own store on the app's one client, as two modules of an app do. The
+    // session holds no refresh token, so its sign-out sends no request.
+    const create = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        store: Redis.create(client),
+        url: 'http://127.0.0.1:9',
+      })
+    const first = create()
+    const second = create()
+    await Promise.all([first.session.get(), second.session.get()])
+
+    // The second instance reads no store before its next refresh, so only a message tells it of the
+    // sign-out.
+    const status = await (async () => {
+      try {
+        await first.signOut()
+        await expect
+          .poll(() => second.session.status.get().status, { timeout: 1_000 })
+          .toBe('signedOut')
+        return second.session.status.get().status
+      } finally {
+        connection.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect(status).toMatchInlineSnapshot(`"signedOut"`)
+  }, 120_000)
+
+  test('behavior: connect delivers a message to the stores of the same client, and to no store of another client', async () => {
+    // The client connects at its first command, and `connect` sends none, so the test needs no server.
+    const connection = new IORedis({ lazyConnect: true })
+    const client = {
+      sendCommand: (args: string[]) =>
+        connection.call(...(args as [string, ...string[]])),
+    }
+    const other = {
+      sendCommand: (args: string[]) =>
+        connection.call(...(args as [string, ...string[]])),
+    }
+    const received: string[] = []
+    const post = Redis.create(client).connect!('session', () => {})
+    Redis.create(client).connect!('session', () => received.push('same'))
+    Redis.create(other).connect!('session', () => received.push('other'))
+
+    post('signed out')
+    // Each listener receives the message in a later microtask, which runs before this one.
+    await Promise.resolve()
+    connection.disconnect()
+
+    expect(received).toMatchInlineSnapshot(`
+      [
+        "same",
+      ]
+    `)
+  })
+
   test('behavior: a refresh that waits for the refresh of another instance on the store writes no session', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
