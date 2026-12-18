@@ -290,12 +290,15 @@ describe('examples/mobile', () => {
 
   test('bundles none of the default plugins of the root entry, since Metro holds each dynamic import in the one bundle of the app', async () => {
     // Metro bundles an app in one file, with the `react-native` condition, and loads no chunk on
-    // demand, so a module that a dynamic import reaches adds to each launch.
+    // demand, so a module that a dynamic import reaches adds to each launch. Metro removes no unused
+    // export and reads no `sideEffects`, so each module that an import reaches adds to the bundle,
+    // also each plugin that an entry re-exports.
     const { metafile } = await Esbuild.build({
       bundle: true,
       conditions: ['src', 'react-native'],
       entryPoints: [Path.join(root, 'App.tsx')],
       format: 'esm',
+      ignoreAnnotations: true,
       jsx: 'automatic',
       logLevel: 'silent',
       metafile: true,
@@ -314,10 +317,11 @@ describe('examples/mobile', () => {
             ),
         },
       ],
+      treeShaking: false,
       write: false,
     })
 
-    // A module that tree-shaking drops holds no bytes of the output.
+    // A module that the bundle reaches holds bytes of the output.
     const modules = Object.values(metafile.outputs)
       .flatMap((output) =>
         Object.entries(output.inputs)

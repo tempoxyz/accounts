@@ -409,7 +409,7 @@ The <SourceLink name="expo" path="src/plugins/expo.ts">`expo`</SourceLink> plugi
 ```ts [tempo.config.ts]
 import { expo } from 'accounts/expo'
 import { Accounts } from 'accounts/lite'
-import { viem } from 'accounts/plugins'
+import { viem } from 'accounts/plugins/viem'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({
@@ -464,7 +464,7 @@ export function App() {
 ```ts [tempo.config.ts]
 import { expo } from 'accounts/expo'
 import { Accounts } from 'accounts/lite'
-import { viem } from 'accounts/plugins'
+import { viem } from 'accounts/plugins/viem'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({
@@ -518,7 +518,7 @@ export function Send() {
 ```ts [tempo.config.ts]
 import { expo } from 'accounts/expo'
 import { Accounts } from 'accounts/lite'
-import { viem } from 'accounts/plugins'
+import { viem } from 'accounts/plugins/viem'
 import { react } from 'accounts/react'
 
 export const accounts = Accounts.create({

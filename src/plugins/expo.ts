@@ -94,7 +94,7 @@ export function expo(options: expo.Options) {
  * ```ts
  * import { expo, secureStore } from 'accounts/expo'
  * import { Accounts } from 'accounts/lite'
- * import { dpop } from 'accounts/plugins'
+ * import { dpop } from 'accounts/plugins/dpop'
  *
  * const accounts = Accounts.create({
  *   clientId: 'client_…',

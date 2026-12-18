@@ -246,7 +246,7 @@ Applies to docs, comments, TSDoc, interface copy, commits, and pull requests. Th
 
 - `site/src/demos/`: one module for each interactive example. `Demo` of `site/src/components/Demo.tsx` shows it on a page.
 - A walkthrough is one steps block. If the steps differ by platform, one tab holds the steps of each platform.
-- A walkthrough mirrors an app of `examples/`, if one runs the flow. Import plugins from `accounts/plugins`.
+- A walkthrough mirrors an app of `examples/`, if one runs the flow. Import plugins from `accounts/plugins`, and in React Native from each plugin's entry, such as `accounts/plugins/viem`.
 - A walkthrough holds only the steps that the flow needs. A task that is the same on each platform, such as a sign-out, is a use case below the walkthrough.
 - Each web snippet is a React component. No snippet reads the DOM, such as with `document.querySelector`.
 - Each server snippet runs on any JavaScript server: a Fetch handler, such as a Hono app, with secrets from `process.env` and state in a `Store`. No page names a hosting platform or its APIs, also where the example of the flow runs on one.
@@ -343,7 +343,7 @@ The Uphill rules hold the commit message rules. These add the rules of this repo
 
 ## Repository Layout
 
-- `src/` is the published package `accounts`. Its entries are in `package.json` `exports`: `.`, `./cloudflare`, `./expo`, `./internal`, `./lite`, `./mpp`, `./plugins`, `./react`, `./test`, and `./wagmi`.
+- `src/` is the published package `accounts`. Its entries are in `package.json` `exports`: `.`, `./cloudflare`, `./expo`, `./internal`, `./lite`, `./mpp`, `./plugins`, one `./plugins/<plugin>` for each plugin but `expo`, `./react`, `./test`, and `./wagmi`. Metro removes no unused exports, so a React Native app imports each plugin from its own entry.
 - `src/actions/` holds the actions that `Actions` exports. `src/plugins/` holds the plugins.
 - `src/stores/` holds each store that `Store` exports, such as `Store.memory`. `Store.ts` holds only the `Store` type and `Store.from`.
 - `src/internal/handlers/` holds each route handler, such as `Relay.ts`, the relay route. `src/internal/Handler.ts` holds the `Handler` type that each returns.
