@@ -857,7 +857,7 @@ describe('passkey', () => {
     `)
   })
 
-  test('signIn that starts while a signOut runs sends no options request, and throws SupersededError once the sign-out settles', async () => {
+  test('signIn that starts while a signOut without `everywhere` runs sends its options request once the sign-out empties the session', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({
       chain: 42431,
@@ -873,11 +873,12 @@ describe('passkey', () => {
       url: 'http://127.0.0.1:9',
     })
 
-    // The sign-out empties the session after the sign-in starts, so it overtakes the sign-in.
+    // The sign-out started first and keeps the Tempo ID session, so the sign-in follows it. Tempo
+    // ID is unreachable, so the options request fails.
     const signingOut = accounts.signOut()
     const error = await accounts.passkey
       .signIn({ accessKey: false })
-      .catch((error: unknown) => error)
+      .catch((error: Error) => error.name)
     await signingOut
 
     expect({
@@ -886,8 +887,10 @@ describe('passkey', () => {
       session: await accounts.session.get(),
     }).toMatchInlineSnapshot(`
       {
-        "error": [Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.],
-        "requests": [],
+        "error": "Accounts.RequestError",
+        "requests": [
+          "/v1/auth/passkey/options",
+        ],
         "session": undefined,
       }
     `)
