@@ -1748,6 +1748,27 @@ describe('machines.session', () => {
       ],
       ['a sign-in, after a sign-out', {}, { signOuts: 1 }, true],
       [
+        'a sign-in that started while a sign-out without a logout ran, after that sign-out',
+        { started: { everywhere: false, pending: 1, runs: 1 } },
+        { signOuts: 1 },
+        false,
+      ],
+      [
+        'a sign-in that started while a sign-out without a logout ran, after that sign-out and a later one',
+        { started: { everywhere: false, pending: 1, runs: 1 } },
+        { signOuts: 2 },
+        true,
+      ],
+      [
+        'a sign-in that started while a logout ran, after that sign-out',
+        {
+          logouts: 1,
+          started: { everywhere: true, pending: 1, runs: 1 },
+        },
+        { signOuts: 1 },
+        true,
+      ],
+      [
         "a sign-in, after the end of another tab's logout that started before it",
         { excused: 1 },
         { signOuts: 1 },
@@ -1769,7 +1790,12 @@ describe('machines.session', () => {
 
     for (const [name, change, current, expected] of cases)
       test(`returns ${expected} for ${name}`, () => {
+        const initial = context()
         const started = context({
+          logouts: {
+            ...initial.logouts,
+            running: 'logouts' in change ? change.logouts : 0,
+          },
           signingOut: 'started' in change ? change.started : undefined,
         })
 
@@ -4112,6 +4138,49 @@ describe('create', () => {
     await expect.poll(() => a.get()?.address).toBe('0xb')
 
     expect(restore.overtaken()).toMatchInlineSnapshot(`true`)
+  })
+
+  test('commits a sign-in that started while a sign-out without a logout ran', async () => {
+    const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
+    const session = (token: string) =>
+      Session.from({
+        accessToken: `access-${token}`,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${token}`,
+        user,
+      })
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.memory(),
+    })
+    await instance.change().commit(session('held'))
+
+    // A switch of accounts in one click handler: the sign-in starts before the sign-out settles.
+    const signOut = instance.signOut()
+    const signIn = instance.change({ signIn: true })
+    await signOut
+    const overtaken = signIn.overtaken()
+    const result = await signIn.commit(session('next')).then(
+      () => 'committed',
+      (error: Error) => error.name,
+    )
+
+    expect({
+      overtaken,
+      result,
+      session: instance.get()?.refreshToken,
+      status: instance.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "overtaken": false,
+        "result": "committed",
+        "session": "refresh-next",
+        "status": "signedIn",
+      }
+    `)
   })
 
   test("applies another instance's sign-out at once while a revocation of a discarded session holds the lock", async () => {

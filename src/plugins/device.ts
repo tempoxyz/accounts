@@ -472,7 +472,8 @@ export function device(options: device.Options = {}) {
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while this
          *   sign-in was pending. A sign-out of the instance throws it once the sign-out completes,
          *   also while the code request or `onCode` is pending, and no poll follows. A sign-in that
-         *   starts while a sign-out runs requests no code, and throws it once the sign-out settles.
+         *   starts while a sign-out runs requests no code until the sign-out settles. It then throws
+         *   for a sign-out with `everywhere`, and continues after one without.
          *   An instance without a session, such as a backend's, keeps its sign-ins.
          * @throws {Error} With the reason of `signal` once it aborts, or an `AbortError` where the
          *   platform's `AbortSignal` has no `reason`. An aborted call shows no code.
@@ -560,9 +561,9 @@ export function device(options: device.Options = {}) {
             throw stop.signal.reason !== undefined ? stop.signal.reason : error
           }
           try {
-            // A sign-out that runs at the call overtakes the sign-in once it settles, so the sign-in
-            // waits for it beside the read of the store, and shows no code that the user approves in
-            // vain. Without a sign-out, the wait ends at once.
+            // A sign-out with `everywhere` that runs at the call overtakes the sign-in once it settles,
+            // so the sign-in waits for any sign-out beside the read of the store, and shows no code
+            // that the user approves in vain. Without a sign-out, the wait ends at once.
             const [, signingOut] = await until(
               Promise.all([
                 loading.catch((error: unknown) => {

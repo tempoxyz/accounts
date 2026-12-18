@@ -6733,7 +6733,8 @@ export namespace machines {
    * - A restore yields to a sign-in. It reads the Tempo ID session that a sign-out ends, so it also
    *   yields when a sign-out ran as it started, or runs now.
    * - Every change yields to a sign-out, except a sign-in to the end of another tab's logout that
-   *   started before it, which the sign-in follows.
+   *   started before it, or to the end of this instance's sign-out without a logout that ran as it
+   *   started. The sign-in follows each of them.
    */
   export function overtaken(
     options: machines.overtaken.Options,
@@ -6743,8 +6744,13 @@ export namespace machines {
     if (restore && current.signIns !== started.signIns) return true
     if (restore && current.signingOut) return true
     if (restore && started.signingOut) return true
-    const signOuts = current.signOuts - started.signOuts
-    return signOuts > (restore ? 0 : excused)
+    if (restore) return current.signOuts !== started.signOuts
+    // A sign-out without a logout keeps the Tempo ID session, so a sign-in that starts while it runs,
+    // such as a switch of accounts in one click handler, follows it. A logout can end the Tempo ID
+    // session that the sign-in sets, so a sign-in that starts during one still yields to it.
+    const followed =
+      started.logouts.running === 0 ? (started.signingOut?.pending ?? 0) : 0
+    return current.signOuts - started.signOuts > excused + followed
   }
 
   export declare namespace overtaken {
