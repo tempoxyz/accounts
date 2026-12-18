@@ -453,7 +453,7 @@ export function create(options: create.Options): create.ReturnType {
     if (
       read instanceof RequestError &&
       BackendSessions.keeps(read) &&
-      transient(read)
+      BackendSessions.transient(read)
     )
       return mode === 'silent'
         ? { type: 'signedOut' }
@@ -692,7 +692,9 @@ export function create(options: create.Options): create.ReturnType {
             .get({ id: previous })
             .catch((error: unknown) =>
               error instanceof RequestError &&
-              !(BackendSessions.keeps(error) && transient(error))
+              !(
+                BackendSessions.keeps(error) && BackendSessions.transient(error)
+              )
                 ? undefined
                 : ('unknown' as const),
             )
@@ -1453,7 +1455,7 @@ export function create(options: create.Options): create.ReturnType {
     // request to read, so only a refusal that keeps the session answers 503.
     const kept =
       current instanceof RequestError && BackendSessions.keeps(current)
-    if (kept && transient(current)) return unavailable()
+    if (kept && BackendSessions.transient(current)) return unavailable()
     // The store keeps a session that Tempo ID refused, so the route ends it, which revokes its refresh
     // token. The cookie goes either way, so the page signs in again. A failed end leaves a session
     // that no cookie names, as `/logout` does.
@@ -2278,7 +2280,7 @@ function answered(error: RequestError) {
  * ```
  */
 export function loginStatus(refusal: RequestError) {
-  if (transient(refusal) || refusal.status < 400) return 503
+  if (BackendSessions.transient(refusal) || refusal.status < 400) return 503
   return refusal.status
 }
 
@@ -2422,14 +2424,6 @@ function signedOut(request: Request, options: { scope: BackendCookie.Scope }) {
       scope,
     }) !== undefined
   )
-}
-
-/**
- * Returns whether a refusal of a session's read can pass at a later read: no response, a rate limit,
- * or a server error.
- */
-function transient(error: RequestError) {
-  return error.status === 0 || error.status === 429 || error.status >= 500
 }
 
 /**

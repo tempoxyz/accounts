@@ -888,13 +888,17 @@ export function backend(options: backend.Options) {
           },
           async get(request, options = {}) {
             const id = idOf(request)
-            // A refresh without a response, or with a 5xx status, ends the session, so the request
-            // names none, as `GET /auth/session` answers.
+            // A refresh without a response, or with a 5xx status, ends the session, and a refusal that
+            // repeats at each read, such as `invalid_dpop_proof`, never serves it, so the request names
+            // none, as `GET /auth/session` answers. A rate limit keeps the session for the next read.
             const current = id
               ? await sessions.get({ id }).catch((error: unknown) => {
                   if (
                     error instanceof RequestError &&
-                    !BackendSessions.keeps(error)
+                    !(
+                      BackendSessions.keeps(error) &&
+                      BackendSessions.transient(error)
+                    )
                   )
                     return undefined
                   throw error
@@ -1005,12 +1009,13 @@ export declare namespace backend {
      * `{ method: 'access-token', token }`. A header that holds no valid token, such as an API key,
      * returns `undefined`. Returns `undefined` without either. If a refresh of the cookie's session
      * receives no response or a 5xx status, the session ends, and the call reads the request as
-     * without the cookie. The instance calls it as `session.get(request)`, beside the form without
-     * a request.
-     * @throws {Accounts.RequestError} When a refresh of the cookie's session fails with a 4xx
-     *   status other than `invalid_grant`, or with `redirect_refused` and status 0 for a refused
-     *   redirect. Both keep the session. With status 0, when the key set of the access token's
-     *   verifier cannot be fetched.
+     * without the cookie. A refusal of the refresh that repeats at each read, such as
+     * `invalid_dpop_proof` for tokens that another DPoP key binds, also reads as without the cookie,
+     * as `GET /auth/session` answers, and keeps the session. The instance calls it as
+     * `session.get(request)`, beside the form without a request.
+     * @throws {Accounts.RequestError} When a refresh of the cookie's session fails with status 429,
+     *   or with `redirect_refused` and status 0 for a refused redirect. Both keep the session for a
+     *   later read. With status 0, when the key set of the access token's verifier cannot be fetched.
      *
      * @example
      * ```ts

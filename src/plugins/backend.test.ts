@@ -2785,6 +2785,40 @@ describe('backend', () => {
     `)
   })
 
+  test('session.get(request) returns undefined, and keeps the session, when another DPoP key binds its tokens', async () => {
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop: await Dpop.create(),
+      plugins: [backend({ store })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id } = await accounts.backend.save({
+      session: {
+        ...session({ expiresAt: 0, expiry: 60, refreshToken: 'refresh-token' }),
+        accessToken: boundToken(await Dpop.create()),
+      },
+    })
+    const request = new Request('https://app.example.com/', {
+      headers: { cookie: `__Host-tempo-id.sid=${id}` },
+    })
+
+    // The refusal repeats at each read, as `GET /auth/session` reads it, so the page shows a sign-in.
+    const read = await accounts.session
+      .get(request)
+      .catch((error: Error) => error.name)
+
+    expect({
+      read,
+      stored: Boolean(await store.getItem(`tempo-id:session:${id}`)),
+    }).toMatchInlineSnapshot(`
+      {
+        "read": undefined,
+        "stored": true,
+      }
+    `)
+  })
+
   test('get reads no session that an instance of another client ID stored in a shared store, and keeps it', async () => {
     const store = Store.memory()
     const [own, other] = [
