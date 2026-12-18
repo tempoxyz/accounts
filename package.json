@@ -141,6 +141,71 @@
       "types": "./dist/plugins/index.native.d.ts",
       "default": "./dist/plugins/index.native.js"
     },
+    "./plugins/backend": {
+      "src": "./src/plugins/backend.ts",
+      "types": "./dist/plugins/backend.d.ts",
+      "default": "./dist/plugins/backend.js"
+    },
+    "./plugins/device": {
+      "src": "./src/plugins/device.ts",
+      "types": "./dist/plugins/device.d.ts",
+      "default": "./dist/plugins/device.js"
+    },
+    "./plugins/dialog": {
+      "src": "./src/plugins/dialog.ts",
+      "types": "./dist/plugins/dialog.d.ts",
+      "default": "./dist/plugins/dialog.js"
+    },
+    "./plugins/dpop": {
+      "src": "./src/plugins/dpop.ts",
+      "types": "./dist/plugins/dpop.d.ts",
+      "default": "./dist/plugins/dpop.js"
+    },
+    "./plugins/email": {
+      "src": "./src/plugins/email.ts",
+      "types": "./dist/plugins/email.d.ts",
+      "default": "./dist/plugins/email.js"
+    },
+    "./plugins/funding": {
+      "src": "./src/plugins/funding.ts",
+      "types": "./dist/plugins/funding.d.ts",
+      "default": "./dist/plugins/funding.js"
+    },
+    "./plugins/local": {
+      "src": "./src/plugins/local.ts",
+      "types": "./dist/plugins/local.d.ts",
+      "default": "./dist/plugins/local.js"
+    },
+    "./plugins/passkey": {
+      "src": "./src/plugins/passkey.ts",
+      "types": "./dist/plugins/passkey.d.ts",
+      "default": "./dist/plugins/passkey.js"
+    },
+    "./plugins/redirect": {
+      "src": "./src/plugins/redirect.ts",
+      "types": "./dist/plugins/redirect.d.ts",
+      "default": "./dist/plugins/redirect.js"
+    },
+    "./plugins/relay": {
+      "src": "./src/plugins/relay.ts",
+      "types": "./dist/plugins/relay.d.ts",
+      "default": "./dist/plugins/relay.js"
+    },
+    "./plugins/siwe": {
+      "src": "./src/plugins/siwe.ts",
+      "types": "./dist/plugins/siwe.d.ts",
+      "default": "./dist/plugins/siwe.js"
+    },
+    "./plugins/tokens": {
+      "src": "./src/plugins/tokens.ts",
+      "types": "./dist/plugins/tokens.d.ts",
+      "default": "./dist/plugins/tokens.js"
+    },
+    "./plugins/viem": {
+      "src": "./src/plugins/viem.ts",
+      "types": "./dist/plugins/viem.d.ts",
+      "default": "./dist/plugins/viem.js"
+    },
     "./react": {
       "src": "./src/react/index.ts",
       "types": "./dist/react/index.d.ts",
