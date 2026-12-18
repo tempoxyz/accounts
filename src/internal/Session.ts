@@ -1125,6 +1125,7 @@ export function create(options: create.Options): create.ReturnType {
       machines.signsOut({
         at: options.at,
         connected: options.connected,
+        everywhere: options.everywhere,
         local: store?.local,
         logout: options.logout,
         signedIn,
@@ -7442,19 +7443,32 @@ export namespace machines {
    * store holds no session, or the message of its logout's end when the store is local, the message
    * came from another tab and not through the store's `connect`, and the instance signed in before
    * the logout. A local store, such as `Store.memory`, holds each tab's own session, which the other
-   * tab's sign-out cannot empty. A logout that succeeded, or received no answer, can have revoked
-   * the tokens of the browser's Tempo ID session, also those of that store. One that Tempo ID
-   * refused revoked none, so the session stays, and its own sign-out revokes it. A sign-in after the
-   * logout started, such as while the message waited for the lock, follows it, so it stays. A sign-in
-   * that started after the logout and still runs follows it too, so the end overtakes no such
-   * sign-in, as `overtaken` shows.
+   * tab's sign-out cannot empty. So on a local store, another tab's sign-out without `everywhere`
+   * signs out no tab whose store holds no session, and overtakes none of its sign-ins. A logout
+   * that succeeded, or received no answer, can have revoked the tokens of the browser's Tempo ID
+   * session, also those of that store. One that Tempo ID refused revoked none, so the session stays,
+   * and its own sign-out revokes it. A sign-in after the logout started, such as while the message
+   * waited for the lock, follows it, so it stays. A sign-in that started after the logout and still
+   * runs follows it too, so the end overtakes no such sign-in, as `overtaken` shows.
    */
   export function signsOut(
     options: machines.signsOut.Options,
   ): machines.signsOut.ReturnType {
-    const { at, connected, local, logout, signedIn, signOut, stored } = options
+    const {
+      at,
+      connected,
+      everywhere,
+      local,
+      logout,
+      signedIn,
+      signOut,
+      stored,
+    } = options
     if (!signOut && !logout) return false
-    if (!stored) return signOut
+    if (!stored)
+      return (
+        signOut && (everywhere === true || local !== true || connected === true)
+      )
     // A message through the store's `connect` comes from an instance on the same store, so the
     // stored session is the sender's too, as on a shared store.
     if (logout !== true || local !== true || connected === true) return false
@@ -7472,6 +7486,8 @@ export namespace machines {
       at: number | undefined
       /** Whether the message came through the store's `connect`, from an instance on the same store. */
       connected: boolean | undefined
+      /** Whether the other tab's sign-out ends the Tempo ID session too. */
+      everywhere: boolean | undefined
       /** Whether the store holds only this tab's values, as `Store.memory` does. */
       local: boolean | undefined
       /**
