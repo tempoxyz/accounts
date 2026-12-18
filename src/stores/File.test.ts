@@ -552,6 +552,102 @@ describe('Store.file', () => {
     `)
   })
 
+  test('behavior: a process that a signal ends while it holds a lock removes its lock file, and ends by the signal', async () => {
+    // A CLI that Ctrl+C or a service manager ends during a refresh never runs its `exit` listeners,
+    // so without a signal listener its lock file stays, and the next run waits for the stale lock.
+    const run = async (signal: 'SIGINT' | 'SIGTERM', handled: boolean) => {
+      const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+      const path = Path.join(directory, 'store.json')
+      const locks = () =>
+        "(await import('node:fs')).readdirSync(" +
+        JSON.stringify(directory) +
+        ").filter((name) => name.endsWith('.lock')).length"
+      const output = await Esbuild.build({
+        bundle: true,
+        format: 'esm',
+        logLevel: 'silent',
+        platform: 'node',
+        stdin: {
+          contents: [
+            "import * as File from './File.ts'",
+            `const store = File.create(${JSON.stringify(path)})`,
+            // An app with its own listener handles the signal, and keeps the lock until it exits.
+            ...(handled
+              ? [
+                  `process.once(${JSON.stringify(signal)}, async () => {`,
+                  `  console.log('handled ' + ${locks()})`,
+                  '  process.exit(0)',
+                  '})',
+                ]
+              : []),
+            'const held = Promise.withResolvers()',
+            "void store.lock('key', () => { held.resolve(); return new Promise(() => {}) })",
+            'await held.promise',
+            // The interval keeps the process alive until the signal.
+            'setInterval(() => {}, 1_000)',
+            `console.log('held ' + ${locks()})`,
+          ].join('\n'),
+          loader: 'ts',
+          resolveDir: import.meta.dirname,
+        },
+        write: false,
+      })
+      const result = await new Promise<{
+        code: number | null
+        signal: string | null
+        stdout: string
+      }>((resolve) => {
+        const child = ChildProcess.spawn(process.execPath, [
+          '--input-type=module',
+        ])
+        let stdout = ''
+        child.stdout.once('data', () => child.kill(signal))
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString()
+        })
+        child.on('close', (code, signal) =>
+          resolve({ code, signal, stdout: stdout.trim() }),
+        )
+        child.stdin.end(output.outputFiles[0]!.text)
+      })
+      const left = (await Fs.readdir(directory)).filter((name) =>
+        name.endsWith('.lock'),
+      ).length
+      await Fs.rm(directory, { force: true, recursive: true })
+      return { ...result, left }
+    }
+
+    const results = {
+      SIGINT: await run('SIGINT', false),
+      SIGTERM: await run('SIGTERM', false),
+      handled: await run('SIGINT', true),
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "SIGINT": {
+          "code": null,
+          "left": 0,
+          "signal": "SIGINT",
+          "stdout": "held 1",
+        },
+        "SIGTERM": {
+          "code": null,
+          "left": 0,
+          "signal": "SIGTERM",
+          "stdout": "held 1",
+        },
+        "handled": {
+          "code": 0,
+          "left": 0,
+          "signal": null,
+          "stdout": "held 1
+      handled 1",
+        },
+      }
+    `)
+  })
+
   test('behavior: a process that exits while it holds a lock that it took over from its own earlier hold removes the lock file', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')

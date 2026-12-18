@@ -80,8 +80,10 @@ export class NodeRequiredError extends Error {
  * Each write replaces the file atomically with mode `0600`, in a folder with mode `0700`, so a
  * crash leaves the earlier file and no other user reads it. Writes run in order. Each write reads
  * and replaces the file while it holds a lock file beside it, `<path>.lock`, so the writes of
- * several processes, such as two runs of a CLI, never overwrite each other. A lock older than 10
- * seconds belongs to a process that ended without releasing it, and the next write removes it. Each
+ * several processes, such as two runs of a CLI, never overwrite each other. A process removes its
+ * lock files at its exit, and at a `SIGINT` or `SIGTERM` that no listener of the app handles,
+ * such as Ctrl+C. The signal then ends the process as it does without the store. A lock older than
+ * 10 seconds belongs to a process that ended without releasing it, and the next write removes it. Each
  * write renames a temporary file beside the file, `<path>.<uuid>.tmp`, over it, and a failed write
  * removes that file. If a process ends before its rename, such as at a crash, the next write removes
  * its temporary file once it is older than 10 seconds, since it holds the tokens. Each value is
@@ -397,38 +399,95 @@ function node() {
 const held = new Map<string, string>()
 
 /**
+ * The signals whose default action ends the process without its `exit` listeners, such as Ctrl+C in
+ * a terminal or the stop of a service manager.
+ */
+const signals = ['SIGINT', 'SIGTERM'] as const
+
+/**
  * Registers, once per process, a listener of its `exit` that removes each lock file this process
- * still holds. The listener runs synchronously, so it reads and removes the files with `node:fs`.
+ * still holds. While the process holds a lock file, it also listens to each signal of
+ * {@link signals}. A signal that no other listener handles removes the lock files, and then ends the
+ * process by its default action, so the next run waits for no stale lock. An app that listens to
+ * the signal decides whether the process ends, so its lock files stay until its `exit`. The
+ * listeners run synchronously, so they read and remove the files with `node:fs`.
  */
 function onExit() {
-  if (onExit.registered) return
   const process = Reflect.get(globalThis, 'process') as
-    | Partial<Pick<NodeJS.Process, 'getBuiltinModule' | 'once'>>
+    | Partial<
+        Pick<
+          NodeJS.Process,
+          | 'getBuiltinModule'
+          | 'kill'
+          | 'listenerCount'
+          | 'once'
+          | 'pid'
+          | 'prependListener'
+        >
+      >
     | undefined
   const Fs = process?.getBuiltinModule?.('node:fs')
   if (!Fs || typeof process?.once !== 'function') return
-  onExit.registered = true
-  process.once('exit', () => {
-    for (const [token, lock] of held)
-      try {
-        // A lock that another process took over is that process's own, so it stays in place, and no
-        // third process creates a lock while it is away.
-        if (Fs.readFileSync(lock, 'utf8') !== token) continue
-        // The lock moves aside before its removal, as in a takeover, so a lock that another process
-        // creates between the read and the removal stays. A lock that another process took over in
-        // between goes back, unless a third process holds the lock already.
-        const moved = `${lock}.${crypto.randomUUID()}`
-        Fs.renameSync(lock, moved)
-        if (Fs.readFileSync(moved, 'utf8') !== token)
-          try {
-            Fs.linkSync(moved, lock)
-          } catch {}
-        Fs.rmSync(moved, { force: true })
-      } catch {}
-    held.clear()
-  })
+  if (!onExit.registered) {
+    onExit.registered = true
+    process.once('exit', () => release(Fs))
+  }
+  if (
+    onExit.signal ||
+    typeof process.prependListener !== 'function' ||
+    typeof process.kill !== 'function' ||
+    typeof process.listenerCount !== 'function'
+  )
+    return
+  const { kill, listenerCount, pid } = process
+  const listener = (signal: NodeJS.Signals) => {
+    // Another listener, such as the app's own, handles the signal, and the process can still use
+    // its lock files.
+    if (listenerCount.call(process, signal) > 1) return
+    offSignal()
+    release(Fs)
+    // The process has no listener of the signal now, so the signal ends it with its default action
+    // and exit status.
+    kill.call(process, pid!, signal)
+  }
+  // The listener runs first, so it counts a listener of the app that `once` removes as it runs.
+  for (const signal of signals) process.prependListener(signal, listener)
+  onExit.signal = listener
 }
 onExit.registered = false
+onExit.signal = undefined as ((signal: NodeJS.Signals) => void) | undefined
+
+/** Removes the signal listener of {@link onExit}, so a process that holds no lock file has none. */
+function offSignal() {
+  const listener = onExit.signal
+  if (!listener) return
+  const process = Reflect.get(globalThis, 'process') as
+    | Partial<Pick<NodeJS.Process, 'off'>>
+    | undefined
+  for (const signal of signals) process?.off?.(signal, listener)
+  onExit.signal = undefined
+}
+
+/** Removes each lock file that this process still holds, synchronously, with `node:fs`. */
+function release(Fs: typeof import('node:fs')) {
+  for (const [token, lock] of held)
+    try {
+      // A lock that another process took over is that process's own, so it stays in place, and no
+      // third process creates a lock while it is away.
+      if (Fs.readFileSync(lock, 'utf8') !== token) continue
+      // The lock moves aside before its removal, as in a takeover, so a lock that another process
+      // creates between the read and the removal stays. A lock that another process took over in
+      // between goes back, unless a third process holds the lock already.
+      const moved = `${lock}.${crypto.randomUUID()}`
+      Fs.renameSync(lock, moved)
+      if (Fs.readFileSync(moved, 'utf8') !== token)
+        try {
+          Fs.linkSync(moved, lock)
+        } catch {}
+      Fs.rmSync(moved, { force: true })
+    } catch {}
+  held.clear()
+}
 
 /**
  * Runs `fn` while this process holds the lock of the file at `target`: a file beside it, which an
@@ -490,8 +549,8 @@ async function locked<value>(
       // The renewal keeps no process alive, such as a CLI whose last fill was never signed, so the
       // process exits once `fn` waits on nothing else.
       ;(renewal as { unref?: () => void } | undefined)?.unref?.()
-      // A process that exits during the hold, such as a CLI whose last fill was never signed, removes
-      // its lock file on exit, so its next run waits on no stale lock.
+      // A process that exits during the hold, such as a CLI whose last fill was never signed, or that
+      // Ctrl+C ends, removes its lock file, so its next run waits on no stale lock.
       held.set(token, lock)
       onExit()
       try {
@@ -506,6 +565,7 @@ async function locked<value>(
         // A lock that another process took over is that process's own.
         if (await owned()) await Fs.rm(lock, { force: true })
         held.delete(token)
+        if (held.size === 0) offSignal()
       }
     }
 
