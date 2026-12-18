@@ -1637,8 +1637,10 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
 
 /**
  * Returns `current` with the role in its organization that the ID token of a refresh's `tokens`
- * names, which can have changed since the sign-in. Returns `current` for tokens without an ID
- * token, or whose ID token names another user or organization, or does not parse.
+ * names, which can have changed since the sign-in. Returns `current` without its organization for an
+ * ID token that names none, as Tempo ID refreshes the grant of an organization that the sign-in did
+ * not name after the user leaves it. Returns `current` for tokens without an ID token, or whose ID
+ * token names another user or organization, or does not parse.
  */
 export function refreshed(current: User, tokens: Tokens): User {
   if (!current.organization || !tokens.idToken) return current
@@ -1651,7 +1653,11 @@ export function refreshed(current: User, tokens: Tokens): User {
   })()
   if (next?.id !== current.id) return current
   const organization = next.organization
-  if (organization?.id !== current.organization.id) return current
+  if (!organization) {
+    const { organization: _, ...rest } = current
+    return rest
+  }
+  if (organization.id !== current.organization.id) return current
   if (organization.role === current.organization.role) return current
   return { ...current, organization }
 }

@@ -1158,7 +1158,7 @@ describe('user', () => {
     `)
   })
 
-  test('refreshed keeps the user, and takes the role in the same organization from a refreshed ID token', () => {
+  test('refreshed keeps the user, takes the role in the same organization from a refreshed ID token, and drops an organization that it names no more', () => {
     const idToken = (claims: Record<string, unknown>) =>
       `header.${Base64.fromString(JSON.stringify({ email: 'user@example.com', sub: 'user_1', ...claims }), { pad: false, url: true })}.signature`
     const tokens = (idToken?: string) => ({
@@ -1180,7 +1180,7 @@ describe('user', () => {
         tokens(idToken({ org_id: id, org_role: 'admin' })),
       ),
       noIdToken: Api.refreshed(current, tokens()) === current,
-      none: Api.refreshed(current, tokens(idToken({}))) === current,
+      none: Api.refreshed(current, tokens(idToken({}))),
       other:
         Api.refreshed(
           current,
@@ -1211,7 +1211,10 @@ describe('user', () => {
           },
         },
         "noIdToken": true,
-        "none": true,
+        "none": {
+          "email": "user@example.com",
+          "id": "user_1",
+        },
         "other": true,
         "otherUser": true,
         "unparsed": true,
