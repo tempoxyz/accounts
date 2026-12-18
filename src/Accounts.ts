@@ -1576,7 +1576,9 @@ export type Accounts<
        * Tempo ID or SIWE session that its session cookie names, after a refresh if its access token
        * expires within 30 seconds. Without that session, and with the plugin's `accessToken`, it
        * returns the session of the access token in the `Authorization` header. Returns `undefined`
-       * without either. `method` names how the user signed in.
+       * without either. A refresh of the cookie's session that Tempo ID refuses at each read, such
+       * as with `invalid_dpop_proof`, also returns `undefined`, and a rate limit throws.
+       * `method` names how the user signed in.
        *
        * @throws {RequestError} On the callback's page of a redirect sign-in, when the callback
        *   carries no valid code, or the token endpoint refuses the code, with the codes that
