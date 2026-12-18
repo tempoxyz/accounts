@@ -3,11 +3,13 @@
  * `clientAssertion`, which only a backend holds, it calls the backend's routes.
  * @module
  */
+import * as Accounts from '../Accounts.js'
 import type * as EmailActions from '../actions/email.js'
 import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as EmailCode from '../internal/EmailCode.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as StoreValue from '../internal/StoreValue.js'
 import type * as TempoAccount from '../internal/TempoAccount.js'
 import * as Plugin from '../Plugin.js'
 import type * as Session from '../Session.js'
@@ -331,6 +333,11 @@ export function email(options: email.Options = {}) {
          *   otherwise. The code stays valid.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending.
+         * @throws {Error} Without client authentication, before any request, with the store's
+         *   error, when the read of the store fails, such as for a database that does not respond.
+         *   The store also holds the session, so its save would fail after Tempo ID spent the code.
+         *   The code stays valid. A stored chain selection that throws `Store.InvalidValueError`
+         *   keeps the configured chain instead.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request, so the code stays valid.
@@ -348,12 +355,29 @@ export function email(options: email.Options = {}) {
           parameters: email.signIn.Parameters,
         ): Promise<email.signIn.ReturnType> {
           if (!backend) EmailCode.firstParty(config)
-          // The request names the instance's chain, so the stored selection loads first. A failed read
-          // keeps the chain. The change starts at the call, so a sign-out after it overtakes it.
-          const loading = context.chain.load().catch(() => undefined)
+          // The request names the instance's chain, so the stored selection loads first. On a page,
+          // the store also holds the session, so after a failed read its save fails too, and the
+          // sign-in rejects before the request spends the code. An entry that holds no valid value
+          // fails its own read only, and keeps the chain. The change starts at the call, so a
+          // sign-out after it overtakes it.
+          const reading = context.chain.load().then(
+            () => undefined,
+            (error: unknown) => ({ error }),
+          )
+          const loading = reading.then(() => undefined)
           const change = context.session.change({ loading })
           // The stored refusals load once, beside the chain's first read.
-          await Promise.all([loading, loadUnlisted()])
+          const [read] = await Promise.all([reading, loadUnlisted()])
+          // The sign-in sent nothing, so the error ends no session, whatever it is.
+          if (
+            !backend &&
+            read &&
+            !(read.error instanceof StoreValue.InvalidValueError)
+          ) {
+            change.release()
+            if (change.overtaken()) throw new Accounts.SupersededError()
+            throw read.error
+          }
           const { challenge, code, link, userIp } = parameters
           const accessKey = SignIn.accessKey(context, parameters.accessKey, {
             account: parameters.account,
