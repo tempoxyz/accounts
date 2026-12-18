@@ -10,9 +10,14 @@
  */
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { Address, Base64, Secp256k1 } from 'ox'
-import { AccountConfig, KeyAuthorization } from 'ox/tempo'
-import { Account } from 'viem/tempo'
+import { Address, Base64, P256, PublicKey, Secp256k1 } from 'ox'
+import {
+  AccountConfig,
+  KeyAuthorization,
+  SignatureEnvelope,
+  TxEnvelopeTempo,
+} from 'ox/tempo'
+import { Account, Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import { type Config, create, from, RequestError } from '../Accounts.js'
 import * as Pending from '../internal/Pending.js'
@@ -677,6 +682,230 @@ describe('handleCallback', () => {
         ],
       }
     `)
+  })
+})
+
+describe('handleCallback with `claim`', () => {
+  /** The passkey that the claim hands the account to. */
+  const passkey = '0x3333333333333333333333333333333333333333' as const
+
+  /**
+   * Starts a server in place of Tempo ID that answers the code exchange with the pending claim of
+   * `pending.claim` until a valid signature of its digest lands, as Tempo ID's claim does, and
+   * returns its requests.
+   */
+  async function serve(options: {
+    /** The redirect's state, whose claim the transaction hands to the passkey. */
+    pending: () =>
+      | Pending.Addressed
+      | Pending.Pending
+      | Pending.WithoutAccessKey
+  }) {
+    const requests: string[] = []
+    let landed = false
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () =>
+        answer({
+          body: Buffer.concat(chunks).toString(),
+          response,
+          url: request.url,
+        }),
+      )
+    })
+
+    /** Answers a request at its URL with its body, as Tempo ID does. */
+    function answer(incoming: {
+      body: string
+      response: Http.ServerResponse
+      url: string | undefined
+    }) {
+      const { body, response } = incoming
+      const request = { url: incoming.url }
+      const claim = options.pending().claim!
+      const send = (status: number, value: unknown) => {
+        response.writeHead(status, { 'content-type': 'application/json' })
+        response.end(JSON.stringify(value))
+      }
+      // The claim's transaction: the root account's upgrade in place to the passkey alone, whose
+      // fee the sponsor pays.
+      const envelope = TxEnvelopeTempo.from({
+        calls: [
+          Actions.accounts.upgrade.call({
+            owners: [{ owner: passkey, weight: 1 }],
+            threshold: 1,
+          }),
+        ],
+        chainId: claim.chain,
+        feePayerSignature: null,
+        gas: 1_000_000n,
+        maxFeePerGas: 20_000_000_000n,
+        maxPriorityFeePerGas: 0n,
+        nonce: 0n,
+        validBefore: Math.floor(Date.now() / 1000) + 270,
+      })
+      const digest = TxEnvelopeTempo.getSignPayload(envelope)
+      if (request.url === '/v1/account/claim') {
+        const { id, signature } = JSON.parse(body) as {
+          id: string
+          signature: `0x${string}`
+        }
+        const valid = SignatureEnvelope.verify(
+          SignatureEnvelope.from(signature),
+          { address: claim.account, payload: digest },
+        )
+        if (id !== 'claim_1' || !valid)
+          return send(400, {
+            error: 'invalid_request',
+            reason: 'invalid_signature',
+          })
+        landed = true
+        return send(200, {
+          access_key: null,
+          account: claim.account,
+          chain_id: claim.chain,
+          transaction_hash: `0x${'ab'.repeat(32)}`,
+        })
+      }
+      if (!landed)
+        return send(400, {
+          claim: {
+            digest,
+            expires_at: Math.floor(Date.now() / 1000) + 600,
+            id: 'claim_1',
+            transaction: TxEnvelopeTempo.serialize(envelope),
+          },
+          error: 'invalid_request',
+          reason: 'claim_pending',
+        })
+      const claims = Base64.fromString(
+        JSON.stringify({
+          aud: 'https://app.example.com',
+          email: 'user@example.com',
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+          sub: 'user_1',
+        }),
+        { pad: false, url: true },
+      )
+      return send(200, {
+        access_token: 'access-token',
+        account: claim.account,
+        expires_in: 3600,
+        id_token: `e30.${claims}.signature`,
+      })
+    }
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    return {
+      close: () => new Promise((resolve) => server.close(resolve)),
+      requests,
+      url: `http://127.0.0.1:${port}`,
+    }
+  }
+
+  test("signs the pending claim of the code exchange with the root account's P256 key, submits it, and redeems the code again", async () => {
+    const key = Account.fromP256(P256.randomPrivateKey())
+    let started: Awaited<ReturnType<typeof createUrl>> | undefined
+    const server = await serve({ pending: () => started!.pending })
+    const auth = from({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      url: server.url,
+    })
+
+    try {
+      started = await createUrl(auth, {
+        claim: key,
+        redirectUri: 'https://app.example.com/',
+      })
+      const parameters = new URL(started.url).searchParams
+      const sent = JSON.parse(Base64.toString(parameters.get('claim')!))
+      const url = new URL('https://app.example.com/')
+      url.search = new URLSearchParams({
+        code: 'code',
+        state: started.pending.state,
+      }).toString()
+      const authorization = await handleCallback(auth, {
+        claim: key,
+        pending: started.pending,
+        url,
+      })
+
+      expect({
+        accessKey: 'accessKey' in authorization,
+        keyAuthorization: parameters.has('key_authorization'),
+        key: sent.key.type,
+        publicKey:
+          sent.key.public_key ===
+          PublicKey.toHex(PublicKey.fromHex(key.publicKey)),
+        root: sent.config === undefined && sent.account === key.address,
+        user: authorization.user.id,
+      }).toMatchInlineSnapshot(`
+        {
+          "accessKey": false,
+          "key": "p256",
+          "keyAuthorization": false,
+          "publicKey": true,
+          "root": true,
+          "user": "user_1",
+        }
+      `)
+      expect(server.requests).toMatchInlineSnapshot(`
+        [
+          "POST /oauth2/token",
+          "POST /v1/account/claim",
+          "POST /oauth2/token",
+        ]
+      `)
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('submits no signature without the claimed account, and throws `invalid_claim`', async () => {
+    const key = Account.fromP256(P256.randomPrivateKey())
+    let started: Awaited<ReturnType<typeof createUrl>> | undefined
+    const server = await serve({ pending: () => started!.pending })
+    const auth = from({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      url: server.url,
+    })
+
+    try {
+      started = await createUrl(auth, {
+        claim: key,
+        redirectUri: 'https://app.example.com/',
+      })
+      const url = new URL('https://app.example.com/')
+      url.search = new URLSearchParams({
+        code: 'code',
+        state: started.pending.state,
+      }).toString()
+      const error = (await handleCallback(auth, {
+        claim: Account.fromP256(P256.randomPrivateKey()),
+        pending: started.pending,
+        url,
+      }).catch((error: unknown) => error)) as RequestError
+
+      expect({ reason: error.reason, signedIn: error.signedIn })
+        .toMatchInlineSnapshot(`
+        {
+          "reason": "invalid_claim",
+          "signedIn": true,
+        }
+      `)
+      expect(server.requests).toMatchInlineSnapshot(`
+        [
+          "POST /oauth2/token",
+        ]
+      `)
+    } finally {
+      await server.close()
+    }
   })
 })
 

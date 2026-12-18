@@ -17,6 +17,7 @@ import * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Callback from '../internal/Callback.js'
+import type * as Claim from '../internal/Claim.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import { authorizeUrl } from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
@@ -26,6 +27,7 @@ import type * as Pending from '../internal/Pending.js'
 import type {
   Addressed,
   HasAccessKey,
+  Permissions,
   WithAccount,
   WithAddress,
 } from '../Permissions.js'
@@ -441,11 +443,22 @@ export async function createUrl<
   // Tempo ID's page refuses an access key without bounds, and its callback names no `reason`, so
   // the request is refused before any navigation, with the reason of Tempo ID's refusal.
   if (options.accessKey) bounded(options.accessKey)
+  // A claim keeps the account's key as its access key, with the permissions of `accessKey`.
+  // Only a claim loads the claim's module.
+  const claim = await (async () => {
+    if (!options.claim) return undefined
+    const Claim = await import('../internal/Claim.js')
+    const claimed: Claim.from.ReturnType = await Claim.from(auth, {
+      accessKey: options.accessKey as Permissions | undefined,
+      account: options.claim,
+    })
+    return { ...claimed, encoded: Claim.encode(claimed.claim) }
+  })()
   // `accessKey` decides both the type and the runtime value of `pending`.
-  return (await authorizeUrl(auth, options)) as createUrl.ReturnType<
-    HasAccessKey<accessKey>,
-    Addressed<accessKey>
-  >
+  return (await authorizeUrl(auth, {
+    ...options,
+    claim,
+  })) as createUrl.ReturnType<HasAccessKey<accessKey>, Addressed<accessKey>>
 }
 
 export declare namespace createUrl {
@@ -471,6 +484,17 @@ export declare namespace createUrl {
      * Tempo ID's page shows the message, from any app, with or without an access key.
      */
     challenge?: string | undefined
+    /**
+     * An account whose key the app holds, which the user takes over with a passkey at the approval:
+     * a configurable account whose one owner is the key, or the key's own root account. The key is
+     * a local secp256k1 or P256 account, such as from `Account.fromSecp256k1`, `Account.fromP256`,
+     * or `Account.fromWebCryptoP256`. A new user signs up with a new passkey, and a signed-in
+     * user approves with a passkey of the user's. That passkey becomes the account's one owner, and
+     * the account keeps its address. With `accessKey`, its permissions only, the claim keeps the key
+     * as the access key. `handleCallback` signs the claim with the key. Absent, the request claims
+     * no account.
+     */
+    claim?: Claim.Claimable | undefined
     /**
      * The amount that the app needs in the user's Tempo Account. After the approval, an account that
      * holds less opens Tempo ID's funding page before the callback. Absent, no funding page opens.
@@ -555,9 +579,17 @@ export async function handleCallback<
   auth: Config,
   options: handleCallback.Options<pending, accessKey>,
 ): Promise<handleCallback.ReturnType<pending, accessKey>> {
+  const { claim } = options
   return (await finish_revoke(auth, {
-    accessKey: options.accessKey,
+    // The access key of a claim is the account's key, which the app holds.
+    accessKey:
+      claim && options.pending.claim?.accessKey
+        ? {
+            account: (await import('../internal/Claim.js')).key(claim) as never,
+          }
+        : options.accessKey,
     body: await redeem(auth, {
+      claim,
       pending: options.pending,
       url: Callback.url(options.url),
     }),
@@ -672,6 +704,13 @@ export declare namespace handleCallback {
      * to rebuild the app's own access key, and `address`, which marks another party's.
      */
     accessKey?: accessKey | undefined
+    /**
+     * The account that the app passed to `createUrl` as `claim`, whose key signs the claim. The
+     * redemption then checks the claim's transaction with `Claim.verify`, signs its digest with the
+     * key, submits it with `Actions.account.claim`, and redeems the code again. Required for a
+     * `pending` with `claim`.
+     */
+    claim?: Claim.Claimable | undefined
     /** What `createUrl` returned to keep. */
     pending: pending
     /** The absolute callback URL that Tempo ID redirected to, not only its path. */
@@ -797,12 +836,14 @@ async function redeem(auth: Config, options: redeem.Options) {
   // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
   // at the fetch, after the client assertion and the DPoP proof, and covers the response's body too.
   // An aborted exchange has no response, as one that rejects.
-  const controller = new AbortController()
+  // A claim exchanges the code twice, so each exchange has its own controller and timer.
   let timer: ReturnType<typeof setTimeout> | undefined
   const config = Api.answered(
     {
       ...auth,
       fetch: ((input, init) => {
+        clearTimeout(timer)
+        const controller = new AbortController()
         timer = setTimeout(() => controller.abort(), Api.exchangeTimeout)
         return (auth.fetch ?? fetch)(input, {
           ...init,
@@ -815,12 +856,35 @@ async function redeem(auth: Config, options: redeem.Options) {
         'The code exchange received no response. Check the connection, and sign in again.',
     },
   )
-  const exchange = Api.token(config, {
-    code,
-    code_verifier: verifier,
-    grant_type: 'authorization_code',
-    redirect_uri: redirectUri,
-  }).catch((error: unknown) => {
+  const send = () =>
+    Api.token(config, {
+      code,
+      code_verifier: verifier,
+      grant_type: 'authorization_code',
+      redirect_uri: redirectUri,
+    })
+  // A claimed account's code stays unredeemed with `claim_pending` until the key's signature of the
+  // claim lands, so the exchange signs and submits it, and exchanges the code once more.
+  const claimed = async () => {
+    try {
+      return await send()
+    } catch (error) {
+      if (
+        !(error instanceof RequestError) ||
+        error.reason !== 'claim_pending' ||
+        !error.claim ||
+        !options.pending.claim
+      )
+        throw error
+      await submit(auth, {
+        account: options.claim,
+        claim: options.pending.claim,
+        pending: error.claim,
+      })
+      return await send()
+    }
+  }
+  const exchange = claimed().catch((error: unknown) => {
     // The issuer refuses a wrong, expired, or redeemed code with `invalid_grant` and a description that
     // names no recovery. Tempo ID's own refusals carry a `reason`, and keep their description.
     if (
@@ -895,13 +959,73 @@ function signedIn(error: RequestError) {
 
 declare namespace redeem {
   type Options = {
-    /** The redirect's state, of which the exchange reads `redirectUri`, `silent`, `state`, and `verifier`. */
+    /** The account whose key signs the claim of `pending`, if any. */
+    claim?: Claim.Claimable | undefined
+    /**
+     * The redirect's state, of which the exchange reads `claim`, `redirectUri`, `silent`, `state`,
+     * and `verifier`.
+     */
     pending: Pick<
       Pending.Pending,
-      'redirectUri' | 'silent' | 'state' | 'verifier'
+      'claim' | 'redirectUri' | 'silent' | 'state' | 'verifier'
     >
     /** The callback URL that Tempo ID redirected to. */
     url: URL
+  }
+}
+
+/**
+ * Checks a pending claim's transaction, signs its digest with the key of `options.account`, and
+ * submits it with `Actions.account.claim`. A claim whose transaction expired returns a fresh
+ * claim of the same ID, whose signature the call submits once more.
+ *
+ * @throws {RequestError} With `invalid_claim` and status 0, without `options.account`, for another
+ *   account than the claimed one, or for a transaction that does more than the claim asks. Nothing
+ *   is signed.
+ */
+async function submit(auth: Config, options: submit.Options): Promise<void> {
+  const { account, claim } = options
+  if (!account || account.address.toLowerCase() !== claim.account.toLowerCase())
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'claim',
+      message: account
+        ? `Invalid \`claim\`: the request claims ${claim.account}, not ${account.address}. Pass the account that the request named as \`claim\`.`
+        : 'Missing `claim`: the request claims an account, whose key signs the claim. Pass the account that the request named as `claim`.',
+      reason: 'invalid_claim',
+      status: 0,
+    })
+  const [Claim, { claim: send }] = await Promise.all([
+    import('../internal/Claim.js'),
+    import('./account.js'),
+  ])
+  const owner = Claim.key(account)
+
+  const signature = await Claim.sign(options.pending, { claim, owner })
+  await send(auth, { id: options.pending.id, signature }).catch(
+    async (error: unknown) => {
+      if (
+        !(error instanceof RequestError) ||
+        error.reason !== 'claim_expired' ||
+        !error.claim
+      )
+        throw error
+      await send(auth, {
+        id: error.claim.id,
+        signature: await Claim.sign(error.claim, { claim, owner }),
+      })
+    },
+  )
+}
+
+declare namespace submit {
+  type Options = {
+    /** The claimed account, with its key. */
+    account: Claim.Claimable | undefined
+    /** The claim that the request sent. */
+    claim: Claim.Claim
+    /** The pending claim of the `claim_pending` refusal. */
+    pending: Claim.Pending
   }
 }
 
@@ -946,6 +1070,7 @@ function finish(
       accessKey: latest,
       chainId: _chainId,
       challenge: challenged,
+      claim,
       clientId: pendingClient,
       configured: _configured,
       issuer: pendingIssuer,
@@ -980,7 +1105,22 @@ function finish(
           user: Api.user(tokens, { clientId, issuer }),
         }
       }
-      if (!body.account || !body.key_authorization)
+      // A claim's tokens name the claimed account, and its transaction authorized the account's key,
+      // so the authorization keeps the key authorization that the account signed before the claim.
+      if (
+        claim &&
+        (body.account === undefined ||
+          body.account.toLowerCase() !== claim.account.toLowerCase())
+      )
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            'Invalid account: the response to a claim names no account, or another account than the claimed one. Start the claim again.',
+          signedIn: true,
+          status: 200,
+        })
+      const keyAuthorization = body.key_authorization ?? claim?.keyAuthorization
+      if (!body.account || !keyAuthorization)
         throw new RequestError({
           code: 'invalid_grant',
           message:
@@ -1000,7 +1140,7 @@ function finish(
           ...Api.challengeSignature(body, { challenged }),
           accessKey: AccessKey.from({
             account: body.account,
-            keyAuthorization: body.key_authorization,
+            keyAuthorization,
           }),
           user: Api.user(tokens, { clientId, issuer }),
         }
@@ -1011,7 +1151,7 @@ function finish(
           ...(body.challenge_signature
             ? { challenge_signature: body.challenge_signature }
             : {}),
-          key_authorization: body.key_authorization,
+          key_authorization: keyAuthorization,
           tokens: body,
         },
         {

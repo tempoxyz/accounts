@@ -2,9 +2,9 @@
  * The plugin of sign-in with the device grant (RFC 8628), such as for a CLI.
  * @module
  */
-import type { Account } from 'viem/tempo'
 import { type Config, SupersededError } from '../Accounts.js'
 import * as DeviceActions from '../actions/device.js'
+import type * as Claim from '../internal/Claim.js'
 import type * as Funding from '../internal/Funding.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
@@ -196,7 +196,8 @@ export function device(options: device.Options = {}) {
          *   when `accessKey.publicKey` holds no uncompressed public key, such as a private key in its
          *   place. The error quotes none of the value.
          * @throws {Accounts.RequestError} With `invalid_claim` and status 0, before any request, for a
-         *   `claim` without exactly one local secp256k1 owner that meets its threshold. A grant with
+         *   `claim` whose key is no local secp256k1 or P256 key, or whose configuration holds other
+         *   owners than the key. A grant with
          *   `claim` returns `claim`, which `poll` passes again, and which `Claim.verify` checks a
          *   `claim_pending` poll against.
          *
@@ -680,11 +681,11 @@ export declare namespace device {
              */
             accessKey?: Permissions | undefined
             /**
-             * An account that the program configured for the user, from `Account.fromConfig` with
-             * one local secp256k1 owner, whose owner key becomes the access key, as
+             * An account whose key the program holds, a configurable account whose one owner is the
+             * key or the key's own root account, whose key becomes the access key, as
              * `Actions.device.authorize` describes.
              */
-            claim: Account.ConfigurableAccount
+            claim: Claim.Claimable
           }
       )
 
