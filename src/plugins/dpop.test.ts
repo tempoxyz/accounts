@@ -170,6 +170,50 @@ describe('dpop', () => {
     }
   })
 
+  test('takes no lock of Store.file at a later run, which reads the stored DPoP key once', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-dpop-'))
+    const file = Path.join(directory, 'store.json')
+    // Each call of the store records its name, as each run of a CLI reads the file anew.
+    const calls: string[] = []
+    const recorded = () => {
+      const store = Store.file(file)
+      return Store.from({
+        ...store,
+        getItem(key) {
+          calls.push(`getItem ${key}`)
+          return store.getItem(key)
+        },
+        lock(key, fn, options) {
+          calls.push(`lock ${key}`)
+          return store.lock!(key, fn, options)
+        },
+        setItem(key, value, options) {
+          calls.push(`setItem ${key}`)
+          return store.setItem(key, value, options)
+        },
+      })
+    }
+
+    try {
+      const first = keyOf(await dpop({ store: Store.file(file) }))
+      const second = keyOf(await dpop({ store: recorded() }))
+
+      expect({
+        calls,
+        same: Dpop.thumbprint(second) === Dpop.thumbprint(first),
+      }).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "getItem tempo-id:dpop",
+          ],
+          "same": true,
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
   test('returns one DPoP key for concurrent first calls on one store', async () => {
     const store = Store.memory()
 
