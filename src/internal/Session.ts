@@ -2979,7 +2979,8 @@ export function create(options: create.Options): create.ReturnType {
             if (!options.sent || !store || !history) return undefined
             const sent = options.sent
             const key = digest(sent)
-            const id = crypto.randomUUID()
+            // React Native provides getRandomValues without randomUUID.
+            const id = crypto.randomUUID?.() ?? Bytes.toHex(Bytes.random(16))
             // A write of the list that the refresh read drops a record that another context wrote
             // since the read, such as a process whose lease ended, or one of an earlier release.
             // The conditional write runs on the latest list instead, keeping concurrent completed
