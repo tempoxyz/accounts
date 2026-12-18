@@ -1397,7 +1397,8 @@ export type Accounts<
        * token that expires within 5 seconds waits for the refresh, and throws its errors.
        * Concurrent calls share one refresh. A call without a session during an authorization, such
        * as the renewal of an expired access key while the status is `reauthorizing`, waits for its
-       * session.
+       * session. So does a call during a `session.get` that runs the plugins' `restore` hooks, such
+       * as the code exchange of a redirect's callback.
        *
        * A call from a function `reauthorize` or a plugin's `restore` hook waits for no
        * authorization, since that authorization waits for it. The instance cannot tell such a call
@@ -1459,7 +1460,8 @@ export type Accounts<
        * seconds, the tokens refresh beside the request, and only an access token that expires
        * within 5 seconds waits for the refresh, and throws its errors. A call without a session
        * during an authorization, such as the renewal of an expired access key, waits for its
-       * session. An abort of `init.signal` rejects at once, also during that wait, with the
+       * session. So does a call during a `session.get` that runs the plugins' `restore` hooks,
+       * such as the code exchange of a redirect's callback. An abort of `init.signal` rejects at once, also during that wait, with the
        * signal's `reason`, or an `AbortError` without one, as with React Native's `AbortSignal`.
        * The access token step runs first, so a refresh or {@link SignedOutError} can come before
        * the `TypeError` of a relative `url` outside a page. A browser tab's sign-out that waits for
@@ -2598,6 +2600,9 @@ export function create<
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
   let restoring: Promise<Session.Any | undefined> | undefined
+  // The plugins' restore hooks that each `session.get` runs outside an authorization, such as a
+  // redirect's code exchange, which set the session that an access token read waits for.
+  const restores_pending = new Set<Promise<void>>()
   /**
    * Returns the access token that authenticates a read of the user's own data, such as
    * `account.get`, in place of the session cookie. Tempo ID's own pages send its session cookie, with
@@ -2692,6 +2697,11 @@ export function create<
     } = {},
   ) {
     await context.session.load()
+    // A `session.get` that runs the plugins' restore hooks outside an authorization, such as a
+    // redirect's code exchange on its callback page, sets the session, so a read without one waits
+    // for it. A refused restore leaves no session, so the read throws as without one.
+    if (!context.session.get() && restores_pending.size > 0)
+      await Promise.allSettled(restores_pending)
     const renewing = captured ?? context.session.renewing()
     // An authorization in progress, such as the renewal of an expired access key, sets the session,
     // so a read without a session waits for it, as `session.get` does. A call from a callback
@@ -4137,11 +4147,18 @@ export function create<
             // A hook that throws, such as for a refused redirect callback, leaves the saved session
             // in the store, so the read still settles the status. The read takes the restore's own
             // read of the store, and a failed read keeps the hook's error.
-            const restore = (run: () => Promise<void> = runRestore) =>
-              run().catch(async (error: unknown) => {
+            // A plugin's restore outside an authorization, such as a redirect's code exchange at a
+            // read without `reauthorize`, enters `restores_pending`, so an access token read
+            // without a session waits for it. `idle` covers a restore inside an authorization.
+            const restore = (run: () => Promise<void> = runRestore) => {
+              const restored = run().catch(async (error: unknown) => {
                 await context.session.load().catch(() => undefined)
                 throw error
               })
+              if (run !== runRestore || !restores) return restored
+              restores_pending.add(restored)
+              return restored.finally(() => restores_pending.delete(restored))
+            }
             // A third-party app signs in only on an approval page, so the visitor stays signed out,
             // and the page shows its sign-in. Outside a browser without `redirectUri`, such as a CLI
             // or a server, no page origin can serve as the redirect URI, so Tempo ID would refuse the
