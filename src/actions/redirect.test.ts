@@ -1418,6 +1418,34 @@ describe('createUrl', () => {
       ]
     `)
   })
+
+  test('names only the missing limits for an access key with named scopes and no limits', async () => {
+    const auth = from({
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await createUrl(auth, {
+      accessKey: {
+        expiry: '1d',
+        scopes: [
+          {
+            address: '0x1111111111111111111111111111111111111111',
+            selector: 'transfer(address,uint256)',
+          },
+        ],
+      },
+      redirectUri: 'https://app.example.com/',
+    }).catch((error: unknown) => error)
+
+    expect(
+      error instanceof RequestError
+        ? `${error.reason} ${error.field}: ${error.message}`
+        : String(error),
+    ).toMatchInlineSnapshot(
+      `"missing_permissions accessKey.limits: Missing \`limits\`: an access key that spends any amount needs a headless sign-in. Name \`limits\`."`,
+    )
+  })
 })
 
 describe('start', () => {

@@ -720,10 +720,12 @@ export declare namespace handleCallback {
  * for an access key that never expires. Only a headless sign-in requests such an access key.
  */
 function bounded(accessKey: WithAccount | WithAddress) {
-  // Absent scopes fill from the limits, so only `'any'`, or absent limits, leaves the scopes out.
+  // Absent scopes fill from the limits, so only `'any'`, or absent limits and scopes, leaves the
+  // scopes out. Named scopes without limits still spend any amount, so only the limits are missing.
   const missing = [
     ...(accessKey.limits === undefined ? (['limits'] as const) : []),
-    ...(accessKey.limits === undefined || accessKey.scopes === 'any'
+    ...((accessKey.limits === undefined && accessKey.scopes === undefined) ||
+    accessKey.scopes === 'any'
       ? (['scopes'] as const)
       : []),
   ]
@@ -731,7 +733,9 @@ function bounded(accessKey: WithAccount | WithAddress) {
     throw new RequestError({
       code: 'invalid_authorization_details',
       field: `accessKey.${missing[0]}`,
-      message: `Missing ${missing.map((field) => `\`${field}\``).join(' and ')}: an access key that spends any amount or makes any call needs a headless sign-in. Name \`limits\`, and leave out \`scopes\` to fill them from \`limits\`.`,
+      message: missing.includes('scopes')
+        ? `Missing ${missing.map((field) => `\`${field}\``).join(' and ')}: an access key that spends any amount or makes any call needs a headless sign-in. Name \`limits\`, and leave out \`scopes\` to fill them from \`limits\`.`
+        : 'Missing `limits`: an access key that spends any amount needs a headless sign-in. Name `limits`.',
       reason: 'missing_permissions',
       status: 0,
     })
