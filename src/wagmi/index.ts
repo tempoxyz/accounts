@@ -2301,10 +2301,17 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         // The window of a recovery's record counts to the start of the read, so a slow refusal
         // never opens a second refresh.
         const sentAt = Date.now()
+        // The read skips `account.get`, which saves the account under a hold of its own.
+        // `commitAccount` saves it, so the store takes one hold.
         const read = shared
           ? { account: shared }
-          : await getInstance()
-              .account.get({ accessToken, chainId })
+          : await import('../internal/Core.js')
+              .catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'account read' }),
+              )
+              .then((core) =>
+                core.getAccount(context!, { accessToken, chainId }),
+              )
               .then(
                 (account) => ({ account }),
                 (error: unknown) => ({ error, sentAt }),
