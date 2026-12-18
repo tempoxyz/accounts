@@ -304,4 +304,72 @@ describe('prepare', () => {
       ]
     `)
   })
+
+  test('refuses tokens without an access token or a lifetime in the verify response, and revokes their refresh token', async () => {
+    const { getFn, idToken } = await setup()
+    const requests: string[] = []
+    const options = Authentication.serializeOptions(
+      Authentication.getOptions({ challenge: '0x03', rpId: 'example.com' }),
+    )
+    // Answers as a proxy could, with `tokens` that hold no lifetime and an empty access token.
+    const respond = (pathname: string) => {
+      if (pathname === '/v1/auth/passkey/options')
+        return Response.json({ options })
+      if (pathname === '/v1/auth/passkey/verify')
+        return Response.json({
+          result: {
+            authorization: {
+              tokens: {
+                accessToken: '',
+                idToken,
+                refreshToken: 'refresh-token',
+              },
+              type: 'tokens',
+            },
+            type: 'authorization',
+          },
+          user: { id: 'user_1' },
+        })
+      if (pathname === '/oauth2/revoke') return new Response(null)
+      throw new Error(`Unexpected request to ${pathname}.`)
+    }
+    const auth = {
+      chainId: 42431,
+      clientId: 'example',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const { pathname } = new URL(String(input))
+        requests.push(`${init?.method ?? 'GET'} ${pathname}`)
+        return Promise.resolve().then(() => respond(pathname))
+      }) as typeof globalThis.fetch,
+      redirectUri: 'https://app.example.com/',
+      scope: 'openid email offline_access',
+      url: 'https://id.example.com',
+    } as Config
+
+    const result = await Passkey.signIn(auth, { getFn: getFn as never }).then(
+      (value) => ({ expiresAt: 'next' in value ? null : value.expiresAt }),
+      (error: RequestError) => ({
+        code: error.code,
+        message: error.message,
+        signedIn: error.signedIn,
+        status: error.status,
+      }),
+    )
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "message": "Invalid response: the token response holds no access token or no lifetime. Check the instance's \`url\`, then retry the request.",
+        "signedIn": true,
+        "status": 200,
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /v1/auth/passkey/options",
+        "POST /v1/auth/passkey/verify",
+        "POST /oauth2/revoke",
+      ]
+    `)
+  })
 })
