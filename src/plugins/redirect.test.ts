@@ -2844,6 +2844,82 @@ describe('redirect', () => {
     `)
   })
 
+  test('empties the stored session before it rejects a sign-in whose code exchange receives no response, so an instance after a restart restores none', async () => {
+    const values = new Map<string, string>()
+    // The device's secure store, which the `expo` preset reads.
+    const secureStore = {
+      deleteItemAsync: (key: string) =>
+        Promise.resolve(void values.delete(key)),
+      getItemAsync: (key: string) => Promise.resolve(values.get(key) ?? null),
+      setItemAsync: (key: string, value: string) =>
+        Promise.resolve(void values.set(key, value)),
+    }
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","example-mobile",42431]'
+    await DeviceStore.create(secureStore).setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const create = () =>
+      Accounts.create({
+        accessKey: () => ({
+          expiry: '1d',
+          limits: [{ limit: '100', token: 'ousd' }],
+        }),
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: [
+          redirect({
+            // The user approves on Tempo ID's page, which returns a code.
+            open(url, options) {
+              const state = new URL(url).searchParams.get('state')
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${state}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store: DeviceStore.create(secureStore),
+        // Port 9 refuses each connection, so the code exchange receives no response.
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create()
+    await accounts.session.get()
+
+    const error = (await accounts.redirect
+      .signIn()
+      .catch((error: unknown) => error)) as Accounts.RequestError
+    // The app restarts right after the error, such as when the user closes it.
+    const stored = (await DeviceStore.create(secureStore).getItem(name)) as
+      | { state?: { session?: unknown } }
+      | undefined
+    const restored = await create().session.get()
+
+    expect({
+      code: error.code,
+      signedIn: error.signedIn,
+      status: accounts.session.status.get().status,
+      stored: stored?.state?.session !== undefined,
+      restored: restored?.user,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "restored": undefined,
+        "signedIn": true,
+        "status": "signedOut",
+        "stored": false,
+      }
+    `)
+  })
+
   test('silent signIn shortens the throttle to a minute only when the pushed request fails, and keeps the hour mark when the store write fails after a pushed request succeeds', async () => {
     const directory = Fs.mkdtempSync(
       Path.join(Os.tmpdir(), 'accounts-redirect-'),

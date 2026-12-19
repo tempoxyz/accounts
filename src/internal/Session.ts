@@ -545,6 +545,8 @@ export function create(options: create.Options): create.ReturnType {
   let lapsed: { run: Promise<void>; version: number } | undefined
   // Deferred `onSignIn` hooks collected per active `exclusive` hold, run once the lock releases.
   const deferred = new WeakMap<Hold, Array<() => Promise<void>>>()
+  // The count of runs of `exclusive` in the instance that hold the lock now.
+  let holding = 0
   // The read of `signedOut` in progress for a marked instance, which overlapping calls share.
   let marking: Promise<void> | undefined
   // The last mark of a run without the store's lock that a hold read, and when this instance first
@@ -803,6 +805,7 @@ export function create(options: create.Options): create.ReturnType {
     const counted = (hold: Hold) => async () => {
       const collected: Array<() => Promise<void>> = []
       deferred.set(hold, collected)
+      holding++
       if (counts) {
         entered = true
         actor?.send({ type: 'exclusive.start' })
@@ -813,6 +816,7 @@ export function create(options: create.Options): create.ReturnType {
         return result
       } finally {
         deferred.delete(hold)
+        holding--
         if (entered && !hooks) {
           entered = false
           actor?.send({ type: 'exclusive.end' })
@@ -1490,40 +1494,49 @@ export function create(options: create.Options): create.ReturnType {
    * empties the store, and revokes the refresh token that the store holds then, such as another tab's
    * successor of the ended session. A refresh that took the lock first marks the token that it
    * rotated in the revoked digests, so the revocation skips it. It ends no Tempo ID session, and
-   * rejects nothing. A failed revocation leaves the token live.
+   * rejects nothing. A failed revocation leaves the token live. Returns a promise that resolves once
+   * the store is empty, or once the attempt fails, before the revocation.
    */
-  async function endRefused(
-    ended: Session.Any,
-    refused: machines.session.Context,
-  ) {
+  function endRefused(ended: Session.Any, refused: machines.session.Context) {
     // Only the end tracks the user, so a refusal without an end, such as a failed save's, keeps no
     // user out of a later reload.
     actor?.send({ type: 'refusal.start', userId: Session.subject(ended) })
-    await exclusive(async () => {
-      const [stored, digests] = await Promise.all([read(), revoked.read()])
-      const { empty, session: ending } = machines.refusal({
-        current: context(),
-        ended,
-        refused,
-        stored,
-      })
-      if (empty) {
-        set(undefined)
-        await writes?.flush()
-      }
+    // A lock that rejects runs no emptying, so the promise resolves at the end of the run too.
+    let resolve = () => {}
+    const emptied = new Promise<void>((settle) => {
+      resolve = settle
+    })
+    void exclusive(async () => {
+      const ending = await (async () => {
+        const [stored, digests] = await Promise.all([read(), revoked.read()])
+        const { empty, session } = machines.refusal({
+          current: context(),
+          ended,
+          refused,
+          stored,
+        })
+        if (empty) {
+          set(undefined)
+          await writes?.flush()
+        }
+        return { digests, session }
+      })().finally(resolve)
 
-      const { refreshToken } = ending
+      const { digests } = ending
+      const { refreshToken } = ending.session
       if (!refreshToken) return
-      if (revoked.has(digests, ending)) return
-      await signOut(ending, {
+      if (revoked.has(digests, ending.session)) return
+      await signOut(ending.session, {
         logout: false,
         onRevoked: () => revoked.write(digests, [refreshToken]),
       })
     })
       .catch(() => undefined)
       .finally(() => {
+        resolve()
         actor?.send({ type: 'refusal.end', userId: Session.subject(ended) })
       })
+    return emptied
   }
 
   /**
@@ -2942,10 +2955,16 @@ export function create(options: create.Options): create.ReturnType {
           ) {
             const ended = context().session
             actor?.send({ type: 'change.refuse' })
-            // The store empties under the lock, beside the revocation, after any refresh that holds the
-            // lock, so the rejection waits for no round trip. It rejects nothing.
-            if (ended) void endRefused(ended, context())
-            else if (
+            // The store empties under the lock, after any refresh that holds the lock. The rejection
+            // waits for the empty store, so an instance that starts after it, such as after a restart
+            // of the app, restores no ended session. The revocation runs after the rejection, so the
+            // rejection waits for no round trip of its own. While a run of `exclusive` in the
+            // instance holds the lock, the caller can be that run, so the rejection waits for nothing.
+            if (ended) {
+              const held = holding > 0
+              const emptied = endRefused(ended, context())
+              if (!held) await emptied
+            } else if (
               machines.empties({
                 current: ended,
                 failed: writes?.failed() ?? false,

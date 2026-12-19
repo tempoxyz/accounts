@@ -247,7 +247,9 @@ export class RedirectUriRequiredError extends Error {
  * `error_description`. Branch on `reason` instead, since the wording may change.
  *
  * A sign-in that fails after Tempo ID signed the user in empties the instance's session, and
- * revokes the refresh token of the session that it ends. Its error has `signedIn: true`.
+ * revokes the refresh token of the session that it ends. Its error has `signedIn: true`. The
+ * store holds no session when the sign-in rejects, so an instance that starts after it restores
+ * none. The revocation completes after the rejection.
  *
  * @example
  * ```ts
