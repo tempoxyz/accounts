@@ -816,6 +816,34 @@ describe('relay guard', () => {
     expect((await summary(accepted)).status).toMatchInlineSnapshot(`503`)
   })
 
+  test('verifies a DPoP proof with `url` as the public origin, to which the path of the request applies, as the `tokens` plugin takes it', async () => {
+    const keys = await issuer()
+    const dpop = await Dpop.create()
+    const token = await keys.sign({ jkt: Dpop.thumbprint(dpop) })
+    const proof = () =>
+      Dpop.proof(dpop, {
+        accessToken: token,
+        method: 'POST',
+        url: 'https://app.example/api/relay',
+      })
+    const internal = async () =>
+      request({ dpop: await proof(), token, url: 'http://10.0.0.1/api/relay' })
+    const origin = instance(keys, { url: 'https://app.example' })
+    const route = instance(keys, { url: 'https://app.example/api/relay' })
+
+    const statuses = [
+      (await origin.relay.fetch(await internal())).status,
+      (await route.relay.fetch(await internal())).status,
+    ]
+
+    expect(statuses).toMatchInlineSnapshot(`
+      [
+        503,
+        503,
+      ]
+    `)
+  })
+
   test('refuses a DPoP request whose token or proof fails with a DPoP challenge, and a Bearer request with a Bearer challenge', async () => {
     const keys = await issuer()
     const accounts = instance(keys)

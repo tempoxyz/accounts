@@ -292,7 +292,7 @@ export const accounts = Accounts.create({
 
 ### Serve the route behind a proxy
 
-Each DPoP proof (RFC 9449) names the route's public URL. Behind a proxy that terminates TLS, the request's URL is the internal URL, so pass the public one as <SourceLink name="relay.url" path="src/plugins/relay.ts">`url`</SourceLink>.
+Each DPoP proof (RFC 9449) names the route's public URL. Behind a proxy that terminates TLS, the request's URL is the internal URL, so pass the public origin as <SourceLink name="relay.url" path="src/plugins/relay.ts">`url`</SourceLink>. The path of each request applies to it.
 
 Several processes that serve the route refuse a repeated proof in <SourceLink name="relay.authorize" path="src/plugins/relay.ts">`authorize`</SourceLink>, as [Bind DPoP keys](/docs/guides/api-authentication/bind-dpop-keys#refuse-a-repeated-proof) shows.
 
@@ -307,7 +307,7 @@ const accounts = Accounts.create({
   plugins: [
     relay({
       apiKey: process.env.TEMPO_API_KEY!,
-      url: 'https://app.example/api/relay', // [!code hl]
+      url: process.env.APP_URL, // [!code hl]
     }),
   ],
 })

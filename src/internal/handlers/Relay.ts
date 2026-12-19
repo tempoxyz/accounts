@@ -80,6 +80,14 @@ const maxProofsPerKey = 1_000
  */
 export function create(options: create.Options): Handler.Handler {
   const { authorize, url, verifier, ...rest } = options
+  // An origin, as the `tokens` plugin takes `url`, names no path, so the request's path and query
+  // apply to it. A URL with a path or a query names the route itself, and a `url` that does not
+  // parse goes to the verifier as it is, which refuses each proof.
+  const origin = (() => {
+    if (typeof url !== 'string' || !URL.canParse(url)) return undefined
+    const parsed = new URL(url)
+    return parsed.pathname === '/' && !parsed.search ? parsed.origin : undefined
+  })()
   const route = (() => {
     if (rest.apiKey !== undefined) return tempoApi(rest)
     const { apiKey: _apiKey, chainId, ...relayOptions } = rest
@@ -172,8 +180,14 @@ export function create(options: create.Options): Handler.Handler {
             proof: request.headers.get('dpop'),
             scheme,
             // Behind a proxy that terminates TLS, the proof names the public URL, not `request.url`.
-            url:
-              typeof url === 'function' ? url(request) : (url ?? request.url),
+            url: (() => {
+              if (typeof url === 'function') return url(request)
+              if (origin === undefined) return url ?? request.url
+              // The path joins the origin as text, since a path such as `//host` resolves to
+              // another origin.
+              const { pathname, search } = new URL(request.url)
+              return `${origin}${pathname}${search}`
+            })(),
           },
         })
         // `verify` rejects only with errors.
@@ -339,7 +353,8 @@ export declare namespace create {
     authorize?: Authorize | undefined
     /**
      * The public URL of the route, which each DPoP proof names, or a function of the request that
-     * returns it. Set it behind a proxy that terminates TLS. Defaults to `request.url`.
+     * returns it. A public origin, such as `https://app.example`, takes the path and query of
+     * `request.url`. Set it behind a proxy that terminates TLS. Defaults to `request.url`.
      */
     url?: string | ((request: Request) => string) | undefined
     /** The verifier of the access token of each request. Absent, the handler checks no caller. */
