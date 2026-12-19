@@ -488,6 +488,76 @@ describe('device', () => {
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
   })
 
+  test('signIn sends its first poll one interval after the code response, so the time in onCode counts toward the interval', async () => {
+    // The server answers the code request with an interval of 1 second, and denies each poll, so
+    // the sign-in ends at its first poll.
+    const times: { code?: number; poll?: number; shown?: number } = {}
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      response.setHeader('content-type', 'application/json')
+      if (request.url === '/device/code') {
+        times.code = performance.now()
+        response.end(
+          JSON.stringify({
+            device_code: 'code',
+            expires_in: 60,
+            interval: 1,
+            user_code: 'BCDF-GHJK',
+            verification_uri: 'https://id.tempo.xyz/device',
+            verification_uri_complete:
+              'https://id.tempo.xyz/device?code=BCDF-GHJK',
+          }),
+        )
+        return
+      }
+      times.poll ??= performance.now()
+      response.statusCode = 400
+      response.end(JSON.stringify({ error: 'access_denied' }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    // The app shows the code for one interval, such as while it opens the browser.
+    const accounts = Accounts.create({
+      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({
+          async onCode() {
+            await new Promise((resolve) => setTimeout(resolve, 1_000))
+            times.shown = performance.now()
+          },
+        }),
+      ],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      const error = await accounts.device
+        .signIn()
+        .catch((error: unknown) => error)
+
+      expect((error as Accounts.RequestError).code).toMatchInlineSnapshot(
+        `"access_denied"`,
+      )
+      // RFC 8628 §3.5 keeps one interval between the code response and the first poll. The time in
+      // onCode already passed it, so the poll follows onCode within half an interval.
+      expect({
+        afterCode: times.poll! - times.code! >= 1_000,
+        afterShown: times.poll! - times.shown! < 500,
+      }).toMatchInlineSnapshot(`
+        {
+          "afterCode": true,
+          "afterShown": true,
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('signIn rejects at expiry without a poll when onCode stays pending', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
     const paths: string[] = []
