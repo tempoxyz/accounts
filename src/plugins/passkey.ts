@@ -47,9 +47,12 @@ export function passkey(options: passkey.Options = {}) {
     actions: (context) => {
       const { config } = context
       const getFn = options.getFn ?? config.getFn
-      // The read that runs, which concurrent calls of `available` and `prepare` share. A settled read
-      // clears it, so a later call reads the realms again.
-      let reading: { promise: Promise<boolean>; startedAt: number } | undefined
+      // The read that runs, with the Tempo ID and the app that it reads, which concurrent calls of
+      // `available` and `prepare` for the same `url` and `clientId` share. A settled read clears it,
+      // so a later call reads the realms again.
+      let reading:
+        | { key: string; promise: Promise<boolean>; startedAt: number }
+        | undefined
       // The last read that returned `true`, with the Tempo ID and the app that it read. The page's
       // origin stays, so a later call for the same `url` and `clientId`, such as the prepared sign-in
       // of the form after a sign-out, sends no read before its options, also after a switch to another
@@ -65,12 +68,17 @@ export function passkey(options: passkey.Options = {}) {
         const key = JSON.stringify([url, clientId])
         if (confirmed?.key === key) return confirmed.promise
         // A request without a response never settles, so a call after `sharedReadLifetime`
-        // sends its own request, and a stalled read holds no later call.
+        // sends its own request, and a stalled read holds no later call. A read of another `url` or
+        // `clientId` answers for another app, so the call sends its own request.
         const startedAt = Date.now()
-        if (reading && startedAt - reading.startedAt < sharedReadLifetime)
+        if (
+          reading?.key === key &&
+          startedAt - reading.startedAt < sharedReadLifetime
+        )
           return reading.promise
 
         const entry = {
+          key,
           promise: import('../actions/passkey.js').then((PasskeyActions) =>
             PasskeyActions.available({ ...config, clientId, url }),
           ),
@@ -197,8 +205,9 @@ export function passkey(options: passkey.Options = {}) {
       return {
         /**
          * Returns whether a passkey sign-in runs on this page, from `GET /v1/realms`. Never rejects.
-         * Concurrent calls, such as the two effects of a React StrictMode mount, share one request
-         * for up to 5 seconds after it starts, also with `passkey.prepare`.
+         * Concurrent calls for the same `url` and `clientId`, such as the two effects of a React
+         * StrictMode mount, share one request for up to 5 seconds after it starts, also with
+         * `passkey.prepare`. A call for another `url` or `clientId` sends its own request.
          *
          * A read that returns `true` answers each later call with no request while the instance's
          * `url` and `clientId` are the ones it read. The sign-in form after a `signOut` then prepares
