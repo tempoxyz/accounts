@@ -4394,6 +4394,138 @@ describe('mpp', () => {
     `)
   })
 
+  test('adopts the tokens of another process on `Store.file` from `fetch` to an origin of `identity.scope` that refuses the access token, as `session.fetch` does', async () => {
+    // Runs a request whose refusal arrives after another instance on the same file refreshed the
+    // tokens, as a CLI does beside a server on the user's file.
+    async function run(caller: 'mpp' | 'session') {
+      const requests: string[] = []
+      let origin = ''
+      let version = 1
+      let other: (() => Promise<unknown>) | undefined
+      const token = (version: number) =>
+        [
+          { alg: 'RS256', typ: 'at+jwt' },
+          {
+            aud: [origin],
+            exp: Math.floor(Date.now() / 1000) + 3600,
+            iss: origin,
+            sub: 'user_1',
+            version,
+          },
+        ]
+          .map((part) =>
+            Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+          )
+          .concat('signature')
+          .join('.')
+      const server = Http.createServer((request, response) => {
+        const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+        if (pathname === '/oauth2/token') {
+          version++
+          requests.push(`POST /oauth2/token -> token ${version}`)
+          response.setHeader('content-type', 'application/json')
+          return response.end(
+            JSON.stringify({
+              access_token: token(version),
+              expires_in: 3600,
+              refresh_token: `refresh-token-${version}`,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        const sent = JSON.parse(
+          Base64.toString(
+            request.headers.authorization?.split(' ')[1]?.split('.')[1] ?? '',
+          ),
+        ) as { version: number }
+        requests.push(`${request.method} ${pathname} token ${sent.version}`)
+        if (sent.version !== 1) return response.end('notes')
+        // The other process refreshes before the API answers the refusal.
+        const refreshing = other ?? (() => Promise.resolve())
+        other = undefined
+        // The callback of the server returns nothing, so the answer follows the refresh.
+        void refreshing().then(() => {
+          response.writeHead(401, {
+            'www-authenticate': 'Bearer error="invalid_token"',
+          })
+          response.end()
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+      onTestFinished(
+        () => new Promise<void>((resolve) => server.close(() => resolve())),
+      )
+      const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+      onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+      const path = Path.join(directory, 'store.json')
+      await Store.file(path).setItem(
+        `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+        {
+          state: {
+            session: {
+              ...session({ chainId: 1337, expiry: 3600 }),
+              accessToken: token(1),
+              refreshToken: 'refresh-token-1',
+            },
+          },
+          version: 0,
+        },
+      )
+      const create = () =>
+        Accounts.create({
+          chain: 1337,
+          clientId: 'https://app.example.com',
+          plugins: [
+            viem({ transport: http('http://127.0.0.1:9') }),
+            mpp({ identity: { scope: [origin] } }),
+          ],
+          store: Store.file(path),
+          url: origin,
+        })
+      const accounts = create()
+      const otherAccounts = create()
+      other = () => otherAccounts.session.refresh()
+      await Promise.all([accounts.session.get(), otherAccounts.session.get()])
+
+      const url = `${origin}/notes`
+      const response =
+        caller === 'mpp'
+          ? await accounts.mpp().fetch(url)
+          : await accounts.session.fetch({ url })
+
+      return { requests, status: response.status }
+    }
+
+    const [mppFetch, sessionFetch] = await Promise.all([
+      run('mpp'),
+      run('session'),
+    ])
+
+    expect({ mppFetch, sessionFetch }).toMatchInlineSnapshot(`
+      {
+        "mppFetch": {
+          "requests": [
+            "GET /notes token 1",
+            "POST /oauth2/token -> token 2",
+            "GET /notes token 2",
+          ],
+          "status": 200,
+        },
+        "sessionFetch": {
+          "requests": [
+            "GET /notes token 1",
+            "POST /oauth2/token -> token 2",
+            "GET /notes token 2",
+          ],
+          "status": 200,
+        },
+      }
+    `)
+  })
+
   test('rejects `fetch` with the reason of an abort while the access token for an origin of `identity.scope` waits for its refresh', async () => {
     const controller = new AbortController()
     const requests: string[] = []

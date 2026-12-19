@@ -529,6 +529,9 @@ export function mpp(options: mpp.Options = {}) {
       // them again at a `use_dpop_nonce` refusal, as `session.fetch` does, and the resend of mppx
       // stays for a refusal of the access token.
       const resends = new WeakMap<Request, () => Promise<string | undefined>>()
+      // When each request of the prover read its access token, in milliseconds since the epoch, for
+      // the refresh after a refusal of it.
+      const requested = new WeakMap<Request, number>()
       // The requests of the prover that the wrapper sent again, so mppx sends none of them again
       // at another `use_dpop_nonce` refusal.
       const nonceResent = new WeakSet<Request>()
@@ -980,6 +983,8 @@ export function mpp(options: mpp.Options = {}) {
               },
             )
             if (accessToken === undefined) return request
+            // After the token selection, as `session.fetch` records it.
+            const requestedAt = Date.now()
             // mppx signs without a nonce. With a nonce, let it attach the ID token but leave
             // the signature to Api.tokenHeaders, so each request signs only once.
             const dpop = Api.bound(accessToken)
@@ -1002,6 +1007,7 @@ export function mpp(options: mpp.Options = {}) {
               for (const [key, value] of Object.entries(tokenHeaders))
                 result.headers.set(key, value)
             }
+            requested.set(result, requestedAt)
             if (!proves(result.headers)) return result
             const owner = context.session.get()
             // A paid request never goes again, since its credential can pay once only. mppx also counts
@@ -1054,9 +1060,16 @@ export function mpp(options: mpp.Options = {}) {
             // refused refresh token ends the session, and the call returns the first response.
             // An abort of the request's signal rejects the wait at once, as `session.fetch` does. The
             // refresh continues for other calls.
+            // The refresh adopts tokens that another context, such as another process on the store,
+            // received after the request read its token, as `session.fetch` does, so it rotates the
+            // refresh token no more.
             if (started.accessToken === sent) {
+              const requestedAt = requested.get(request)
               const failed = await Retry.abortable(
-                instance.session.refresh().then(
+                (requestedAt === undefined
+                  ? instance.session.refresh()
+                  : context.session.recover({ refusedToken: sent, requestedAt })
+                ).then(
                   () => false,
                   () => true,
                 ),
@@ -1886,7 +1899,9 @@ export declare namespace mpp {
      * ID token, and once the earlier one expires the requests carry none until the next sign-in, so
      * an endpoint that requires the email can refuse a long session. If an endpoint refuses the
      * live access token with `invalid_token`, as `session.fetch` reads it, the tokens refresh once,
-     * and an unpaid request goes again with the new access token. If an endpoint refuses a DPoP
+     * and an unpaid request goes again with the new access token. As in `session.fetch`, the refresh
+     * sends no request if the store holds tokens received after the request, such as from another
+     * process on the same store. If an endpoint refuses a DPoP
      * proof with `use_dpop_nonce`, an unpaid request goes again once with the nonce of its
      * `DPoP-Nonce` header. Each later DPoP request to the origin signs one proof with the nonce
      * of its last `DPoP-Nonce` header. A paid request to an endpoint

@@ -2500,6 +2500,7 @@ export function create<
       },
       name,
       reads: session.reads,
+      recover: async (options) => (await recover(options)).session,
       // A refresh after a refusal joins a refresh in progress, and `session.accessToken` joins it,
       // so the tokens rotate once. If the joined refresh resolves with the refused refresh token,
       // such as a margin refresh that returned stored tokens or a refresh that committed them
