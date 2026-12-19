@@ -4,6 +4,7 @@
  * decisions of the runner. `Accounts.test.ts` runs the same machine through the instance, against the harness.
  * @module
  */
+import * as Accounts from '../Accounts.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as Esbuild from 'esbuild'
@@ -5593,6 +5594,60 @@ describe('create', () => {
       )
       .toEqual({ afterExpiry: 'signedOut' })
   }, 30_000)
+
+  test("reads the rotations beside the session at another instance's refresh, and takes no lock to revoke the rotated refresh token", async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const shared = Store.memory()
+    const reads: string[] = []
+    // The other instance's store records its reads, by the suffix of each key.
+    const recorded = Store.from({
+      ...shared,
+      getItem(key) {
+        reads.push(key.slice(name.length) || 'session')
+        return shared.getItem(key)
+      },
+    })
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        fetch: () =>
+          Promise.resolve(
+            Response.json({
+              access_token: 'access-1',
+              expires_in: 3600,
+              refresh_token: 'refresh-1',
+              token_type: 'Bearer',
+            }),
+          ),
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await shared.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-0',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = create(shared)
+    const other = create(recorded)
+    await Promise.all([accounts.session.get(), other.session.get()])
+    reads.length = 0
+
+    await accounts.session.refresh()
+
+    await expect
+      .poll(async () => (await other.session.get())?.accessToken)
+      .toBe('access-1')
+    // One round reads both, in either order.
+    await expect.poll(() => reads.toSorted()).toEqual([':rotated', 'session'])
+  })
 })
 
 describe('toChain', () => {

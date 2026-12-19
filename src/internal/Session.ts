@@ -1096,6 +1096,14 @@ export function create(options: create.Options): create.ReturnType {
     await hydrate().catch(() => undefined)
     await writes.flush().catch(() => undefined)
     const started = context().version
+    // Another context's refresh rotates the held refresh token into the session that it saved. The
+    // rotations, read beside the session, show that the drop revokes nothing, so the adoption takes
+    // no lock and reads nothing more. A sign-out drops no token, and an instance without a refresh
+    // token has none to drop.
+    const listed =
+      !options.signOut && !options.logout && context().session?.refreshToken
+        ? rotations.read()
+        : undefined
     const [read, loaded, marked] = await Promise.all([
       (async () => writes.storage.getItem(name))().then(
         (value) => ({ grantId: value?.grantId, stored: value?.session }),
@@ -1201,7 +1209,7 @@ export function create(options: create.Options): create.ReturnType {
       type: 'adopt',
     })
     // A session that the first read set came from the store too, so its drop revokes it as before.
-    revokeDropped(current, { since })
+    revokeDropped(current, { read: listed, since })
     return machines.signsIn({ current: hidden ? undefined : held, session })
       ? () => runSignIn(session!)
       : undefined
