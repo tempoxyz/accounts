@@ -203,6 +203,9 @@ export async function authorize<
   // RFC 8628 §3.2 makes `interval` optional, so a response without it waits 5 seconds
   // between polls, and never polls without a wait.
   const interval_code = DeviceCode.interval(code.interval)
+  // When the code response or the last poll settled. Each wait counts from it, so the time that
+  // the app spends in `onCode` counts toward the interval before the first poll.
+  let settled = now()
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
   // The claim's submission and handover, which each wait of the grant shares.
@@ -238,12 +241,21 @@ export async function authorize<
           clearTimeout(timer)
           reject(aborted())
         }
+        // A clock that jumps back counts no time since `settled`.
+        const elapsed = Math.max(0, now() - settled)
         const timer = setTimeout(
           () => {
             signal?.removeEventListener('abort', abort)
             resolve()
           },
-          Math.min(interval * backoff * 1000, remaining(), 2 ** 31 - 1),
+          Math.max(
+            0,
+            Math.min(
+              interval * backoff * 1000 - elapsed,
+              remaining(),
+              2 ** 31 - 1,
+            ),
+          ),
         )
         signal?.addEventListener('abort', abort, { once: true })
       })
@@ -306,7 +318,10 @@ export async function authorize<
           backoff *= 2
           return undefined
         })
-        .finally(() => clearTimeout(timer.handle))
+        .finally(() => {
+          clearTimeout(timer.handle)
+          settled = now()
+        })
       if (result?.status === 'approved')
         return withLifetime(result.authorization)
       if (signal?.aborted) throw aborted()
@@ -549,7 +564,8 @@ export declare namespace authorize {
     verificationUriComplete: string
     /**
      * Resolves with the authorization once the user approves. A denial or expiry rejects the wait,
-     * even if the code expired before the wait began.
+     * even if the code expired before the wait began. Each poll follows the code response or the
+     * last poll by `interval`, so the time before the wait, such as in `onCode`, counts toward it.
      *
      * A poll that fails with a network error, a rate limit, or a server error doubles the wait
      * until a poll is answered. The poll continues until the code expires. A poll without a response
