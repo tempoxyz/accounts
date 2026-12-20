@@ -33,7 +33,12 @@ const sharedReadLifetime = 5_000
  * import { Accounts } from 'accounts'
  * import { email, passkey } from 'accounts/plugins'
  *
- * const accounts = Accounts.create({ plugins: [passkey(), email()] })
+ * // The ID of the app's first-party registration. Only a first-party app signs in with `email` or
+ * // `passkey`.
+ * const accounts = Accounts.create({
+ *   clientId: 'example-app',
+ *   plugins: [passkey(), email()],
+ * })
  *
  * const result = await accounts.passkey.signIn()
  * if ('next' in result) showEmailForm({ link: result.next.link })

@@ -304,6 +304,8 @@ export declare namespace RetryClosedError {
  * import { Addresses } from 'viem/tempo'
  *
  * const accounts = Accounts.create({
+ *   // The ID of the app's first-party registration. Only a first-party app signs in with `email`.
+ *   clientId: 'example-app',
  *   plugins: [
  *     email(),
  *     // A function returns the options of each chain. `viem()` uses each chain's own RPC.
