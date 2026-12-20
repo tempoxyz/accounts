@@ -105,6 +105,27 @@ describe('create', () => {
     expect(timers).toMatchInlineSnapshot(`32`)
   })
 
+  test('arms at most two timers per waiting request when each owner shortens its lease at the end', async () => {
+    const lock = Lock.create()
+    const timers = await countResources('Timeout', () =>
+      Promise.all(
+        Array.from({ length: 32 }, () =>
+          lock(
+            'key',
+            async (_, renew) => {
+              await Promise.resolve()
+              renew(1_000)
+            },
+            { lease: 60_000 },
+          ),
+        ),
+      ),
+    )
+
+    // One shared sweep timer, and per queued request one timer and one for its shorter deadline.
+    expect(timers).toMatchInlineSnapshot(`63`)
+  })
+
   test('does not schedule follower checks when a handoff cannot shorten the lease', async () => {
     const lock = Lock.create()
     const checks = await countResources('Microtask', () =>

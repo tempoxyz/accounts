@@ -156,11 +156,10 @@ export function create(queues = new Map<string, Queue>()): create.ReturnType {
               lease,
               type: 'lease.renewed',
             })
-            // The waiters armed their timers for the earlier deadline, so a shorter one wakes them.
-            if (turn.lease.getSnapshot().context.expiresAt >= before) return
-            queue.longest = 0
-            for (const pending of queue.waiters) pending.wake?.()
-            queue.waiters.clear()
+            // The next call armed its timer for the earlier deadline, so a shorter one wakes it. A
+            // later call waits for the handoff to it, and the sweep retires an owner that expired.
+            if (turn.lease.getSnapshot().context.expiresAt < before)
+              turn.next?.wake?.()
           })
         }
         // A Worker's time is sampled per request. No waiter arms a timer beyond the full lease.
