@@ -741,6 +741,113 @@ describe('passkey', () => {
     `)
   })
 
+  test('available sends a read of its own for another url or clientId while a read of the first runs, and returns its answer', async () => {
+    const clientIds: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      const clientId = new URL(
+        request.url!,
+        'http://localhost',
+      ).searchParams.get('client_id')
+      clientIds.push(clientId)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({ passkeys: clientId === 'https://b.example' }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.close()
+    })
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://a.example',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    // The app of the first read offers no passkey. The app of the switch offers them.
+    const first = accounts.passkey.available()
+    accounts.config.clientId = 'https://b.example'
+    const second = accounts.passkey.available()
+    const results = await Promise.all([first, second])
+
+    // The two reads run at once, so their requests can arrive in either order.
+    const sorted = clientIds.toSorted((a, b) =>
+      String(a).localeCompare(String(b)),
+    )
+
+    expect({ clientIds: sorted, results }).toMatchInlineSnapshot(`
+      {
+        "clientIds": [
+          "https://a.example",
+          "https://b.example",
+        ],
+        "results": [
+          false,
+          true,
+        ],
+      }
+    `)
+  })
+
+  test('available shares the read of a url and clientId that runs, also after a call for another clientId between them', async () => {
+    const clientIds: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      const clientId = new URL(
+        request.url!,
+        'http://localhost',
+      ).searchParams.get('client_id')
+      clientIds.push(clientId)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({ passkeys: clientId === 'https://b.example' }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.close()
+    })
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://a.example',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    // The third call is for the app of the first, whose read still runs.
+    const first = accounts.passkey.available()
+    accounts.config.clientId = 'https://b.example'
+    const second = accounts.passkey.available()
+    accounts.config.clientId = 'https://a.example'
+    const third = accounts.passkey.available()
+    const results = await Promise.all([first, second, third])
+
+    // The two reads run at once, so their requests can arrive in either order.
+    const sorted = clientIds.toSorted((a, b) =>
+      String(a).localeCompare(String(b)),
+    )
+
+    expect({ clientIds: sorted, results }).toMatchInlineSnapshot(`
+      {
+        "clientIds": [
+          "https://a.example",
+          "https://b.example",
+        ],
+        "results": [
+          false,
+          true,
+          false,
+        ],
+      }
+    `)
+  })
+
   test('prepare requests the options from the url of its call, whose realms read decides them, also after a change during the read', async () => {
     const paths: string[] = []
     const server = Http.createServer((request, response) => {

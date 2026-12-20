@@ -34,11 +34,19 @@ export function create(options: create.Options): create.ReturnType {
   // `load` reads again.
   let loading: Promise<void> | undefined = store ? undefined : Promise.resolve()
 
+  // Selects `next`, and calls every listener, also after one throws. Returns the listeners' errors.
   function apply(next: number) {
     const previous = chainId
-    if (next === previous) return
+    const errors: unknown[] = []
+    if (next === previous) return errors
     chainId = next
-    for (const listener of listeners) listener(next, previous)
+    for (const listener of listeners)
+      try {
+        listener(next, previous)
+      } catch (error) {
+        errors.push(error)
+      }
+    return errors
   }
 
   async function read() {
@@ -53,13 +61,21 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   function load() {
-    loading ??= (async () => {
-      const stored = await read()
-      if (stored !== undefined) apply(stored)
-    })().catch((error: unknown) => {
-      loading = undefined
-      throw error
-    })
+    // Only a failed read rejects. A listener's error is not one, since the selection applied, so it
+    // reports as an uncaught exception, as an `EventTarget` listener's does.
+    loading ??= read().then(
+      (stored) => {
+        if (stored === undefined) return
+        for (const error of apply(stored))
+          queueMicrotask(() => {
+            throw error
+          })
+      },
+      (error: unknown) => {
+        loading = undefined
+        throw error
+      },
+    )
     return loading
   }
 
@@ -73,7 +89,8 @@ export function create(options: create.Options): create.ReturnType {
       // The stored selection applies first, so it never replaces a later one.
       await load().catch(() => undefined)
       await store?.setItem(key, next)
-      apply(next)
+      const errors = apply(next)
+      if (errors.length) throw errors[0]
     },
     subscribe(listener) {
       listeners.add(listener)
@@ -104,7 +121,7 @@ export declare namespace create {
     get: () => number
     /**
      * Reads the stored selection once, and applies it. A failed read leaves the chain as it is,
-     * rejects, and the next call reads again.
+     * rejects, and the next call reads again. A listener's error rejects no call.
      */
     load: () => Promise<void>
     /** Returns whether the instance serves `chainId`. */
@@ -116,7 +133,8 @@ export declare namespace create {
     stored: () => Promise<number>
     /**
      * Saves `chainId` after the stored selection loads, then selects it and notifies the listeners.
-     * Rejects when the save fails, and selects nothing.
+     * Rejects when the save fails, and selects nothing. Rejects with the first listener's error after
+     * it notifies every listener.
      */
     set: (chainId: number) => Promise<void>
     /** Calls `listener` at each change of the chain. Returns the function that unsubscribes. */

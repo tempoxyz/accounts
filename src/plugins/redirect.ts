@@ -36,7 +36,7 @@ import * as Session from '../Session.js'
  * `prompt=login`, so Tempo ID shows its sign-in page before it returns to the app. A sign-in
  * without a sign-out before it reuses the browser's session. Each sign-out writes a flag of its own.
  * A sign-out without `everywhere` of an instance without the plugin on the same `store` marks the
- * session, and the next `signIn` requests `prompt=login` too.
+ * session, and the next `signIn` requests `prompt=login` too, without the stored email.
  * A sign-in removes the flag only in one atomic step: with the store's `update`, or in IndexedDB,
  * the default store in a browser. On any other store, it keeps the flag and stores the flag that it
  * answered, so a later sign-in sends `prompt=login` only for a flag that no sign-in answered. Each sign-in sends the email of the
@@ -901,9 +901,12 @@ export function redirect(options: redirect.Options = {}) {
           auth,
           {
             ...request(),
-            // A preset can delay the removal of the stored email until after the read.
+            // A preset can delay the removal of the stored email until after the read. A sign-out
+            // of an instance without this plugin leaves the email, so its mark drops it too.
             ...requestHint(
-              ending || unread !== undefined ? parameters.loginHint : loginHint,
+              ending || unread !== undefined || marked
+                ? parameters.loginHint
+                : loginHint,
             ),
             ...(signedOut ? { prompt: 'login' as const } : {}),
           },
@@ -1006,7 +1009,23 @@ export function redirect(options: redirect.Options = {}) {
           await context.session.ended()
           if (!kept() || hinted.get(context.config) === email) return
           // The memo follows a write that succeeds, so a failed write retries at the next sign-in.
-          await store?.setItem(hintKey(context.config), email)
+          // The memo starts empty at each launch, and a refresh of the restored session runs the
+          // hook. A local store's `update`, such as the device's secure store, reads the email and
+          // writes only another one, so the refresh writes nothing. If the read fails, such as for an
+          // entry that holds no JSON, `setItem` replaces the entry. A sign-out that started during
+          // the read queued its removal behind it, so the email is then not written again.
+          if (store?.local && store.update)
+            await store
+              .update(hintKey(context.config), () => ({
+                result: undefined,
+                value: email,
+              }))
+              .catch(() =>
+                kept()
+                  ? store.setItem(hintKey(context.config), email)
+                  : undefined,
+              )
+          else await store?.setItem(hintKey(context.config), email)
           if (kept()) {
             hinted.set(context.config, email)
             unhinted.delete(context.config)

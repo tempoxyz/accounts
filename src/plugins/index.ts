@@ -6,8 +6,14 @@
  * ```ts
  * import { Accounts } from 'accounts'
  * import { email, passkey, viem } from 'accounts/plugins'
+ * import { tempo } from 'viem/tempo/chains'
  *
- * const accounts = Accounts.create({ plugins: [email(), passkey(), viem({ chain: tempo })] })
+ * // The ID of the app's first-party registration. Only a first-party app signs in with `email` or
+ * // `passkey`.
+ * const accounts = Accounts.create({
+ *   clientId: 'example-app',
+ *   plugins: [email(), passkey(), viem({ chain: tempo })],
+ * })
  * ```
  * @module
  */

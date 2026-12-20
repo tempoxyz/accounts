@@ -44,7 +44,8 @@ const key = 'tempo-id:dpop'
  * and writes nothing over the stored one. If the store rejects the write, such as on a full quota,
  * the new DPoP key lasts for the page only.
  *
- * Concurrent calls read and write the entry under one lock, so a first load in each returns one
+ * A call that finds a stored DPoP key in a `private` store with a `lock` takes no lock. Concurrent
+ * calls that find none read and write the entry under one lock, so a first load in each returns one
  * DPoP key: the `lock` of a store with `private`, which spans the processes of `Store.file`, such as
  * two first runs of a CLI, and otherwise Web Locks, which span the tabs of a browser and one
  * process outside it. Without either, concurrent first calls can each create a DPoP key, and only
@@ -124,8 +125,14 @@ export async function dpop(options: dpop.Options = {}) {
     // the lock that its caller holds. The `lock` of a `private` store spans its processes, such as
     // the lock file of `Store.file`, so two first runs of a CLI keep one DPoP key. A shared store
     // keeps no DPoP key, so its lock only adds rounds. A refused lock reads the store without it.
-    if (store.private && store.lock)
+    if (store.private && store.lock) {
+      // A stored DPoP key never changes, so a later run, such as each run of a CLI, reads it
+      // without the lock. Only a call that finds no DPoP key takes the lock, and reads again there.
+      // A read that throws before it returns a promise takes the lock too, whose `load` reads again.
+      const restored = await read(store).catch((): typeof failed => failed)
+      if (restored !== failed && restored) return restored
       return await store.lock(`${key}:exclusive`, load).catch(() => load())
+    }
     if (!locks) return await load()
     // A page without site storage, such as an opaque origin, refuses the lock before `load` runs.
     return await locks.request(`${key}:exclusive`, load).catch(() => load())
@@ -159,6 +166,22 @@ export declare namespace dpop {
      */
     store?: Store | undefined
   }
+}
+
+/**
+ * Resolves with the DPoP key that `store` holds, or `undefined` if its entry holds none. Only a
+ * `private` store keeps a DPoP key as a JWK pair. Resolves with `failed` if the store rejects the
+ * read. Rejects if `getItem` throws before it returns a promise, so the lock's `catch` runs `load`
+ * again.
+ */
+async function read(
+  store: Store,
+): Promise<Dpop.Dpop | typeof failed | undefined> {
+  const stored = await store.getItem(key).catch(() => failed)
+  if (stored === failed) return failed
+  if (await valid(stored)) return Dpop.from(stored as Dpop.Dpop)
+  if (!store.private) return undefined
+  return await imported(stored)
 }
 
 /**

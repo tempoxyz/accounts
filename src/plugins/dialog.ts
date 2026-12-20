@@ -785,8 +785,10 @@ export function create<const options extends dialog.Options = {}>(
          *   React Native, before any request or store write.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending. A sign-out here or in another tab rejects the sign-in once
-         *   the sign-out completes, even when the store holds no session. It closes the dialog
-         *   or its popup. A sign-in in another tab, or another sign-in of the instance, that sets a
+         *   the sign-out completes, even when the store holds no session. On a store of each tab's
+         *   own with a `connect`, such as `Store.memory`, only a sign-out with `everywhere` in
+         *   another tab does. It
+         *   closes the dialog or its popup. A sign-in in another tab, or another sign-in of the instance, that sets a
          *   session while the dialog waits for the user closes the dialog too, and the instance
          *   keeps that session. A page that sends `Cross-Origin-Opener-Policy: same-origin` cannot
          *   close the popup, but the instance redeems no approval from it.
