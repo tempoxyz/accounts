@@ -1129,18 +1129,19 @@ export function create(options: create.Options): create.ReturnType {
   }): Promise<(() => Promise<void>) | undefined> {
     if (!actor || !writes) return undefined
     // A sign-out in progress here reads the store again under the lock, and handles later saves.
-    // Another tab's sign-out that arrives before this one empties the session still overtakes the
-    // changes in progress, such as a sign-in that follows this instance's sign-out. The store decides
-    // whether it applies, as in an adoption, so one that a later sign-in followed overtakes nothing.
-    // The run can empty the session during the read, so only the arrival checks the run.
+    // Another tab's sign-out that arrives before this one empties the session still ends the follow
+    // of the sign-ins in progress that follow this one. The store decides whether it applies, as in
+    // an adoption, so one that a later sign-in followed ends none. Those sign-ins commit only once
+    // the read ends, and the arrival alone checks the run, which can empty the session meanwhile.
     if (context().signingOut) {
-      if (!context().signingOut?.pending) return undefined
+      if (!options.signOut || !context().signingOut?.pending) return undefined
+      actor.send({ type: 'signOut.remote_arrive' })
       const stored = await (async () => writes.storage.getItem(name))().then(
         (value) => value?.session,
         () => undefined,
       )
-      if (
-        !machines.signsOut({
+      actor.send({
+        applies: machines.signsOut({
           at: options.at,
           connected: options.connected,
           connects: post !== undefined,
@@ -1149,13 +1150,10 @@ export function create(options: create.Options): create.ReturnType {
           logout: options.logout,
           signedIn,
           signOut: options.signOut,
-          stored: stored ?? (options.logout ? context().session : undefined),
-        })
-      )
-        return undefined
-      actor.send({ type: 'signOut.remote_join' })
-      if (options.logout && options.at !== undefined)
-        remoteEnds.push({ at: options.at, signOuts: context().signOuts })
+          stored,
+        }),
+        type: 'signOut.remote_settle',
+      })
       return undefined
     }
     // The first read of the store that the message starts follows the save that the message
@@ -2696,6 +2694,13 @@ export function create(options: create.Options): create.ReturnType {
           signIns.delete(overtaken)
         },
         async commit(session, failure) {
+          // Another tab's sign-out that arrived during a sign-out here ends the follow once the read
+          // of the store shows that it applies, so a sign-in that follows commits after that read.
+          if (options.followsSignOut && context().classifying > 0)
+            await waitFor(
+              actor,
+              (snapshot) => snapshot.context.classifying === 0,
+            )
           signIns.delete(overtaken)
           if (overtaken()) {
             if (session) throw await superseded(session)
@@ -4998,6 +5003,23 @@ export namespace machines {
           signingOut: { ...signingOut, pending: signingOut.pending - 1 },
         }
       }),
+      /** Counts another tab's sign-out that arrived during a sign-out here, whose read of the store runs. */
+      arrive: assign((args) => ({
+        classifying: args.context.classifying + 1,
+      })),
+      /**
+       * Ends the read of another tab's sign-out that arrived during a sign-out here, and counts the
+       * sign-out if it applies here.
+       */
+      settle: assign((args) => {
+        assertEvent(args.event, 'signOut.remote_settle')
+        return {
+          classifying: Math.max(0, args.context.classifying - 1),
+          remoteJoins: args.event.applies
+            ? args.context.remoteJoins + 1
+            : args.context.remoteJoins,
+        }
+      }),
       /** Counts a sign-out that shares the one in progress. It ends the expired session too. */
       join: assign((args) => ({
         renewing: undefined,
@@ -5266,6 +5288,7 @@ export namespace machines {
       adopted: false,
       authorizations: 0,
       checked: undefined,
+      classifying: 0,
       cleared: 0,
       deferred: false,
       delegations: 0,
@@ -5289,6 +5312,7 @@ export namespace machines {
       reads: 0,
       refusals: 0,
       refusing: [],
+      remoteJoins: 0,
       renewing: undefined,
       session: undefined,
       signedOut: undefined,
@@ -5361,7 +5385,8 @@ export namespace machines {
       // A sign-in that followed the sign-out holds the Tempo ID session, so the mark stays clear.
       'signOut.reject': { actions: 'reject', guard: 'sessionless' },
       'signOut.remote': { actions: ['signOut', 'remote'], target: '.settling' },
-      'signOut.remote_join': { actions: 'join', target: '.settling' },
+      'signOut.remote_arrive': { actions: 'arrive' },
+      'signOut.remote_settle': { actions: 'settle' },
       'signOut.start': { actions: 'start' },
     },
     states: {
@@ -5405,6 +5430,11 @@ export namespace machines {
        * ends.
        */
       checked: number | undefined
+      /**
+       * The number of other tabs' sign-outs that arrived during a sign-out here, whose read of the
+       * store runs. A sign-in that follows the sign-out here commits once none runs.
+       */
+      classifying: number
       /**
        * The number of this instance's sign-out runs that emptied the session. Each also counts in
        * `signOuts`, which a join and another tab's sign-out count too.
@@ -5517,6 +5547,12 @@ export namespace machines {
        * it, until its end.
        */
       refusing: readonly string[]
+      /**
+       * The number of other tabs' sign-outs that arrived during a sign-out here, before it emptied
+       * the session, and that applied here. Each ends the follow of the sign-ins in progress that
+       * follow the sign-out here.
+       */
+      remoteJoins: number
       /**
        * The saved session whose access key expired, which the next authorization renews. Absent
        * after a change sets a session, after a sign-out, and after a refusal outside an authorization.
@@ -5777,10 +5813,15 @@ export namespace machines {
       | {
           /**
            * Another tab's sign-out arrived while a run of this instance had not emptied the session
-           * yet. That run empties the session for both, and the sign-out overtakes the changes in
-           * progress, as a join does.
+           * yet. A read of the store decides whether it applies here.
            */
-          type: 'signOut.remote_join'
+          type: 'signOut.remote_arrive'
+        }
+      | {
+          /** Whether the sign-out applies here, as the read of the store shows. */
+          applies: boolean
+          /** The read of the store for another tab's sign-out that arrived during a sign-out here ended. */
+          type: 'signOut.remote_settle'
         }
       | {
           /** Whether the run ends the Tempo ID session too. */
@@ -6839,7 +6880,7 @@ export namespace machines {
    * - Every change yields to a sign-out, with two exceptions, which the sign-in follows. A sign-in
    *   follows the end of another tab's logout that started before it. A change with
    *   `followsSignOut` follows the runs without a logout here that ran as it started. A join of
-   *   those runs still overtakes it.
+   *   those runs, here or from another tab, still overtakes it.
    */
   export function overtaken(
     options: machines.overtaken.Options,
@@ -6856,8 +6897,11 @@ export namespace machines {
     // session that the sign-in sets, so a sign-in that starts during one still yields to it. The runs
     // empty the session in the order that they started, once each, so the first emptying runs since
     // the start are those that ran then. A join counts in `signOuts` only, so it is never followed.
+    // Another tab's sign-out that joins those runs ends the follow.
     const followed =
-      followsSignOut && started.logouts.running === 0
+      followsSignOut &&
+      started.logouts.running === 0 &&
+      current.remoteJoins === started.remoteJoins
         ? Math.min(
             current.cleared - started.cleared,
             started.signingOut?.pending ?? 0,
