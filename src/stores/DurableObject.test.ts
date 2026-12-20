@@ -528,6 +528,24 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
+  test('behavior: concurrent first calls of dpop with the store keep one DPoP key, which the next start of the object restores', async () => {
+    const { result } = await run([
+      "const { dpop } = await import('../plugins/dpop.ts')",
+      "const Dpop = await import('../internal/Dpop.ts')",
+      'const plugins = await Promise.all([dpop({ store }), dpop({ store })])',
+      'const [first, second] = plugins.map((plugin) => Dpop.thumbprint(plugin.config().dpop))',
+      'const restarted = await dpop({ store: DurableObjectStore.create(this.ctx.storage) })',
+      'return Response.json({ restored: Dpop.thumbprint(restarted.config().dpop) === first, same: second === first })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "restored": true,
+        "same": true,
+      }
+    `)
+  }, 30_000)
+
   test('behavior: session.refresh that Tempo ID refuses throws after one request', async () => {
     const { result } = await run([
       'const requests = []',

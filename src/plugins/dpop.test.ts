@@ -11,6 +11,7 @@ import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as V8 from 'node:v8'
 import * as Vm from 'node:vm'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
@@ -362,6 +363,58 @@ describe('dpop', () => {
     }
   }, 20_000)
 
+  test('keeps no private key in a local store that loses its values with the process and refuses a `CryptoKey`, and marks the DPoP key for the process, which `Accounts.create` refuses beside Store.file', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-dpop-'))
+    // The store keeps each value in the process's memory as V8 serializes it, which refuses a
+    // `CryptoKey`, as in a runtime whose `structuredClone` refuses one.
+    const entries = new Map<string, Buffer>()
+    const store = Store.from({
+      getItem(key) {
+        const entry = entries.get(key)
+        return Promise.resolve(entry ? V8.deserialize(entry) : undefined)
+      },
+      local: true,
+      removeItem(key) {
+        entries.delete(key)
+        return Promise.resolve()
+      },
+      setItem(key, value) {
+        // A refused value rejects the write, and keeps the entry as it was.
+        try {
+          entries.set(key, V8.serialize(value))
+          return Promise.resolve()
+        } catch (error) {
+          return Promise.reject(error)
+        }
+      },
+    })
+
+    try {
+      const plugin = await dpop({ store })
+
+      expect({
+        entry: entries.has('tempo-id:dpop'),
+        lifetime: keyOf(plugin).lifetime,
+      }).toMatchInlineSnapshot(`
+        {
+          "entry": false,
+          "lifetime": "process",
+        }
+      `)
+      expect(() =>
+        Accounts.create({
+          clientId: 'https://app.example',
+          plugins: [plugin],
+          store: Store.file(Path.join(directory, 'store.json')),
+        }),
+      ).toThrowErrorMatchingInlineSnapshot(
+        `[TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.]`,
+      )
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
   test('creates a new DPoP key at each call without a store outside a browser', async () => {
     const plugins = await Promise.all([dpop(), dpop()])
 
@@ -455,6 +508,62 @@ describe('dpop', () => {
       })
       expect(verified.payload.htm).toMatchInlineSnapshot(`"GET"`)
     })
+
+  test('resolves with a DPoP key for the process from a local store that loses its values, and rejects for a durable one, in a runtime with `crypto.subtle` but without a global `CryptoKey`', async () => {
+    // A new `node:vm` realm holds only the ECMAScript globals, and the test passes it `crypto`, so
+    // it has `crypto.subtle` but no global `CryptoKey`, as under a WebCrypto polyfill.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'iife',
+      globalName: 'program',
+      logLevel: 'silent',
+      platform: 'neutral',
+      stdin: {
+        contents: [
+          "import * as Store from '../Store.ts'",
+          "import { dpop } from './dpop.ts'",
+          "/** Returns a store in memory that refuses a `CryptoKey`, as a Worker's `structuredClone` can. */",
+          'function memory(options) {',
+          '  const entries = new Map()',
+          '  return Store.from({',
+          '    ...options,',
+          '    async getItem(key) { return entries.get(key) },',
+          '    local: true,',
+          '    async removeItem(key) { entries.delete(key) },',
+          '    async setItem(key, value) {',
+          "      if (value?.privateKey?.constructor?.name === 'CryptoKey') throw new Error('The store refuses a CryptoKey.')",
+          '      entries.set(key, value)',
+          '    },',
+          '  })',
+          '}',
+          'export async function run() {',
+          '  const results = []',
+          '  for (const store of [memory(), memory({ durable: true })])',
+          '    await dpop({ store }).then((plugin) => results.push(plugin.config().dpop.lifetime), (error) => results.push(error.name + ": " + error.message))',
+          '  return JSON.stringify({ cryptoKey: typeof CryptoKey, results })',
+          '}',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = await Vm.runInNewContext(
+      `${output.outputFiles[0]!.text};program.run()`,
+      { crypto },
+    )
+
+    expect(JSON.parse(result)).toMatchInlineSnapshot(`
+      {
+        "cryptoKey": "undefined",
+        "results": [
+          "process",
+          "TypeError: Invalid DPoP key: the runtime has no global \`CryptoKey\`, which identifies a stored DPoP key. Install a WebCrypto polyfill that defines it, or create the instance without \`dpop\`.",
+        ],
+      }
+    `)
+  }, 20_000)
 
   test('rejects with a TypeError that names the fix in a runtime without `crypto.subtle`, such as React Native, before any store write', async () => {
     // A new `node:vm` realm holds only the ECMAScript globals, so it has no `crypto.subtle`, as
