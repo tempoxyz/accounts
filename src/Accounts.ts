@@ -4,12 +4,16 @@
  *
  * @example
  * ```ts
- * import { Accounts, Plugin } from 'accounts'
+ * import { Accounts } from 'accounts'
+ * import { email } from 'accounts/plugins'
+ *
  * const accounts = Accounts.create({
  *   accessKey: {
  *     expiry: '1d',
  *     limits: [{ limit: '10', token: 'ousd' }],
  *   },
+ *   // The ID of the app's first-party registration. Only a first-party app signs in with `email`.
+ *   clientId: 'example-app',
  *   plugins: [email()],
  * })
  *
@@ -952,6 +956,9 @@ export type Accounts<
      * waits for it too, and a page starts it at creation. `subscribe` calls `listener` at each
      * change, and returns the function that unsubscribes.
      *
+     * An error of a listener at the load of the stored selection rejects no call. It reports as an
+     * uncaught exception.
+     *
      * @example
      * ```ts
      * import { Accounts } from 'accounts'
@@ -1576,7 +1583,10 @@ export type Accounts<
        * Tempo ID or SIWE session that its session cookie names, after a refresh if its access token
        * expires within 30 seconds. Without that session, and with the plugin's `accessToken`, it
        * returns the session of the access token in the `Authorization` header. Returns `undefined`
-       * without either. `method` names how the user signed in.
+       * without either. A refresh of the cookie's session that Tempo ID refuses at each read, such
+       * as with `invalid_dpop_proof`, also returns `undefined`, and a request timeout or a rate
+       * limit throws.
+       * `method` names how the user signed in.
        *
        * @throws {RequestError} On the callback's page of a redirect sign-in, when the callback
        *   carries no valid code, or the token endpoint refuses the code, with the codes that

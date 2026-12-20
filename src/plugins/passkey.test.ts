@@ -741,6 +741,113 @@ describe('passkey', () => {
     `)
   })
 
+  test('available sends a read of its own for another url or clientId while a read of the first runs, and returns its answer', async () => {
+    const clientIds: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      const clientId = new URL(
+        request.url!,
+        'http://localhost',
+      ).searchParams.get('client_id')
+      clientIds.push(clientId)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({ passkeys: clientId === 'https://b.example' }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.close()
+    })
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://a.example',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    // The app of the first read offers no passkey. The app of the switch offers them.
+    const first = accounts.passkey.available()
+    accounts.config.clientId = 'https://b.example'
+    const second = accounts.passkey.available()
+    const results = await Promise.all([first, second])
+
+    // The two reads run at once, so their requests can arrive in either order.
+    const sorted = clientIds.toSorted((a, b) =>
+      String(a).localeCompare(String(b)),
+    )
+
+    expect({ clientIds: sorted, results }).toMatchInlineSnapshot(`
+      {
+        "clientIds": [
+          "https://a.example",
+          "https://b.example",
+        ],
+        "results": [
+          false,
+          true,
+        ],
+      }
+    `)
+  })
+
+  test('available shares the read of a url and clientId that runs, also after a call for another clientId between them', async () => {
+    const clientIds: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      const clientId = new URL(
+        request.url!,
+        'http://localhost',
+      ).searchParams.get('client_id')
+      clientIds.push(clientId)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({ passkeys: clientId === 'https://b.example' }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.close()
+    })
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://a.example',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    // The third call is for the app of the first, whose read still runs.
+    const first = accounts.passkey.available()
+    accounts.config.clientId = 'https://b.example'
+    const second = accounts.passkey.available()
+    accounts.config.clientId = 'https://a.example'
+    const third = accounts.passkey.available()
+    const results = await Promise.all([first, second, third])
+
+    // The two reads run at once, so their requests can arrive in either order.
+    const sorted = clientIds.toSorted((a, b) =>
+      String(a).localeCompare(String(b)),
+    )
+
+    expect({ clientIds: sorted, results }).toMatchInlineSnapshot(`
+      {
+        "clientIds": [
+          "https://a.example",
+          "https://b.example",
+        ],
+        "results": [
+          false,
+          true,
+          false,
+        ],
+      }
+    `)
+  })
+
   test('prepare requests the options from the url of its call, whose realms read decides them, also after a change during the read', async () => {
     const paths: string[] = []
     const server = Http.createServer((request, response) => {
@@ -1196,7 +1303,71 @@ describe('passkey', () => {
     `)
   })
 
-  test('register without an access key checks the sign-out of another instance without reading its chain', async () => {
+  test("register names the stored session's `sid` in the options request, also at a call right after create, and for an expired session", async () => {
+    const bodies: unknown[] = []
+    const store = Store.memory()
+    const token = (sid: string) =>
+      [{ alg: 'none' }, { sid }]
+        .map((part) => Buffer.from(JSON.stringify(part)).toString('base64url'))
+        .concat('signature')
+        .join('.')
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          bodies.push(JSON.parse(String(init?.body)))
+          return fetch(input, init)
+        },
+        plugins: [
+          passkey(),
+          // Commits a session, as the sign-in of another instance, such as another tab, does.
+          Plugin.from({
+            actions: (context) => ({
+              commit: (options: { expiresAt: number; sid: string }) =>
+                context.session.change().commit(
+                  Session.from({
+                    accessToken: token(options.sid),
+                    expiresAt: options.expiresAt,
+                    user: { email: 'user@example.com', id: 'user_1' },
+                  }),
+                ),
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+
+    await create().test.commit({
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      sid: 'session_1',
+    })
+    await create()
+      .passkey.register()
+      .catch(() => undefined)
+    await create().test.commit({
+      expiresAt: Date.now() - 1000,
+      sid: 'session_2',
+    })
+    await create()
+      .passkey.register()
+      .catch(() => undefined)
+
+    expect(bodies).toMatchInlineSnapshot(`
+      [
+        {
+          "session_id": "session_1",
+        },
+        {
+          "session_id": "session_2",
+        },
+      ]
+    `)
+  })
+
+  test('register without an access key checks the sign-out of another instance beside its read of the stored session', async () => {
     const memory = Store.memory()
     const reads: string[] = []
     const store = Store.from({
@@ -1226,6 +1397,8 @@ describe('passkey', () => {
     )
     expect(reads).toMatchInlineSnapshot(`
       [
+        "//app.example.com",42431]",
+        "chain",
         "signed-out",
         "logout",
       ]

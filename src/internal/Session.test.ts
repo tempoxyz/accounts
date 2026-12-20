@@ -4,6 +4,7 @@
  * decisions of the runner. `Accounts.test.ts` runs the same machine through the instance, against the harness.
  * @module
  */
+import * as Accounts from '../Accounts.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as Esbuild from 'esbuild'
@@ -5593,6 +5594,131 @@ describe('create', () => {
       )
       .toEqual({ afterExpiry: 'signedOut' })
   }, 30_000)
+
+  test("reads the rotations beside the session at another instance's refresh, and takes no lock to revoke the rotated refresh token", async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const shared = Store.memory()
+    const reads: string[] = []
+    // The other instance's store records its reads, by the suffix of each key.
+    const recorded = Store.from({
+      ...shared,
+      getItem(key) {
+        reads.push(key.slice(name.length) || 'session')
+        return shared.getItem(key)
+      },
+    })
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        fetch: () =>
+          Promise.resolve(
+            Response.json({
+              access_token: 'access-1',
+              expires_in: 3600,
+              refresh_token: 'refresh-1',
+              token_type: 'Bearer',
+            }),
+          ),
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await shared.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-0',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = create(shared)
+    const other = create(recorded)
+    await Promise.all([accounts.session.get(), other.session.get()])
+    reads.length = 0
+
+    await accounts.session.refresh()
+
+    await expect
+      .poll(async () => (await other.session.get())?.accessToken)
+      .toBe('access-1')
+    // One round reads both, in either order.
+    await expect.poll(() => reads.toSorted()).toEqual([':rotated', 'session'])
+  })
+
+  test("revokes the refresh token that an adoption of another instance's session without one drops, after a refresh withdraws its pending rotation of it", async () => {
+    const name = 'tempo-id:session'
+    const backing = Store.memory()
+    const revoked: string[] = []
+    let withdraws = false
+    const options = {
+      chainId: () => 1337,
+      enabled: true,
+      name,
+      signOut: async (
+        session: Session.Any | undefined,
+        options?: { onRevoked?: (() => Promise<void>) | undefined },
+      ) => {
+        if (!session?.refreshToken) return
+        revoked.push(session.refreshToken)
+        await options?.onRevoked?.()
+      },
+      store: backing,
+    }
+    // Another context's refresh withdraws its pending rotation, as it sent no request, right after
+    // the instance reads the rotations beside the session that it adopts.
+    const instance = create({
+      ...options,
+      store: Store.from({
+        ...backing,
+        async getItem(key) {
+          const value = await backing.getItem(key)
+          if (key === `${name}:rotated` && withdraws) {
+            withdraws = false
+            await backing.setItem(key, [])
+          }
+          return value
+        },
+      }),
+    })
+    await instance.change().commit(
+      Session.from({
+        accessToken: 'access-0',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-0',
+        user: { email: 'user_1@example.org', id: 'user_1' },
+      }),
+    )
+    await backing.setItem(`${name}:rotated`, [
+      {
+        at: Date.now(),
+        from: Hash.sha256(Bytes.fromString('refresh-0'), { as: 'Hex' }),
+        id: 'pending-1',
+        sentAt: Date.now(),
+      },
+    ])
+    // Another context saves another user's session, which holds no refresh token.
+    await backing.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-1',
+          expiresAt: Date.now() + 3_600_000,
+          user: { email: 'user_2@example.org', id: 'user_2' },
+        }),
+      },
+      version: 0,
+    })
+    const post = backing.connect!(name, () => {})
+    withdraws = true
+
+    post({ at: Date.now() })
+
+    await expect.poll(() => instance.get()?.user?.id).toBe('user_2')
+    await expect.poll(() => revoked).toEqual(['refresh-0'])
+  })
 })
 
 describe('toChain', () => {

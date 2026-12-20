@@ -16,6 +16,7 @@ import * as Os from 'node:os'
 import * as Path from 'node:path'
 import * as Url from 'node:url'
 import * as Util from 'node:util'
+import * as Vm from 'node:vm'
 import {
   afterEach,
   beforeEach,
@@ -12948,6 +12949,86 @@ describe('session.status', () => {
 })
 
 describe('session.refresh', () => {
+  test("refreshes the tokens on the `expo` preset's store in React Native, whose `crypto` holds only `getRandomValues`", async () => {
+    // The program runs in a new `node:vm` realm with the globals of React Native. Its `crypto` is
+    // the one that `react-native-get-random-values` installs, with `getRandomValues` only.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'iife',
+      globalName: 'program',
+      logLevel: 'silent',
+      // Metro resolves the `react-native` condition, then the browser form of each package.
+      conditions: ['react-native'],
+      platform: 'browser',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as DeviceStore from './internal/DeviceStore.ts'",
+          "import * as Session from './Session.ts'",
+          'export async function run() {',
+          '  const values = new Map()',
+          '  const store = DeviceStore.create({',
+          '    deleteItemAsync: async (key) => void values.delete(key),',
+          '    getItemAsync: async (key) => values.get(key) ?? null,',
+          '    setItemAsync: async (key, value) => void values.set(key, value),',
+          '  })',
+          '  const requests = []',
+          '  const accounts = Accounts.create({',
+          '    chain: 1337,',
+          "    clientId: 'https://app.example.com',",
+          '    async fetch(input, init) {',
+          "      requests.push(new URL(String(input)).pathname + ' ' + new URLSearchParams(String(init?.body)).get('refresh_token'))",
+          "      return Response.json({ access_token: 'access-token-1', expires_in: 3600, refresh_token: 'refresh-token-1', token_type: 'Bearer' })",
+          '    },',
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\', {',
+          "    state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '    version: 0,',
+          '  })',
+          '  await accounts.session.get()',
+          '  const result = await accounts.session.refresh().then(',
+          '    (session) => session?.refreshToken,',
+          "    (error) => error.name + ': ' + error.message,",
+          '  )',
+          '  return JSON.stringify({ requests, result })',
+          '}',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = await Vm.runInNewContext(
+      `${output.outputFiles[0]!.text};program.run()`,
+      {
+        AbortController,
+        clearTimeout,
+        crypto: { getRandomValues: crypto.getRandomValues.bind(crypto) },
+        Headers,
+        queueMicrotask,
+        Request,
+        Response,
+        setTimeout,
+        TextDecoder,
+        TextEncoder,
+        URL,
+        URLSearchParams,
+      },
+    )
+
+    expect(JSON.parse(result)).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/oauth2/token refresh-token",
+        ],
+        "result": "refresh-token-1",
+      }
+    `)
+  }, 20_000)
+
   test("runs `afterSignOut` in an instance whose refresh another instance's sign-out overtakes, and returns no session", async () => {
     const store = Store.memory()
     await store.setItem(

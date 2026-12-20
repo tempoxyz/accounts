@@ -34,7 +34,12 @@ const sharedReadLifetime = 5_000
  * import { Accounts } from 'accounts'
  * import { email, passkey } from 'accounts/plugins'
  *
- * const accounts = Accounts.create({ plugins: [passkey(), email()] })
+ * // The ID of the app's first-party registration. Only a first-party app signs in with `email` or
+ * // `passkey`.
+ * const accounts = Accounts.create({
+ *   clientId: 'example-app',
+ *   plugins: [passkey(), email()],
+ * })
  *
  * const result = await accounts.passkey.signIn()
  * if ('next' in result) showEmailForm({ link: result.next.link })
@@ -48,9 +53,14 @@ export function passkey(options: passkey.Options = {}) {
     actions: (context) => {
       const { config } = context
       const getFn = options.getFn ?? config.getFn
-      // The read that runs, which concurrent calls of `available` and `prepare` share. A settled read
-      // clears it, so a later call reads the realms again.
-      let reading: { promise: Promise<boolean>; startedAt: number } | undefined
+      // The reads that run, by the Tempo ID and the app that each reads. Concurrent calls of
+      // `available` and `prepare` for the same `url` and `clientId` share one, also after a call
+      // for another `url` or `clientId` between them. A settled read clears its entry, so a later
+      // call reads the realms again.
+      const reading = new Map<
+        string,
+        { promise: Promise<boolean>; startedAt: number }
+      >()
       // The last read that returned `true`, with the Tempo ID and the app that it read. The page's
       // origin stays, so a later call for the same `url` and `clientId`, such as the prepared sign-in
       // of the form after a sign-out, sends no read before its options, also after a switch to another
@@ -66,10 +76,12 @@ export function passkey(options: passkey.Options = {}) {
         const key = JSON.stringify([url, clientId])
         if (confirmed?.key === key) return confirmed.promise
         // A request without a response never settles, so a call after `sharedReadLifetime`
-        // sends its own request, and a stalled read holds no later call.
+        // sends its own request, and a stalled read holds no later call. A read of another `url` or
+        // `clientId` answers for another app, so the call sends its own request.
         const startedAt = Date.now()
-        if (reading && startedAt - reading.startedAt < sharedReadLifetime)
-          return reading.promise
+        const pending = reading.get(key)
+        if (pending && startedAt - pending.startedAt < sharedReadLifetime)
+          return pending.promise
 
         const entry = {
           promise: import('../actions/passkey.js').then((PasskeyActions) =>
@@ -77,11 +89,11 @@ export function passkey(options: passkey.Options = {}) {
           ),
           startedAt,
         }
-        reading = entry
+        reading.set(key, entry)
         // The read resolves to `false` for any failure, also a `fetch` that throws at once. The cleanup
-        // clears the entry once the read settles.
+        // clears the entry once the read settles, unless a later read of the same key replaced it.
         const clear = () => {
-          if (reading === entry) reading = undefined
+          if (reading.get(key) === entry) reading.delete(key)
         }
         void entry.promise.then((passkeys) => {
           if (passkeys) confirmed = { key, promise: entry.promise }
@@ -198,8 +210,9 @@ export function passkey(options: passkey.Options = {}) {
       return {
         /**
          * Returns whether a passkey sign-in runs on this page, from `GET /v1/realms`. Never rejects.
-         * Concurrent calls, such as the two effects of a React StrictMode mount, share one request
-         * for up to 5 seconds after it starts, also with `passkey.prepare`.
+         * Concurrent calls for the same `url` and `clientId`, such as the two effects of a React
+         * StrictMode mount, share one request for up to 5 seconds after it starts, also with
+         * `passkey.prepare`. A call for another `url` or `clientId` sends its own request.
          *
          * A read that returns `true` answers each later call with no request while the instance's
          * `url` and `clientId` are the ones it read. The sign-in form after a `signOut` then prepares
@@ -303,12 +316,12 @@ export function passkey(options: passkey.Options = {}) {
          *   and the authenticator drops the new passkey. With `accessKey`, a sign-out that completes
          *   after the proof's assertion also throws it. Tempo ID then holds the passkey, and the call
          *   revokes the new tokens, so the user can sign in with the new passkey.
-         * @throws {Store.InvalidFileError} With `accessKey`, before any request, when the
-         *   `Store.file` file holds no valid JSON object. Remove the file, and sign in again.
-         * @throws {Error} With `accessKey`, before any request, with the store's error, when the
-         *   read of the store fails, such as for a database that does not respond. The store also
-         *   holds the session, so its save would fail after the creation prompt. A stored chain
-         *   selection that throws `Store.InvalidValueError` keeps the configured chain instead.
+         * @throws {Store.InvalidFileError} Before any request, when the `Store.file` file holds no
+         *   valid JSON object. Remove the file, and sign in again.
+         * @throws {Error} Before any request, with the store's error, when the read of the store
+         *   fails, such as for a database that does not respond. The store holds the session, whose
+         *   ID the options request names. A stored chain selection that throws
+         *   `Store.InvalidValueError` keeps the configured chain instead.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request.
@@ -351,9 +364,16 @@ export function passkey(options: passkey.Options = {}) {
                 )
           const loading = reading.then(() => undefined)
           const change = context.session.change({ loading })
-          const [signedOut, read] = await Promise.all([
+          // The stored session names the Tempo ID session that signed the app in. A new instance reads
+          // it beside the mark, so a call right after `Accounts.create` names it too.
+          const stored = context.session.load({ expired: 'keep' }).then(
+            () => undefined,
+            (error: unknown) => ({ error }),
+          )
+          const [signedOut, read, unread] = await Promise.all([
             context.session.signedOut(),
             reading,
+            stored,
           ])
           if (signedOut)
             throw new Accounts.RequestError({
@@ -363,9 +383,15 @@ export function passkey(options: passkey.Options = {}) {
               reason: 'session_required',
               status: 0,
             })
+          // Options without the session's ID accept any browser session, so a failed read throws.
+          if (unread) {
+            if (change.overtaken()) throw new Accounts.SupersededError()
+            throw unread.error
+          }
 
           // The options name the Tempo ID session that signed the app in, so Tempo ID refuses them
           // where another user's sign-in, such as in another tab, replaced the browser's session.
+          // `get` returns an expired session that `load` kept.
           const accessToken = context.session.get()?.accessToken
           const sessionId = accessToken ? Api.sessionId(accessToken) : undefined
 

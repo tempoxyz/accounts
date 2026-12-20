@@ -244,7 +244,7 @@ export function create(options: create.Options): create.ReturnType {
    * the organization whose member signs in, and `prompt=login`
    * requests a new sign-in, as `GET /login?prompt=login` does for a switch to another account. The
    * route drops any other `prompt`. A refusal of Tempo ID answers with its error body and status, or 503
-   * `temporarily_unavailable` for a push without a response, a 429, a 5xx, or a response below 400
+   * `temporarily_unavailable` for a push without a response, a 408, a 429, a 5xx, or a response below 400
    * without a valid body. It sets no cookie and redirects nowhere, so a page that sends a
    * signed-out user to this route does not loop. A fault of the instance, such as an expired
    * `accessKey.expiry`, throws, since its message states the fix.
@@ -453,7 +453,7 @@ export function create(options: create.Options): create.ReturnType {
     if (
       read instanceof RequestError &&
       BackendSessions.keeps(read) &&
-      transient(read)
+      BackendSessions.transient(read)
     )
       return mode === 'silent'
         ? { type: 'signedOut' }
@@ -692,7 +692,9 @@ export function create(options: create.Options): create.ReturnType {
             .get({ id: previous })
             .catch((error: unknown) =>
               error instanceof RequestError &&
-              !(BackendSessions.keeps(error) && transient(error))
+              !(
+                BackendSessions.keeps(error) && BackendSessions.transient(error)
+              )
                 ? undefined
                 : ('unknown' as const),
             )
@@ -1420,7 +1422,7 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Returns the cookie's user and Tempo Account, or `null`, and deletes a cookie whose session
    * ended. In the token mode, a request without the cookie reads the SIWE session of its bearer
-   * token. A refresh with a 429 status, or a refused redirect, keeps the session, so the route
+   * token. A refresh with a 408 or 429 status, or a refused redirect, keeps the session, so the route
    * answers 503 `temporarily_unavailable` and keeps the cookie for the next request. A refresh
    * without a response, or with a 5xx status, ends the session, so the route returns `null` and
    * deletes the cookie. Any other refusal, such as `invalid_dpop_proof`, repeats at each read, so
@@ -1453,7 +1455,7 @@ export function create(options: create.Options): create.ReturnType {
     // request to read, so only a refusal that keeps the session answers 503.
     const kept =
       current instanceof RequestError && BackendSessions.keeps(current)
-    if (kept && transient(current)) return unavailable()
+    if (kept && BackendSessions.transient(current)) return unavailable()
     // The store keeps a session that Tempo ID refused, so the route ends it, which revokes its refresh
     // token. The cookie goes either way, so the page signs in again. A failed end leaves a session
     // that no cookie names, as `/logout` does.
@@ -2278,7 +2280,7 @@ function answered(error: RequestError) {
  * ```
  */
 export function loginStatus(refusal: RequestError) {
-  if (transient(refusal) || refusal.status < 400) return 503
+  if (BackendSessions.transient(refusal) || refusal.status < 400) return 503
   return refusal.status
 }
 
@@ -2422,14 +2424,6 @@ function signedOut(request: Request, options: { scope: BackendCookie.Scope }) {
       scope,
     }) !== undefined
   )
-}
-
-/**
- * Returns whether a refusal of a session's read can pass at a later read: no response, a rate limit,
- * or a server error.
- */
-function transient(error: RequestError) {
-  return error.status === 0 || error.status === 429 || error.status >= 500
 }
 
 /**

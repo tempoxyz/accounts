@@ -4385,6 +4385,7 @@ describe('loginStatus', () => {
   const cases = [
     { code: 'invalid_client', expected: 401, status: 401 },
     { code: 'invalid_target', expected: 400, status: 400 },
+    { code: 'server_error', expected: 503, status: 408 },
     { code: 'rate_limited', expected: 503, status: 429 },
     { code: 'server_error', expected: 503, status: 500 },
     { code: 'server_error', expected: 503, status: 200 },
