@@ -215,13 +215,21 @@ export function App() {
 
 ### Disconnect
 
-`disconnect.mutate` signs the user out of the app with <SourceLink name="signOut" path="src/Accounts.ts">`accounts.signOut`</SourceLink>. If the revocation receives no answer, such as offline, the mutation fails and wagmi stays connected. Show `disconnect.error`, so the user disconnects again. If the instance already signed out, the connector emits no second disconnect event for its own config. If several configs reuse one connector object, cleanup can emit again for a listener that may belong to another config.
+`disconnect.mutate` signs the user out of the app with <SourceLink name="signOut" path="src/Accounts.ts">`accounts.signOut`</SourceLink>. If the instance already signed out, the connector emits no second disconnect event for its own config. If several configs reuse one connector object, cleanup can emit again for a listener that may belong to another config.
+
+If the revocation receives no answer, the mutation fails and wagmi stays connected. TanStack Query pauses a mutation offline with no error, so `networkMode: 'always'` runs the sign-out offline too. Show `disconnect.error` until the account changes, so the user disconnects again.
 
 ```tsx [Disconnect.tsx]
-import { useDisconnect } from 'wagmi'
+import { useEffect } from 'react'
+import { useConnection, useDisconnect } from 'wagmi'
 
 export function Disconnect() {
-  const disconnect = useDisconnect()
+  const connection = useConnection()
+  const disconnect = useDisconnect({ mutation: { networkMode: 'always' } }) // [!code hl]
+  const { reset } = disconnect
+
+  // Another tab can connect another account with no disconnect.
+  useEffect(() => reset(), [connection.address, reset]) // [!code hl]
 
   return (
     <>

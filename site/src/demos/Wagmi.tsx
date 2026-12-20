@@ -9,6 +9,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Accounts } from 'accounts'
 import { wagmi } from 'accounts/wagmi'
+import { useEffect } from 'react'
 import { parseUnits } from 'viem'
 import { Addresses } from 'viem/tempo'
 import {
@@ -57,8 +58,13 @@ function Steps() {
   const connection = useConnection()
   const [connector] = useConnectors()
   const connect = useConnect()
-  const disconnect = useDisconnect()
+  // The sign-out also runs offline, so it fails with an error, not a silent pause.
+  const disconnect = useDisconnect({ mutation: { networkMode: 'always' } })
   const send = Hooks.token.useTransferSync()
+  const { reset } = disconnect
+
+  // Another tab can connect another account with no disconnect, so a new address drops the last error.
+  useEffect(() => reset(), [connection.address, reset])
 
   // The provider restores the connection of a saved session as the demo mounts.
   if (connection.status === 'reconnecting')
