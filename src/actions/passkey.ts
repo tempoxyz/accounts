@@ -562,7 +562,11 @@ async function challenge(auth: Config, options: challenge.Options) {
       }),
     })
     const body = await Api.json<Api.Headless>(response)
-    const tokens = Api.headlessTokens(body.tokens)
+    // Refused tokens hold no session either, so their refresh token goes too.
+    const tokens = await Headless.revoking(auth, {
+      body,
+      fn: () => Api.headlessTokens(body.tokens),
+    })
     // Check the ID token on receipt, before the revocation can outlast it.
     try {
       const signed = Api.challengeSignature(body, { challenged: true })
