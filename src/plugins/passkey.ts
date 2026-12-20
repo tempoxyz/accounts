@@ -391,8 +391,11 @@ export function passkey(options: passkey.Options = {}) {
 
           // The options name the Tempo ID session that signed the app in, so Tempo ID refuses them
           // where another user's sign-in, such as in another tab, replaced the browser's session.
-          // `get` returns an expired session that `load` kept.
-          const accessToken = context.session.get()?.accessToken
+          // `get` returns an expired session that `load` kept, and `renewing` one that an earlier
+          // load moved to renewal.
+          const accessToken = (
+            context.session.get() ?? context.session.renewing()
+          )?.accessToken
           const sessionId = accessToken ? Api.sessionId(accessToken) : undefined
 
           // The type parameter follows the caller's parameters. The union narrows on `accessKey`.

@@ -1303,7 +1303,7 @@ describe('passkey', () => {
     `)
   })
 
-  test("register names the stored session's `sid` in the options request, also at a call right after create, and for an expired session", async () => {
+  test("register names the stored session's `sid` in the options request, also at a call right after create, and for an expired session, also once a read moved it to renewal", async () => {
     const bodies: unknown[] = []
     const store = Store.memory()
     const token = (sid: string) =>
@@ -1316,7 +1316,11 @@ describe('passkey', () => {
         chain: 42431,
         clientId: 'https://app.example.com',
         fetch: (input, init) => {
-          bodies.push(JSON.parse(String(init?.body)))
+          const { pathname } = new URL(
+            input instanceof Request ? input.url : input,
+          )
+          if (pathname === '/v1/account/passkey/options')
+            bodies.push(JSON.parse(String(init?.body)))
           return fetch(input, init)
         },
         plugins: [
@@ -1354,11 +1358,18 @@ describe('passkey', () => {
     await create()
       .passkey.register()
       .catch(() => undefined)
+    // A read of the session moves the expired session to renewal before the registration.
+    const renewing = create()
+    await renewing.session.get()
+    await renewing.passkey.register().catch(() => undefined)
 
     expect(bodies).toMatchInlineSnapshot(`
       [
         {
           "session_id": "session_1",
+        },
+        {
+          "session_id": "session_2",
         },
         {
           "session_id": "session_2",
