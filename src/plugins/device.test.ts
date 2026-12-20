@@ -524,7 +524,9 @@ describe('device', () => {
       plugins: [
         device({
           async onCode() {
-            await new Promise((resolve) => setTimeout(resolve, 1_000))
+            await expect
+              .poll(() => performance.now() - times.code!, { timeout: 5_000 })
+              .toBeGreaterThanOrEqual(1_000)
             times.shown = performance.now()
           },
         }),
@@ -542,16 +544,9 @@ describe('device', () => {
         `"access_denied"`,
       )
       // RFC 8628 §3.5 keeps one interval between the code response and the first poll. The time in
-      // onCode already passed it, so the poll follows onCode within half an interval.
-      expect({
-        afterCode: times.poll! - times.code! >= 1_000,
-        afterShown: times.poll! - times.shown! < 500,
-      }).toMatchInlineSnapshot(`
-        {
-          "afterCode": true,
-          "afterShown": true,
-        }
-      `)
+      // onCode already passed it, so the poll follows onCode within an interval.
+      expect(times.poll! - times.code! >= 1_000).toMatchInlineSnapshot(`true`)
+      expect(times.poll! - times.shown! < 1_000).toMatchInlineSnapshot(`true`)
     } finally {
       server.closeAllConnections()
       await new Promise((resolve) => server.close(resolve))

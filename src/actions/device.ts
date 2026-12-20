@@ -203,9 +203,15 @@ export async function authorize<
   // RFC 8628 §3.2 makes `interval` optional, so a response without it waits 5 seconds
   // between polls, and never polls without a wait.
   const interval_code = DeviceCode.interval(code.interval)
-  // When the code response or the last poll settled. Each wait counts from it, so the time that
-  // the app spends in `onCode` counts toward the interval before the first poll.
-  let settled = now()
+  // The interval and the backoff that each wait of the grant shares, so a wait that follows an
+  // aborted one keeps them. RFC 8628 §3.5 adds 5 seconds at each `slow_down`, for each later poll.
+  let interval = interval_code
+  // Doubles at each transient failure in a row, and returns to 1 once a poll is answered.
+  let backoff = 1
+  // When the code response arrived, or the last poll left or settled, on the monotonic clock. Each
+  // wait counts from it, so the time in `onCode` counts toward the interval, and a wait that starts
+  // while a poll is in flight polls one interval after it. A step of the wall clock moves no poll.
+  let polled = performance.now()
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
   // The claim's submission and handover, which each wait of the grant shares.
@@ -228,9 +234,6 @@ export async function authorize<
           })
     if (signal?.aborted) throw aborted()
 
-    let interval = interval_code
-    // Doubles at each transient failure in a row, and returns to 1 once a poll is answered.
-    let backoff = 1
     let failure: unknown
     while (remaining() > 0) {
       if (signal?.aborted) throw aborted()
@@ -241,8 +244,7 @@ export async function authorize<
           clearTimeout(timer)
           reject(aborted())
         }
-        // A clock that jumps back counts no time since `settled`.
-        const elapsed = Math.max(0, now() - settled)
+        const elapsed = performance.now() - polled
         const timer = setTimeout(
           () => {
             signal?.removeEventListener('abort', abort)
@@ -277,6 +279,7 @@ export async function authorize<
         timer.handle = setTimeout(arm, Math.min(left, 2 ** 31 - 1))
       }
       arm()
+      polled = performance.now()
       // Only a fetch that rejects is a poll without a response. A fault before it, such as in the
       // client assertion or the DPoP proof, rejects the poll at once.
       // An abort of `signal` lets a poll in flight finish, so an approval that it carries reaches
@@ -320,7 +323,7 @@ export async function authorize<
         })
         .finally(() => {
           clearTimeout(timer.handle)
-          settled = now()
+          polled = performance.now()
         })
       if (result?.status === 'approved')
         return withLifetime(result.authorization)
@@ -566,6 +569,9 @@ export declare namespace authorize {
      * Resolves with the authorization once the user approves. A denial or expiry rejects the wait,
      * even if the code expired before the wait began. Each poll follows the code response or the
      * last poll by `interval`, so the time before the wait, such as in `onCode`, counts toward it.
+     *
+     * A monotonic clock times the interval, so a step of the wall clock moves no poll. A later wait
+     * of the grant keeps the backoff and each `slow_down`.
      *
      * A poll that fails with a network error, a rate limit, or a server error doubles the wait
      * until a poll is answered. The poll continues until the code expires. A poll without a response
