@@ -3538,6 +3538,58 @@ describe('mpp', () => {
     },
   )
 
+  test("rejects a charge in a currency that is no TIP-20 token with the node's own refusal, not mpp.BalanceError, for the currency's balance refusal", async () => {
+    // The endpoint names a contract as the currency, whose revert data names itself and any amount.
+    const currency = '0x1111111111111111111111111111111111111111'
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [0n, 10_000n, currency],
+                errorName: 'InsufficientBalance',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'contract',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency,
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async () =>
+      new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      })) as typeof globalThis.fetch
+
+    const error = await instance({ fetch, transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect((error as Error).name).toMatchInlineSnapshot(
+      `"TransactionExecutionError"`,
+    )
+  })
+
   test("rejects a charge with the endpoint's error, not mpp.BalanceError, for an error of the endpoint that holds a balance refusal's data", async () => {
     const data = encodeErrorResult({
       abi: Abis.tip20,

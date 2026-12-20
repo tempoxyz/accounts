@@ -3592,8 +3592,11 @@ function create(options: {
     if (!charge || !(error instanceof Error)) return undefined
     if (classify(error)?.kind !== 'balance') return undefined
 
-    // `InsufficientBalance(available, required, token)`. The currency is a contract that the
-    // endpoint names, so only a refusal of a transfer of the charge, in its currency, counts.
+    // `InsufficientBalance(available, required, token)`. The endpoint names the currency, so only a
+    // TIP-20 token's refusal of a transfer of the charge counts. Another contract's revert data is
+    // its own.
+    if (!charge.token.toLowerCase().startsWith(Retry.tip20Prefix))
+      return undefined
     const decoded = ExecutionError.from(error)
     if (decoded.errorName !== 'InsufficientBalance') return undefined
     const [available, required, token] = decoded.args ?? []
