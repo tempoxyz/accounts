@@ -1240,6 +1240,93 @@ describe('viem', () => {
     `)
   })
 
+  test('pay sends one fill for a registered access key that the chain holds revoked, and no fallback reads of the nonce, the fees, or the gas', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const token = Tokens.ousd(4217).address
+    const store = Store.memory()
+    const accessKey = createAccessKey({
+      chainId: 4217,
+      limits: [{ limit: 100_000_000n, token }],
+      owner,
+    })
+    const address = KeyAuthorization.fromRpc(accessKey.keyAuthorization).address
+    const name = `tempo-id:registered:${JSON.stringify([4217, accessKey.account.toLowerCase(), address.toLowerCase()])}`
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'tempo-example-mobile',
+      plugins: [
+        viem({
+          // The node refuses each call of the access key, as Tempo's node refuses a revoked one.
+          transport: custom(
+            {
+              request(args) {
+                if (args.method === 'eth_chainId')
+                  return Promise.resolve('0x1079')
+                sent.push(args.method)
+                return Promise.reject(
+                  Object.assign(
+                    new Error(
+                      'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+                    ),
+                    { code: -32003 },
+                  ),
+                )
+              },
+            },
+            { retryCount: 0 },
+          ),
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    // An earlier transaction registered the access key, so the fill carries no key authorization.
+    const { keyAuthorizationManager } = accounts.viem
+      .account as Account.AccessKeyAccount
+    await keyAuthorizationManager!.remove({
+      accessKey: address,
+      address: accessKey.account,
+      chainId: 4217,
+    })
+    await expect.poll(() => store.getItem(name)).toBeDefined()
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: 'ousd',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
+
+    expect({ error, sent }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.AccessKeyRequiredError",
+        "sent": [
+          "eth_fillTransaction",
+        ],
+      }
+    `)
+  })
+
   test('ignores a falsy client feeToken of 0n when raising the limit of a retried standalone transfer', async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()

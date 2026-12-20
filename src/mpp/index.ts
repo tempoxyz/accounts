@@ -753,7 +753,7 @@ export function mpp(options: mpp.Options = {}) {
         // The retry reads the mark of each refused send, so it retries only a payment that the node
         // did not take.
         const client = createClient({
-          chain,
+          chain: settled(chain),
           transport: retry.transport(
             registrations.watch(transport(chainId, { token }), chainId, signal),
           ),
@@ -4077,6 +4077,37 @@ function shortfall(error: unknown): Retry.Failure | undefined {
     current = (current as { cause?: unknown }).cause
   }
   return undefined
+}
+
+/**
+ * Returns `chain`, whose preparation of a transaction ends at the node's refusal of a fill for an
+ * access key that it holds revoked. A revoked access key never registers again, so Viem's own
+ * preparation would read the nonce and the fees, then the node would refuse its estimate too.
+ */
+function settled(chain: Chain): Chain {
+  const prepare = (chain as { prepareTransactionRequest?: unknown })
+    .prepareTransactionRequest
+  if (!Array.isArray(prepare)) return chain
+  // Viem types the hook's request by the chain's formatters, which a plain chain does not hold.
+  const [fn, options] = prepare as unknown as readonly [
+    (request: unknown, args: { error?: unknown; phase: string }) => unknown,
+    unknown,
+  ]
+  return {
+    ...chain,
+    prepareTransactionRequest: [
+      (request: unknown, args: { error?: unknown; phase: string }) => {
+        if (
+          args.phase === 'afterFillTransactionError' &&
+          args.error instanceof Error &&
+          ExecutionError.from(args.error).errorName === 'KeyAlreadyRevoked'
+        )
+          throw args.error
+        return fn(request, args)
+      },
+      options,
+    ],
+  } as Chain
 }
 
 /**
