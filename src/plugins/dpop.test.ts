@@ -415,6 +415,43 @@ describe('dpop', () => {
     }
   })
 
+  test('returns the DPoP key of an earlier start from a local and durable JSON store, which keeps it as a JWK', async () => {
+    // The entries outlive each store, as a database of one process outlives its restarts. JSON keeps
+    // a `CryptoKey` as `{}` without an error.
+    const entries = new Map<string, string>()
+    const start = () =>
+      Store.from({
+        durable: true,
+        getItem(key) {
+          const entry = entries.get(key)
+          return Promise.resolve(entry ? JSON.parse(entry) : undefined)
+        },
+        json: true,
+        local: true,
+        removeItem(key) {
+          entries.delete(key)
+          return Promise.resolve()
+        },
+        setItem(key, value) {
+          entries.set(key, JSON.stringify(value))
+          return Promise.resolve()
+        },
+      })
+
+    const first = keyOf(await dpop({ store: start() }))
+    const restarted = keyOf(await dpop({ store: start() }))
+
+    expect({
+      lifetime: restarted.lifetime ?? null,
+      same: Dpop.thumbprint(restarted) === Dpop.thumbprint(first),
+    }).toMatchInlineSnapshot(`
+      {
+        "lifetime": null,
+        "same": true,
+      }
+    `)
+  })
+
   test('creates a new DPoP key at each call without a store outside a browser', async () => {
     const plugins = await Promise.all([dpop(), dpop()])
 

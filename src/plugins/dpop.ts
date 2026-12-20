@@ -89,7 +89,7 @@ export async function dpop(options: dpop.Options = {}) {
   const value = await (async () => {
     // A shared JSON store, such as `Store.postgres`, keeps no `CryptoKey` and no private JWK, so it
     // holds no DPoP key, and the factory sends it no query.
-    if (!store || (store.json && !store.private))
+    if (!store || (store.json && !keeps(store)))
       return Dpop.from({ ...(await Dpop.create()), lifetime: 'process' })
     const load = async () => {
       // A refused read, such as of a closed IndexedDB, keeps the stored DPoP key, so the factory
@@ -97,6 +97,11 @@ export async function dpop(options: dpop.Options = {}) {
       const restored = await read(store)
       if (restored === failed) return await Dpop.create()
       if (restored) return restored
+
+      // JSON has no form of a `CryptoKey`, so outside a browser a JSON store that keeps the DPoP
+      // key, such as `Store.file`, receives the JWK pair at once.
+      if (store.json && typeof indexedDB === 'undefined')
+        return await exported(store)
 
       const created = await Dpop.create()
       // A refused write, such as on a full quota, leaves a DPoP key for the page only, so the app
