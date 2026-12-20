@@ -86,7 +86,7 @@ A pair is a write if either call is a store's `setItem` or `removeItem`, a trans
 > [!WARNING]
 > A control dependency looks independent, such as a call that runs only when an earlier one found nothing, or a write after a check that refuses. A value that a call derives, such as a hash or a signature, also hides its source. Each pair is a lead, not a proof. Read the action's code before it runs in `Promise.all`.
 
-On a new instance, `accounts.passkey.register()` reads the two sign-out markers in parallel. Without `accessKey`, it does not wait for the stored chain that a page loads at startup.
+On a new instance, `accounts.passkey.register()` reads the two sign-out markers beside the stored session, whose ID its options request names. The read of the session also reads the stored chain.
 
 If the first MPP payment finds an expired access key, the session load reads the session again under the lock. This check protects a newer session that another process saved after the first read.
 
