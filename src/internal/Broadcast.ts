@@ -22,6 +22,19 @@ import type * as Store from '../Store.js'
  */
 export function create(): NonNullable<Store.Store['connect']> {
   const listeners = new Map<string, Set<WeakRef<(message: unknown) => void>>>()
+  // A collected listener drops its reference, and the key of a set that it empties. So a `connect`
+  // that lives long, such as the one of a client, holds no key of an instance that the app dropped.
+  const registry =
+    typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry<{
+          key: string
+          ref: WeakRef<(message: unknown) => void>
+        }>(({ key, ref }) => {
+          const set = listeners.get(key)
+          set?.delete(ref)
+          if (set?.size === 0) listeners.delete(key)
+        })
+      : undefined
   return (key, listener) => {
     const set =
       listeners.get(key) ?? new Set<WeakRef<(message: unknown) => void>>()
@@ -29,7 +42,9 @@ export function create(): NonNullable<Store.Store['connect']> {
     // Each connection and each post drops the references of collected listeners, so the set
     // holds about as many references as live instances, also where no instance posts.
     for (const ref of set) if (!ref.deref()) set.delete(ref)
-    set.add(new WeakRef(listener))
+    const ref = new WeakRef(listener)
+    set.add(ref)
+    registry?.register(listener, { key, ref })
     // The function holds `listener`, so the instance that holds the function keeps its listener.
     return (message) => {
       for (const ref of set) {

@@ -6,6 +6,8 @@ import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Path from 'node:path'
 import * as Util from 'node:util'
+import * as V8 from 'node:v8'
+import * as Vm from 'node:vm'
 import { Cluster, Redis as IORedis } from 'ioredis'
 import { GenericContainer, Wait } from 'testcontainers'
 import { describe, expect, test } from 'vite-plus/test'
@@ -1132,6 +1134,40 @@ describe('Store.redis', () => {
         "same",
       ]
     `)
+  })
+
+  test('behavior: connect of a client holds no session name of an instance that the app dropped', async () => {
+    // A script reads Node's collector after this flag.
+    V8.setFlagsFromString('--expose-gc')
+    const gc = Vm.runInNewContext('gc') as () => void
+    // The client connects at its first command, and `connect` sends none, so the test needs no server.
+    const connection = new IORedis({ lazyConnect: true })
+    const client = {
+      sendCommand: (args: string[]) =>
+        connection.call(...(args as [string, ...string[]])),
+    }
+    const connect = Redis.create(client).connect!
+    gc()
+    const before = process.memoryUsage().heapUsed
+
+    // Each name holds 1 kB, as a name of an instance that the app creates for one configuration.
+    for (let index = 0; index < 20_000; index++)
+      connect(`${'x'.repeat(1_000)}${index}`, () => {})
+    // The collector frees the listeners after this job, and their names in a later task.
+    await expect
+      .poll(
+        () => {
+          gc()
+          return process.memoryUsage().heapUsed - before
+        },
+        { timeout: 5_000 },
+      )
+      .toBeLessThan(5_000_000)
+    // The client keeps its `connect`, which another store of the client shares.
+    const shared = Redis.create(client).connect === connect
+    connection.disconnect()
+
+    expect(shared).toMatchInlineSnapshot(`true`)
   })
 
   test('behavior: a refresh that waits for the refresh of another instance on the store writes no session', async () => {
