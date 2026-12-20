@@ -3158,6 +3158,7 @@ describe('redirect', () => {
           "  otherIssuer: await visit('https://app.example/integrations/github/callback?code=gh_code&state=gh_state&iss=https%3A%2F%2Fgithub.com'),",
           "  otherPage: await visit('https://app.example/integrations/github/callback?code=gh_code&state=gh_state'),",
           "  redirectUri: await visit('https://app.example/callback?code=crafted&tab=1'),",
+          "  registeredCode: await visit('https://app.example/callback?code=PROMO&code=crafted&tab=1', ['https://app.example/callback?code=PROMO', undefined]),",
           "  sharedStore: await visit('https://app.example/callback?code=crafted&state=unknown&tab=1', ['https://app.example/other', undefined]),",
           "  trailingSlash: await visit('https://app.example/callback/?code=crafted&tab=1'),",
           '}',
@@ -3210,6 +3211,13 @@ describe('redirect', () => {
           "redirectUri": {
             "replaced": [
               "/callback?tab=1",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "registeredCode": {
+            "replaced": [
+              "/callback?tab=1&code=PROMO",
             ],
             "requests": [],
             "session": "user@example.com",

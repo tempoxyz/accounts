@@ -84,12 +84,11 @@ export function complete(
   const pending = results.get(owner)
   if (pending) {
     const result = pending.then((authorization) => {
-      // The instance that completed first skips a code at a redirect URI other than its own.
+      // The instance that completed first leaves a code at a redirect URI other than its own.
       const url = new URL(window.location.href)
       const redirectUri = auth.redirectUri ?? url.origin
       if (
-        authorization === undefined &&
-        !outcomes.get(pending)?.foreign &&
+        outcomes.get(pending)?.skipped &&
         url.searchParams.has('code') &&
         returned(auth, url, [redirectUri])
       )
@@ -178,12 +177,8 @@ export function complete(
       auth.redirectUri ??
       url.origin
     const registered = new URL(redirectUri).searchParams
-    // Another instance of the page, such as one of another app, completes its own redirect. An
-    // instance that shares this completion leaves its callback in the URL too.
-    if (stored != null && !Verifier.owns(auth, stored)) {
-      outcome.foreign = true
-      return undefined
-    }
+    // Another instance of the page, such as one of another app, completes its own redirect.
+    if (stored != null && !Verifier.owns(auth, stored)) return undefined
     // A custom `store` may return `null` for a missing item.
     const ours = stored != null && state === stored.state
     // A callback of a redirect that this tab started, whose state the store lost, is this page's own
@@ -213,13 +208,18 @@ export function complete(
           ticket?.redirectUri,
           auth.redirectUri ?? url.origin,
         ]))
-    )
+    ) {
       try {
         clear(url, { mine, registered })
       } catch (error) {
         await discard(auth, early)
         throw error
       }
+    } else {
+      // An instance that shares this completion, with another redirect URI, removes the code at its
+      // own redirect URI.
+      outcome.skipped = true
+    }
 
     // A denial of this page's redirect throws, so the app never mistakes it for a page load
     // without a callback and authorizes another way.
@@ -1331,13 +1331,13 @@ const completed = new WeakMap<
   Map<string, Promise<complete.ReturnType>>
 >()
 
-/** What a completion found, which an instance that shares it reads. */
+/** What a completion did, which an instance that shares it reads. */
 type Outcome = {
   /**
-   * `true` when the store holds the redirect entry of another app's instance, so an instance that
-   * shares the completion keeps the callback in the URL.
+   * `true` when the completion left the URL as it was, since the page is none of its redirect URIs.
+   * Absent after a cleanup, and for the redirect of another app's instance, whose callback stays.
    */
-  foreign?: true | undefined
+  skipped?: true | undefined
 }
 
 /** The outcome of each completion. */
