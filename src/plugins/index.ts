@@ -1,13 +1,21 @@
 /**
  * The entry of the built-in plugins, each of which adds a namespace to an instance. Each plugin is
- * a module of its own, so a bundle holds only the plugins that an app imports.
+ * a module of its own, so a bundle that removes unused exports holds only the plugins that an app
+ * imports. Metro removes none, so its bundle holds each plugin of this entry. A React Native app
+ * imports each plugin from its own entry, such as `accounts/plugins/viem`.
  *
  * @example
  * ```ts
  * import { Accounts } from 'accounts'
  * import { email, passkey, viem } from 'accounts/plugins'
+ * import { tempo } from 'viem/tempo/chains'
  *
- * const accounts = Accounts.create({ plugins: [email(), passkey(), viem({ chain: tempo })] })
+ * // The ID of the app's first-party registration. Only a first-party app signs in with `email` or
+ * // `passkey`.
+ * const accounts = Accounts.create({
+ *   clientId: 'example-app',
+ *   plugins: [email(), passkey(), viem({ chain: tempo })],
+ * })
  * ```
  * @module
  */

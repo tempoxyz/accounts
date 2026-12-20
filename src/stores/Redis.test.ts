@@ -228,7 +228,7 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
-  test('behavior: ends a session that cannot refresh in two reads and one deletion, without the refresh lock', async () => {
+  test('behavior: ends a session that cannot refresh in two reads and one conditional deletion, without the refresh lock', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
       .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
@@ -237,10 +237,10 @@ describe('Store.redis', () => {
       host: container.getHost(),
       port: container.getMappedPort(6379),
     })
-    const commands: string[] = []
+    const commands: string[][] = []
     const store = Redis.create({
       sendCommand: (args) => {
-        commands.push(args[0]!)
+        commands.push(args)
         return client.call(...(args as [string, ...string[]]))
       },
     })
@@ -260,24 +260,151 @@ describe('Store.redis', () => {
         user: { email: 'user@example.com', id: 'user_1' },
       }),
     })
+    const key = `tempo-id:session:${id}`
+    // An earlier release accepted custom IDs such as `<id>:lock`.
+    const neighbor = await client.get(key)
+    await client.set(`${key}:lock`, neighbor!)
     commands.length = 0
 
     const session = await sessions.get({ id })
-    const stored = await client.exists(`tempo-id:session:${id}`)
+    const stored = await client.exists(key)
+    const kept = (await client.get(`${key}:lock`)) === neighbor
     client.disconnect()
     await container.stop()
 
-    expect({ commands, session, stored }).toMatchInlineSnapshot(`
+    expect({
+      commands: commands.map(([name]) => name),
+      kept,
+      keys: commands.filter(([name]) => name === 'EVAL').map((args) => args[2]),
+      quotes: commands.some(
+        (args) =>
+          args.includes(neighbor!) ||
+          args.some((arg) => arg.includes('access-token')),
+      ),
+      session,
+      stored,
+    }).toMatchInlineSnapshot(`
       {
         "commands": [
           "GET",
           "GET",
-          "DEL",
+          "EVAL",
         ],
+        "kept": true,
+        "keys": [
+          "1",
+        ],
+        "quotes": false,
         "session": undefined,
         "stored": 0,
       }
     `)
+  }, 120_000)
+
+  test('behavior: bounds conditional deletion when reads stay behind the primary', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const options = {
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    }
+    const primary = new IORedis(options)
+    const replica = new IORedis({ ...options, db: 1 })
+    try {
+      const key = 'session'
+      await Promise.all([
+        primary.set(key, '"replacement"'),
+        replica.set(key, '"expired"'),
+      ])
+      let comparisons = 0
+      const store = Redis.create({
+        sendCommand(args) {
+          // Separate databases keep reads stale without a race against replication.
+          if (args[0] === 'GET') return replica.get(key)
+          if (++comparisons > 3) throw new Error('Unexpected extra comparison.')
+          return primary.call(...(args as [string, ...string[]]))
+        },
+      })
+
+      await expect(
+        store.removeItemIf!(key, (value) => value === 'expired'),
+      ).rejects.toThrowErrorMatchingInlineSnapshot(
+        `[Error: Refused deletion: the store found another value three times.]`,
+      )
+      expect(comparisons).toMatchInlineSnapshot(`3`)
+      expect(await primary.get(key)).toMatchInlineSnapshot(`""replacement""`)
+    } finally {
+      primary.disconnect()
+      replica.disconnect()
+      await container.stop()
+    }
+  }, 120_000)
+
+  test('behavior: keeps a save that Redis Cluster receives just before the conditional deletion', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withCommand(['redis-server', '--cluster-enabled', 'yes'])
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    try {
+      await client.call('CLUSTER', 'ADDSLOTSRANGE', '0', '16383')
+      await expect
+        .poll(async () => String(await client.call('CLUSTER', 'INFO')), {
+          timeout: 30_000,
+        })
+        .toContain('cluster_state:ok')
+      const config = Accounts.from({ clientId: 'https://app.example.com' })
+      const peer = BackendSessions.create(config, {
+        store: Redis.create({
+          sendCommand: (args) =>
+            client.call(...(args as [string, ...string[]])),
+        }),
+      })
+      const id = 'session_1'
+      const key = `tempo-id:session:${id}`
+      const user = { email: 'user@example.com', id: 'user_1' }
+      const session = Session.from({
+        accessToken: 'new',
+        expiresAt: Date.now() + 3_600_000,
+        user,
+      })
+      const commands: string[] = []
+      const reader = BackendSessions.create(config, {
+        store: Redis.create({
+          async sendCommand(args) {
+            commands.push(args[0]!)
+            if (args[0] === 'EVAL' && commands.length === 3)
+              await peer.save({ id, session })
+            return client.call(...(args as [string, ...string[]]))
+          },
+        }),
+      })
+      await peer.save({
+        id,
+        session: Session.from({
+          accessToken: 'old',
+          expiresAt: Date.now() - 1000,
+          user,
+        }),
+      })
+      await client.set(`${key}:lock`, (await client.get(key))!)
+
+      const read = await reader.get({ id })
+      const saved = await peer.get({ id })
+
+      expect(commands).toEqual(['GET', 'GET', 'EVAL', 'GET'])
+      expect(read?.method === 'tempo-id' && read.accessToken).toBe('new')
+      expect(saved?.method === 'tempo-id' && saved.accessToken).toBe('new')
+    } finally {
+      client.disconnect()
+      await container.stop()
+    }
   }, 120_000)
 
   test('behavior: closes each session of a `sid` that two replicas on one Redis link at the same time', async () => {

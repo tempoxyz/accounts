@@ -2,6 +2,7 @@
  * A store in a Postgres table, as `Store.postgres` returns it.
  * @module
  */
+import { Bytes, Hash } from 'ox'
 import { createActor } from 'xstate'
 import * as Broadcast from '../internal/Broadcast.js'
 import * as Clock from '../internal/Clock.js'
@@ -23,7 +24,8 @@ class LockLostError extends Error {
 /**
  * Returns a store in a Postgres table. If a query finds no table (`42P01`), the store creates the
  * table and an index on `expires_at`, and runs the query again, so a store on a table that exists
- * sends no other query. The table holds `key text primary key`,
+ * sends no other query. If a database reset drops the table, the same store creates it again.
+ * The table holds `key text primary key`,
  * `value text not null`, and `expires_at bigint`, in whole milliseconds, so a fraction of `expiresAt`
  * rounds up. Replicas that first use a new table at the same time all succeed, though only one of
  * them creates it. A client in a transaction whose first query finds no table rejects with that
@@ -90,7 +92,7 @@ export function create(
     )
   const parts = name.split('.')
   const table = parts.map((part) => `"${part}"`).join('.')
-  const index = `"${parts.at(-1)}_expires_at_idx"`
+  const index = `"${indexName(parts.at(-1) ?? name)}"`
 
   // The creation of the table, which the first query that finds no table starts, and which the
   // queries of the store that find no table share. A table that exists needs no `create`, so a role
@@ -106,9 +108,8 @@ export function create(
         `do $$ begin perform pg_advisory_xact_lock(hashtext('${table}')); begin create table if not exists ${table} (key text primary key, value text not null, expires_at bigint); exception when duplicate_object or duplicate_table or unique_violation then null; end; begin create index if not exists ${index} on ${table} (expires_at) where expires_at is not null; exception when duplicate_object or duplicate_table or unique_violation then null; end; end $$`,
         [],
       )
-      .catch((error: unknown) => {
+      .finally(() => {
         created = undefined
-        throw error
       })
     return created
   }
@@ -285,7 +286,8 @@ export function create(
         StoreValue.stringify(value),
         expiresAt === undefined ? null : Math.ceil(expiresAt),
       ]
-      const upsert = `insert into ${table} (key, value, expires_at) values ($1, $2, $3) on conflict (key) do update set value = excluded.value, expires_at = excluded.expires_at`
+      // The alias distinguishes a table named `excluded` from the proposed row of `on conflict`.
+      const upsert = `insert into ${table} as target (key, value, expires_at) values ($1, $2, $3) on conflict (key) do update set value = excluded.value, expires_at = excluded.expires_at`
       if (expiresAt === undefined) {
         await query(upsert, values)
         return
@@ -358,7 +360,7 @@ export function create(
             // An absent entry that stays absent is already written.
             return { rows: [key] }
           return query(
-            `insert into ${table} (key, value, expires_at) values ($1, $2, $3) on conflict (key) do update set value = excluded.value, expires_at = excluded.expires_at where ${table}.expires_at <= $4 returning key`,
+            `insert into ${table} as target (key, value, expires_at) values ($1, $2, $3) on conflict (key) do update set value = excluded.value, expires_at = excluded.expires_at where target.expires_at <= $4 returning key`,
             [key, next, expires, at],
           )
         }
@@ -442,6 +444,19 @@ function connection(client: create.Client, options: { table: string }) {
 }
 
 /**
+ * Returns the name of the index on `expires_at` of the table `name`. Postgres keeps the first 63
+ * bytes of an identifier, so a longer name could name the table itself, and `if not exists` would
+ * then skip the index. A name that does not fit keeps 31 characters of the table, and 16 hex digits
+ * of its SHA-256 hash.
+ */
+function indexName(name: string) {
+  const suffix = '_expires_at_idx'
+  if (name.length + suffix.length <= 63) return `${name}${suffix}`
+  const hash = Hash.sha256(Bytes.fromString(name), { as: 'Hex' }).slice(2, 18)
+  return `${name.slice(0, 31)}_${hash}${suffix}`
+}
+
+/**
  * Returns whether `error` is Postgres's refusal of a query that names no table (`42P01`). Clients
  * hold the SQLSTATE in `code`, as `pg` and `postgres` do, in `errno`, as Bun's `SQL` does, or in
  * `meta.code`, as Prisma does.
@@ -476,7 +491,7 @@ export declare namespace create {
   type Options = {
     /**
      * The table, optionally with its schema, such as `auth.sessions`. Each part holds only letters,
-     * digits, and underscores. Defaults to `tempo_id_store`.
+     * digits, and underscores. SQL names such as `excluded` also work. Defaults to `tempo_id_store`.
      */
     table?: string | undefined
   }

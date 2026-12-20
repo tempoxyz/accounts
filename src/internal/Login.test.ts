@@ -246,6 +246,33 @@ describe('Login.redirect', () => {
       `"https://id.example.org/i/session/handoff?return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity"`,
     )
   })
+
+  test("names the page's chain at the handoff of a Tempo ID with a site", () => {
+    const request = new Request('https://wallet.tempo.xyz/activity', {
+      headers: navigation,
+    })
+
+    const response = Login.redirect(request, { chain: 'testnet' })
+
+    expect(response?.headers.get('location')).toMatchInlineSnapshot(
+      `"https://id.tempo.xyz/i/session/handoff?chain=testnet&return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity"`,
+    )
+  })
+
+  test("names the page's chain at the handoff of a Tempo ID without a site", () => {
+    const request = new Request('https://wallet.example.org/activity', {
+      headers: navigation,
+    })
+
+    const response = Login.redirect(request, {
+      chain: 'testnet',
+      url: 'https://id.example.org',
+    })
+
+    expect(response?.headers.get('location')).toMatchInlineSnapshot(
+      `"https://id.example.org/i/session/handoff?chain=testnet&return_to=https%3A%2F%2Fwallet.example.org%2Factivity"`,
+    )
+  })
 })
 
 describe('Login.signInUrl', () => {
@@ -293,5 +320,29 @@ describe('Login.signInUrl', () => {
         "no value": undefined,
       }
     `)
+  })
+
+  test('names the chain at an accepted sign-in page', () => {
+    const value = page(
+      `return_to=${encodeURIComponent(`${origin}/`)}&handoff=abc`,
+    )
+
+    const url = Login.signInUrl(value, { chain: 'testnet', origin })
+
+    expect(url).toMatchInlineSnapshot(
+      `"https://tempo.com/login?return_to=https%3A%2F%2Fwallet.tempo.xyz%2F&handoff=abc&chain=testnet"`,
+    )
+  })
+
+  test('replaces the chain that an accepted sign-in page names', () => {
+    const value = page(
+      `chain=mainnet&return_to=${encodeURIComponent(`${origin}/`)}&handoff=abc`,
+    )
+
+    const url = Login.signInUrl(value, { chain: 'testnet', origin })
+
+    expect(url).toMatchInlineSnapshot(
+      `"https://tempo.com/login?chain=testnet&return_to=https%3A%2F%2Fwallet.tempo.xyz%2F&handoff=abc"`,
+    )
   })
 })

@@ -4,10 +4,16 @@
  * before its body.
  * @module
  */
+import * as Fs from 'node:fs'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Os from 'node:os'
+import * as Path from 'node:path'
+import { rolldown } from 'vite/rolldown'
+import { parseAst } from 'vite/rolldown/parseAst'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as ClientId from '../internal/ClientId.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { email } from './index.js'
@@ -76,6 +82,45 @@ describe('email', () => {
       })
     return { accounts, close, requests }
   }
+
+  test('sendCode returns after the response while the store read for signIn waits', async () => {
+    const { accounts, close, requests } = await dropped({})
+    const memory = Store.memory()
+    const gate = Promise.withResolvers<void>()
+    const reads: string[] = []
+    const instance = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      plugins: [email()],
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          reads.push(key)
+          await gate.promise
+          return memory.getItem(key)
+        },
+      }),
+      url: accounts.config.url,
+    })
+
+    const events: string[] = []
+    const sent = instance.email
+      .sendCode({ email: 'user@example.com' })
+      .then(() => events.push('sent'))
+    try {
+      await expect.poll(() => events, { timeout: 1000 }).toEqual(['sent'])
+      expect(reads.length).toBeGreaterThan(0)
+      expect(requests).toMatchInlineSnapshot(`
+        [
+          "POST /v1/auth/code",
+        ]
+      `)
+    } finally {
+      gate.resolve()
+      await sent
+      await close()
+    }
+  })
 
   test('sendCode throws RequestError with status 0 when the request receives no response', async () => {
     const accounts = create()
@@ -298,6 +343,83 @@ describe('email', () => {
     expect(calls[0]).toMatchInlineSnapshot(`"fetch /v1/auth/code/verify"`)
   })
 
+  test("signIn rejects with the store's error before any request without client authentication when the store's read fails, so the code stays valid", async () => {
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: () => Promise.reject(new Error('Database unavailable.')),
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const requests: string[] = []
+    // Records each request, which then fails with a network error.
+    const record = (async (input, init) => {
+      requests.push(new URL(String(input)).pathname)
+      return fetch(input, init)
+    }) satisfies typeof fetch
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: record,
+      plugins: [email()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.email
+      .signIn({ code: '123456', email: 'user@example.com' })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(`[Error: Database unavailable.]`)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('signIn sends its request on the stored chain when a chain listener throws at the load of the stored selection', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify(['http://127.0.0.1:9', 'tempo-example-web', 42431])}:chain`,
+      4217,
+    )
+    const requests: string[] = []
+    // Records each request, which then fails with a network error.
+    const record = (async (input, init) => {
+      requests.push(new URL(String(input)).pathname)
+      return fetch(input, init)
+    }) satisfies typeof fetch
+    // The listener's error reports as an uncaught exception.
+    const uncaught: unknown[] = []
+    const report = (error: unknown) => uncaught.push(error)
+    process.on('uncaughtException', report)
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: record,
+      plugins: [email()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    accounts.chain.subscribe(() => {
+      throw new Error('Listener failed.')
+    })
+
+    const error = await accounts.email
+      .signIn({ code: '123456', email: 'user@example.com' })
+      .catch((error: unknown) => error)
+    process.off('uncaughtException', report)
+
+    expect(error).toBeInstanceOf(Accounts.RequestError)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "/v1/auth/code/verify",
+      ]
+    `)
+    expect(accounts.chain.get()).toMatchInlineSnapshot(`4217`)
+    expect(uncaught).toMatchInlineSnapshot(`
+      [
+        [Error: Listener failed.],
+      ]
+    `)
+  })
+
   test("signIn reads a code in full-width or Arabic-Indic digits, as a keyboard of the user's script types it, as its ASCII digits, on a page and on a backend", async () => {
     const codes: unknown[] = []
     // Records the code of each sign-in request, which then fails with a network error.
@@ -352,6 +474,44 @@ describe('email', () => {
           "server_error",
           "server_error",
         ],
+      }
+    `)
+  })
+
+  test('signIn refuses a limit above 256 bits before it sends the code', async () => {
+    const paths: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'tempo-example-web',
+      fetch(input, init) {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [email()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.email
+      .signIn({
+        accessKey: { limits: [{ limit: 2n ** 256n, token: 'ousd' }] },
+        code: '123456',
+        email: 'user@example.com',
+      })
+      .catch((error: Accounts.RequestError) => ({
+        field: error.field,
+        reason: error.reason,
+        status: error.status,
+      }))
+
+    expect(paths).toMatchInlineSnapshot('[]')
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "field": "accessKey.limits.0.limit",
+        "reason": "invalid_field",
+        "status": 0,
       }
     `)
   })
@@ -442,6 +602,52 @@ describe('email', () => {
     `)
   })
 
+  test('refuses an origin before either call reads the store or resolves the access key', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        reads.push(key)
+        return memory.getItem(key)
+      },
+    })
+    const create = () =>
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        plugins: [email()],
+        store,
+      })
+    const address = 'user@example.com'
+
+    const reasons = await Promise.all(
+      [
+        create().email.sendCode({ email: address }),
+        create().email.signIn({
+          accessKey() {
+            throw new Error('No access key configured.')
+          },
+          code: '123456',
+          email: address,
+        }),
+      ].map((call) =>
+        call.catch((error: unknown) =>
+          error instanceof Accounts.RequestError ? error.reason : 'unexpected',
+        ),
+      ),
+    )
+
+    expect({ reads: reads.length, reasons }).toMatchInlineSnapshot(`
+      {
+        "reads": 0,
+        "reasons": [
+          "rejected",
+          "rejected",
+        ],
+      }
+    `)
+  })
+
   test('sendCode and signIn refuse a third-party client ID with rejected and status 400, before any request', async () => {
     const paths: string[] = []
     // Records the path of each request, which then fails with a network error.
@@ -514,30 +720,205 @@ describe('email', () => {
     )
   })
 
-  test('signIn throws RequestError, not TypeError, for a code that is no string, such as from an untyped request body', async () => {
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'tempo-example-web',
-      plugins: [email()],
-      store: Store.memory(),
-      url: 'http://127.0.0.1:9',
+  // A node of the ESTree of an example, with the fields that `unnamed` reads.
+  type Node = {
+    arguments?: unknown
+    callee?: unknown
+    computed?: unknown
+    end: number
+    key?: unknown
+    name?: unknown
+    properties?: unknown[] | undefined
+    start: number
+    type: string
+    value?: unknown
+  }
+
+  // Each node of `value`, depth first, `value` itself first.
+  function nodes(value: unknown): Node[] {
+    if (Array.isArray(value)) return value.flatMap(nodes)
+    if (typeof value !== 'object' || value === null) return []
+    const children = Object.values(value).flatMap(nodes)
+    if (!('type' in value) || typeof value.type !== 'string') return children
+    return [value as Node, ...children]
+  }
+
+  // Returns whether `code` adds the plugin to an `Accounts.create` call without a first-party client
+  // ID: the call's options have no `clientId` property, or a literal third-party one, such as an
+  // origin. A mention of `clientId` outside the options, such as in a comment, names none.
+  function unnamed(code: string) {
+    const text = (value: unknown) => {
+      const [node] = nodes(value)
+      return node && code.slice(node.start, node.end)
+    }
+
+    return nodes(parseAst(code, { lang: 'ts' })).some((call) => {
+      if (call.type !== 'CallExpression') return false
+      if (text(call.callee) !== 'Accounts.create') return false
+
+      const [options] = nodes(call.arguments)
+      if (options?.type !== 'ObjectExpression') return false
+      const plugin = nodes(options).some(
+        (node) =>
+          node.type === 'CallExpression' && text(node.callee) === 'email',
+      )
+      if (!plugin) return false
+
+      // Only the options' own properties, not those of a nested object, such as a plugin's options.
+      const property = options.properties?.find((value) => {
+        const [node] = nodes(value)
+        if (node?.type !== 'Property' || node.computed !== false) return false
+        const [key] = nodes(node.key)
+        // An identifier key has a `name`, and a quoted one, such as `'clientId'`, a `value`.
+        return (key?.name ?? key?.value) === 'clientId'
+      })
+      if (!property) return true
+      const [value] = nodes(nodes(property)[0]?.value)
+      // A value that the example reads at runtime, such as from the environment, names the app's own
+      // registration.
+      if (value?.type !== 'Literal' || typeof value.value !== 'string')
+        return false
+      // An instance with an empty client ID names the page origin in its place.
+      return value.value === '' || ClientId.thirdParty(value.value)
+    })
+  }
+
+  test('each TSDoc example that adds the plugin names a client ID, since sendCode refuses the page origin that an instance without one names', () => {
+    const root = Path.join(import.meta.dirname, '..')
+    const files = Fs.readdirSync(root, { recursive: true, encoding: 'utf8' })
+      .filter((file) => file.endsWith('.ts') && !file.endsWith('.test.ts'))
+      .sort()
+
+    // Each `ts` fence of a TSDoc comment, without the comment's `*` prefix.
+    const examples = files.flatMap((file) => {
+      const source = Fs.readFileSync(Path.join(root, file), 'utf8')
+      const fences = source.matchAll(/^\s*\* ```ts\n([\s\S]*?)^\s*\* ```$/gm)
+      return [...fences].map((fence) => ({
+        code: fence[1]!.replace(/^\s*\* ?/gm, ''),
+        file,
+      }))
     })
 
-    const error = await accounts.email
-      .signIn({ code: null as never, email: 'user@example.com' })
-      .catch((error: unknown) => error)
-
-    expect(error instanceof Accounts.RequestError).toMatchInlineSnapshot(`true`)
+    // Some examples are a function's body, which parses as no module, so only those that call the
+    // plugin are parsed.
+    expect(
+      examples
+        .filter(
+          (example) => /\bemail\(/.test(example.code) && unnamed(example.code),
+        )
+        .map((example) => example.file),
+    ).toMatchInlineSnapshot(`[]`)
   })
+
+  test.each([
+    {
+      code: "Accounts.create({ clientId: 'example-app', plugins: [email()] })",
+      unnamed: false,
+    },
+    {
+      code: "Accounts.create({ clientId: 'example-app', plugins: [email({ fetch })] })",
+      unnamed: false,
+    },
+    {
+      code: 'Accounts.create({ clientId: process.env.CLIENT_ID, plugins: [email()] })',
+      unnamed: false,
+    },
+    {
+      code: "Accounts.create({ 'clientId': 'example-app', plugins: [email()] })",
+      unnamed: false,
+    },
+    {
+      code: "Accounts.create({ clientId: 'example-app' })\nAccounts.create({ plugins: [passkey()] })",
+      unnamed: false,
+    },
+    { code: 'Accounts.create({ plugins: [email()] })', unnamed: true },
+    { code: 'Accounts.create({ plugins: [email({ fetch })] })', unnamed: true },
+    {
+      code: 'Accounts.create({ plugins: [enabled && email()] })',
+      unnamed: true,
+    },
+    {
+      code: '// Pass `clientId`.\nAccounts.create({ plugins: [email()] })',
+      unnamed: true,
+    },
+    {
+      code: "const clientId = 'example-app'\nAccounts.create({ plugins: [email()] })",
+      unnamed: true,
+    },
+    {
+      code: "Accounts.create({ clientId: 'example-app' })\nAccounts.create({ plugins: [email()] })",
+      unnamed: true,
+    },
+    {
+      code: "Accounts.create({ plugins: [email()], store: { clientId: 'example-app' } })",
+      unnamed: true,
+    },
+    {
+      code: "Accounts.create({ clientId: '', plugins: [email()] })",
+      unnamed: true,
+    },
+    {
+      code: "Accounts.create({ clientId: 'https://app.example.com', plugins: [email()] })",
+      unnamed: true,
+    },
+    {
+      code: "Accounts.create({ clientId: 'app_123', plugins: [email()] })",
+      unnamed: true,
+    },
+    {
+      code: "Accounts.create({ clientId: 'cli:example', plugins: [email()] })",
+      unnamed: true,
+    },
+  ])(
+    'the check of TSDoc examples reads $code as unnamed: $unnamed',
+    ({ code, unnamed: expected }) => {
+      const result = unnamed(code)
+
+      expect(result).toBe(expected)
+    },
+  )
+
+  test.each([
+    { code: null },
+    { code: { toString: null } },
+    { code: ['123', '456'] },
+    { code: 123456 },
+  ])(
+    'signIn refuses a non-string code (%j) before verification',
+    async ({ code }) => {
+      const accounts = create()
+
+      const error = await accounts.email
+        .signIn({ code: code as never, email: 'user@example.com' })
+        .catch((error: unknown) => error)
+
+      expect(error instanceof Accounts.RequestError).toMatchInlineSnapshot(
+        `true`,
+      )
+      if (!(error instanceof Accounts.RequestError)) throw error
+      expect(error.field).toMatchInlineSnapshot(`"code"`)
+      expect(error.reason).toMatchInlineSnapshot(`"invalid_field"`)
+      expect(error.status).toMatchInlineSnapshot(`0`)
+    },
+  )
+
   test('signIn on an instance that loaded the stored refusals sends no chain that another instance on the same store refused since', async () => {
     // Tempo ID refuses the chain of the account's view as unlisted, and signs in without it.
     const verifies: string[] = []
     const claims = { email: 'user@example.com', sub: 'user_1' }
-    const idToken = [
-      'e30',
-      Buffer.from(JSON.stringify(claims)).toString('base64url'),
-      'c2ln',
-    ].join('.')
+    const idToken = () =>
+      [
+        'e30',
+        Buffer.from(
+          JSON.stringify({
+            ...claims,
+            aud: 'tempo-example-web',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            iss: `http://127.0.0.1:${port}`,
+          }),
+        ).toString('base64url'),
+        'c2ln',
+      ].join('.')
     const server = Http.createServer((request, response) => {
       let body = ''
       request.on('data', (chunk) => (body += chunk))
@@ -563,7 +944,7 @@ describe('email', () => {
                 tokens: {
                   access_token: crypto.randomUUID(),
                   expires_in: 3600,
-                  id_token: idToken,
+                  id_token: idToken(),
                   refresh_token: crypto.randomUUID(),
                 },
                 type: 'tokens',
@@ -609,5 +990,61 @@ describe('email', () => {
       server.closeAllConnections()
       await new Promise((resolve) => server.close(resolve))
     }
+  })
+
+  test('sendCode sends its request from the chunks that a page loads with the plugin, so the code request waits for no chunk of the sign-in', async () => {
+    // A page's bundler splits each dynamic import into chunks, which the browser fetches at the
+    // import. The page loads the entry's chunks and their static imports before any call.
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const input = Path.join(directory, 'app.ts')
+    const { output } = await (async () => {
+      try {
+        Fs.writeFileSync(
+          input,
+          [
+            `import { email } from ${JSON.stringify(Path.join(import.meta.dirname, 'index.ts'))}`,
+            'export const plugin = email()',
+          ].join('\n'),
+        )
+        const build = await rolldown({
+          input,
+          onLog: () => undefined,
+          platform: 'browser',
+        })
+        try {
+          return await build.generate({ format: 'esm' })
+        } finally {
+          await build.close()
+        }
+      } finally {
+        Fs.rmSync(directory, { force: true, recursive: true })
+      }
+    })()
+    const chunks = new Map(
+      output.flatMap((chunk) =>
+        chunk.type === 'chunk' ? [[chunk.fileName, chunk] as const] : [],
+      ),
+    )
+    const loaded = new Set<string>()
+    const pending = [...chunks.values()]
+      .filter((chunk) => chunk.isEntry)
+      .map((chunk) => chunk.fileName)
+    while (pending.length > 0) {
+      const file = pending.pop()!
+      if (loaded.has(file)) continue
+      loaded.add(file)
+      pending.push(...(chunks.get(file)?.imports ?? []))
+    }
+    const code = [...loaded].map((file) => chunks.get(file)?.code).join('\n')
+
+    expect(
+      ['/v1/auth/code', '/v1/auth/code/verify'].filter((path) =>
+        code.includes(JSON.stringify(path)),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        "/v1/auth/code",
+      ]
+    `)
   })
 })

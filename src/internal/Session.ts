@@ -4,7 +4,7 @@
  * order of its writes.
  * @module
  */
-import { Bytes, Hash } from 'ox'
+import { Address, Bytes, Hash } from 'ox'
 import {
   type Actor as XStateActor,
   assertEvent,
@@ -91,6 +91,8 @@ export type ChangeOptions = {
    * Defaults to `false`.
    */
   stored?: boolean | undefined
+  /** Native passkey sign-in sets no browser session. Defaults to web. */
+  transport?: 'native' | 'web' | undefined
   /**
    * Whether the change updates the current session's tokens, such as a refresh, which any other
    * change overtakes, so an update never writes an earlier user's tokens.
@@ -180,6 +182,13 @@ type Message = {
    * the logout.
    */
   logout?: boolean | undefined
+  /**
+   * The ID of the message, on a page where the sender's store has a `connect`. The instances on that
+   * store hear the message through it first, so they skip its copy through the page's channel, and
+   * read it as from their own store. The instances on other stores, such as another tab's, receive
+   * only that copy.
+   */
+  nonce?: string | undefined
   /**
    * Whether the message reports that the sender's sign-out with `everywhere` revoked no token of the
    * Tempo ID session: Tempo ID refused its logout, or the sender sent none. Until this message or
@@ -373,12 +382,19 @@ export function create(options: create.Options): create.ReturnType {
   // The other tabs' logouts that counted, by ID: whether their refusal counted, and the count of
   // other tabs' logouts once each started.
   const remotes = new Map<string, { refused: boolean; remote: number }>()
+  // The IDs of the messages that the store's `connect` delivered on a page, whose copies the page's
+  // channel delivers in a later task. Each copy drops its ID.
+  const heard = new Set<string>()
   // A sign-out applies at once, since the tab that signs out holds the lock through its logout
   // request, unless this instance runs a refresh. The refresh then reads the sign-out from the
   // store, and revokes its new tokens. Any other change waits for the lock. It then follows a
   // sign-out that asked for the lock first.
   const receive = (data: unknown, connected?: boolean) => {
     const message = data as Message | undefined
+    // The store's `connect` delivers in a microtask, before the page's channel delivers its copy.
+    const nonce = message?.nonce
+    if (connected && nonce !== undefined) heard.add(nonce)
+    else if (nonce !== undefined && heard.delete(nonce)) return
     /** Returns whether the start or the refusal of the message's logout counts, and records it. */
     const tally = (refused: boolean) => {
       const id = message?.id
@@ -420,20 +436,36 @@ export function create(options: create.Options): create.ReturnType {
       await hooks?.()
     })().catch(() => undefined)
   }
-  if (channel)
-    channel.onmessage = (event: MessageEvent<Message>) => receive(event.data)
-  // Without a page's channel, other instances in the process on the same store hear each saved
-  // change directly, so one instance's sign-out empties the others' sessions at once, as across tabs.
-  // The store holds `receive` weakly, and the `post` that it returns holds `receive` while the
-  // instance lives.
-  const post =
-    enabled && !channel
-      ? store?.connect?.(name, (data) => receive(data, true))
-      : undefined
+  // The instance keeps its listener alive through the connection. The browser keeps the channel
+  // alive while it has a listener, so the channel must not hold the connection back.
+  const connection = channel && { channel, receive }
+  if (connection) {
+    if (typeof WeakRef === 'function')
+      listen(connection.channel, { ref: new WeakRef(connection) })
+    else
+      connection.channel.onmessage = (event: MessageEvent<Message>) =>
+        receive(event.data)
+  }
+  // Other instances in the process on the same store hear each saved change directly, so one
+  // instance's sign-out empties the others' sessions at once, as across tabs. On a page, they skip
+  // the copy of the page's channel, so they tell a message of their own store from another tab's,
+  // whose store can hold only that tab's session, such as `Store.memory`. The store holds `receive`
+  // weakly, and the `post` that it returns holds `receive` while the instance lives.
+  const post = enabled
+    ? store?.connect?.(name, (data) => receive(data, true))
+    : undefined
   /** Posts `message` to the instance's other tabs, and to the other instances on the store. */
   const broadcast = (message: Message) => {
-    channel?.postMessage(message)
-    post?.(message)
+    // A page outside a secure context, such as one on `http:`, has no `randomUUID`.
+    const sent =
+      connection && post
+        ? {
+            ...message,
+            nonce: crypto.randomUUID?.() ?? Bytes.toHex(Bytes.random(16)),
+          }
+        : message
+    connection?.channel.postMessage(sent)
+    post?.(sent)
   }
   const actor = enabled
     ? createActor(
@@ -459,7 +491,7 @@ export function create(options: create.Options): create.ReturnType {
                   ? args.event.logout
                   : undefined
               writes
-                ?.save(name, args.context.session)
+                ?.save(name, args.context.session, args.context.grant.id)
                 .then(() => {
                   broadcast({ at: Date.now(), everywhere, id, signOut })
                 })
@@ -563,7 +595,8 @@ export function create(options: create.Options): create.ReturnType {
 
   /** Runs the read of {`link replaceLapsed} that started at version `started`. */
   async function replace(started: number) {
-    const stored = await read()
+    const record = await readRecord()
+    const stored = record?.session
     // Another user's session, or the same user's for another Tempo Account, valid or expired, is a
     // sign-in, which overtakes a restore that started before it, as in another tab's message.
     const signIn = machines.switches({ current: context().renewing, stored })
@@ -585,6 +618,7 @@ export function create(options: create.Options): create.ReturnType {
         })
       ) {
         actor!.send({
+          grantId: record?.grantId,
           session: stored,
           signIn,
           type: 'adopt',
@@ -609,6 +643,7 @@ export function create(options: create.Options): create.ReturnType {
       return
     // The store already holds it, so the instance adopts it without a write.
     actor!.send({
+      grantId: record?.grantId,
       renewing: stored,
       session: undefined,
       signIn,
@@ -623,12 +658,14 @@ export function create(options: create.Options): create.ReturnType {
   function set(
     session: Session.Any | undefined,
     options: {
+      grant?: machines.session.Context['grant'] | undefined
       renewing?: Session.Any | undefined
       saved?: boolean | undefined
       signIn?: boolean
     } = {},
   ) {
     actor?.send({
+      grant: options.grant,
       renewing: options.renewing,
       saved: options.saved,
       session,
@@ -639,10 +676,13 @@ export function create(options: create.Options): create.ReturnType {
 
   // The read of the stored session, which every `load` shares, until one succeeds. `'read'` once one
   // succeeded.
-  let hydrating: Promise<Session.Any | undefined> | 'read' | undefined
+  let hydrating:
+    | Promise<Awaited<ReturnType<typeof readRecord>>>
+    | 'read'
+    | undefined
   // The failed read of a `preload` that no `hydrate` took, such as after a restore hook threw. The
   // next `preload` reads again in its place.
-  let unclaimed: Promise<Session.Any | undefined> | undefined
+  let unclaimed: Promise<Awaited<ReturnType<typeof readRecord>>> | undefined
   // The run of the latest sign-out, which a call that joins it returns, and the next one follows.
   // The machine's `signingOut` decides whether a sign-out runs. This holds only its promise, which
   // resolves with the sign-in page of its logout.
@@ -676,21 +716,23 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Starts the read of {@link hydrate}, or returns the one in progress. A failed read stays until a
    * `hydrate` or the next `preload` takes it, so a `preload` beside a restore makes the restore's
-   * `load` read nothing more, and a later read tries again. Resolves with the stored session, before
-   * the selection of the instance's chain.
+   * `load` read nothing more, and a later read tries again. Resolves with the stored session and its
+   * grant, before the selection of the instance's chain.
    */
   function startHydrate(
     actor: machines.session.Actor,
     writes: ReturnType<typeof queue>,
-  ): Promise<Session.Any | undefined> {
+    onRead?: () => void,
+  ): Promise<Awaited<ReturnType<typeof readRecord>>> {
     if (hydrating === 'read') return Promise.resolve(undefined)
+    if (hydrating) return hydrating
     // After a change, such as a sign-in, `hydrate` keeps the instance's newer session, so a read
     // that starts then sets nothing, and none runs.
-    if (!hydrating && actor.getSnapshot().context.version > 0) {
+    if (actor.getSnapshot().context.version > 0) {
       hydrating = 'read'
       return Promise.resolve(undefined)
     }
-    hydrating ??= (async () => {
+    hydrating = (async () => {
       // The stored chain selection loads beside the session, so the session selects the access
       // key of the instance's chain. After a failed read of the selection, the chain can still
       // change, so the session stays as the store holds it.
@@ -724,10 +766,16 @@ export function create(options: create.Options): create.ReturnType {
         ? selected(stored?.session, { chainId: chainId() })
         : stored?.session
       const expired = session !== undefined && Session.expired(session)
-      actor.send({ expired, session, type: 'hydrate' })
+      actor.send({
+        expired,
+        grantId: stored?.grantId,
+        session,
+        type: 'hydrate',
+      })
       hydrating = 'read'
-      return stored?.session
+      return stored
     })()
+    onRead?.()
     return hydrating
   }
 
@@ -735,18 +783,22 @@ export function create(options: create.Options): create.ReturnType {
    * Reads the stored session once. Every read of the session before a change awaits it. A failed
    * read leaves the session unread, so the next read of the session tries again. It rejects with
    * the store's error before any change sets a session, and resolves `undefined` after one. Returns
-   * the stored session when the call awaited the read, which then holds the store's latest copy, or
-   * `undefined` otherwise.
+   * the stored session and its grant when the call awaited the read, which then holds the store's
+   * latest copy, or `undefined` otherwise.
    */
-  async function hydrate(): Promise<
-    { stored: Session.Any | undefined } | undefined
+  async function hydrate(onRead?: () => void): Promise<
+    | {
+        grantId: string | undefined
+        stored: Session.Any | undefined
+      }
+    | undefined
   > {
     if (!actor) return undefined
     if (!writes) return undefined
     if (hydrating === 'read') return undefined
-    const attempt = startHydrate(actor, writes)
+    const attempt = startHydrate(actor, writes, onRead)
     return await attempt.then(
-      (stored) => ({ stored }),
+      (record) => ({ grantId: record?.grantId, stored: record?.session }),
       (error: unknown) => {
         if (hydrating === attempt) hydrating = undefined
         if (unclaimed === attempt) unclaimed = undefined
@@ -991,18 +1043,20 @@ export function create(options: create.Options): create.ReturnType {
     const since = obtained
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
     const hidden = machines.lapsed(actor.getSnapshot())
+    const session_ = machines.arranged({
+      chainId: loaded ? chainId() : undefined,
+      current,
+      stored,
+    })
     actor.send({
+      grantId: read?.grantId,
       renewing: machines.renews({
         current,
         expired: !!current && Session.expired(current),
         stored,
       }),
-      session: machines.arranged({
-        chainId: loaded ? chainId() : undefined,
-        current,
-        stored,
-      }),
-      signIn: machines.switches({ current, stored }),
+      session: session_,
+      signIn: machines.switches({ current, stored: session_ }),
       type: 'adopt',
     })
     revokeDropped(current, { read: options.rotations, since })
@@ -1078,14 +1132,30 @@ export function create(options: create.Options): create.ReturnType {
   }): Promise<(() => Promise<void>) | undefined> {
     // A sign-out in progress here reads the store again under the lock, and handles later saves.
     if (!actor || !writes || context().signingOut) return undefined
-    await hydrate().catch(() => undefined)
+    // The first read of the store that the message starts follows the save that the message
+    // reports, so it holds the store's latest copy, and the adoption reads nothing more. A read that
+    // started before the message can predate that save, so the adoption reads the store again, as
+    // after a change here.
+    const joined = hydrating !== undefined
+    const hydrated = await hydrate().catch(() => undefined)
+    const first = joined ? undefined : hydrated
     await writes.flush().catch(() => undefined)
     const started = context().version
+    // Another context's refresh rotates the held refresh token into the session that it saved. The
+    // rotations, read beside the session, show that the drop revokes nothing, so the adoption takes
+    // no lock and reads nothing more. A sign-out drops no token, and an instance without a refresh
+    // token has none to drop.
+    const listed =
+      !options.signOut && !options.logout && context().session?.refreshToken
+        ? rotations.read()
+        : undefined
     const [read, loaded, marked] = await Promise.all([
-      (async () => writes.storage.getItem(name))().then(
-        (value) => ({ stored: value?.session }),
-        () => undefined,
-      ),
+      first && started === 0
+        ? first
+        : (async () => writes.storage.getItem(name))().then(
+            (value) => ({ grantId: value?.grantId, stored: value?.session }),
+            () => undefined,
+          ),
       chainLoaded(),
       options.marked
         ? Promise.all(
@@ -1110,6 +1180,8 @@ export function create(options: create.Options): create.ReturnType {
       machines.signsOut({
         at: options.at,
         connected: options.connected,
+        connects: post !== undefined,
+        everywhere: options.everywhere,
         local: store?.local,
         logout: options.logout,
         signedIn,
@@ -1165,7 +1237,6 @@ export function create(options: create.Options): create.ReturnType {
     })
     if (!adopted) return undefined
     if (stored && Session.expired(stored)) return undefined
-    const signIn = machines.switches({ current, stored })
     // The hooks receive the session that the instance holds, with its own chain's access key.
     const session = machines.arranged({
       chainId: loaded ? chainId() : undefined,
@@ -1176,17 +1247,18 @@ export function create(options: create.Options): create.ReturnType {
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
     const hidden = machines.lapsed(actor.getSnapshot())
     actor.send({
+      grantId: read.grantId,
       renewing: machines.renews({
         current: held,
         expired: !!held && Session.expired(held),
         stored,
       }),
       session,
-      signIn,
+      signIn: machines.switches({ current, stored: session }),
       type: 'adopt',
     })
     // A session that the first read set came from the store too, so its drop revokes it as before.
-    revokeDropped(current, { since })
+    revokeDropped(current, { read: listed, since })
     return machines.signsIn({ current: hidden ? undefined : held, session })
       ? () => runSignIn(session!)
       : undefined
@@ -1538,7 +1610,10 @@ export function create(options: create.Options): create.ReturnType {
     const session = context().session
     if (!session) return
     if (refreshToken === session.refreshToken) return
-    if (!read) return void revokeReplaced(current, since)
+    // A pending rotation names no successor, which matches a session without a refresh token, and its
+    // refresh can withdraw it unsent. So a drop for such a session reads the rotations under the lock.
+    if (!read || !session.refreshToken)
+      return void revokeReplaced(current, since)
     // Another context rotated the dropped token into the adopted session, so `revokeReplaced`
     // revokes nothing. The instance holds that session now, and a later drop of it revokes it.
     // A failed read reads them under the lock.
@@ -1646,6 +1721,8 @@ export function create(options: create.Options): create.ReturnType {
   async function yieldTo(
     overwritten: Session.Any,
     options: {
+      /** The grant of the overwritten session. */
+      grantId?: string | undefined
       /** The session that the sign-in saved. */
       kept: Session.Any
       /** The session that the instance held before the sign-in. */
@@ -1698,7 +1775,8 @@ export function create(options: create.Options): create.ReturnType {
         : overwritten
       // A session whose access key expired cannot act, so a usable `kept` stays.
       if (!next || Session.expired(next)) return 'kept' as const
-      set(next)
+      const current = context()
+      set(next, { grant: machines.storedGrant(current, options.grantId, true) })
       // A failed save rejects its change, so the instance holds `kept` again, as the store does.
       const saved = await (writes?.flush() ?? Promise.resolve()).then(
         () => true,
@@ -1706,7 +1784,7 @@ export function create(options: create.Options): create.ReturnType {
       )
       // A failed save rejects its change, unless a later sign-in replaced it.
       if (!saved) {
-        if (context().session === next) set(kept)
+        if (context().session === next) set(kept, { grant: current.grant })
         return 'kept' as const
       }
       // A context of an earlier release that holds `kept` can reject `overwritten`, so `kept`
@@ -2073,13 +2151,18 @@ export function create(options: create.Options): create.ReturnType {
 
   /** Reads the stored session, or `undefined` when the read fails. */
   async function read(options: { onError?: () => void } = {}) {
+    return (await readRecord(options))?.session
+  }
+
+  /** Reads the session and its grant together. */
+  async function readRecord(options: { onError?: () => void } = {}) {
     if (!writes) return undefined
-    const { storage } = writes
-    const stored = await (async () => storage.getItem(name))().catch(() => {
+    try {
+      return await writes.storage.getItem(name)
+    } catch {
       options.onError?.()
       return undefined
-    })
-    return stored?.session
+    }
   }
 
   /**
@@ -2229,7 +2312,7 @@ export function create(options: create.Options): create.ReturnType {
     if (!actor) return undefined
     // A failed read rejects, so the status stays `pending`. A device's secure store fails while
     // the device is locked, and a returning user never shows as signed out.
-    await hydrate()
+    await hydrate(options.onRead)
     const session = context().session
     // Another context can save the user's newer session after `load` emptied an expired one here,
     // and that session can expire too. It then replaces the session that the next authorization renews.
@@ -2471,6 +2554,12 @@ export function create(options: create.Options): create.ReturnType {
               .catch(() => undefined)
           return new SupersededError()
         }
+        // A native sign-in can leave an issued token but never a browser session.
+        // Revoking a late token must not sign out another user in the browser.
+        if (options.transport === 'native') {
+          if (session) await signOut(session, { logout: false })
+          return new SupersededError()
+        }
         // A refresh that a sign-in overtook rotated the token of the session that the sign-in
         // replaced. The refresh revokes its own new token, and marks both tokens revoked under the
         // lock, so the sign-in's revocation of the rotated token, which counts as a reuse, never runs.
@@ -2614,7 +2703,7 @@ export function create(options: create.Options): create.ReturnType {
           // Another context, such as a second run of a CLI's login, can have saved a session that this
           // instance never read. The sign-in's save replaces it, so the read starts before the save,
           // and the sign-in never waits for it.
-          const overwriting = signIn ? read() : undefined
+          const overwriting = signIn ? readRecord() : undefined
           const readAt = Date.now()
           const since = obtained
           const placed = moved(session, {
@@ -2827,6 +2916,15 @@ export function create(options: create.Options): create.ReturnType {
           if (options.localAccount && kept?.account)
             localAccounts.add(kept.account)
           set(kept, {
+            grant:
+              kept && !options.update
+                ? {
+                    // React Native provides getRandomValues without randomUUID.
+                    id: crypto.randomUUID?.() ?? Bytes.toHex(Bytes.random(16)),
+                    source: 'local',
+                    version: context().version + 1,
+                  }
+                : undefined,
             saved: !!options.update && !!options.stored && !writes?.failed(),
             signIn,
           })
@@ -2876,17 +2974,22 @@ export function create(options: create.Options): create.ReturnType {
           // waits for no round trip, and it rejects nothing.
           if (revocable) void revokeReplaced(revocable, since)
           if (overwriting)
-            void overwriting.then(async (stored) => {
+            void overwriting.then(async (record) => {
               const overwritten = machines.overwrites({
                 held: replaced,
-                stored,
+                stored: record?.session,
               })
               if (!overwritten) return
               // Another context's sign-in that ran beside this one, such as a second run of a CLI's
               // login, keeps its session when this one ranks no newer, so this instance takes that
               // session back and revokes its own token, which only it holds.
               if (kept && machines.yields({ kept, overwritten }))
-                await yieldTo(overwritten, { kept, replaced, since: readAt })
+                await yieldTo(overwritten, {
+                  grantId: record?.grantId,
+                  kept,
+                  replaced,
+                  since: readAt,
+                })
               else await revokeReplaced(overwritten, readAt)
             })
           if (kept) {
@@ -2944,7 +3047,8 @@ export function create(options: create.Options): create.ReturnType {
             if (!options.sent || !store || !history) return undefined
             const sent = options.sent
             const key = digest(sent)
-            const id = crypto.randomUUID()
+            // React Native provides getRandomValues without randomUUID.
+            const id = crypto.randomUUID?.() ?? Bytes.toHex(Bytes.random(16))
             // A write of the list that the refresh read drops a record that another context wrote
             // since the read, such as a process whose lease ended, or one of an earlier release.
             // The conditional write runs on the latest list instead, keeping concurrent completed
@@ -4107,6 +4211,8 @@ export declare namespace create {
        */
       expired?: 'empty' | 'keep' | 'show' | undefined
       locked?: boolean | undefined
+      /** Runs only when this load starts the initial store read. */
+      onRead?: (() => void) | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * Runs `fn` while no other run of the same session's `exclusive` does, also in another tab of a
@@ -4306,6 +4412,8 @@ const signedOut_status: Session.Status<Session.Any> = {
  */
 type Saved = {
   state: {
+    /** The grant that issued these tokens. Earlier records have none. */
+    grantId?: string | undefined
     session:
       | (Omit<Session.Any, 'account'> & {
           account?: TempoAccount.Serialized | undefined
@@ -4468,6 +4576,33 @@ async function fromSaved(
 }
 
 /**
+ * Listens outside the instance's scope, so the callback holds only a weak reference to it.
+ * A message can arrive after collection but before the finalizer runs.
+ */
+function listen(channel: BroadcastChannel, options: listen.Options) {
+  const { ref } = options
+  const registry =
+    typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry<BroadcastChannel>((channel) => channel.close())
+      : undefined
+  // The caller just made the weak reference, so its target lives through this job.
+  registry?.register(ref.deref()!, channel, channel)
+  channel.onmessage = (event: MessageEvent<Message>) => {
+    const connection = ref.deref()
+    if (connection) return connection.receive(event.data)
+    registry?.unregister(channel)
+    channel.close()
+  }
+}
+
+declare namespace listen {
+  type Options = {
+    /** The connection that the instance keeps alive while it can receive messages. */
+    ref: WeakRef<{ receive: (data: unknown) => void }>
+  }
+}
+
+/**
  * Returns the order of `session` among saved copies of one session: the expiry of its access token,
  * which each refresh moves later, or a local session's revision, which each sign-in moves later. A
  * local session's access keys are no order, since a sign-in can add one that expires sooner.
@@ -4617,8 +4752,14 @@ function queue(store: Store, options: queue.Options = {}) {
       // An instance without `guest` reads a guest session that another configuration saved as
       // signed out, so its session never holds a kind that its type excludes.
       if (session && Session.guest(session) && !options.guest)
-        return { session: undefined }
-      return { session }
+        return { grantId: undefined, session: undefined }
+      return {
+        grantId:
+          typeof value.state?.grantId === 'string'
+            ? value.state.grantId
+            : undefined,
+        session,
+      }
     },
     /** Reads the stored session. A custom store may return `null` for a missing item. */
     async getItem(name: string) {
@@ -4645,14 +4786,21 @@ function queue(store: Store, options: queue.Options = {}) {
       return pending
     },
     /** Writes `session` after every earlier write. */
-    save: (name: string, session: Session.Any | undefined) =>
+    save: (
+      name: string,
+      session: Session.Any | undefined,
+      grantId: string | undefined,
+    ) =>
       enqueue(async () => {
         // The write leaves out an account that only the instance holds, and keeps the rest.
         const local =
           !!session?.account && !!options.local?.has(session.account)
         const saved = local ? { ...session, account: undefined } : session
         await store.setItem(name, {
-          state: { session: await toSaved(saved) },
+          state: {
+            ...(session && grantId ? { grantId } : {}),
+            session: await toSaved(saved),
+          },
           version: 0,
         })
       }, session),
@@ -4684,6 +4832,9 @@ export namespace machines {
         return {
           adopted: true,
           deferred: false,
+          grant: event.session
+            ? storedGrant(context, event.grantId, event.signIn)
+            : context.grant,
           loaded: true,
           // The next authorization renews the expired session that another tab emptied, or keeps
           // renewing this instance's own, as `set` does.
@@ -4829,7 +4980,10 @@ export namespace machines {
         assertEvent(args.event, 'hydrate')
         if (args.context.version > 0) return {}
         if (args.context.loaded && args.event.expired) return {}
-        return { session: args.event.session }
+        return {
+          grant: { ...args.context.grant, id: args.event.grantId },
+          session: args.event.session,
+        }
       }),
       /**
        * Counts a run of this instance that emptied the session. A later call joins it only while no
@@ -4976,6 +5130,7 @@ export namespace machines {
           // A sign-in or a sign-out of the instance itself clears it.
           adopted: !!event.session && !event.signIn && context.adopted,
           deferred: false,
+          grant: event.grant ?? context.grant,
           loaded: true,
           // A new session replaces the expired one that an authorization renews. Without one, the
           // next authorization renews it, also after `load` emptied it outside an authorization.
@@ -5113,6 +5268,7 @@ export namespace machines {
       delegations: 0,
       exclusives: 0,
       expired: undefined,
+      grant: { id: undefined, source: 'adopted', version: 0 },
       lapsed: undefined,
       loaded: false,
       logouts: {
@@ -5276,6 +5432,15 @@ export namespace machines {
        * Another session in `session` leaves it stale.
        */
       expired: Session.Any | undefined
+      /** The latest grant, retained after sign-out so a pending connect detects that the grant ended. */
+      grant: {
+        /** The identifier saved beside the session, absent on earlier records. */
+        id: string | undefined
+        /** Whether this instance committed the grant or adopted it from the store. */
+        source: 'adopted' | 'local'
+        /** The session version that issued or adopted this grant. A rollback restores the earlier grant and its version. */
+        version: number
+      }
       /**
        * The saved session that a status subscription's load found expired. The instance never held
        * it with a valid access key, so `session.subscribe` listeners never receive it. Another
@@ -5383,6 +5548,8 @@ export namespace machines {
      */
     export type Event =
       | {
+          /** The grant of the session that the store holds. */
+          grantId?: string | undefined
           /**
            * The instance's session whose access key expired, which another context emptied to renew
            * it. The next authorization here renews it too, and the status shows it while one runs.
@@ -5439,6 +5606,8 @@ export namespace machines {
           type: 'exclusive.start'
         }
       | {
+          /** The grant of the session that the store holds. */
+          grantId?: string | undefined
           /**
            * Whether the session's access key expired, which the running module reads from the clock.
            * A read after `load` sets no expired session.
@@ -5527,6 +5696,8 @@ export namespace machines {
           type: 'save'
         }
       | {
+          /** A new grant or the grant that a handoff restores. An update keeps the current grant. */
+          grant?: Context['grant'] | undefined
           /**
            * The session whose access key expired, which `load` emptied. The next authorization in
            * this instance renews it, and the status shows it while one runs.
@@ -6442,6 +6613,79 @@ export namespace machines {
   }
 
   /**
+   * Returns whether `latest`, the stored session that an authorization reads before its commit,
+   * supersedes the authorization's `session`. A sign-in of another user does. So does a sign-in
+   * that names its organization, which completed during a renewal of `renewed` that kept the
+   * expired session's organization, so the switch stays. A refresh of the held session, or a call
+   * that renews no session, never counts as such a switch.
+   */
+  export function supersedes(
+    options: machines.supersedes.Options,
+  ): machines.supersedes.ReturnType {
+    const { held, implicit, latest, renewed, session } = options
+    if (!latest || latest === held) return false
+    if (Session.subject(latest) !== Session.subject(session)) return true
+    if (!renewed || !implicit) return false
+    if (latest.accessToken === renewed.accessToken) return false
+    return latest.user?.organization?.id !== session.user?.organization?.id
+  }
+
+  export declare namespace supersedes {
+    type Options = {
+      /** The session that the instance held when the authorization started. */
+      held: Session.Any | undefined
+      /** Whether the authorization names no `organization`, so a renewal keeps the organization. */
+      implicit: boolean
+      /** The stored session, read again before the commit. */
+      latest: Session.Any | undefined
+      /** The expired session that the authorization renews. Absent for no renewal. */
+      renewed: Session.Any | undefined
+      /** The authorization's session. */
+      session: Session.Any
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns the organization that an authorization names. A call's `organization` comes first, and
+   * `null` names none. Without it, a renewal of the expired session `renewed` keeps that session's
+   * organization, unless the call names another account. Any other call names none.
+   */
+  export function organization(
+    options: machines.organization.Options,
+  ): machines.organization.ReturnType {
+    const { account, organization, renewed } = options
+    if (organization !== undefined) return organization ?? undefined
+    if (!renewed) return undefined
+    // Only a renewal of the expired session's account keeps its organization, whatever the
+    // instance's `accessKey`, which decides only whether the renewal derives an access key.
+    const kept =
+      account === undefined ||
+      [
+        renewed.accessKey?.account,
+        renewed.account?.address,
+        renewed.address,
+      ].some(
+        (address) => address !== undefined && Address.isEqual(account, address),
+      )
+    return kept ? renewed.user?.organization?.id : undefined
+  }
+
+  export declare namespace organization {
+    type Options = {
+      /** The account that the call names. Absent for any account. */
+      account: `0x${string}` | undefined
+      /** The call's `organization`. `null` names none, and absent defers to the renewal. */
+      organization: string | null | undefined
+      /** The expired session that the authorization renews. Absent for no renewal. */
+      renewed: Session.Any | undefined
+    }
+
+    type ReturnType = string | undefined
+  }
+
+  /**
    * Returns the session of another context that a sign-in's save replaces in the store, such as a
    * second run of a CLI's login, which the sign-in then revokes. Returns `undefined` for no stored
    * session, for the session that the instance holds, and for an earlier copy of it, which
@@ -6871,6 +7115,33 @@ export namespace machines {
    */
   export function refreshBlocked(snapshot: machines.session.Snapshot): boolean {
     return snapshot.context.exclusives > 0 && snapshot.context.signInHooks > 0
+  }
+
+  /** Returns the grant after adoption. For records without an identifier, only an account switch proves a new grant. */
+  export function storedGrant(
+    context: Pick<session.Context, 'grant' | 'version'>,
+    id: string | undefined,
+    switched: boolean,
+  ): session.Context['grant'] {
+    const current = context.grant
+    if (id !== undefined && id === current.id) return current
+    if (switched || id !== undefined)
+      return { id, source: 'adopted', version: context.version + 1 }
+    return id === current.id ? current : { ...current, id }
+  }
+
+  /** Returns whether this instance committed the held grant rather than adopting another instance's permissions. */
+  export function localGrant(snapshot: session.Snapshot) {
+    return snapshot.context.grant.source === 'local'
+  }
+
+  /** Returns the source of a new grant since `started`, or nothing after a token update alone. */
+  export function granted(
+    snapshot: session.Snapshot,
+    started: session.Snapshot,
+  ) {
+    const grant = snapshot.context.grant
+    return grant.version > started.context.version ? grant.source : undefined
   }
 
   /**
@@ -7480,19 +7751,40 @@ export namespace machines {
    * store holds no session, or the message of its logout's end when the store is local, the message
    * came from another tab and not through the store's `connect`, and the instance signed in before
    * the logout. A local store, such as `Store.memory`, holds each tab's own session, which the other
-   * tab's sign-out cannot empty. A logout that succeeded, or received no answer, can have revoked
-   * the tokens of the browser's Tempo ID session, also those of that store. One that Tempo ID
-   * refused revoked none, so the session stays, and its own sign-out revokes it. A sign-in after the
-   * logout started, such as while the message waited for the lock, follows it, so it stays. A sign-in
-   * that started after the logout and still runs follows it too, so the end overtakes no such
-   * sign-in, as `overtaken` shows.
+   * tab's sign-out cannot empty. So on a local store with a `connect`, another tab's sign-out
+   * without `everywhere` signs out no tab whose store holds no session, and overtakes none of its
+   * sign-ins. Without one, a message of another instance on the store, such as one in the same
+   * page, comes only through the page's channel, as another tab's does, so such a sign-out signs
+   * the instance out, as on a shared store. A logout
+   * that succeeded, or received no answer, can have revoked the tokens of the browser's Tempo ID
+   * session, also those of that store. One that Tempo ID refused revoked none, so the session stays,
+   * and its own sign-out revokes it. A sign-in after the logout started, such as while the message
+   * waited for the lock, follows it, so it stays. A sign-in that started after the logout and still
+   * runs follows it too, so the end overtakes no such sign-in, as `overtaken` shows.
    */
   export function signsOut(
     options: machines.signsOut.Options,
   ): machines.signsOut.ReturnType {
-    const { at, connected, local, logout, signedIn, signOut, stored } = options
+    const {
+      at,
+      connected,
+      connects,
+      everywhere,
+      local,
+      logout,
+      signedIn,
+      signOut,
+      stored,
+    } = options
     if (!signOut && !logout) return false
-    if (!stored) return signOut
+    if (!stored)
+      return (
+        signOut &&
+        (everywhere === true ||
+          local !== true ||
+          connects !== true ||
+          connected === true)
+      )
     // A message through the store's `connect` comes from an instance on the same store, so the
     // stored session is the sender's too, as on a shared store.
     if (logout !== true || local !== true || connected === true) return false
@@ -7510,6 +7802,13 @@ export namespace machines {
       at: number | undefined
       /** Whether the message came through the store's `connect`, from an instance on the same store. */
       connected: boolean | undefined
+      /**
+       * Whether the store's `connect` carries the messages of the other instances on the store, so a
+       * message that came without it came from another store.
+       */
+      connects: boolean | undefined
+      /** Whether the other tab's sign-out ends the Tempo ID session too. */
+      everywhere: boolean | undefined
       /** Whether the store holds only this tab's values, as `Store.memory` does. */
       local: boolean | undefined
       /**

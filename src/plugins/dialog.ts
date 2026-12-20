@@ -52,7 +52,9 @@ const heldFor = 10_000
  *
  * A browser page without a session, or with an expired one, loads the dialog's frame, hidden, as
  * the instance is created, so the first sign-in shows at once. Every page without `backend` loads it
- * once its session ends. A page without a saved session that an authorization in progress restores
+ * once its session ends. A sign-in that sets the instance's session, without `backend`, loads no
+ * new frame in place of one that it did not keep, such as after a popup. A page without a saved session that an authorization in
+ * progress restores
  * loads none, nor does one whose expired session that authorization renews, such as at the mount
  * of `react`, since the renewal shows no sign-in. With `backend`, the page reads `GET {backend}/auth/session` once, and loads the frame
  * only if the backend holds no session for its cookie, or the read fails. The plugin sees no end of
@@ -352,7 +354,7 @@ export function create<const options extends dialog.Options = {}>(
 
         // Without `backend`, the parameters are the page's own.
         const page: dialog.signIn.WithPage = parameters
-        const change = context.session.change()
+        const change = context.session.change({ signIn: true })
         // The sign-in registers before its first await, so a sign-out here or in another tab closes
         // its dialog once that sign-out completes, before the user approves a sign-in that the commit
         // would discard.
@@ -409,6 +411,7 @@ export function create<const options extends dialog.Options = {}>(
               ...(source?.guest ? { guest: true } : {}),
               loginHint: page.loginHint,
               mode: page.mode ?? (popup ? 'popup' : 'iframe'),
+              organization: page.organization,
               resource: page.resource,
               // Each ID token needs `openid` and `email`, so the call's scopes add to the instance's,
               // as the device grant's do.
@@ -500,6 +503,7 @@ export function create<const options extends dialog.Options = {}>(
           return auth ? { ...session, auth } : session
         } finally {
           if (!handed) reserved?.popup.close()
+          change.release()
           entries.delete(entry)
         }
       }
@@ -704,6 +708,8 @@ export function create<const options extends dialog.Options = {}>(
          * `POST /auth/siwe/challenge`. The account signs it as `signMessage` does, and
          * `POST /auth/siwe/verify` sets the session cookie.
          * @throws {Accounts.RequestError} For a refused sign-in:
+         *   - With `invalid_authorization_details` for a violation of an access key rule, such as
+         *     two limits on one token. A malformed field has `invalid_request` instead.
          *   - Before the popup or the dialog opens, with status 0 and the `reason`
          *     [`expiry_passed`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#expiry_passed)
          *     for an `accessKey.expiry` in Unix seconds that has passed,
@@ -713,10 +719,12 @@ export function create<const options extends dialog.Options = {}>(
          *     for an `accessKey.limits` `period` that is fractional, negative, or above
          *     `Number.MAX_SAFE_INTEGER` seconds,
          *     [`invalid_field`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_field)
-         *     for a negative `accessKey.limits` entry, or for a `funding` amount, currency, or token
+         *     for an `accessKey.limits` entry outside the uint256 range, or for a `funding` amount, currency, or token
          *     that Tempo ID refuses, with the `field`, such as `funding.amount`,
          *     [`duplicate_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_limit)
          *     for two `accessKey.limits` on one token, such as by its symbol and by its address,
+         *     [`unsupported_call`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#unsupported_call)
+         *     for a scope whose selector is neither a 4-byte selector nor a function signature,
          *     [`duplicate_scope`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_scope)
          *     for two `accessKey.scopes` of one call on a target,
          *     [`scope_without_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#scope_without_limit)
@@ -763,7 +771,8 @@ export function create<const options extends dialog.Options = {}>(
          *     no response, such as offline. The callback's error has `signedIn`, since the user
          *     signed in on Tempo ID before it.
          * @throws {DOMException} With the name `AbortError`, when the user closes the dialog or the
-         *   popup, or when the next sign-in of the instance replaces a pending one. If the call ends
+         *   popup, or when the next sign-in of the instance replaces a pending one. A close of the
+         *   blank popup aborts the challenge even while the app prepares it. If the call ends
          *   while the page redeems the code, it revokes the refresh token that the redemption returns.
          *   If the frame posts tokens after a close of the dialog or an abort of `signal` while Tempo
          *   ID redeemed the code, it revokes their refresh token. A frame that a later sign-in
@@ -776,8 +785,10 @@ export function create<const options extends dialog.Options = {}>(
          *   React Native, before any request or store write.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending. A sign-out here or in another tab rejects the sign-in once
-         *   the sign-out completes, after its revocation and logout requests, and closes its dialog
-         *   or its popup. A sign-in in another tab, or another sign-in of the instance, that sets a
+         *   the sign-out completes, even when the store holds no session. On a store of each tab's
+         *   own with a `connect`, such as `Store.memory`, only a sign-out with `everywhere` in
+         *   another tab does. It
+         *   closes the dialog or its popup. A sign-in in another tab, or another sign-in of the instance, that sets a
          *   session while the dialog waits for the user closes the dialog too, and the instance
          *   keeps that session. A page that sends `Cross-Origin-Opener-Policy: same-origin` cannot
          *   close the popup, but the instance redeems no approval from it.
@@ -858,7 +869,8 @@ export function create<const options extends dialog.Options = {}>(
          * session's access key. The page shows the change, and the account's owner signs on it, a
          * passkey included, so any app changes its own access key without `tempo-id:sign`. It takes
          * the parameters of `revokeAccessKey`, with `limits` and `scopes` as `viem.accessKey` names
-         * them, and throws the errors of `revokeAccessKey`.
+         * them, and throws the errors of `revokeAccessKey`. Without either option, it throws
+         * `Accounts.RequestError` with `invalid_field` before the dialog opens.
          *
          * @example
          * ```ts
@@ -891,7 +903,9 @@ export function create<const options extends dialog.Options = {}>(
             const redirectUri =
               parameters.redirectUri ?? backendRedirectUri(config)
             const limits = parameters.limits ?? []
-            const validLimits =
+            const validChange =
+              (parameters.limits !== undefined ||
+                parameters.scopes !== undefined) &&
               limits.every((entry) => entry.limit >= 0n) &&
               limits.every(
                 (entry, index) =>
@@ -903,7 +917,7 @@ export function create<const options extends dialog.Options = {}>(
                         entry.token.toLowerCase(),
                     ),
               )
-            if (validLimits)
+            if (validChange)
               reserved ??= PopupWindow.reserve(config, {
                 mode,
                 redirectUri,
@@ -948,7 +962,10 @@ export function create<const options extends dialog.Options = {}>(
       const load = () => {
         const config = configOf(context)
         const redirectUri = backendRedirectUri(config)
-        DialogActions.preload(config, redirectUri ? { redirectUri } : {})
+        DialogActions.preload(config, {
+          redirectUri,
+          whenVisible: preload === 'visible',
+        })
       }
       // Each end of the session shows a sign-in: a sign-out here or in another tab, a refused
       // token, an expired access key that no authorization renews, or an end during an
@@ -1146,10 +1163,14 @@ export declare namespace dialog {
        * refused token, or an expired access key that no authorization renews. With
        * `backend`, a page loads it only if `GET {backend}/auth/session` returns no session, and a
        * sign-in after a sign-out without a reload loads it at the click. A page
-       * that holds a frame that has not failed, such as one that a sign-in kept, loads no other.
-       * Defaults to `true`.
+       * that holds a frame that has not failed, such as one that a sign-in kept, loads no other. A
+       * sign-in that sets the instance's session, such as one in a popup, loads no frame in place of
+       * one that it did not keep.
+       * Defaults to `true`, so a hidden page can learn which resources the frame accepts before a click.
+       * With `'visible'`, an app that signs in without per-call resources can wait until the page shows.
+       * An instance resource or a browser without IntersectionObserver v2 still loads the frame at once.
        */
-      preload?: boolean | undefined
+      preload?: boolean | 'visible' | undefined
     }
 
     /** The options of a plugin whose sign-ins show in a popup window, which loads no frame. */
@@ -1353,6 +1374,16 @@ export declare namespace dialog {
        * `http:` keeps the frame only for a Tempo ID on `http:`, such as a local one.
        */
       mode?: 'iframe' | 'popup' | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member fails with `access_denied` and no `reason`.
+       *
+       * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+       * `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
       /**
        * The [registered resources](https://github.com/tempoxyz/id/blob/main/docs/resources.md)
        * (RFC 8707) that the tokens are for, such as `https://mercator.sh/mcp`. Each access token

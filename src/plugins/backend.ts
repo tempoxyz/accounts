@@ -138,6 +138,7 @@ export function backend(options: backend.Options) {
           sessions: options.sessions({
             clientId: config.clientId,
             dpop: config.dpop,
+            issuer: config.issuer,
             scope: config.scope,
             url: config.url,
           }),
@@ -235,6 +236,7 @@ export function backend(options: backend.Options) {
           const tokenHeaders = await sessions.headers({
             id,
             method: 'POST',
+            tempoId: true,
             url: new URL(path, config.url).href,
           })
           if (!tokenHeaders) return undefined
@@ -287,8 +289,11 @@ export function backend(options: backend.Options) {
          *   open, expired, or names an ended session, also one that a logout token ends during the
          *   exchange. With `invalid_target` and status 0, before any request, for an instance with
          *   `resource`, and `backend_sign_in_not_permitted` for an
-         *   app without backend sign-in. Sign the browser in through a redirect then. Also as
-         *   `Actions.backend.session.signIn` lists.
+         *   app without backend sign-in. With `sso_required` and `organization_membership_required`
+         *   for an `organization` that the user cannot sign in to through the grant, and for tokens
+         *   that name no membership of it, such as from an earlier Tempo ID, after the revocation of
+         *   their refresh token. Sign the browser in through a redirect then, with the same
+         *   `organization`. Also as `Actions.backend.session.signIn` lists.
          *
          * @example
          * ```ts
@@ -298,7 +303,7 @@ export function backend(options: backend.Options) {
         async exchange(
           parameters: backend.exchange.Parameters,
         ): Promise<backend.exchange.ReturnType> {
-          const { grant, userIp } = parameters
+          const { grant, organization, userIp } = parameters
           // The grant's tokens name Tempo ID's own audience. A refusal sends `handler.authenticate`
           // to the redirect, which requests each resource.
           if (config.resource !== undefined)
@@ -313,6 +318,7 @@ export function backend(options: backend.Options) {
           const session = await BackendSessionActions.signIn(config, {
             ...(accessKey ? { accessKey } : {}),
             grant,
+            organization,
             userIp,
           })
           const tag = crypto.randomUUID()
@@ -471,7 +477,7 @@ export function backend(options: backend.Options) {
                 !Api.sameAudience(firstToken, { other: provedToken }))
             )
               return first
-            await response.body?.cancel()
+            void response.body?.cancel().catch(() => undefined)
             return { response: await send(proved), sent: proved }
           }
           const tokenHeaders = await abortable(() => headers(), signal)
@@ -502,7 +508,7 @@ export function backend(options: backend.Options) {
             !Api.resendable(init.body)
           )
             return response
-          await response.body?.cancel()
+          void response.body?.cancel().catch(() => undefined)
           return (await attempt(renewed)).response
         },
         /**
@@ -518,6 +524,9 @@ export function backend(options: backend.Options) {
          * within that day still revokes the refresh token, and a later one returns `undefined`
          * without a revocation. A SIWE session returns until its `expiresAt`, without a refresh,
          * and then `undefined`.
+         *
+         * With a store that has `update`, such as `Store.memory`, expiry of a session without a
+         * refresh token keeps a new session that another instance saves under the same ID.
          *
          * With a `store` that has `lock`, such as `Store.file` or `Store.redis`, the instances on
          * the store refresh a session one at a time, so they send one refresh. With `store`, if
@@ -704,6 +713,7 @@ export function backend(options: backend.Options) {
                 // No backend sign-in starts a guest session, so none offers one.
                 guest: false,
                 loginHint: parameters.loginHint,
+                organization: parameters.organization,
                 par: parameters.par,
                 prompt: parameters.prompt,
                 redirectUri: parameters.redirectUri ?? config.redirectUri,
@@ -735,6 +745,7 @@ export function backend(options: backend.Options) {
             funding: parameters.funding,
             id,
             loginHint: parameters.loginHint,
+            organization: parameters.organization,
             par: parameters.par,
             prompt: parameters.prompt,
             redirectUri: parameters.redirectUri ?? config.redirectUri,
@@ -877,13 +888,18 @@ export function backend(options: backend.Options) {
           },
           async get(request, options = {}) {
             const id = idOf(request)
-            // A refresh without a response, or with a 5xx status, ends the session, so the request
-            // names none, as `GET /auth/session` answers.
+            // A refresh without a response, or with a 5xx status, ends the session, and a refusal that
+            // repeats at each read, such as `invalid_dpop_proof`, never serves it, so the request names
+            // none, as `GET /auth/session` answers. A request timeout or a rate limit keeps the session
+            // for the next read.
             const current = id
               ? await sessions.get({ id }).catch((error: unknown) => {
                   if (
                     error instanceof RequestError &&
-                    !BackendSessions.keeps(error)
+                    !(
+                      BackendSessions.keeps(error) &&
+                      BackendSessions.transient(error)
+                    )
                   )
                     return undefined
                   throw error
@@ -994,12 +1010,13 @@ export declare namespace backend {
      * `{ method: 'access-token', token }`. A header that holds no valid token, such as an API key,
      * returns `undefined`. Returns `undefined` without either. If a refresh of the cookie's session
      * receives no response or a 5xx status, the session ends, and the call reads the request as
-     * without the cookie. The instance calls it as `session.get(request)`, beside the form without
-     * a request.
-     * @throws {Accounts.RequestError} When a refresh of the cookie's session fails with a 4xx
-     *   status other than `invalid_grant`, or with `redirect_refused` and status 0 for a refused
-     *   redirect. Both keep the session. With status 0, when the key set of the access token's
-     *   verifier cannot be fetched.
+     * without the cookie. A refusal of the refresh that repeats at each read, such as
+     * `invalid_dpop_proof` for tokens that another DPoP key binds, also reads as without the cookie,
+     * as `GET /auth/session` answers, and keeps the session. The instance calls it as
+     * `session.get(request)`, beside the form without a request.
+     * @throws {Accounts.RequestError} When a refresh of the cookie's session fails with status 408
+     *   or 429, or with `redirect_refused` and status 0 for a refused redirect. Both keep the session for a
+     *   later read. With status 0, when the key set of the access token's verifier cannot be fetched.
      *
      * @example
      * ```ts
@@ -1208,6 +1225,8 @@ export declare namespace backend {
          * to the DPoP key of that process, which must be the same. Absent without a DPoP key.
          */
         dpop?: Accounts.Config['dpop']
+        /** Public issuer of tokens when different from the transport origin. */
+        issuer?: string | undefined
         /**
          * The scopes of the instance's tokens, separated by spaces, such as
          * `openid email offline_access`. A sign-in requests them.
@@ -1256,6 +1275,16 @@ export declare namespace backend {
       accessKey?: SignIn.AccessKeyOption
       /** The value of the browser's `__Secure-tempo-id-grant` cookie. */
       grant: string
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. Tempo ID checks
+       * the membership and the organization's SSO, as for a headless sign-in. The ID token and the
+       * access token then name it as `org_id`, with the user's role as `org_role`.
+       *
+       * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+       * `organization_membership_required`.
+       * Absent, the exchange names no organization.
+       */
+      organization?: string | undefined
       /** The end user's IP address, which rate limits count in place of the server's. */
       userIp?: string | undefined
     }
@@ -1337,6 +1366,16 @@ export declare namespace backend {
        * field is empty.
        */
       loginHint?: string | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+       *
+       * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+       * `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
       /**
        * Whether the request goes to `POST /oauth2/par` first
        * ([RFC 9126](https://www.rfc-editor.org/rfc/rfc9126)). The dialog's frame takes only a

@@ -156,9 +156,7 @@ export function create(options: create.Options): Handler.Handler {
       // Only a `POST` relays, so the route answers every other method, such as a CORS preflight.
       if (request.method !== 'POST') return route.fetch(request)
 
-      const [scheme, accessToken] = (
-        request.headers.get('authorization') ?? ''
-      ).split(' ')
+      const [scheme, accessToken] = Handler.credentials(request)
       if (
         !scheme ||
         !accessToken ||
@@ -232,7 +230,7 @@ export function create(options: create.Options): Handler.Handler {
 
       // The route reads the body once, within the limit, before any parse and before `authorize`.
       const bytes = await read(request)
-      if (!bytes) return tooLarge()
+      if (bytes instanceof Response) return bytes
 
       // `TextDecoder` removes one byte order mark, where a runtime's body readers remove one or
       // more. A body with more marks thus fails the parse, as does a body that is not UTF-8.
@@ -459,30 +457,33 @@ function failure(options: {
 }
 
 /**
- * Reads the body of `request` once, and returns its bytes. Returns `undefined` once the declared or
- * the streamed size exceeds `maxBodySize`, and cancels the rest of the body, so the route reads at
- * most the limit.
+ * Reads the body of `request` once, and returns its bytes. Returns 400 if the stream fails.
+ * If the declared or streamed size exceeds `maxBodySize`, cancels the rest and returns 413.
  */
 async function read(request: Request) {
   if (Number(request.headers.get('content-length')) > maxBodySize) {
     // The cancel of a cloned request's body settles only once its other copy ends, so the refusal
     // does not wait for it.
     void request.body?.cancel().catch(() => undefined)
-    return undefined
+    return tooLarge()
   }
   if (!request.body) return new Uint8Array()
+
+  if (request.bodyUsed || request.body.locked) return unreadable()
 
   const chunks: Uint8Array[] = []
   const reader = request.body.getReader()
   let size = 0
   for (;;) {
-    const { done, value } = await reader.read()
+    const chunk = await reader.read().catch(() => undefined)
+    if (!chunk) return unreadable()
+    const { done, value } = chunk
     if (done) break
     size += value.byteLength
     if (size > maxBodySize) {
       // As above, the refusal does not wait for the cancel.
       void reader.cancel().catch(() => undefined)
-      return undefined
+      return tooLarge()
     }
     chunks.push(value)
   }
@@ -494,6 +495,16 @@ async function read(request: Request) {
     offset += chunk.byteLength
   }
   return bytes
+}
+
+/** Refuses a body that the route cannot read in full. */
+function unreadable() {
+  return failure({
+    message:
+      'Invalid request: the body could not be read. Send the complete request again.',
+    reason: 'invalid_request',
+    status: 400,
+  })
 }
 
 /** Refuses a request whose body exceeds `maxBodySize`. */
@@ -519,7 +530,7 @@ function tempoApi(options: create.Options.TempoApi): Handler.Handler {
         return new Response(null, { headers: { allow: 'POST' }, status: 405 })
 
       const body = await read(request)
-      if (!body) return tooLarge()
+      if (body instanceof Response) return body
 
       const response = await fetch(
         new URL(`/rpc/sponsor/${chainId()}`, apiUrl),

@@ -67,11 +67,11 @@
     "./dist/*.native.js",
     "./dist/expo/index.js",
     "./dist/lite/index.native.js",
-    "./dist/plugins/index.native.js",
+    "./dist/plugins/*.native.js",
     "./src/*.native.ts",
     "./src/expo/index.ts",
     "./src/lite/index.native.ts",
-    "./src/plugins/index.native.ts"
+    "./src/plugins/*.native.ts"
   ],
   "exports": {
     ".": {
@@ -140,6 +140,188 @@
       "src": "./src/plugins/index.native.ts",
       "types": "./dist/plugins/index.native.d.ts",
       "default": "./dist/plugins/index.native.js"
+    },
+    "./plugins/backend": {
+      "src": "./src/plugins/backend.ts",
+      "types": "./dist/plugins/backend.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/backend.native.d.ts",
+        "default": "./dist/plugins/backend.native.js"
+      },
+      "default": "./dist/plugins/backend.js"
+    },
+    "./plugins/backend.native": {
+      "src": "./src/plugins/backend.native.ts",
+      "types": "./dist/plugins/backend.native.d.ts",
+      "default": "./dist/plugins/backend.native.js"
+    },
+    "./plugins/device": {
+      "src": "./src/plugins/device.ts",
+      "types": "./dist/plugins/device.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/device.native.d.ts",
+        "default": "./dist/plugins/device.native.js"
+      },
+      "default": "./dist/plugins/device.js"
+    },
+    "./plugins/device.native": {
+      "src": "./src/plugins/device.native.ts",
+      "types": "./dist/plugins/device.native.d.ts",
+      "default": "./dist/plugins/device.native.js"
+    },
+    "./plugins/dialog": {
+      "src": "./src/plugins/dialog.ts",
+      "types": "./dist/plugins/dialog.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/dialog.native.d.ts",
+        "default": "./dist/plugins/dialog.native.js"
+      },
+      "default": "./dist/plugins/dialog.js"
+    },
+    "./plugins/dialog.native": {
+      "src": "./src/plugins/dialog.native.ts",
+      "types": "./dist/plugins/dialog.native.d.ts",
+      "default": "./dist/plugins/dialog.native.js"
+    },
+    "./plugins/dpop": {
+      "src": "./src/plugins/dpop.ts",
+      "types": "./dist/plugins/dpop.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/dpop.native.d.ts",
+        "default": "./dist/plugins/dpop.native.js"
+      },
+      "default": "./dist/plugins/dpop.js"
+    },
+    "./plugins/dpop.native": {
+      "src": "./src/plugins/dpop.native.ts",
+      "types": "./dist/plugins/dpop.native.d.ts",
+      "default": "./dist/plugins/dpop.native.js"
+    },
+    "./plugins/email": {
+      "src": "./src/plugins/email.ts",
+      "types": "./dist/plugins/email.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/email.native.d.ts",
+        "default": "./dist/plugins/email.native.js"
+      },
+      "default": "./dist/plugins/email.js"
+    },
+    "./plugins/email.native": {
+      "src": "./src/plugins/email.native.ts",
+      "types": "./dist/plugins/email.native.d.ts",
+      "default": "./dist/plugins/email.native.js"
+    },
+    "./plugins/funding": {
+      "src": "./src/plugins/funding.ts",
+      "types": "./dist/plugins/funding.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/funding.native.d.ts",
+        "default": "./dist/plugins/funding.native.js"
+      },
+      "default": "./dist/plugins/funding.js"
+    },
+    "./plugins/funding.native": {
+      "src": "./src/plugins/funding.native.ts",
+      "types": "./dist/plugins/funding.native.d.ts",
+      "default": "./dist/plugins/funding.native.js"
+    },
+    "./plugins/local": {
+      "src": "./src/plugins/local.ts",
+      "types": "./dist/plugins/local.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/local.native.d.ts",
+        "default": "./dist/plugins/local.native.js"
+      },
+      "default": "./dist/plugins/local.js"
+    },
+    "./plugins/local.native": {
+      "src": "./src/plugins/local.native.ts",
+      "types": "./dist/plugins/local.native.d.ts",
+      "default": "./dist/plugins/local.native.js"
+    },
+    "./plugins/passkey": {
+      "src": "./src/plugins/passkey.ts",
+      "types": "./dist/plugins/passkey.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/passkey.native.d.ts",
+        "default": "./dist/plugins/passkey.native.js"
+      },
+      "default": "./dist/plugins/passkey.js"
+    },
+    "./plugins/passkey.native": {
+      "src": "./src/plugins/passkey.native.ts",
+      "types": "./dist/plugins/passkey.native.d.ts",
+      "default": "./dist/plugins/passkey.native.js"
+    },
+    "./plugins/redirect": {
+      "src": "./src/plugins/redirect.ts",
+      "types": "./dist/plugins/redirect.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/redirect.native.d.ts",
+        "default": "./dist/plugins/redirect.native.js"
+      },
+      "default": "./dist/plugins/redirect.js"
+    },
+    "./plugins/redirect.native": {
+      "src": "./src/plugins/redirect.native.ts",
+      "types": "./dist/plugins/redirect.native.d.ts",
+      "default": "./dist/plugins/redirect.native.js"
+    },
+    "./plugins/relay": {
+      "src": "./src/plugins/relay.ts",
+      "types": "./dist/plugins/relay.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/relay.native.d.ts",
+        "default": "./dist/plugins/relay.native.js"
+      },
+      "default": "./dist/plugins/relay.js"
+    },
+    "./plugins/relay.native": {
+      "src": "./src/plugins/relay.native.ts",
+      "types": "./dist/plugins/relay.native.d.ts",
+      "default": "./dist/plugins/relay.native.js"
+    },
+    "./plugins/siwe": {
+      "src": "./src/plugins/siwe.ts",
+      "types": "./dist/plugins/siwe.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/siwe.native.d.ts",
+        "default": "./dist/plugins/siwe.native.js"
+      },
+      "default": "./dist/plugins/siwe.js"
+    },
+    "./plugins/siwe.native": {
+      "src": "./src/plugins/siwe.native.ts",
+      "types": "./dist/plugins/siwe.native.d.ts",
+      "default": "./dist/plugins/siwe.native.js"
+    },
+    "./plugins/tokens": {
+      "src": "./src/plugins/tokens.ts",
+      "types": "./dist/plugins/tokens.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/tokens.native.d.ts",
+        "default": "./dist/plugins/tokens.native.js"
+      },
+      "default": "./dist/plugins/tokens.js"
+    },
+    "./plugins/tokens.native": {
+      "src": "./src/plugins/tokens.native.ts",
+      "types": "./dist/plugins/tokens.native.d.ts",
+      "default": "./dist/plugins/tokens.native.js"
+    },
+    "./plugins/viem": {
+      "src": "./src/plugins/viem.ts",
+      "types": "./dist/plugins/viem.d.ts",
+      "react-native": {
+        "types": "./dist/plugins/viem.native.d.ts",
+        "default": "./dist/plugins/viem.native.js"
+      },
+      "default": "./dist/plugins/viem.js"
+    },
+    "./plugins/viem.native": {
+      "src": "./src/plugins/viem.native.ts",
+      "types": "./dist/plugins/viem.native.d.ts",
+      "default": "./dist/plugins/viem.native.js"
     },
     "./react": {
       "src": "./src/react/index.ts",

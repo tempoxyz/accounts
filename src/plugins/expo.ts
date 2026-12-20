@@ -48,8 +48,8 @@ import { redirect } from './redirect.js'
  *
  * @example
  * ```ts
- * import { Accounts } from 'accounts'
  * import { expo } from 'accounts/expo'
+ * import { Accounts } from 'accounts/lite'
  *
  * const accounts = Accounts.create({
  *   clientId: 'client_…',
@@ -85,15 +85,16 @@ export function expo(options: expo.Options) {
  * Returns the store of the `expo` preset, from `accounts/expo`: the device's secure store from
  * `expo-secure-store`. Pass it to the `dpop` plugin, so the DPoP key stays beside the session, and a
  * session that the app restores after a restart refreshes. The store keeps the private key as a
- * JWK, which only the app reads. Every store that the function returns shares the device's secure
+ * JWK, which only the app reads. The store orders writes to each key independently of any name
+ * the app holds through `lock`. Every store that the function returns shares the device's secure
  * store, its lock, and its sign-outs with the preset's store. React Native has no `crypto.subtle`,
  * so the app installs a WebCrypto polyfill before it calls `dpop`.
  *
  * @example
  * ```ts
- * import { Accounts } from 'accounts'
  * import { expo, secureStore } from 'accounts/expo'
- * import { dpop } from 'accounts/plugins'
+ * import { Accounts } from 'accounts/lite'
+ * import { dpop } from 'accounts/plugins/dpop'
  *
  * const accounts = Accounts.create({
  *   clientId: 'client_…',

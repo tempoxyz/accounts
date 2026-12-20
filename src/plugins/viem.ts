@@ -126,7 +126,8 @@ export class OwnerRequiredError extends Error {
 /**
  * The sign-in for a new access key returned another user or Tempo Account, so the transaction did
  * not send. A transaction whose retry signed in for a new access key throws it. A retry also throws
- * it once the session holds another user or account than the transaction started with. The
+ * it once the session holds another user or account than the transaction started with, and outside
+ * a page for a session that names an organization, which the device grant cannot name. The
  * instance keeps its session. Its `cause` is the transaction's error. Match it by `name`.
  */
 export class RetryAccountError extends Error {
@@ -146,9 +147,10 @@ export class RetryAccountError extends Error {
 /**
  * The user closed the screen that a failed transaction showed, so the transaction did not send. A
  * transaction whose retry the user ended throws it: a close of the deposit page before a deposit,
- * **Continue to** the app without one, a close of the sign-in for a new access key, or, outside a
- * page, a denial of the retry's device code. Its `cause` is the transaction's error. The same
- * transaction, sent again, retries. Match it by `name`.
+ * **Continue to** the app without one, a close or a denial of the sign-in for a new access key, or,
+ * outside a page, a denial of the retry's device code. Its `cause` is the transaction's error. The
+ * same transaction, sent again, retries. Match it by `name`. A denial on the page for a session of an
+ * organization keeps Tempo ID's `Accounts.RequestError`, since a non-member's refusal has the same form.
  */
 export class RetryClosedError extends Error {
   override readonly name = 'Plugins.viem.RetryClosedError'
@@ -156,7 +158,9 @@ export class RetryClosedError extends Error {
   readonly kind: Retry.Kind
 
   constructor(options: RetryClosedError.Options) {
-    const messages = options.denied ? deniedMessages : closedMessages
+    const messages = options.denied
+      ? deniedMessages[options.denied]
+      : closedMessages
     super(
       `${messages[options.kind]} The transaction did not send. Send it again to retry.`,
       { cause: options.cause },
@@ -170,10 +174,10 @@ export declare namespace RetryClosedError {
     /** The transaction's error. */
     cause: unknown
     /**
-     * Whether the user denied the device code of the retry outside a page, in place of a close of
-     * its screen. Defaults to `false`.
+     * Where the user denied the retry, in place of a close of its screen: `device` for its device
+     * code outside a page, and `page` for Tempo ID's page in the dialog. Absent for a close.
      */
-    denied?: boolean | undefined
+    denied?: 'device' | 'page' | undefined
     /** The failure that the screen resolves. */
     kind: Retry.Kind
   }
@@ -300,6 +304,8 @@ export declare namespace RetryClosedError {
  * import { Addresses } from 'viem/tempo'
  *
  * const accounts = Accounts.create({
+ *   // The ID of the app's first-party registration. Only a first-party app signs in with `email`.
+ *   clientId: 'example-app',
  *   plugins: [
  *     email(),
  *     // A function returns the options of each chain. `viem()` uses each chain's own RPC.
@@ -920,14 +926,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * registered the access key. The hold lasts while its transaction can still register the access key, as
        * `machines.hold` describes, and at most {@link turnLimit}.
        */
-      async function hold(name: string) {
-        // Two processes on one shared store, such as two runs of a CLI on `Store.file` or replicas
-        // on `Store.redis`, hold no actor in common. The node accepts both fills that carry the
-        // authorization before either lands, and drops the second transaction, whose send then
-        // waits until it times out. So the hold of an instance on a shared store also takes the
-        // store's lock of the registration, which ends with the hold.
+      async function hold(name: string, signal?: AbortSignal) {
+        signal?.throwIfAborted()
+        // Two instances on one store, such as two runs of a CLI on `Store.file`, replicas on
+        // `Store.redis`, or the instances of a server's requests on one `Store.memory`, hold no
+        // actor in common. The node accepts both fills that carry the authorization before either
+        // lands, and drops the second transaction, whose send then waits until it times out. So the
+        // hold of an instance on a store with `lock` also takes the store's lock of the
+        // registration, which ends with the hold. The lock of a `local` store runs in memory, so it
+        // adds no round trip.
         const shared = store()
-        const locks = shared?.lock && !shared.local ? shared : undefined
+        const locks = shared?.lock ? shared : undefined
         const actor =
           filling.get(name) ??
           createActor(
@@ -945,19 +954,41 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // Waiting fills of this instance wait for its hold in memory, also while the hold waits for
         // the store's lock, so one fill at a time takes the store's lock. The hold's own timer keeps
         // no process alive, so the timeout of the wait does, and the hold expires before it ends.
+        const wait = { ...(signal && { signal }), timeout: turnLimit }
         while (!machines.free(actor.getSnapshot()))
-          await waitFor(actor, machines.free, { timeout: turnLimit }).catch(
-            () => undefined,
+          await waitFor(actor, machines.free, wait).catch(() =>
+            signal?.throwIfAborted(),
           )
+        signal?.throwIfAborted()
         // The transaction that held the registration registered the access key, so the fill
         // carries no authorization, and takes no hold.
         if (registeredHere.has(name)) return undefined
         actor.send({ type: 'fill.start' })
         // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
         const { holds } = actor.getSnapshot().context
-        // The hold waits for the store's lock until it holds it, and the wait of the store keeps the
-        // process alive. The store ends the lock of a stopped process, and its wait times out.
-        await waitFor(actor, (snapshot) => !snapshot.matches('locking'))
+        // Only an unsigned payment gives up its hold on abort. Once signed, its transaction can land.
+        if (signal)
+          void waitFor(
+            actor,
+            (snapshot) =>
+              machines.free(snapshot) ||
+              snapshot.matches('sending') ||
+              snapshot.context.holds !== holds,
+            { signal },
+          ).catch(() => {
+            if (signal.aborted)
+              actor.send({ hold: holds, type: 'fill.refused' })
+          })
+        // The hold waits for the store's lock until it holds it. The lock of a `local` store waits in
+        // memory, and the hold's own timer keeps no process alive, so the timeout of the wait does.
+        // The store ends the lock of a stopped process, and its wait times out.
+        const ready = (snapshot: machines.hold.Snapshot) =>
+          !snapshot.matches('locking') || snapshot.context.holds !== holds
+        while (!ready(actor.getSnapshot()))
+          await waitFor(actor, ready, wait).catch(() =>
+            signal?.throwIfAborted(),
+          )
+        signal?.throwIfAborted()
         return {
           hold: holds,
           settle: (type: 'fill.done' | 'fill.refused') =>
@@ -1177,7 +1208,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * Returns `value`, the transport of the client of `chainId`, whose landed transactions that
        * attach a key authorization mark their access key as registered.
        */
-      function watch(value: Transport, chainId: number): Transport {
+      function watch(
+        value: Transport,
+        chainId: number,
+        signal?: AbortSignal,
+      ): Transport {
         return (parameters) => {
           const instance = value(parameters)
           return {
@@ -1238,12 +1273,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               })()
               // The fill waits for an earlier transaction that carries the same authorization. Once
               // that one lands, Viem fills it again without the authorization.
-              let held = carried ? await hold(carried) : undefined
+              let held = carried ? await hold(carried, signal) : undefined
               // `hold` returns no hold for a registration it saw marked, but the mark can go before
               // the fill resumes. The fill then waits for the hold again, so no fill sends the
               // authorization without a hold, and none refuses it once the mark went.
               while (carried && !held && !registeredHere.has(carried))
-                held = await hold(carried)
+                held = await hold(carried, signal)
               // A transaction of this instance registered the access key while this fill waited for
               // its hold, so the node would refuse the authorization. The fill refuses it as the node
               // does, without the request, and Viem's recovery fills it again without it.
@@ -1262,6 +1297,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   url: '',
                 })
               }
+              if (carried) signal?.throwIfAborted()
               const result = await instance
                 .request(args, options)
                 // The node holds a sent transaction once the send settles, so a later fill reads the
@@ -1274,6 +1310,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   // refused its authorization as registered. Its signature then takes the hold.
                   if (
                     held &&
+                    !signal?.aborted &&
                     !reverted(error) &&
                     !refusedWith(error, { name: 'KeyAlreadyExists' })
                   ) {
@@ -1321,6 +1358,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   throw error
                 })
               if (held) {
+                signal?.throwIfAborted()
                 const key = nonceName(
                   carried!,
                   (result as { tx?: Nonced } | undefined)?.tx ?? {},
@@ -2339,6 +2377,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     check: false,
                     // The renewed account's passkey signs through the instance's ceremony, as a restore's does.
                     getFn: config.getFn,
+                    // The renewal keeps the session's organization, so Tempo ID refuses a user who left it.
+                    organization: before.user?.organization?.id,
                   }),
                 )
                 .catch(() => undefined)
@@ -2369,14 +2409,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // A sign-out that runs as the renewal arrives would end the session after its commit, whose new
           // change clears the signed-out mark. The decision waits for it, so the renewal yields to it.
           if (renewal) await context.session.ended()
-          // Only the expired access key's user and account keep the renewal, so any other renewal ends.
-          const headless =
-            renewed?.accessKey &&
-            renewed.user.id === Session.subject(before) &&
-            onChain &&
-            Address.isEqual(renewed.accessKey.account, onChain.account)
-              ? renewed
-              : undefined
+          // Only the expired access key's user, organization, and account keep the renewal, so any
+          // other renewal ends.
+          const headless = Retry.keeps({
+            expired: {
+              account: onChain?.account,
+              organization: before.user?.organization?.id,
+              user: Session.subject(before),
+            },
+            renewed: renewed && {
+              account: renewed.accessKey?.account,
+              organization: renewed.user.organization?.id,
+              user: renewed.user.id,
+            },
+          })
+            ? renewed
+            : undefined
           // Another retry's commit on another chain leaves this chain's access key, so only a change that
           // replaced it, such as a sign-in or a sign-out, supersedes the renewal.
           const current = accessKeyOn(context.session.get(), { chainId })
@@ -2412,6 +2460,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // Only an instance with the `device` plugin retries outside a page, and its `onCode`
               // shows the code.
               if (!page) {
+                // The device grant names no organization, so its tokens never keep the session's.
+                // The retry refuses before a device code, which the user would approve in vain.
+                if (before.user?.organization)
+                  return change.fail(
+                    new RetryAccountError({ cause: error, kind: failure.kind }),
+                  )
                 const authorization = await deviceRequests.get(config)!({
                   // The new tokens keep the API audiences and the API scopes of the replaced session's
                   // tokens.
@@ -2433,7 +2487,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     return change.fail(
                       new RetryClosedError({
                         cause: error,
-                        denied: true,
+                        denied: 'device',
                         kind: failure.kind,
                       }),
                     )
@@ -2458,6 +2512,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               return await Dialog.signIn(config, {
                 accessKey,
                 mode: 'iframe',
+                organization: before.user?.organization?.id,
                 ...(grant.resource ? { resource: grant.resource } : {}),
                 // The dialog's `scope` replaces the instance's, so it names both, as the device grant
                 // adds the instance's.
@@ -2484,14 +2539,39 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       kind: failure.kind,
                     }),
                   )
+                // Only the user's denial on the page closes the retry. Another refusal of Tempo ID
+                // keeps its error.
+                if (
+                  Retry.denied(reason, {
+                    organization: before.user?.organization?.id,
+                  })
+                )
+                  return change.fail(
+                    new RetryClosedError({
+                      cause: error,
+                      denied: 'page',
+                      kind: failure.kind,
+                    }),
+                  )
                 return change.fail(reason)
               })
             })())
           const session = SignIn.toSession(result)
+          // A replacement keeps the session's organization, as the device grant names none.
           if (
-            Session.subject(session) !== Session.subject(before) ||
             !session.accessKey ||
-            (expected && !Address.isEqual(session.accessKey.account, expected))
+            !Retry.accepts({
+              expected,
+              original: {
+                organization: before.user?.organization?.id,
+                user: Session.subject(before),
+              },
+              replacement: {
+                account: session.accessKey.account,
+                organization: session.user?.organization?.id,
+                user: Session.subject(session),
+              },
+            })
           ) {
             // The instance keeps no session of the sign-in, so its refresh token ends.
             context.session.discard(session)
@@ -2969,6 +3049,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // The new access key holds no spend, so only the whole limit decides its limit, also for
           // a call whose spend the rest of another call's new access key did not hold.
           const limits = current.keyAuthorization.limits
+          // The node's bare refusal, with no revert data, refuses the fee, so only the limit of the fee
+          // token counts. A new access key holds the tokens of the old one's limits, so it pays no fee
+          // in a token outside them. A refusal with revert data names a spent limit, which a new
+          // access key resolves, also when a sponsor that the plugin's `transport` reaches pays the fee.
+          const refusedFee =
+            Retry.bare(error) === 'SpendingLimitExceeded' && !sponsored
+              ? feeToken
+              : undefined
+          if (
+            refusedFee &&
+            limits?.length &&
+            !limits.some((entry) => Address.isEqual(entry.token, refusedFee))
+          )
+            throw error
           const within = Retry.within(limits, {
             parameters: named === undefined ? parameters : named,
           })
@@ -3005,7 +3099,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   chainId,
                   limits: Retry.counted(current.keyAuthorization, {
                     refused: requested ? undefined : named,
-                  }),
+                  }).filter(
+                    (entry) =>
+                      !refusedFee || Address.isEqual(entry.token, refusedFee),
+                  ),
                   transport,
                 }).catch(() => true))))
           )
@@ -3983,8 +4080,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // The settings key returns the plugin's chains and transports, which the wagmi plugin reads.
         // No client holds the key, so it shadows no member.
         get(_, key) {
-          if (key === settings) return own
-          if (key === attach) return attachInstance
+          if (key === ViemSettings.settings) return own
+          if (key === ViemSettings.attach) return attachInstance
           return Reflect.get(get(), key)
         },
         getOwnPropertyDescriptor(_, key) {
@@ -4003,7 +4100,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       attachInstance(instance)
       const namespace = (
         instance as unknown as {
-          viem: viem.Namespace & { [settings]: viem.Settings }
+          viem: viem.Namespace & { [ViemSettings.settings]: viem.Settings }
         }
       ).viem
       // A client on the first chain names the actions, since the instance's chain may be one that
@@ -4012,7 +4109,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const sample = build(
         {
           account: Signer.live(() => undefined),
-          chain: namespace[settings].chains[0],
+          chain: namespace[ViemSettings.settings].chains[0],
           transport: custom({ request: () => Promise.resolve(undefined) }),
         },
         {
@@ -4043,7 +4140,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
     id: 'viem',
   })
   // The options stay on the plugin, so the wagmi connector rebuilds it over the config's chains.
-  return Object.assign(plugin, { [pluginOptions]: options })
+  return Object.assign(plugin, { [ViemSettings.pluginOptions]: options })
 }
 
 export declare namespace viem {
@@ -4446,9 +4543,14 @@ export declare namespace viem {
     ) => Promise<(() => void) | undefined>
     /**
      * Returns `transport` of the chain of `chainId`, whose landed transactions record their
-     * registrations, and whose refused fills drop stale ones.
+     * registrations, and whose refused fills drop stale ones. Aborting `signal` releases an
+     * unsigned fill's hold.
      */
-    watch: (transport: Transport, chainId: number) => Transport
+    watch: (
+      transport: Transport,
+      chainId: number,
+      signal?: AbortSignal,
+    ) => Transport
   }
 
   namespace Registrations {
@@ -4528,25 +4630,6 @@ export declare namespace viem {
 }
 
 /**
- * The key of `accounts.viem` that wires an instance's session and device hooks when another plugin
- * creates a fallback `viem` namespace without running `extend`.
- */
-export const attach: typeof ViemSettings.attach = ViemSettings.attach
-
-/**
- * The key of `accounts.viem` that returns the plugin's {@link viem.Settings}. The entries of the
- * package do not export it, so only the package's own plugins read it.
- */
-export const settings: typeof ViemSettings.settings = ViemSettings.settings
-
-/**
- * The key of a `viem` plugin that holds the options it was created with. The entries of the package
- * do not export it, so only the package's own plugins read it.
- */
-export const pluginOptions: typeof ViemSettings.pluginOptions =
-  ViemSettings.pluginOptions
-
-/**
  * Returns the retries of a client: the plugin's `retry`, with the call's `retry` over it. A call's
  * object turns on or off the kinds that it names, and keeps the plugin's other kinds.
  */
@@ -4572,15 +4655,25 @@ const closedMessages = {
 } as const satisfies Record<Retry.Kind, string>
 
 /**
- * What the user denied outside a page, for each kind of failure, in the message of
- * {@link RetryClosedError}.
+ * What the user denied, outside a page (`device`) or on Tempo ID's page (`page`), for each kind of
+ * failure, in the message of {@link RetryClosedError}.
  */
 const deniedMessages = {
-  accessKey: 'The user denied the device code for a new access key.',
-  balance: 'The user denied the device code for a deposit.',
-  limit:
-    'The user denied the device code for a new access key with a new limit.',
-} as const satisfies Record<Retry.Kind, string>
+  device: {
+    accessKey: 'The user denied the device code for a new access key.',
+    balance: 'The user denied the device code for a deposit.',
+    limit:
+      'The user denied the device code for a new access key with a new limit.',
+  },
+  page: {
+    accessKey: 'The user denied the new access key.',
+    balance: 'The user denied the deposit.',
+    limit: 'The user denied the new access key with a new limit.',
+  },
+} as const satisfies Record<
+  NonNullable<RetryClosedError.Options['denied']>,
+  Record<Retry.Kind, string>
+>
 
 /** Tempo's chains, which a chain ID without a `chain` in its options uses. */
 const defaultChains = [tempo, tempoTestnet, tempoDevnet, tempoLocalnet] as const
@@ -5205,6 +5298,7 @@ export namespace machines {
       filled: {
         after: { signLimit: { target: 'free' } },
         on: {
+          'fill.refused': { guard: 'current', target: 'free' },
           registered: { target: 'free' },
           'transaction.signed': { guard: 'current', target: 'sending' },
         },
@@ -5232,6 +5326,7 @@ export namespace machines {
         // of a stopped process, and a failed wait sends `lock.taken` too.
         entry: 'lock',
         on: {
+          'fill.refused': { guard: 'current', target: 'free' },
           'lock.taken': { target: 'filling' },
           registered: { target: 'free' },
         },
@@ -5272,7 +5367,7 @@ export namespace machines {
       | {
           /** The hold that the fill took, as `holds` counted it. */
           hold: number
-          /** The node refused a fill that carries the authorization, so it sent no transaction. */
+          /** The fill was refused or canceled before signing, so it sent no transaction. */
           type: 'fill.refused'
         }
       | {
@@ -5332,7 +5427,12 @@ export namespace machines {
               take()
               await ended
             },
-            { signal: controller.signal },
+            {
+              // The owner can fill, wait for its signature, then send. A waiter retires a
+              // local hold only past all three windows, even if its Worker dropped the timers.
+              ...(store.local && { lease: turnLimit + signLimit + turnLimit }),
+              signal: controller.signal,
+            },
           ),
         )
         .catch(take)

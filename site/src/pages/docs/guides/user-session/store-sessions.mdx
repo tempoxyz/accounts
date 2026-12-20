@@ -112,7 +112,7 @@ export const accounts = Accounts.create({
 ```
 
 :::tip
-To keep the session in another file, pass <SourceLink name="create" path="src/stores/File.ts">`store: Store.file(path)`</SourceLink>.
+To keep the session in another file, pass <SourceLink name="create" path="src/stores/File.ts">`store: Store.file(path)`</SourceLink>. The file accepts any string as a key, including `constructor` and `__proto__`.
 :::
 
 ### Read the saved session
@@ -160,8 +160,8 @@ The [`mobile`](https://github.com/tempoxyz/accounts/tree/main/examples/mobile) e
 The plugin sets the instance's store to the device's secure store, from `expo-secure-store`, which the app installs.
 
 ```ts [tempo.config.ts]
-import { Accounts } from 'accounts'
 import { expo } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
 
 export const accounts = Accounts.create({
   chain: 'testnet',

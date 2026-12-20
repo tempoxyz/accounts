@@ -22,8 +22,9 @@ import { RequestError } from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import * as Api from '../internal/Api.js'
 import * as BackendOperations from '../internal/BackendOperations.js'
+import { settings } from '../internal/ViemSettings.js'
 import type { backend } from './backend.js'
-import { settings, viem } from './viem.js'
+import { viem } from './viem.js'
 
 /**
  * A sign-in or an approval that does not verify for its challenge and its account. `complete` and
@@ -707,12 +708,14 @@ function server(options: siwe.Options) {
               import('../AccessToken.js'),
               import('../Challenge.js'),
             ])
+            const { url, ...verifierOptions } = options.accessTokens ?? {}
             accessTokens ??= AccessToken.create(instance.config, {
-              ...options.accessTokens,
+              ...verifierOptions,
               clientIds,
             })
             const token = await AccessToken.verifyRequest(accessTokens, {
               request,
+              url,
             })
             if (!token) return false
             const proved = await Challenge.verify(getClient(chainId), {
@@ -828,11 +831,22 @@ export declare namespace siwe {
     /**
      * The options of `AccessToken.create` for the access tokens that prove a sign-in with an access
      * key, which signs a key authorization in place of the message, such as `clientIds` for
-     * several apps, or `issuer` for a `url` that reaches Tempo ID at an internal address. Defaults
+     * several apps, `issuer` for a `url` that reaches Tempo ID at an internal address, or `url` for
+     * the public URL of the verify route behind a proxy. Defaults
      * to the instance's client ID and URL. `clientIds: 'any'`, and `clientIds` without the
      * instance's client ID, throw, since another app's token proves no sign-in for this app.
      */
-    accessTokens?: AccessTokenModule.create.Options | undefined
+    accessTokens?:
+      | (AccessTokenModule.create.Options & {
+          /**
+           * The public URL of the verify route's request, which its DPoP proof names: a function of
+           * the request that returns it, or the public origin, such as `https://api.example`, to
+           * which the path and query of `request.url` apply. Set it behind a proxy that terminates
+           * TLS, where `request.url` is the internal URL. Defaults to `request.url`.
+           */
+          url?: string | ((request: Request) => string) | undefined
+        })
+      | undefined
     /**
      * The IDs of the chains that a sign-in's message may name, such as the chains that the app's
      * payments use. The `viem` plugin resolves each. Defaults to the instance's chain.

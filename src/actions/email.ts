@@ -7,8 +7,8 @@ import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from '../internal/Authorization.js'
 import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
-import * as ClientId from '../internal/ClientId.js'
 import * as Code from '../internal/Code.js'
+import * as EmailCode from '../internal/EmailCode.js'
 import * as Headless from '../internal/Headless.js'
 import * as RegistrationOptions from '../internal/Registration.js'
 import * as SignIn from '../internal/SignIn.js'
@@ -16,61 +16,8 @@ import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
 import type { TempoAccount } from '../internal/TempoAccount.js'
 import type * as Passkey from './passkey.js'
 
-/**
- * Throws `rejected` with status 400 for a third-party client ID, such as an origin. Tempo ID signs in
- * only a first-party app with an emailed code, so a code request would email a code that no sign-in
- * redeems, and a page receives no CORS grant for the refusal, which reads as a request without a
- * response.
- */
-function firstParty(auth: Config) {
-  if (!ClientId.thirdParty(auth.clientId)) return
-  throw new RequestError({
-    code: 'invalid_request',
-    message: (() => {
-      // A CLI has no browser window or redirect URI, so it signs in through the device grant.
-      if (ClientId.cli(auth.clientId))
-        return 'Email sign-in refused: the client ID names a third-party app, which signs in only on an approval page. Sign in with `device.signIn`.'
-      // A page without `clientId` uses its origin as the client ID, so the fault is often the
-      // missing registration ID, not the flow.
-      // A regular expression, since some runtimes, such as React Native, have no `URL.parse`.
-      if (/^https?:\/\/[^/?#]+$/.test(auth.clientId))
-        return "Email sign-in refused: the client ID is an origin, which names a third-party app. Pass `clientId`, the ID of the app's first-party registration, or sign in with `dialog.signIn` or `redirect.signIn`."
-      return 'Email sign-in refused: the client ID names a third-party app, which signs in only on an approval page. Sign in with `dialog.signIn` or `redirect.signIn`.'
-    })(),
-    reason: 'rejected',
-    status: 400,
-  })
-}
-
-/**
- * Emails the user a sign-in code. The response is the same for every address.
- *
- * @throws {Accounts.RequestError} With `rejected` and status 400, when `clientId` names a third-party
- *   app, such as an origin. The call sends no request.
- *
- * @example
- * ```ts
- * await Actions.email.sendCode(auth, { email: 'user@example.com' })
- * ```
- */
-export async function sendCode(
-  auth: Config,
-  options: sendCode.Options,
-): Promise<void> {
-  firstParty(auth)
-  const offline = Api.answered(auth, {
-    message:
-      'The code request received no response. Check the connection, and request the code again.',
-  })
-  await Api.json(await Api.post(offline, '/v1/auth/code', { json: options }))
-}
-
-export declare namespace sendCode {
-  type Options = {
-    /** The user's email address. */
-    email: string
-  }
-}
+// The code request lives apart, so a page's bundle loads it without the sign-in.
+export { sendCode } from '../internal/EmailCode.js'
 
 /**
  * Signs the user in with an emailed code, and authorizes a first-party app in the same request. The
@@ -85,7 +32,7 @@ export declare namespace sendCode {
  * `Actions.redirect.start`.
  *
  * A third-party `clientId` throws `rejected` with status 400, before the check of `code`. A `code`
- * that holds other than 6 digits throws `invalid_field` with status 0. Neither sends a request.
+ * that is not a string with 6 digits throws `invalid_field` with status 0. Neither sends a request.
  *
  * A new user of an app whose first account is a passkey receives the passkey account's registration in
  * place of the authorization, and the call registers the passkey, whose proof signs the access key,
@@ -112,7 +59,7 @@ export async function signIn<
   options: signIn.Options<accessKey>,
 ): Promise<signIn.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>> {
   const { createFn, email, getFn, link } = options
-  firstParty(auth)
+  EmailCode.firstParty(auth)
   // A code without 6 digits throws before any request, or the prompt of `link`'s passkey.
   const code = Code.from(options.code)
   // The authorization request rides with the sign-in, so one request signs in, creates the first
@@ -265,6 +212,7 @@ export async function signIn<
       challenge: options.challenge,
       createFn,
       getFn,
+      organization: options.organization,
       registration: RegistrationOptions.bind(
         RegistrationOptions.from(creation, { requestedAt }),
       ),
@@ -413,6 +361,13 @@ export declare namespace signIn {
      * The call first runs the passkey's ceremony.
      */
     link?: string | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+     * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+     * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+     * Absent, the request names no organization.
+     */
+    organization?: string | undefined
     /**
      * Whether to return passkey registration options as `registration`, in the same request as the
      * sign-in, which `Actions.passkey.register` takes. Defaults to `false`.

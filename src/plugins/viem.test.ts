@@ -10,11 +10,14 @@ import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Esbuild from 'esbuild'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { Address, Base64, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
   type BaseError,
   custom,
+  decodeFunctionData,
   encodeErrorResult,
   encodeEventTopics,
   encodeFunctionResult,
@@ -49,6 +52,16 @@ import { device } from './device.js'
 import { machines, viem } from './viem.js'
 
 describe('viem', () => {
+  test('exports no key of its settings, which `accounts/plugins/viem` would publish with each export of the module', async () => {
+    const module = await import('./viem.js')
+
+    const keys = Object.entries(module)
+      .filter(([, value]) => typeof value === 'symbol')
+      .map(([key]) => key)
+
+    expect(keys).toMatchInlineSnapshot(`[]`)
+  })
+
   test('rejects a transaction with AccountChangedError when the session changes to another account during its fill', async () => {
     const store = Store.memory()
     const owners = {
@@ -719,6 +732,277 @@ describe('viem', () => {
     }).toMatchInlineSnapshot(`
       {
         "name": "ContractFunctionExecutionError",
+        "requests": 0,
+      }
+    `)
+  })
+
+  test("rejects the node's bare refusal of a spent limit with no device grant for a fee token outside the access key's limits, and signs in for a refusal with revert data", async () => {
+    const ousd = Tokens.ousd(42431).address
+    const path = '0x20c0000000000000000000000000000000000000' as const
+    let deviceRequests = 0
+    const tempoId = Http.createServer((request, response) => {
+      if (request.url === '/device/code') deviceRequests++
+      response.writeHead(404)
+      response.end()
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url =
+      'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+    // The node's transaction pool refuses the fee in a token without a limit with the bare error
+    // name and no revert data. A refusal with revert data names a spent limit, which a sponsor relay
+    // as the plugin's `transport` can send for a fee token outside the limits.
+    const refusals = {
+      bare: () =>
+        Object.assign(new Error('SpendingLimitExceeded'), { code: -32000 }),
+      reverted: () =>
+        Object.assign(
+          new Error(
+            'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+          ),
+          { code: 3, data: '0x8a9e71ea' },
+        ),
+    }
+    const results: Record<string, unknown> = {}
+
+    for (const [name, refusal] of Object.entries(refusals)) {
+      deviceRequests = 0
+      const store = Store.memory()
+      const owner = Secp256k1.randomPrivateKey()
+      await store.setItem(
+        'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
+        {
+          state: {
+            session: Session.from({
+              accessKey: createAccessKey({
+                chainId: 42431,
+                limits: [{ limit: 5_000_000n, token: ousd }],
+                owner,
+              }),
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: () => {} }),
+          viem({
+            transport: custom(
+              {
+                async request(args: { method: string; params?: unknown }) {
+                  const [first] = (args.params ?? []) as readonly unknown[]
+                  if (args.method === 'eth_chainId') return '0xa5bf'
+                  if (args.method === 'eth_fillTransaction') {
+                    const request = first as Record<string, unknown>
+                    return {
+                      raw: '0x',
+                      tx: {
+                        ...request,
+                        chainId: '0xa5bf',
+                        gas: '0x186a0',
+                        maxFeePerGas: '0x3b9aca00',
+                        maxPriorityFeePerGas: '0x1',
+                        nonce: request.nonce ?? '0x7',
+                        nonceKey: request.nonceKey ?? '0x0',
+                        type: '0x76',
+                      },
+                    }
+                  }
+                  if (args.method === 'eth_sendRawTransactionSync')
+                    return Promise.reject(refusal())
+                  // The read of the spent limit fails, which counts as a spent limit.
+                  if (args.method === 'eth_call')
+                    return Promise.reject(new Error('rpc unavailable'))
+                  return Promise.reject(
+                    new Error('Unexpected request: ' + args.method),
+                  )
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      const error = await accounts.viem
+        .sendTransactionSync({
+          data: '0x12345678',
+          feeToken: path,
+          to: '0x00000000000000000000000000000000000000b0',
+        })
+        .catch((error: unknown) => error)
+      results[name] = {
+        name: (error as Error | undefined)?.name,
+        requests: deviceRequests,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "bare": {
+          "name": "TransactionExecutionError",
+          "requests": 0,
+        },
+        "reverted": {
+          "name": "Accounts.RequestError",
+          "requests": 1,
+        },
+      }
+    `)
+  })
+
+  test("rejects the node's bare refusal of a spent limit with no device grant while the limit of the fee token is unspent, also with another limit spent", async () => {
+    const ousd = Tokens.ousd(42431).address
+    const path = '0x20c0000000000000000000000000000000000000' as const
+    let deviceRequests = 0
+    const tempoId = Http.createServer((request, response) => {
+      if (request.url === '/device/code') deviceRequests++
+      response.writeHead(404)
+      response.end()
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url =
+      'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    // The access key spent part of its limit of `ousd`, and none of its limit of the fee token.
+    const remaining: Record<string, bigint> = {
+      [ousd.toLowerCase()]: 1_000_000n,
+      [path]: 1_000_000n,
+    }
+    await store.setItem(
+      'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 42431,
+              limits: [
+                { limit: 5_000_000n, token: ousd },
+                { limit: 1_000_000n, token: path },
+              ],
+              owner,
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          transport: custom(
+            {
+              async request(args: { method: string; params?: unknown }) {
+                const [first] = (args.params ?? []) as readonly unknown[]
+                if (args.method === 'eth_chainId') return '0xa5bf'
+                if (args.method === 'eth_fillTransaction') {
+                  const request = first as Record<string, unknown>
+                  return {
+                    raw: '0x',
+                    tx: {
+                      ...request,
+                      chainId: '0xa5bf',
+                      gas: '0x186a0',
+                      maxFeePerGas: '0x3b9aca00',
+                      maxPriorityFeePerGas: '0x1',
+                      nonce: request.nonce ?? '0x7',
+                      nonceKey: request.nonceKey ?? '0x0',
+                      type: '0x76',
+                    },
+                  }
+                }
+                // The node's transaction pool refuses the fee with the bare error name and no revert
+                // data.
+                if (args.method === 'eth_sendRawTransactionSync')
+                  return Promise.reject(
+                    Object.assign(new Error('SpendingLimitExceeded'), {
+                      code: -32000,
+                    }),
+                  )
+                if (args.method === 'eth_call') {
+                  const call = decodeFunctionData({
+                    abi: Abis.accountKeychain,
+                    data: (first as { data: `0x${string}` }).data,
+                  })
+                  if (call.functionName === 'getKey')
+                    return encodeFunctionResult({
+                      abi: Abis.accountKeychain,
+                      functionName: 'getKey',
+                      result: {
+                        enforceLimits: true,
+                        expiry: 2n ** 40n,
+                        isRevoked: false,
+                        keyId: call.args[1],
+                        signatureType: 0,
+                      },
+                    })
+                  if (call.functionName === 'getRemainingLimit')
+                    return encodeFunctionResult({
+                      abi: Abis.accountKeychain,
+                      functionName: 'getRemainingLimit',
+                      result: remaining[call.args[2].toLowerCase()]!,
+                    })
+                  if (call.functionName === 'getRemainingLimitWithPeriod')
+                    return encodeFunctionResult({
+                      abi: Abis.accountKeychain,
+                      functionName: 'getRemainingLimitWithPeriod',
+                      result: [remaining[call.args[2].toLowerCase()]!, 0n],
+                    })
+                }
+                return Promise.reject(
+                  new Error('Unexpected request: ' + args.method),
+                )
+              },
+            },
+            { retryCount: 0 },
+          ),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.viem
+      .sendTransactionSync({
+        data: '0x12345678',
+        feeToken: path,
+        to: '0x00000000000000000000000000000000000000b0',
+      })
+      .catch((error: unknown) => error)
+
+    expect({
+      details: (error as BaseError | undefined)?.details,
+      requests: deviceRequests,
+    }).toMatchInlineSnapshot(`
+      {
+        "details": "SpendingLimitExceeded",
         "requests": 0,
       }
     `)
@@ -3702,6 +3986,138 @@ describe('viem', () => {
   }
 })
 
+describe('viem on a Worker', () => {
+  test('recovers a local registration hold after its owner and queued Worker requests end', async () => {
+    const bundle = await Esbuild.build({
+      bundle: true,
+      conditions: ['workerd', 'worker', 'browser'],
+      external: ['cloudflare:workers'],
+      format: 'esm',
+      platform: 'browser',
+      stdin: {
+        contents: `
+          import { createActor, waitFor } from 'xstate'
+          import * as Lock from '../internal/Lock.ts'
+          import { memory } from '../Store.ts'
+          import { machines } from './viem.ts'
+          const queues = new Map()
+          const idleLock = Lock.create(queues)
+          const store = memory()
+          let first
+          let fresh = 0
+          const names = ['unused', 'revisit', 'queued', 'live']
+          const abandon = (name, lease) => {
+            void idleLock(name, () => new Promise(() => {}), { lease })
+          }
+          const arrivals = () => {
+            for (let i = 0; i < 64; i++) abandon(String(++fresh), 10)
+          }
+          export default {
+            async fetch(request) {
+              const path = new URL(request.url).pathname
+              if (path === '/idle') {
+                abandon('unused', 10)
+                abandon('revisit', 2000)
+                abandon('queued', 10)
+                abandon('queued', 10)
+                abandon('live', 60_000)
+                arrivals()
+                return Response.json(names.filter((name) => queues.has(name)))
+              }
+              if (path === '/sweep') {
+                await idleLock('unrelated', async () => {})
+                // Add a batch after each sweep, even if the previous pass never wrapped.
+                if (!queues.has('unused')) arrivals()
+                return Response.json(names.filter((name) => queues.has(name)))
+              }
+              const entered = Promise.withResolvers()
+              const lock = (...args) => {
+                const result = store.lock(...args)
+                entered.resolve()
+                return result
+              }
+              const machine = machines.hold.provide({ actors: { lock: machines.locked({ ...store, lock }, 'key:hold') } })
+              const start = () => {
+                const actor = createActor(machine, { input: { shared: true } }).start()
+                actor.send({ type: 'fill.start' })
+                return actor
+              }
+              const held = (actor) => waitFor(actor, (state) => state.matches('filling'), { timeout: 15_000 })
+              const actor = start()
+              if (!first) {
+                await held(actor)
+                first = actor
+                return Response.json(first.getSnapshot().value)
+              }
+              if (new URL(request.url).pathname === '/queue') {
+                // End the request after the lock invocation has joined the shared queue.
+                await entered.promise
+                return Response.json(actor.getSnapshot().value)
+              }
+              // The first request ended before its timer ran. The waiter acquired on its own.
+              const later = start()
+              await held(actor)
+              const states = [first.getSnapshot().value, actor.getSnapshot().value, later.getSnapshot().value]
+              actor.stop()
+              await held(later)
+              states.push(later.getSnapshot().value)
+              later.stop()
+              return Response.json(states)
+            },
+          }
+        `,
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const worker = new Miniflare(
+      convertV4MiniflareOptions({
+        compatibilityDate: '2026-10-01',
+        compatibilityFlags: ['nodejs_compat'],
+        modules: true,
+        script: bundle.outputFiles[0]!.text,
+      }),
+    )
+    onTestFinished(() => worker.dispose())
+
+    const idle = await worker.dispatchFetch('http://localhost/idle')
+    expect(await idle.json()).toMatchInlineSnapshot(`
+      [
+        "unused",
+        "revisit",
+        "queued",
+        "live",
+      ]
+    `)
+    // Each new request resumes the sweep on an unrelated name. Arrivals outpace each batch.
+    await expect
+      .poll(
+        async () => {
+          const swept = await worker.dispatchFetch('http://localhost/sweep')
+          return swept.json()
+        },
+        { interval: 100, timeout: 10_000 },
+      )
+      .toEqual(['live'])
+
+    const first = await worker.dispatchFetch('http://localhost/first')
+    expect(await first.json()).toMatchInlineSnapshot(`"filling"`)
+    for (let i = 0; i < 3; i++) {
+      const queued = await worker.dispatchFetch('http://localhost/queue')
+      expect(await queued.json()).toMatchInlineSnapshot(`"locking"`)
+    }
+    const next = await worker.dispatchFetch('http://localhost/next')
+    expect(await next.json()).toMatchInlineSnapshot(`
+      [
+        "filling",
+        "filling",
+        "locking",
+        "filling",
+      ]
+    `)
+  }, 30_000)
+})
+
 describe('members', () => {
   test("keeps each action's helpers, such as `token.transfer.estimateGas`", () => {
     const accounts = Accounts.create({
@@ -3958,7 +4374,9 @@ describe('machines.hold', () => {
           ]
         : [],
     'fill.refused': (snapshot) =>
-      snapshot.matches('filling')
+      snapshot.matches('locking') ||
+      snapshot.matches('filling') ||
+      snapshot.matches('filled')
         ? [
             { hold: snapshot.context.holds, type: 'fill.refused' },
             { hold: snapshot.context.holds - 1, type: 'fill.refused' },

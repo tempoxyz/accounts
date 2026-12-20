@@ -1,6 +1,7 @@
 /**
- * Internal symbol keys shared between `Accounts` and the `viem` and `wagmi` plugins, without
- * pulling `plugins/viem` into bundles that do not import it.
+ * Internal symbol keys shared between `Accounts` and the package's plugins, such as `viem` and
+ * `wagmi`, without pulling `plugins/viem` into bundles that do not import it. No entry of the
+ * package exports them.
  * @module
  */
 

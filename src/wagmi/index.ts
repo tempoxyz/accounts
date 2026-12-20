@@ -52,10 +52,13 @@ import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as ClientId from '../internal/ClientId.js'
 import * as DefaultDialog from '../internal/DefaultDialog.js'
+import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
+import * as Signer from '../internal/Signer.js'
 import type * as SignIn from '../internal/SignIn.js'
+import { pluginOptions, settings } from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
-import { pluginOptions, settings, viem } from '../plugins/viem.js'
+import { viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
 
 /**
@@ -150,7 +153,8 @@ export class StoreRequiredError extends Error {
  * plugin over the config's `chains` and `transports`. A `viem` plugin in `plugins`, such as
  * `viem({ feeToken })`, gives its other options to that plugin. In a browser, the instance is
  * created as the config is, so the dialog's frame preloads on a page without a session. The
- * connector's chain is the config's chain of `chainId`, or the config's first chain.
+ * connector starts on the config's chain of `chainId`, or the config's first chain. Without an
+ * explicit `chainId`, `getClient` waits for the stored chain selection, as `getChainId` does.
  *
  * With a session and without `accessKey`, `connect` returns the session's account, with no sign-in.
  * Otherwise it runs `signIn`, or the `signIn` of the first plugin of `plugins` that signs in without
@@ -192,7 +196,11 @@ export class StoreRequiredError extends Error {
  * name this connector over a wallet that this tab connected after the end.
  *
  * `disconnect` signs the user out with `accounts.signOut`. A sign-out through the instance itself
- * disconnects wagmi too. If the sign-out rejects, such as for a revocation with status 0, 429, or
+ * disconnects wagmi too. Overlapping calls and a later `disconnect` emit no second event for the
+ * ended connection of the owning config. If configs share a connector object, cleanup can emit
+ * again for a listener that may belong to another config.
+ *
+ * If the sign-out rejects, such as for a revocation with status 0, 429, or
  * 5xx, the session still ends, and the provider emits `disconnect`. wagmi stays connected, so its
  * next `disconnect` revokes the refresh token. If that revocation receives no answer either, the
  * `disconnect` rejects too, and wagmi stays connected. A sign-out or a sign-in through the
@@ -419,7 +427,8 @@ export declare namespace tempoId {
      *   tab's session. A call whose `accessKey` names permissions throws, since that session can
      *   lack the access key.
      * @throws {SignInIncompleteError} When the sign-in set no session: a redirect that left the
-     *   page, a dismissed browser, or the email step of a passkey. After a redirect, wagmi's
+     *   page, a dismissed browser, or the email step of a passkey. A token refresh does not
+     *   complete the sign-in. After a redirect, wagmi's
      *   `reconnect` connects on the page that the browser returns to.
      * @throws {SignInRequiredError} Without `signIn`, when the instance holds no session, and each
      *   of its sign-in plugins takes input, such as `email`.
@@ -430,8 +439,10 @@ export declare namespace tempoId {
      *   as wagmi's other connectors throw it. Its `cause` holds the sign-in's `AbortError`, or the
      *   denial's `Accounts.RequestError` with `access_denied` and no `reason`. wagmi stays
      *   disconnected. A failed `connect` with `chainId` selects the earlier chain again, also in
-     *   the store, unless the session changed during it. A sign-in that set no session, such as a
-     *   redirect, keeps the selected chain.
+     *   the store, unless the session changed during it. If the switch of an earlier `connect`
+     *   still waits, an explicit `chainId` selects its chain after that switch, even for the current
+     *   chain.
+     *   A sign-in that set no session, such as a redirect, keeps the selected chain.
      *
      * @example
      * ```ts
@@ -482,8 +493,8 @@ export declare namespace tempoId {
    * - `eth_signTypedData_v4`: the signature of the typed data.
    * - `personal_sign`: the signature of the message.
    *
-   * The provider emits `accountsChanged` at a new session's account, and `disconnect` at a
-   * sign-out.
+   * The provider emits `accountsChanged` for a new account and `disconnect` at a sign-out.
+   * A new access key for the same account on the provider's chain emits neither event.
    *
    * @throws {Provider.UnauthorizedError} From `personal_sign`, `eth_signTypedData_v4`,
    *   `eth_sendTransaction`, and `eth_signTransaction`, for an address other than the session's
@@ -972,6 +983,71 @@ type Refusal = {
 }
 
 /**
+ * Delivers connector events in registration order. Each config has its own disconnect
+ * subscription. Disconnect reaches every listener before surfacing the first error.
+ * EventEmitter3's public listener list omits the receiver and one-shot flag.
+ */
+function emitConnection(
+  emitter: Parameters<CreateConnectorFn>[0]['emitter'],
+  options:
+    | { handlers: readonly object[]; removed: () => void; type: 'disconnect' }
+    | {
+        data: { accounts: readonly Address.Address[]; chainId: number }
+        setup: (() => void) | undefined
+        type: 'connect'
+      },
+) {
+  type Listener = {
+    context: unknown
+    fn: (event: { uid: string }) => void
+    once: boolean
+  }
+  const source = emitter._emitter as typeof emitter._emitter & {
+    _events?: Partial<Record<'connect' | 'disconnect', Listener | Listener[]>>
+  }
+  const records = source?._events?.[options.type]
+  if (!records) {
+    if (options.type === 'connect') emitter.emit('connect', options.data)
+    else emitter.emit('disconnect')
+    return
+  }
+
+  // Additions and removals during delivery affect the next event, not this snapshot.
+  const listeners = Array.isArray(records) ? records.slice() : [records]
+  const event = {
+    uid: emitter.uid,
+    ...(options.type === 'connect' && options.data),
+  }
+  let handler: (() => void) | undefined
+  const errors: unknown[] = []
+  for (const listener of listeners) {
+    if (listener.once)
+      source.removeListener(options.type, listener.fn, undefined, true)
+    const setup =
+      options.type === 'connect' &&
+      listener.fn === options.setup &&
+      !source.listenerCount('disconnect')
+    try {
+      listener.fn.call(listener.context, event)
+      if (setup) handler = source.listeners('disconnect')[0]
+    } catch (error) {
+      if (options.type === 'connect') throw error
+      errors.push(error)
+    } finally {
+      // A prior observer can detach wagmi's handler without cancelling this delivery.
+      if (
+        options.type === 'disconnect' &&
+        options.handlers.includes(listener.fn) &&
+        !source.listeners('disconnect').includes(listener.fn)
+      )
+        options.removed()
+    }
+  }
+  if (errors.length) throw errors[0]
+  return handler
+}
+
+/**
  * Returns a connector over the instance that `source.create` returns. The connector calls it once,
  * at the first use of the instance.
  */
@@ -1036,12 +1112,17 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // ends only once the sign-out settles, so a failed revocation leaves wagmi connected, and wagmi's
     // next `disconnect` calls the connector again, whose sign-out then revokes the refresh token. The
     // next sign-out or sign-in of the instance itself ends that connection too.
-    const disconnects = createActor(
-      machines.disconnect.provide({ actions: { end: () => onDisconnect() } }),
-    ).start()
+    const disconnects = createActor(machines.disconnect).start()
     // The `connect` calls with `chainId` that switched the chain, so a failed one selects the
     // earlier chain again.
     const connects = createActor(machines.connect).start()
+
+    // A wrapper may delay its delegate. The announcement alone does not mean that wagmi
+    // will install handlers: only a successful delegate produces a result to register.
+    config.emitter.on('message', (message) => {
+      if (message.type === 'connecting')
+        disconnects.send({ type: 'action.announce' })
+    })
 
     /** Returns whether `error` is a user close or denial. */
     function isRejection(error: unknown) {
@@ -1093,38 +1174,37 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
               )
             : defaultSignIn
         if (!signIn && !fallback) throw new SignInRequiredError()
-        // The session machine counts each sign-in, so a count that grew shows a sign-in that set a
-        // session, which a sign-out can end before the read below.
-        const signIns = InternalSession.machines.signIns(
-          instance.session.actor.getSnapshot(),
-        )
-        await (
-          signIn
-            ? signIn(instance as tempoId.Instance<plugins>, { accessKey })
-            : (instance as unknown as Record<string, SignInFn>)[
-                fallback!
-              ]!.signIn({ accessKey })
-        ).catch(async (error: unknown) => {
-          // Another tab's sign-in closes the dialog, and the instance holds that session, so the
-          // read below connects it. That session can lack the access key that the call requests,
-          // so a call with its own `accessKey` rejects.
+        const started = instance.session.actor.getSnapshot()
+        let superseded: Accounts.SupersededError | undefined
+        try {
+          if (signIn)
+            await signIn(instance as tempoId.Instance<plugins>, { accessKey })
+          else
+            await (instance as unknown as Record<string, SignInFn>)[
+              fallback!
+            ]!.signIn({ accessKey })
+        } catch (error) {
+          // Another tab's sign-in closes the dialog. Its session can lack the requested access key.
           if (!(error instanceof Accounts.SupersededError)) throw error
           if (accessKey !== undefined && accessKey !== false) throw error
-          const next = await instance.session.get()
-          if (!next || next === current) throw error
-        })
-        // A sign-in that returned without a session, such as at the email step of a passkey, leaves
-        // the held session as it was, so only a new session completes it. A sign-out that ended the
-        // sign-in's session overtakes it, as a sign-out during the account read does.
+          superseded = error
+        }
+
         const next = await instance.session.get()
-        if (next && next !== current) return next
-        if (
-          InternalSession.machines.signIns(
-            instance.session.actor.getSnapshot(),
-          ) > signIns
+        const grant = InternalSession.machines.granted(
+          instance.session.actor.getSnapshot(),
+          started,
         )
+        if (grant === 'adopted' && accessKey)
           throw new Accounts.SupersededError()
-        return undefined
+        if (!current && next) return next
+        if (!grant) {
+          if (superseded) throw superseded
+          return undefined
+        }
+        if (!next || next === current)
+          throw superseded ?? new Accounts.SupersededError()
+        return next
       })().catch(rethrowRejection)
       if (!session) throw new SignInIncompleteError()
 
@@ -1155,7 +1235,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       for (const [entry, accountsOf] of named)
         void accountsOf()
           .then((own) => {
-            if (!own[0] || own[0] === reported.get(entry)) return
+            if (!own[0] || !Address.validate(own[0], { strict: false })) {
+              reported.delete(entry)
+              return
+            }
+            const previous = reported.get(entry)
+            if (previous && Address.isEqual(own[0], previous)) return
             reported.set(entry, own[0])
             entry.emit('accountsChanged', own)
           })
@@ -1269,8 +1354,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           status.status === 'signedOut' &&
           snapshot &&
           InternalSession.machines.expired(snapshot)
-        )
-          disconnects.send({ type: 'session.expire' })
+        ) {
+          const event = { type: 'session.expire' } as const
+          const expires = disconnects.getSnapshot().can(event)
+          disconnects.send(event)
+          if (expires) onDisconnect()
+        }
         if (
           previous.status === 'reauthorizing' &&
           status.status !== 'reauthorizing' &&
@@ -1467,16 +1556,19 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
        * the instance chain's. Empty while signed out.
        */
       async function accountsOf(): Promise<readonly Address.Address[]> {
-        if (!(await restoredSession())) return []
-        // The client's account reads the session at each use, and throws while signed out.
-        const address = (() => {
-          try {
-            return getInstance().viem({ chainId: chainOf() }).account?.address
-          } catch {
-            return undefined
-          }
-        })()
-        return address ? [address] : []
+        const address = (await restoredSession()) && currentAddress()
+        if (address) return [address]
+        reported.delete(listeners)
+        return []
+      }
+
+      /** Returns the account of the held session on the provider's chain, without a restore. */
+      function currentAddress() {
+        try {
+          return getInstance().viem({ chainId: chainOf() }).account?.address
+        } catch {
+          return undefined
+        }
       }
 
       /**
@@ -1511,8 +1603,6 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
       const listeners =
         chainId === undefined ? emitter : Provider.createEmitter()
-      emitters.add(listeners)
-      if (chainId !== undefined) named.set(listeners, accountsOf)
       const provider = {
         ...listeners,
         async request(parameters: {
@@ -1565,7 +1655,34 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           }
         },
       } as unknown as tempoId.Provider
+      // The app's chain resolver can request this provider while its account is being seeded.
       providers.set(chainId ?? 'instance', provider)
+      emitters.add(listeners)
+      if (chainId !== undefined) {
+        named.set(listeners, accountsOf)
+        // A provider created after connect missed the session's first account notification.
+        const session = context?.session.get()
+        if (session) {
+          // Resolve the same signer as the client, without starting a client or its background work.
+          try {
+            const instance = getInstance()
+            const options = instance.viem[settings as never] as viem.Settings
+            if (!Session.expired(session) && options.chain(chainId)) {
+              const address = Session.guest(session)
+                ? GuestKey.account(instance.config, { session }).address
+                : Signer.fromSession(instance.config, session, {
+                    chainId,
+                    signer: 'fallback',
+                  })?.address
+              if (address && Address.validate(address, { strict: false }))
+                reported.set(listeners, address)
+            }
+          } catch {
+            // An unreadable saved signer reports no account until a valid session replaces it.
+          }
+        }
+      }
+
       return provider
     }
 
@@ -1638,10 +1755,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // `isAuthorized` refuses such a session, so a late read connects it neither.
       if (foreign(session!)) return
       disconnects.send({ type: 'connection.start' })
-      config.emitter.emit('connect', {
-        accounts: addresses,
-        chainId: getInstance().chain.get(),
+      const setup = disconnects.getSnapshot().context.connect
+      const handler = emitConnection(config.emitter, {
+        data: { accounts: addresses, chainId: getInstance().chain.get() },
+        setup,
+        type: 'connect',
       })
+      if (setup && handler)
+        register({ connect: setup, disconnect: handler }, false)
     }
 
     /**
@@ -1673,9 +1794,117 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       onSignOut()
     }
 
+    /**
+     * Wagmi passes the connector an emitter, not its config. Its connect and reconnect actions
+     * synchronously detach the setup handler and register their change and disconnect handlers
+     * after connector.connect returns. A new shared config removes a setup callback that never
+     * followed this emitter. A config that disconnected first reinstalls its own callback pair.
+     */
+    function trackActions(connect: () => void) {
+      const emitter = config.emitter
+      const off = emitter.off.bind(emitter)
+      const on = emitter.on.bind(emitter)
+      // A disconnect action reveals its callback pair in reverse. It does not register an
+      // active connection. Confirm both identities when a later connect installs the pair.
+      const detached = new WeakMap<object, object>()
+      type Registration =
+        | {
+            connect: object
+            event: 'change' | 'disconnect'
+            expected?: object | undefined
+          }
+        | { event: 'detach' }
+        | { disconnect: object; event: 'setup' }
+      let next: Registration | undefined
+      emitter.off = (event, listener) => {
+        const registration = next
+        next = undefined
+        if (event === 'change') {
+          next = { event: 'detach' }
+          queueMicrotask(() => {
+            next = undefined
+          })
+        } else if (event === 'disconnect' && registration?.event === 'detach') {
+          next = { disconnect: listener, event: 'setup' }
+        } else if (event === 'connect') {
+          const known =
+            listener === connect ||
+            disconnects
+              .getSnapshot()
+              .context.handlers.some((entry) => entry.connect === listener)
+          // An app can move its own active observer through the same three emitter calls.
+          const discovering = disconnects.getSnapshot().context.awaiting > 0
+          const expected = detached.get(listener)
+          if (
+            known ||
+            (discovering &&
+              (expected ||
+                !emitter._emitter.listeners('connect').includes(listener)))
+          ) {
+            next = {
+              connect: listener,
+              event: 'change',
+              expected: known ? undefined : expected,
+            }
+            queueMicrotask(() => {
+              next = undefined
+            })
+          }
+        }
+        off(event, listener)
+      }
+      emitter.on = (event, listener) => {
+        on(event, listener)
+        const registration = next
+        next = undefined
+        // Even a config without a connection installs its setup callback at disconnect.
+        if (event === 'connect' && registration?.event === 'setup') {
+          detached.set(listener, registration.disconnect)
+          return
+        }
+        if (event !== registration?.event) return
+        if (event === 'change') {
+          // The setup callback can reattach change itself. Only an action switches callbacks.
+          if (listener !== registration.connect)
+            next = { ...registration, event: 'disconnect' }
+        } else if (!registration.expected || listener === registration.expected)
+          register(
+            { connect: registration.connect, disconnect: listener },
+            true,
+          )
+      }
+    }
+
+    /** Keeps the callback pair while either end still follows the emitter. */
+    function register(handler: machines.disconnect.Handlers, action: boolean) {
+      disconnects.send({
+        action,
+        active: [
+          ...config.emitter._emitter.listeners('connect'),
+          ...config.emitter._emitter.listeners('disconnect'),
+        ],
+        handler,
+        type: 'listeners.register',
+      })
+    }
+
+    /** Returns whether any config still listens for this connector's disconnect. */
+    function subscribed() {
+      const { handlers } = disconnects.getSnapshot().context
+      return config.emitter._emitter
+        .listeners('disconnect')
+        .some((fn) => handlers.some((entry) => entry.disconnect === fn))
+    }
+
     /** Emits the end of wagmi's connection to wagmi. */
     function endConnection() {
-      config.emitter.emit('disconnect')
+      emitConnection(config.emitter, {
+        handlers: disconnects
+          .getSnapshot()
+          .context.handlers.map((entry) => entry.disconnect),
+        removed: () => disconnects.send({ type: 'connection.removed' }),
+        type: 'disconnect',
+      })
     }
 
     /** Emits the end of the session to the providers' listeners. */
@@ -2075,10 +2304,17 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         // The window of a recovery's record counts to the start of the read, so a slow refusal
         // never opens a second refresh.
         const sentAt = Date.now()
+        // The read skips `account.get`, which saves the account under a hold of its own.
+        // `commitAccount` saves it, so the store takes one hold.
         const read = shared
           ? { account: shared }
-          : await getInstance()
-              .account.get({ accessToken, chainId })
+          : await import('../internal/Core.js')
+              .catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'account read' }),
+              )
+              .then((core) =>
+                core.getAccount(context!, { accessToken, chainId }),
+              )
               .then(
                 (account) => ({ account }),
                 (error: unknown) => ({ error, sentAt }),
@@ -2165,7 +2401,11 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     return {
       async connect(parameters = {}) {
-        const { chainId, withCapabilities } = parameters
+        const { chainId, isReconnecting, withCapabilities } = parameters
+        const action =
+          disconnects.getSnapshot().context.announced > 0 ||
+          isReconnecting === true
+        disconnects.send({ type: 'action.consume' })
         if (
           chainId !== undefined &&
           !config.chains.some((entry) => entry.id === chainId)
@@ -2179,7 +2419,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             : await restored()
                 .catch(rethrowRejection)
                 .then(() => getInstance().chain.get())
-        const target = chainId === previous ? undefined : chainId
+        // The queued switch of an earlier `connect` can move the instance off the requested chain
+        // before sign-in.
+        const target =
+          chainId === previous && !connects.getSnapshot().context.pending.length
+            ? undefined
+            : chainId
         // Each call starts an attempt, so a failed earlier call never selects its chain again under
         // a later call. The attempt starts before the switch, so the switch ends no earlier call.
         connects.send({
@@ -2205,17 +2450,28 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           connects.send({ attempt, type: 'connect.end' })
           // The rollback replaces only the call's chain, so a switch of the instance that was still
           // queued at the failure keeps its chain.
-          if (earlier !== undefined)
+          if (earlier !== undefined && earlier !== target)
             await getInstance()
               .switchChain({ chainId: earlier, from: target })
               .catch(() => undefined)
           throw error
         })
         connects.send({ attempt, type: 'connect.end' })
-        disconnects.send({ type: 'connection.start' })
-        // wagmi reads `change` only once `connect` returns, so a session that another tab saves
-        // during the call, such as at an overlapping sign-in, connects in place of the call's own.
-        const held = addressOf(context!.session.get()) ?? address
+        // wagmi reads `change` only once `connect` returns. Honor a replacement or sign-out
+        // that landed while the account read or a superseded sign-in settled.
+        const session = context!.session.get()
+        if (!session) throw new Accounts.SupersededError()
+        if (
+          'accessKey' in parameters &&
+          parameters.accessKey &&
+          !parameters.isReconnecting
+        ) {
+          const snapshot = getInstance().session.actor?.getSnapshot()
+          if (snapshot && !InternalSession.machines.localGrant(snapshot))
+            throw new Accounts.SupersededError()
+        }
+        const held = addressOf(session) ?? address
+        disconnects.send({ action, type: 'connection.start' })
         return {
           accounts: withCapabilities
             ? [{ address: held, capabilities: {} }]
@@ -2244,23 +2500,27 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           if (held && stale) disconnects.send({ type: 'connection.start' })
           throw error
         }
+        if (!context!.session.get()) {
+          const ended = disconnects.getSnapshot().matches('settled')
+          disconnects.send({ type: 'signOut.end' })
+          if (
+            !ended &&
+            machines.needsCleanup(disconnects.getSnapshot(), subscribed())
+          )
+            endConnection()
+          return
+        }
+        // A sign-in that commits during the sign-out holds a new session, which stays connected.
         const stale = machines.stale(disconnects.getSnapshot())
         disconnects.send({ type: 'signOut.finish' })
-        // A sign-in that commits during the sign-out holds a new session, which stays connected.
-        if (context!.session.get()) {
-          if (stale) disconnects.send({ type: 'connection.start' })
-        } else endConnection()
+        if (stale) disconnects.send({ type: 'connection.start' })
       },
       getAccounts,
       getChainId,
-      getClient: (parameters = {}) =>
-        settle(() =>
-          ownAccount(
-            getInstance().viem({
-              chainId: parameters.chainId ?? getInstance().chain.get(),
-            }),
-          ),
-        ),
+      async getClient(parameters = {}) {
+        const chainId = parameters.chainId ?? (await getChainId())
+        return ownAccount(getInstance().viem({ chainId }))
+      },
       getInstance: () =>
         settle(() => getInstance() as tempoId.Instance<plugins>),
       /**
@@ -2294,6 +2554,13 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       },
       onDisconnect,
       setup() {
+        // createConfig installs its connect handler immediately before setup, before the
+        // connector is visible to consumers. With no identifiable handler, retry cleanup.
+        const connect = config.emitter._emitter.listeners('connect').at(-1)
+        if (connect && !disconnects.getSnapshot().context.connect) {
+          disconnects.send({ connect, type: 'listeners.setup' })
+          trackActions(connect)
+        }
         // In a browser, the instance preloads its sign-in as it is created. A server render creates
         // none, since it has no page origin for the client ID. wagmi does not await `setup`, so a
         // failed creation, such as for a duplicate plugin, throws again at the first call instead.
@@ -2505,6 +2772,7 @@ export namespace machines {
    * | `idle`       | Holds no connection of this connector                         |                       |
    * | `connected`  | Follows the instance's session                                |                       |
    * | `clearing`   | Holds no connection while `disconnect` signs out              | `signingOut`          |
+   * | `settled`    | Ended by a successful call while another sign-out is pending  | `signingOut`          |
    * | `signingOut` | Holds the account of the session that the sign-out ended      | `signingOut`, `stale` |
    * | `held`       | Holds the account of the session that a failed sign-out ended | `stale`               |
    * | `expired`    | Ended at the expiry of the session's access keys              | `resumable`           |
@@ -2512,10 +2780,47 @@ export namespace machines {
    */
   export const disconnect = setup({
     actions: {
-      /** Ends wagmi's connection and the providers' sessions. The connector provides it. */
-      end: () => {},
+      /** Counts actions that have not yet entered the connector. */
+      announce: assign((args) => ({ announced: args.context.announced + 1 })),
+      /** Claims the announcement before any validation or async work that can reject. */
+      consume: assign((args) => ({
+        announced: Math.max(0, args.context.announced - 1),
+      })),
       /** Counts a sign-out that settled. */
       finish: assign((args) => ({ runs: args.context.runs - 1 })),
+      /** Tracks each config by its callbacks, not by when its connector promise settled. */
+      register: assign((args) => {
+        assertEvent(args.event, 'listeners.register')
+        const { active, handler } = args.event
+        const others = args.context.handlers.filter(
+          (entry) =>
+            entry.connect !== handler.connect &&
+            (active.includes(entry.connect) ||
+              active.includes(entry.disconnect)),
+        )
+        return {
+          awaiting: Math.max(
+            0,
+            args.context.awaiting - Number(args.event.action),
+          ),
+          handlers: [...others, handler],
+        }
+      }),
+      /** Acknowledges that wagmi removed this connection. */
+      remove: assign({ removed: true }),
+      /** A new connection has not been removed. */
+      reset: assign((args) => {
+        assertEvent(args.event, 'connection.start')
+        return {
+          awaiting: args.context.awaiting + Number(args.event.action === true),
+          removed: false,
+        }
+      }),
+      /** Records wagmi's connect handler before consumers can subscribe. */
+      setup: assign((args) => {
+        assertEvent(args.event, 'listeners.setup')
+        return { connect: args.context.connect ?? args.event.connect }
+      }),
       /** Counts a sign-out that started. */
       start: assign((args) => ({ runs: args.context.runs + 1 })),
     },
@@ -2536,13 +2841,36 @@ export namespace machines {
       events: {} as disconnect.Event,
     },
   }).createMachine({
-    context: { runs: 0 },
+    context: {
+      announced: 0,
+      awaiting: 0,
+      connect: undefined,
+      handlers: [],
+      removed: false,
+      runs: 0,
+    },
     id: 'disconnect',
     initial: 'idle',
+    on: {
+      'action.announce': { actions: 'announce' },
+      'action.consume': { actions: 'consume' },
+      'connection.removed': { actions: 'remove' },
+      'connection.start': { actions: 'reset' },
+      'listeners.register': { actions: 'register' },
+      'listeners.setup': { actions: 'setup' },
+    },
     states: {
       clearing: {
         on: {
-          'connection.start': { target: 'signingOut' },
+          'connection.start': { actions: 'reset', target: 'signingOut' },
+          'signOut.end': [
+            {
+              actions: 'finish',
+              guard: 'last',
+              target: 'idle',
+            },
+            { actions: 'finish', target: 'settled' },
+          ],
           'signOut.fail': [
             { actions: 'finish', guard: 'last', target: 'idle' },
             { actions: 'finish' },
@@ -2563,9 +2891,8 @@ export namespace machines {
         },
       },
       expired: {
-        entry: 'end',
         on: {
-          'connection.start': { target: 'connected' },
+          'connection.start': { actions: 'reset', target: 'connected' },
           'session.change': { guard: 'addressed', target: 'idle' },
           'session.clear': { target: 'lapsed' },
           'signOut.start': { actions: 'start', target: 'clearing' },
@@ -2574,7 +2901,7 @@ export namespace machines {
       },
       held: {
         on: {
-          'connection.start': { target: 'connected' },
+          'connection.start': { actions: 'reset', target: 'connected' },
           'session.change': [
             { guard: 'addressed', target: 'connected' },
             { target: 'idle' },
@@ -2585,20 +2912,47 @@ export namespace machines {
       },
       idle: {
         on: {
-          'connection.start': { target: 'connected' },
+          'connection.start': { actions: 'reset', target: 'connected' },
           'signOut.start': { actions: 'start', target: 'clearing' },
         },
       },
       lapsed: {
         on: {
-          'connection.start': { target: 'connected' },
+          'connection.start': { actions: 'reset', target: 'connected' },
           'session.change': { guard: 'addressed', target: 'idle' },
           'signOut.start': { actions: 'start', target: 'clearing' },
         },
         tags: ['resumable'],
       },
+      settled: {
+        on: {
+          'connection.start': { actions: 'reset', target: 'signingOut' },
+          'signOut.end': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.fail': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.finish': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.start': { actions: 'start' },
+        },
+        tags: ['signingOut'],
+      },
       signingOut: {
         on: {
+          'signOut.end': [
+            {
+              actions: 'finish',
+              guard: 'last',
+              target: 'idle',
+            },
+            { actions: 'finish', target: 'settled' },
+          ],
           'signOut.fail': [
             { actions: 'finish', guard: 'last', target: 'held' },
             { actions: 'finish' },
@@ -2617,6 +2971,16 @@ export namespace machines {
   export declare namespace disconnect {
     /** The machine's context. */
     type Context = {
+      /** Announced actions whose delegates have not entered the connector. */
+      announced: number
+      /** Successful config delegates whose results can still install handlers. */
+      awaiting: number
+      /** Wagmi's initial connect handler, if setup observed it. */
+      connect: (() => void) | undefined
+      /** The callbacks of the configs that use this connector. */
+      handlers: readonly Handlers[]
+      /** Whether wagmi received the disconnect and its handler no longer follows it. */
+      removed: boolean
       /** The sign-outs of `disconnect` in progress. */
       runs: number
     }
@@ -2624,6 +2988,32 @@ export namespace machines {
     /** An event of a connector. */
     type Event =
       | {
+          /** Wagmi announced an action, or its delegate entered the connector. */
+          type: 'action.announce' | 'action.consume'
+        }
+      | {
+          /** Whether a config action registered this pair, rather than its setup callback. */
+          action: boolean
+          /** The current connect and disconnect listeners of the shared emitter. */
+          active: readonly object[]
+          /** The callbacks of the config that registered. */
+          handler: Handlers
+          /** A possible config handler subscribed to disconnect. */
+          type: 'listeners.register'
+        }
+      | {
+          /** The handler that wagmi installed before setup. */
+          connect: () => void
+          /** Setup observed wagmi's connect handler. */
+          type: 'listeners.setup'
+        }
+      | {
+          /** Wagmi received the disconnect and its handler no longer follows it. */
+          type: 'connection.removed'
+        }
+      | {
+          /** Whether the connector returned a result for an identified config action. */
+          action?: boolean | undefined
           /** wagmi connected this connector here, at a `connect`, a `reconnect`, or a sign-in. */
           type: 'connection.start'
         }
@@ -2649,6 +3039,10 @@ export namespace machines {
           type: 'session.expire'
         }
       | {
+          /** A sign-out succeeded and no session remains. */
+          type: 'signOut.end'
+        }
+      | {
           /** The sign-out of a `disconnect` call rejected, and the instance holds no session. */
           type: 'signOut.fail'
         }
@@ -2660,6 +3054,14 @@ export namespace machines {
           /** A `disconnect` call started its sign-out. */
           type: 'signOut.start'
         }
+
+    /** A config's stable callback identities. */
+    type Handlers = {
+      /** The setup callback that the config removes when connecting. */
+      connect: object
+      /** The callback that follows the active connection. */
+      disconnect: object
+    }
 
     /** A running machine. */
     type Actor = ActorRefFrom<typeof disconnect>
@@ -2676,6 +3078,14 @@ export namespace machines {
   /** Returns whether a failed sign-out of `disconnect` left wagmi connected without a session. */
   export function held(snapshot: disconnect.Snapshot) {
     return snapshot.matches('held')
+  }
+
+  /** Returns whether wagmi still needs cleanup, including when it reinstalled its handlers after removal. */
+  export function needsCleanup(
+    snapshot: disconnect.Snapshot,
+    following: boolean,
+  ) {
+    return !snapshot.context.removed || following
   }
 
   /**

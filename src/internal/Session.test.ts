@@ -4,6 +4,7 @@
  * decisions of the runner. `Accounts.test.ts` runs the same machine through the instance, against the harness.
  * @module
  */
+import * as Accounts from '../Accounts.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as Esbuild from 'esbuild'
@@ -51,10 +52,10 @@ describe('machines.session', () => {
     /** The shortest paths of the machine's graph, which the graph tests share. */
     let shortest: ReturnType<typeof getShortestPaths<typeof machines.session>>
     const paths = () => shortest
-    // The traversal takes about 30 seconds on a CI runner, so the hook allows twice that.
+    // The traversal takes more than 30 seconds on a CI runner.
     beforeAll(() => {
       shortest = getShortestPaths(machines.session, traversal)
-    }, 60_000)
+    }, 120_000)
 
     test('reaches every status along its shortest paths', () => {
       const all = paths()
@@ -1782,6 +1783,119 @@ describe('machines.session', () => {
         })
 
         expect(result).toBe(expected)
+      })
+  })
+
+  describe('supersedes', () => {
+    const organization = {
+      id: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB',
+      role: 'member',
+    } as const
+    /** The renewal's session, which kept the expired session's organization. */
+    const kept = Session.from({
+      ...renewed,
+      user: { ...renewed.user!, organization },
+    })
+    /** A sign-in of the same user that named no organization, during the renewal. */
+    const switched = Session.from({ ...renewed, accessToken: 'switched' })
+    /** A refresh of the held session, which keeps its organization. */
+    const refreshed = Session.from({ ...kept, accessToken: 'refreshed' })
+    const base = {
+      held: kept,
+      implicit: true,
+      latest: kept,
+      renewed: undefined,
+      session: renewed,
+    } as const
+    const cases = [
+      ['the held session', {}, false],
+      ['an empty store', { latest: undefined }, false],
+      ["another user's sign-in", { latest: other }, true],
+      [
+        'a refresh of the held session, with no renewal',
+        { latest: refreshed },
+        false,
+      ],
+      [
+        'a sign-in that switched the organization during a renewal',
+        { held: undefined, latest: switched, renewed: expired, session: kept },
+        true,
+      ],
+      [
+        'the same switch, for a call that names its organization',
+        {
+          held: undefined,
+          implicit: false,
+          latest: switched,
+          renewed: expired,
+          session: kept,
+        },
+        false,
+      ],
+      [
+        'the renewed session itself',
+        { held: undefined, latest: expired, renewed: expired, session: kept },
+        false,
+      ],
+    ] as const
+
+    for (const [name, overrides, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        expect(machines.supersedes({ ...base, ...overrides })).toBe(expected)
+      })
+  })
+
+  describe('organization', () => {
+    const organization = {
+      id: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB',
+      role: 'member',
+    } as const
+    /** The expired account's address, as the session stores it. */
+    const address = '0x8C3b5d0e2A4f6B1c9D7e3F5a0B2c4D6e8F1a3B5c'
+    /** An expired session of the organization, whose account the renewal may name. */
+    const member = Session.from({
+      ...expired,
+      address,
+      user: { ...expired.user!, organization },
+    })
+    const base = {
+      account: undefined,
+      organization: undefined,
+      renewed: member,
+    } as const
+    const cases = [
+      ['a renewal that names no account', {}, organization.id],
+      [
+        'a renewal of the expired account, in another letter case',
+        { account: address.toLowerCase() as `0x${string}` },
+        organization.id,
+      ],
+      [
+        'a renewal of another account',
+        { account: '0x1111111111111111111111111111111111111111' },
+        undefined,
+      ],
+      [
+        'a renewal that names another organization',
+        { organization: 'org_7Hq2LmN9pR4sT6vW8xY0zA1b' },
+        'org_7Hq2LmN9pR4sT6vW8xY0zA1b',
+      ],
+      [
+        'a renewal that names none, as `null`',
+        { organization: null },
+        undefined,
+      ],
+      ['a call that renews no session', { renewed: undefined }, undefined],
+      [
+        'a renewal of a session of no organization',
+        { renewed: expired },
+        undefined,
+      ],
+    ] as const
+
+    for (const [name, overrides, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        expect(machines.organization({ ...base, ...overrides })).toBe(expected)
       })
   })
 
@@ -3786,6 +3900,33 @@ describe('machines.session', () => {
         { at: 2, local: true, signedIn: 1, signOut: true, stored: renewed },
         false,
       ],
+      [
+        "a sign-out without everywhere on a local store that holds no session, such as during this tab's sign-in",
+        { at: 2, connects: true, local: true, signedIn: 1, signOut: true },
+        false,
+      ],
+      [
+        "a sign-out without everywhere on a local store that holds no session, through the store's connect",
+        {
+          at: 2,
+          connected: true,
+          connects: true,
+          local: true,
+          signedIn: 1,
+          signOut: true,
+        },
+        true,
+      ],
+      [
+        'a sign-out without everywhere on a local store without connect that holds no session, such as from an instance in the same page',
+        { at: 2, local: true, signedIn: 1, signOut: true },
+        true,
+      ],
+      [
+        'a sign-out with everywhere on a local store that holds no session',
+        { at: 2, everywhere: true, local: true, signedIn: 1, signOut: true },
+        true,
+      ],
     ] as const
 
     for (const [name, options, expected] of cases)
@@ -3793,6 +3934,8 @@ describe('machines.session', () => {
         const result = machines.signsOut({
           at: undefined,
           connected: undefined,
+          connects: undefined,
+          everywhere: undefined,
           local: undefined,
           logout: undefined,
           signedIn: 0,
@@ -3801,6 +3944,72 @@ describe('machines.session', () => {
         })
 
         expect(result).toBe(expected)
+      })
+  })
+
+  describe('storedGrant', () => {
+    const cases = [
+      ['same identifier', 'a', 'a', false, false],
+      ['same identifier on another chain', 'a', 'a', true, false],
+      ['new identifier for the same account', 'a', 'b', false, true],
+      ['first identified grant', undefined, 'a', false, true],
+      ['legacy refresh', undefined, undefined, false, false],
+      ['legacy account switch', undefined, undefined, true, true],
+      ['refresh from an older writer', 'a', undefined, false, false],
+      ['account switch from an older writer', 'a', undefined, true, true],
+    ] as const
+
+    for (const [name, previous, id, switched, adopted] of cases)
+      test(name, () => {
+        const grant = machines.storedGrant(
+          { grant: { id: previous, source: 'local', version: 1 }, version: 1 },
+          id,
+          switched,
+        )
+
+        expect(grant.id === id).toMatchInlineSnapshot(`true`)
+        if (adopted) {
+          expect(grant.source).toMatchInlineSnapshot(`"adopted"`)
+          expect(grant.version).toMatchInlineSnapshot(`2`)
+        } else {
+          expect(grant.source).toMatchInlineSnapshot(`"local"`)
+          expect(grant.version).toMatchInlineSnapshot(`1`)
+        }
+      })
+  })
+
+  describe('localGrant and granted', () => {
+    const cases = [
+      ['unchanged local grant', 'local', 1],
+      ['new local grant', 'local', 2],
+      ['unchanged adopted grant', 'adopted', 1],
+      ['new adopted grant', 'adopted', 2],
+    ] as const
+
+    for (const [name, source, version] of cases)
+      test(name, () => {
+        const actor = createActor(machines.session).start()
+        actor.send({
+          grant: { id: 'first', source, version: 1 },
+          session: renewed,
+          type: 'set',
+        })
+        const started = actor.getSnapshot()
+        actor.send({
+          grant: { id: version === 1 ? 'first' : 'second', source, version },
+          session: renewed,
+          type: 'set',
+        })
+        const snapshot = actor.getSnapshot()
+        const local = machines.localGrant(snapshot)
+        const completion = machines.granted(snapshot, started)
+
+        if (source === 'local') expect(local).toMatchInlineSnapshot(`true`)
+        else expect(local).toMatchInlineSnapshot(`false`)
+        if (version === 1) expect(completion).toMatchInlineSnapshot(`undefined`)
+        else if (source === 'local')
+          expect(completion).toMatchInlineSnapshot(`"local"`)
+        else expect(completion).toMatchInlineSnapshot(`"adopted"`)
       })
   })
 
@@ -4108,6 +4317,58 @@ describe('machines.session', () => {
 })
 
 describe('create', () => {
+  test('recognizes only a later sign-in after a failed session handoff', async () => {
+    const name = 'tempo-id:session'
+    const backing = Store.memory()
+    const options = {
+      chainId: () => 42431,
+      enabled: true,
+      name,
+      signOut: () => Promise.resolve(),
+      store: backing,
+    }
+    const failure = Promise.withResolvers<void>()
+    const reader = create({
+      ...options,
+      store: Store.from({
+        getItem: (key) => backing.getItem(key),
+        removeItem: (key) => backing.removeItem(key),
+        async setItem(key, value) {
+          const record = value as {
+            state?: { session?: { accessToken?: string } }
+          }
+          if (key === name && record.state?.session?.accessToken === 'other')
+            await failure.promise
+          await backing.setItem(key, value)
+        },
+      }),
+    })
+    const writer = create(options)
+    const issued = Date.now()
+    const session = (token: string, index: number) =>
+      Session.from({
+        accessToken: token,
+        expiresAt: issued + 60000 + index,
+        receivedAt: issued + index,
+        refreshToken: token,
+        user: { email: 'user@example.org', id: 'user_1' },
+      })
+    await reader.load()
+    await writer.change().commit(session('other', 2))
+    await reader.change().commit(session('held', 1))
+    await expect.poll(() => reader.get()?.accessToken).toBe('other')
+    const started = reader.actor!.getSnapshot()
+
+    failure.reject(new Error('store unavailable'))
+    await expect.poll(() => reader.get()?.accessToken).toBe('held')
+    const rolledBack = machines.granted(reader.actor!.getSnapshot(), started)
+    await reader.change().commit(session('next', 3))
+    const completed = machines.granted(reader.actor!.getSnapshot(), started)
+
+    expect(completed).toMatchInlineSnapshot(`"local"`)
+    expect(rolledBack).toMatchInlineSnapshot(`undefined`)
+  })
+
   test('reads the store again at a load after a failed preload with `retry`', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
@@ -5716,6 +5977,131 @@ describe('create', () => {
       )
       .toEqual({ afterExpiry: 'signedOut' })
   }, 30_000)
+
+  test("reads the rotations beside the session at another instance's refresh, and takes no lock to revoke the rotated refresh token", async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const shared = Store.memory()
+    const reads: string[] = []
+    // The other instance's store records its reads, by the suffix of each key.
+    const recorded = Store.from({
+      ...shared,
+      getItem(key) {
+        reads.push(key.slice(name.length) || 'session')
+        return shared.getItem(key)
+      },
+    })
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        fetch: () =>
+          Promise.resolve(
+            Response.json({
+              access_token: 'access-1',
+              expires_in: 3600,
+              refresh_token: 'refresh-1',
+              token_type: 'Bearer',
+            }),
+          ),
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await shared.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-0',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = create(shared)
+    const other = create(recorded)
+    await Promise.all([accounts.session.get(), other.session.get()])
+    reads.length = 0
+
+    await accounts.session.refresh()
+
+    await expect
+      .poll(async () => (await other.session.get())?.accessToken)
+      .toBe('access-1')
+    // One round reads both, in either order.
+    await expect.poll(() => reads.toSorted()).toEqual([':rotated', 'session'])
+  })
+
+  test("revokes the refresh token that an adoption of another instance's session without one drops, after a refresh withdraws its pending rotation of it", async () => {
+    const name = 'tempo-id:session'
+    const backing = Store.memory()
+    const revoked: string[] = []
+    let withdraws = false
+    const options = {
+      chainId: () => 1337,
+      enabled: true,
+      name,
+      signOut: async (
+        session: Session.Any | undefined,
+        options?: { onRevoked?: (() => Promise<void>) | undefined },
+      ) => {
+        if (!session?.refreshToken) return
+        revoked.push(session.refreshToken)
+        await options?.onRevoked?.()
+      },
+      store: backing,
+    }
+    // Another context's refresh withdraws its pending rotation, as it sent no request, right after
+    // the instance reads the rotations beside the session that it adopts.
+    const instance = create({
+      ...options,
+      store: Store.from({
+        ...backing,
+        async getItem(key) {
+          const value = await backing.getItem(key)
+          if (key === `${name}:rotated` && withdraws) {
+            withdraws = false
+            await backing.setItem(key, [])
+          }
+          return value
+        },
+      }),
+    })
+    await instance.change().commit(
+      Session.from({
+        accessToken: 'access-0',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-0',
+        user: { email: 'user_1@example.org', id: 'user_1' },
+      }),
+    )
+    await backing.setItem(`${name}:rotated`, [
+      {
+        at: Date.now(),
+        from: Hash.sha256(Bytes.fromString('refresh-0'), { as: 'Hex' }),
+        id: 'pending-1',
+        sentAt: Date.now(),
+      },
+    ])
+    // Another context saves another user's session, which holds no refresh token.
+    await backing.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-1',
+          expiresAt: Date.now() + 3_600_000,
+          user: { email: 'user_2@example.org', id: 'user_2' },
+        }),
+      },
+      version: 0,
+    })
+    const post = backing.connect!(name, () => {})
+    withdraws = true
+
+    post({ at: Date.now() })
+
+    await expect.poll(() => instance.get()?.user?.id).toBe('user_2')
+    await expect.poll(() => revoked).toEqual(['refresh-0'])
+  })
 })
 
 describe('toChain', () => {

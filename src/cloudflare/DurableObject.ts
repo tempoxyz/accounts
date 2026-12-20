@@ -299,8 +299,13 @@ export function sessions<env>(
     #store = Store.durableObject(this.ctx.storage)
     /** The configuration of `config`, which the first call reads and concurrent calls share. */
     #configured: Promise<sessions.Config> | undefined
+    /** A session belongs to the transport origin, even when Workers differ on the public issuer. */
+    #operations = new Map<
+      string,
+      ReturnType<typeof BackendSessions.operations>
+    >()
     /**
-     * The sessions in the object's storage, for each origin of a Tempo ID, which the first call of
+     * The sessions in the object's storage, for each transport and issuer of a Tempo ID, which the first call of
      * the origin creates. Without a `url` of `config`, each Worker's `url` names the origin, so the
      * object never reads a session of one Worker's Tempo ID for a Worker of another. An alarm needs
      * none.
@@ -389,6 +394,12 @@ export function sessions<env>(
       return Rpc.wrap(async () =>
         (await this.#unchecked(options)).link(options),
       )
+    }
+
+    // The holds of each key run one at a time, also of the instances of other isolates. A hold ends
+    // when `hold` settles, or when the call of its isolate ends, which rejects `hold`.
+    lock(options: { key: string }, hold: () => Promise<void>) {
+      return Rpc.wrap(() => this.#store.lock!(options.key, () => hold()))
     }
 
     removeItem(options: { key: string }) {
@@ -559,13 +570,22 @@ export function sessions<env>(
       // A `config` can name `scope` or `url` as `undefined`, such as from an unset binding, so
       // each falls back to the Worker's instance.
       const url = configured.url ?? tempoIdUrl
+      const issuer = configured.issuer ?? call.issuer
       const origin = new URL(Accounts.from({ clientId, url }).url).origin
+      const key = JSON.stringify([
+        origin,
+        issuer ? new URL(issuer).origin : origin,
+      ])
       // No await follows the read, so concurrent calls of the origin share one instance.
-      const existing = this.#instances.get(origin)
+      const existing = this.#instances.get(key)
       if (existing) return existing
+      const operations =
+        this.#operations.get(origin) ?? BackendSessions.operations()
+      this.#operations.set(origin, operations)
       const auth = Accounts.create({
         ...configured,
         clientId,
+        issuer,
         scope: configured.scope ?? scope,
         url,
       }).config
@@ -575,11 +595,12 @@ export function sessions<env>(
         // Each index lives in its own object, so `end` in a session object has none to update.
         sessions: BackendSessions.create(auth, {
           indexes: false,
+          operations,
           store: this.#store,
         }),
         url: auth.url,
       }
-      this.#instances.set(origin, instance)
+      this.#instances.set(key, instance)
       return instance
     }
 
@@ -607,7 +628,7 @@ export declare namespace sessions {
    * The Durable Object class, whose instances serve the RPC methods of {@link Instance}. The
    * Worker's entry exports the class under the name of its binding. The Worker deploys the class
    * with the package, since an object of an earlier release lacks `discard`, `getItem`, `issue`,
-   * `removeItem`, `setItem`, and `take`.
+   * `lock`, `removeItem`, `setItem`, and `take`.
    */
   type Class<env> = new (
     ctx: never,
@@ -697,6 +718,15 @@ export declare namespace sessions {
     link: (
       options: Call<BackendSessions.link.Options>,
     ) => Promise<Rpc.Result<BackendSessions.link.ReturnType>>
+    /**
+     * Calls `hold` once each earlier hold of `key` in the object settles, and resolves when
+     * `hold` settles. A hold whose isolate ends releases the lock, since its call of `hold`
+     * rejects.
+     */
+    lock: (
+      options: { key: string },
+      hold: () => Promise<void>,
+    ) => Promise<Rpc.Result<void>>
     /** Deletes the object's entry at `key`. */
     removeItem: (options: { key: string }) => Promise<Rpc.Result<void>>
     /** Stores a session from a sign-in without a redirect, such as a SIWE session. */
@@ -757,6 +787,8 @@ export declare namespace sessions {
    * instance, which `Sessions.durableObject` sends with each call.
    */
   type Call<options> = options & {
+    /** The Worker's public token issuer, unless the object configures its own. */
+    issuer?: string | undefined
     /**
      * The thumbprint of the DPoP key of the Worker's instance (RFC 7638). The object refuses a call
      * that issues or uses tokens if `config` holds another DPoP key, or none. A call that ends a
@@ -779,11 +811,17 @@ export declare namespace sessions {
 
   /**
    * The app's configuration: the client authentication that only a backend holds, and its URLs.
-   * Without `url` or `scope`, the object uses the `url` or the `scope` of the Worker's instance.
+   * Without `issuer`, `url` or `scope`, the object uses the Worker's corresponding setting.
    */
   type Config = Pick<
     Accounts.create.Options,
-    'clientAssertion' | 'clientSecret' | 'dpop' | 'fetch' | 'scope' | 'url'
+    | 'clientAssertion'
+    | 'clientSecret'
+    | 'dpop'
+    | 'fetch'
+    | 'issuer'
+    | 'scope'
+    | 'url'
   >
 
   namespace end {

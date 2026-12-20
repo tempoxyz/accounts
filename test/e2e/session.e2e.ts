@@ -85,6 +85,53 @@ function grants(target: BrowserContext | Page) {
 }
 
 test.describe('session', () => {
+  test('reports the authorization rejection to the error boundary', async ({
+    capture,
+    page,
+  }) => {
+    await test.step('shows a rejection without a reason on mount', async () => {
+      await page.goto(`${url}?preload=0&reauthorize=reject`)
+
+      await expect(page.locator('#failure')).toHaveText(
+        '{"message":"undefined","name":null}',
+      )
+      await capture('restore failed')
+    })
+
+    await test.step('shows the rejected function without calling it as a state updater', async () => {
+      await page.goto(`${url}?preload=0&reauthorize=reject-function`)
+
+      await expect(page.locator('#failure')).toHaveText(
+        JSON.stringify({ message: String(String), name: null }),
+      )
+      await capture('rejected function')
+    })
+  })
+
+  test('releases dropped instances on a shared memory store', async ({
+    capture,
+    page,
+  }) => {
+    await page.goto(`${passive}&store=memory&preload=0`)
+    await test.step('drops the peers after they open their channels', async () => {
+      expect(
+        (await Playwright.run(page, { name: 'Drop instances' })).value,
+      ).toBe(20)
+      await capture('dropped')
+    })
+
+    await test.step('keeps no session reader alive through a channel', async () => {
+      await expect
+        .poll(async () => {
+          await page.requestGC()
+          return (await Playwright.run(page, { name: 'Count live readers' }))
+            .value
+        })
+        .toBe(0)
+      await capture('collected')
+    })
+  })
+
   test('restores the session at a page load with no request for tokens', async ({
     capture,
     code,
@@ -557,6 +604,46 @@ test.describe('session', () => {
     })
   })
 
+  test('resends an iframe Blob after the API refuses a DPoP token', async ({
+    capture,
+    code,
+    email,
+    errors,
+    page,
+  }) => {
+    await page.goto(
+      `${Apps.web.url}${Apps.web.paths.custom}?accessKey=false&dpop=1`,
+    )
+    const session = await Playwright.signIn_custom(page, { code, email })
+    expect(session.state).toBe('fulfilled')
+    const refreshes = grants(page)
+    const uploads: string[] = []
+    await page.route(`${Apps.web.url}/notes`, (route) => {
+      const request = route.request()
+      uploads.push(
+        `${request.headers().dpop ? 'DPoP' : 'Bearer'} ${request.method()} ${request.postData()}`,
+      )
+      if (uploads.length === 1)
+        return route.fulfill({
+          headers: { 'www-authenticate': 'DPoP error="invalid_token"' },
+          status: 401,
+        })
+      return route.fulfill({ status: 204 })
+    })
+
+    await test.step('refreshes once and sends the same bytes again', async () => {
+      const result = await Playwright.run(page, {
+        name: 'Upload an iframe Blob',
+      })
+
+      expect(refreshes).toEqual(['refresh_token'])
+      expect(uploads).toEqual(['DPoP POST note', 'DPoP POST note'])
+      expect(result.value).toBe(204)
+      expect(errors.splice(0)).toEqual([expect.stringContaining('401')])
+      await capture('uploaded')
+    })
+  })
+
   test('refuses the dialog’s tokens for an app that requires DPoP to an instance with no DPoP key', async ({
     capture,
     code,
@@ -766,6 +853,46 @@ test.describe('useSession', () => {
 
       await expect(page.locator('#history')).toHaveText('pending signedOut')
       await capture('signed out')
+    })
+  })
+
+  test('retries the session check on a mount after HTTP 408', async ({
+    capture,
+    errors,
+    page,
+  }) => {
+    const checks: string[] = []
+    await page.route(`${TempoId.url}/v1/auth/session`, (route) => {
+      checks.push(route.request().method())
+      const headers = {
+        'access-control-allow-credentials': 'true',
+        'access-control-allow-origin': Apps.web.url,
+      }
+      if (checks.length === 1) return route.fulfill({ headers, status: 408 })
+      return route.fulfill({ headers, json: { user: null } })
+    })
+    await page.clock.install()
+
+    await test.step('stays signed out after the timeout', async () => {
+      await page.goto(`${url}?preload=0`)
+
+      await expect(page.locator('#history')).toHaveText('pending signedOut')
+      expect(errors.splice(0)).toEqual([expect.stringContaining('408')])
+      await capture('signed out')
+    })
+
+    await test.step('checks once more only when a reader mounts', async () => {
+      await page.clock.runFor(30_001)
+      expect(checks).toEqual(['GET'])
+      await Playwright.run(page, {
+        name: 'Mount a reader without a session call',
+      })
+
+      await expect(page.locator('#history')).toHaveText(
+        'pending signedOut pending signedOut',
+      )
+      expect(checks).toEqual(['GET', 'GET'])
+      await capture('checked again')
     })
   })
 

@@ -31,6 +31,7 @@ import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Callback from '../internal/Callback.js'
+import type * as Claim from '../internal/Claim.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import * as Payment from '../internal/PaymentFields.js'
 import * as Popup from '../internal/Popup.js'
@@ -94,6 +95,8 @@ export class PageRequiredError extends Error {
           return "No browser window, and no plugin sends payments: the payment page opens only from a page. Outside a page, add the `viem` plugin, so the session's access key sends the payment."
         if (options.scopes === false)
           return "No browser window: the payment page opens only from a page. Outside a page, the session's access key makes only the calls that its scopes allow, so this payment needs a sign-in for an access key whose scopes allow it."
+        if (options.token === false)
+          return "No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, and its limits leave out the payment's token, so this payment needs a sign-in for an access key whose limits name the token."
         return "No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, within its limits and before its expiry, so a payment above them needs a sign-in for an access key that holds it."
       })(),
       options.cause === undefined ? undefined : { cause: options.cause },
@@ -125,6 +128,12 @@ export declare namespace PageRequiredError {
      * payment. Defaults to `true`.
      */
     sender?: boolean | undefined
+    /**
+     * Whether the access key's limits name the payment's token. If they do not, the message of the
+     * payment page names a sign-in for an access key whose limits name the token, since no amount
+     * of the token sends. Defaults to `true`.
+     */
+    token?: boolean | undefined
   }
 }
 
@@ -147,6 +156,99 @@ const payDialog = {
   skeleton: 'payment',
   text: 'Continue in a Tempo ID window to pay.',
 } as const
+
+/**
+ * Completes a claim of an account: submits the signature of the claim's `digest` by the program's
+ * owner key, and Tempo ID broadcasts the transaction that hands the account to the user's passkey.
+ * The request sends no credential, since the signature authorizes it.
+ *
+ * @throws {Accounts.RequestError} With `claim_expired` when the claim is unknown, completed, or past
+ *   its expiry. Its `claim` holds a fresh claim when only the transaction expired.
+ * @throws {Accounts.RequestError} With `invalid_signature` when the signature is not the owner key's.
+ * @throws {Accounts.RequestError} With `claim_conflict` when the chain no longer holds the claimed
+ *   configuration.
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the request receives no
+ *   response, such as offline.
+ * @throws {Error} With the reason of `signal` once it aborts, or an `AbortError` where the
+ *   platform's `AbortSignal` has no `reason`.
+ *
+ * @example
+ * ```ts
+ * const digest = await Claim.verify(result.claim, grant.claim)
+ * const signature = await owner.sign({ hash: digest })
+ * const receipt = await Actions.account.claim(auth, { id: result.claim.id, signature })
+ * // { accessKey: { address: '0x…', expiry: 1767225600 }, account: '0x…', chainId: 4217, transactionHash: '0x…' }
+ * ```
+ */
+export async function claim(
+  auth: Config,
+  options: claim.Options,
+): Promise<claim.ReturnType> {
+  // A request without a response, such as offline, throws `server_error` with status 0.
+  const offline = Api.answered(auth, {
+    message:
+      'The claim received no response. Check the connection, and submit the claim again.',
+  })
+  const { signal } = options
+  // An abort rejects with the signal's reason. React Native's `AbortSignal` has no `reason`.
+  const aborted = (error: unknown) => {
+    if (!signal?.aborted) throw error
+    throw signal.reason !== undefined
+      ? signal.reason
+      : Object.assign(new Error('The claim was aborted.'), {
+          name: 'AbortError',
+        })
+  }
+  const body = await Api.json<claim.Response>(
+    await Api.post(offline, '/v1/account/claim', {
+      credentials: 'omit',
+      json: { id: options.id, signature: options.signature },
+      signal,
+    }).catch(aborted),
+  ).catch(aborted)
+  return {
+    accessKey: body.access_key ?? undefined,
+    account: body.account,
+    chainId: body.chain_id,
+    transactionHash: body.transaction_hash ?? undefined,
+  }
+}
+
+export declare namespace claim {
+  type Options = {
+    /** The pending claim's ID. */
+    id: Claim.Pending['id']
+    /** The owner key's signature of the claim's `digest`, serialized. */
+    signature: `0x${string}`
+    /**
+     * Aborts the request, and rejects with the signal's reason. Tempo ID may have received the
+     * signature already, so a later poll can still return the tokens.
+     */
+    signal?: AbortSignal | undefined
+  }
+
+  /** What `POST /v1/account/claim` returns. */
+  type Response = {
+    access_key: { address: `0x${string}`; expiry: number } | null
+    account: `0x${string}`
+    chain_id: number
+    transaction_hash: `0x${string}` | null
+  }
+
+  type ReturnType = {
+    /** The access key that the claim kept, or `undefined` for a claim without one. */
+    accessKey: { address: `0x${string}`; expiry: number } | undefined
+    /** The claimed account, which the user's passkey now owns. */
+    account: `0x${string}`
+    /** The chain of the account. */
+    chainId: number
+    /**
+     * The hash of the transaction that handed over the account. `undefined` when the chain holds no
+     * transaction of this signature, such as for a sponsored claim that Tempo ID recovered.
+     */
+    transactionHash: `0x${string}` | undefined
+  }
+}
 
 /**
  * Returns the connection of the app and the user of `accessToken`, at `GET /v1/connection`: the app,
@@ -184,6 +286,7 @@ export async function connection(
       headers: await Api.tokenHeaders(auth, {
         accessToken: options.accessToken,
         method: 'GET',
+        tempoId: true,
         url,
       }),
       // A redirect would send the access token to another origin.
@@ -267,6 +370,7 @@ export async function disconnect(
       headers: await Api.tokenHeaders(auth, {
         accessToken: options.accessToken,
         method: 'POST',
+        tempoId: true,
         url: new URL(path, auth.url),
       }),
       json: { client_id: auth.clientId },
@@ -377,6 +481,7 @@ export async function get(
             headers: await Api.tokenHeaders(auth, {
               accessToken: options.accessToken,
               method: 'GET',
+              tempoId: true,
               url,
             }),
           }
@@ -459,10 +564,10 @@ export declare namespace get {
  * popup opens only within one. A page that sends `Cross-Origin-Opener-Policy: same-origin` severs
  * its handle to the popup, so a popup's call stays pending until `signal` aborts.
  *
- * @throws {RequestError} `invalid_request` with the reason `invalid_field` and the field `amount`
- * for an `amount` that is not a decimal above 0 with at most 6 decimal places, and with the field
- * `to` for a `to` that is no address, before any page opens. `invalid_request` for a `memo` over
- * 32 bytes, before any page opens, for a `challenge`
+ * @throws {RequestError} Before any page opens, `invalid_request` with the reason `invalid_field`
+ * names the first invalid field. The `amount` must be a decimal above 0 with at most 6 decimal
+ * places. The recipient `to` must be an address. The optional `memo` must be a string that encodes
+ * 1 to 32 bytes. The call also throws `invalid_request` for a `challenge`
  * that is no Sign-In with Ethereum message for the redirect URI's origin and the payment's chain
  * without resources, and for a return without a transaction hash, an account, or the challenge's
  * signature. `access_denied` when the user rejects the payment. `server_error` with status 0 in a
@@ -471,7 +576,8 @@ export declare namespace get {
  * does not send, such as one above its limits without the `device` plugin's retry, or after its
  * expiry, also when the node refuses it,
  * with the refusal as its `cause`. Its message names that fix: a sign-in for an access key that
- * holds the payment, since the payment page has no redirect.
+ * holds the payment, since the payment page has no redirect. For a token that the access key's
+ * limits leave out, the message names the token.
  * @throws {Accounts.AccessKeyRequiredError} Outside a browser page, when the node refuses the
  *   payment since it holds the session's access key revoked, with the refusal as its `cause`.
  * @throws {OriginError} For a redirect URI on another origin than the page.
@@ -1423,9 +1529,9 @@ export declare namespace unlink {
  *     names.
  *   - `invalid_field`: The access key is revoked, with `field: "address"`. Or a token of `limits`
  *     is one that the access key has no limit of, or appears twice, with `field` on that token. Or
- *     the request names neither `limits` nor `scopes`, or a field is malformed. A negative limit,
- *     with `field` on that limit, and a token that appears twice throw before any request in every
- *     `mode`, so a dialog opens no window.
+ *     a field is malformed. If the request names neither `limits` nor `scopes`, the error names
+ *     `field: "update"`. This omission, a negative limit, and a token that appears twice throw
+ *     before any request in every `mode`, so a dialog opens no window.
  *   - An [access key rule](https://github.com/tempoxyz/id/blob/main/docs/errors.md#access-key-rules),
  *     such as `invalid_recipients`, with `field` on the scope, such as `scopes.0.recipients`.
  *   - `access_key_changing`: Another request changes the same limit or the scopes of the access
@@ -1471,6 +1577,15 @@ export async function updateAccessKey<const mode extends updateAccessKey.Mode>(
     const { accessKey, account, chainId } = options
     // The type parameter follows the caller's `mode`. The union of every mode narrows on it.
     const delivery: updateAccessKey.Options = options
+
+    if (options.limits === undefined && options.scopes === undefined)
+      throw new RequestError({
+        code: 'invalid_request',
+        field: 'update',
+        message: 'Missing access key change. Pass `limits`, `scopes`, or both.',
+        reason: 'invalid_field',
+        status: 0,
+      })
 
     // Tempo ID refuses a negative limit and two limits on one token, so they are refused before any
     // request, and a dialog opens no window, as a sign-in refuses them.

@@ -8,6 +8,7 @@
  */
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Vm from 'node:vm'
 import { decodeJwt, exportJWK, generateKeyPair } from 'jose'
 import { Address, Base64, Hex, Secp256k1, Signature } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
@@ -196,6 +197,37 @@ describe('authorization', () => {
 })
 
 describe('withoutAccessKey', () => {
+  test('throws server_error for a non-string ID token in a headless response', () => {
+    const body = {
+      tokens: {
+        access_token: 'access-token',
+        expires_in: 300,
+        id_token: {},
+        refresh_token: 'refresh-token',
+      },
+    } as unknown as Parameters<typeof Api.withoutAccessKey>[0]
+
+    const error = (() => {
+      try {
+        return Api.withoutAccessKey(body, {
+          clientId: 'app',
+          issuer: 'https://id.example.com',
+        })
+      } catch (error) {
+        const { code, name, status } = error as RequestError
+        return { code, name, status }
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "name": "Accounts.RequestError",
+        "status": 200,
+      }
+    `)
+  })
+
   test('throws server_error with status 200 for a response without tokens', () => {
     const body = {} as unknown as Parameters<typeof Api.withoutAccessKey>[0]
 
@@ -579,7 +611,221 @@ describe('audience', () => {
   })
 })
 
+describe('dpopNonce', () => {
+  for (const space of [' ', '\t']) {
+    test(`reads use_dpop_nonce with ${JSON.stringify(space)} around the challenge separator`, () => {
+      const response = new Response(null, {
+        headers: {
+          'dpop-nonce': 'nonce-1',
+          'www-authenticate': `DPoP error${space}=${space}"use_dpop_nonce"`,
+        },
+        status: 401,
+      })
+
+      const nonce = Api.dpopNonce(response)
+
+      expect(nonce).toMatchInlineSnapshot(`"nonce-1"`)
+    })
+  }
+
+  test('accepts a mixed-case nonce error', () => {
+    const response = new Response(null, {
+      headers: {
+        'dpop-nonce': 'next',
+        'www-authenticate': 'DPoP error=Use_DPoP_Nonce',
+      },
+      status: 401,
+    })
+
+    expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`"next"`)
+  })
+
+  for (const challenge of [
+    'Bearer error=use_dpop_nonce',
+    'DPoP realm="api", Bearer realm="other", error=use_dpop_nonce',
+    'DPoP error="use_dpop_nonce_later"',
+    'DPoP error_description="retry error=use_dpop_nonce"',
+    'DPoP x-error=use_dpop_nonce',
+  ]) {
+    test(`ignores ${challenge}`, () => {
+      const response = new Response(null, {
+        headers: { 'dpop-nonce': 'next', 'www-authenticate': challenge },
+        status: 401,
+      })
+
+      expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`undefined`)
+    })
+  }
+
+  test('reads the error of a DPoP challenge after another scheme', () => {
+    const response = new Response(null, {
+      headers: {
+        'dpop-nonce': 'next',
+        'www-authenticate':
+          'Bearer realm="api", dPoP realm="other", error = use_dpop_nonce',
+      },
+      status: 401,
+    })
+
+    expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`"next"`)
+  })
+
+  test('reads the nonce after a quoted parameter with a comma', () => {
+    const response = new Response(null, {
+      headers: {
+        'dpop-nonce': 'next',
+        'www-authenticate': 'DPoP realm="one, two", error=use_dpop_nonce',
+      },
+      status: 401,
+    })
+
+    expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`"next"`)
+  })
+})
+
+describe('resendable', () => {
+  test('accepts an ArrayBuffer from another realm, such as an iframe', () => {
+    const body: ArrayBuffer = Vm.runInNewContext('new ArrayBuffer(8)')
+
+    expect(Api.resendable(body)).toMatchInlineSnapshot(`true`)
+  })
+
+  test('rejects a stream even with the tag of an ArrayBuffer', () => {
+    const body = new ReadableStream()
+    Object.defineProperty(body, Symbol.toStringTag, { value: 'ArrayBuffer' })
+
+    expect(Api.resendable(body)).toMatchInlineSnapshot(`false`)
+  })
+})
+
 describe('refusesToken', () => {
+  test('ignores a padded error and an unterminated parameter with escaped quotes', async () => {
+    const response = new Response(null, {
+      headers: {
+        'www-authenticate': `DPoP error =${' '.repeat(15_000)}"invalid_dpop_proof", realm="${String.raw`\"`.repeat(2_000)}, error=invalid_token`,
+      },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('skips a comma-filled quoted realm before a padded error parameter', async () => {
+    const response = new Response(null, {
+      headers: {
+        'www-authenticate': `Bearer realm="${','.repeat(15_000)}error=insufficient_scope", error =${' '.repeat(1_000)}invalid_token`,
+      },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
+  test('reads quoted pairs and ignores error text inside other parameters', async () => {
+    const results = []
+    for (const challenge of [
+      String.raw`Bearer error="invalid\_token"`,
+      'Bearer realm="error = invalid_token"',
+      'Bearer error_description="not closed, error=invalid_token',
+      'Bearer x-error = invalid_token',
+      'Bearer error=invalid_token_suffix',
+    ]) {
+      const response = new Response(null, {
+        headers: { 'www-authenticate': challenge },
+        status: 401,
+      })
+      results.push(await Api.refusesToken(response))
+    }
+    expect(results).toMatchInlineSnapshot(`
+      [
+        true,
+        false,
+        false,
+        false,
+        false,
+      ]
+    `)
+  })
+
+  test('reads the JSON refusal when another parameter contains error text', async () => {
+    const response = Response.json(
+      { error: 'invalid_token' },
+      {
+        headers: { 'www-authenticate': 'Bearer realm="error = another"' },
+        status: 401,
+      },
+    )
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
+  for (const space of [' ', '\t']) {
+    test(`reads invalid_token with ${JSON.stringify(space)} around the challenge separator`, async () => {
+      const response = new Response(null, {
+        headers: {
+          'www-authenticate': `DPoP error${space}=${space}"invalid_token"`,
+        },
+        status: 401,
+      })
+
+      const refused = await Api.refusesToken(response)
+
+      expect(refused).toMatchInlineSnapshot(`true`)
+    })
+
+    test(`keeps another challenge error with ${JSON.stringify(space)} around the separator over the body`, async () => {
+      const response = Response.json(
+        { error: 'invalid_token' },
+        {
+          headers: {
+            'www-authenticate': `DPoP error${space}=${space}"insufficient_scope"`,
+          },
+          status: 401,
+        },
+      )
+
+      const refused = await Api.refusesToken(response)
+
+      expect(refused).toMatchInlineSnapshot(`false`)
+    })
+  }
+
+  test('accepts a mixed-case token error', async () => {
+    const response = new Response(null, {
+      headers: { 'www-authenticate': 'Bearer error="Invalid_Token"' },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
+  for (const challenge of [
+    'Bearer error=invalid_token_format',
+    'DPoP error="invalid_token_type"',
+    'DPoP error_description="error=invalid_token, try again"',
+    'DPoP x-error=invalid_token',
+  ]) {
+    test(`keeps the access token for ${challenge}`, async () => {
+      const response = new Response(null, {
+        headers: { 'www-authenticate': challenge },
+        status: 401,
+      })
+
+      expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+    })
+  }
+
+  test('reads the error of a second challenge', async () => {
+    const response = new Response(null, {
+      headers: {
+        'www-authenticate':
+          'Bearer error="insufficient_scope", DPoP error=invalid_token',
+      },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
   test('refuses for a 401 whose challenge names invalid_token', async () => {
     const response = Response.json(
       { error: 'invalid_token' },
@@ -632,6 +878,21 @@ describe('refusesToken', () => {
     )
 
     expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('reads a JSON refusal with a UTF-8 byte order mark without a body stream', async () => {
+    const body = '\uFEFF{"error":"invalid_token"}'
+    const response = new Polyfill.Response(body, {
+      headers: { 'content-type': 'application/json' },
+      status: 401,
+    })
+
+    const refused = await Api.refusesToken(response)
+
+    expect(refused).toMatchInlineSnapshot(`true`)
+    expect(await response.text()).toMatchInlineSnapshot(
+      `"\uFEFF{"error":"invalid_token"}"`,
+    )
   })
 
   test('refuses for a 401 whose JSON body names invalid_token, without a body stream', async () => {
@@ -790,6 +1051,183 @@ describe('user', () => {
       }
     `)
   })
+
+  test('names the issuer setting instead of asking for another sign-in when the issuer differs', () => {
+    const clientId = 'app'
+    const claims = {
+      aud: clientId,
+      exp: Math.floor(Date.now() / 1000) + 60,
+      iss: 'https://id.example.com',
+      sub: 'user',
+    }
+    const payload = Base64.fromString(JSON.stringify(claims), {
+      pad: false,
+      url: true,
+    })
+    const tokens = {
+      accessToken: 'access-token',
+      expiresAt: 0,
+      idToken: `header.${payload}.signature`,
+      refreshToken: 'refresh-token',
+    }
+
+    expect(() =>
+      Api.user(tokens, { clientId, issuer: 'https://proxy.example.com' }),
+    ).toThrowErrorMatchingInlineSnapshot(
+      `[Accounts.RequestError: Invalid ID token: the issuer differs from the expected origin. Check the \`issuer\` and \`url\` settings.]`,
+    )
+  })
+
+  test('requires the issuer, this app alone, and a future expiry at sign-in', () => {
+    const issuer = 'https://id.example.com'
+    const clientId = 'app'
+    const now = Math.floor(Date.now() / 1000)
+    const claims = { aud: clientId, exp: now + 60, iss: issuer, sub: 'user' }
+    const results = [
+      {},
+      { iss: 'https://other.example.com' },
+      { iss: undefined },
+      { aud: undefined },
+      { aud: [clientId, 'other'] },
+      { exp: undefined },
+      { exp: now },
+    ].map((fields) => {
+      const payload = Base64.fromString(
+        JSON.stringify({ ...claims, ...fields }),
+        { pad: false, url: true },
+      )
+      try {
+        return Api.user(
+          {
+            accessToken: 'token',
+            expiresAt: 0,
+            idToken: `e30.${payload}.signature`,
+            refreshToken: 'refresh',
+          },
+          { clientId, issuer },
+        ).id
+      } catch (error) {
+        return (error as RequestError).code
+      }
+    })
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "user",
+        "server_error",
+        "server_error",
+        "server_error",
+        "server_error",
+        "server_error",
+        "server_error",
+      ]
+    `)
+  })
+
+  test('reads the organization of an ID token from org_id and org_role, and none without them', () => {
+    const idToken = (claims: Record<string, unknown>) =>
+      `header.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.signature`
+    const tokens = (claims: Record<string, unknown>) => ({
+      accessToken: 'access-token',
+      expiresAt: 0,
+      idToken: idToken({ email: 'user@example.com', sub: 'user_1', ...claims }),
+      refreshToken: 'refresh-token',
+    })
+
+    const users = [
+      Api.user(
+        tokens({ org_id: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB', org_role: 'member' }),
+      ),
+      Api.user(tokens({})),
+    ]
+
+    expect(users).toMatchInlineSnapshot(`
+      [
+        {
+          "email": "user@example.com",
+          "id": "user_1",
+          "organization": {
+            "id": "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+            "role": "member",
+          },
+        },
+        {
+          "email": "user@example.com",
+          "id": "user_1",
+        },
+      ]
+    `)
+  })
+
+  test('refreshed keeps the user, takes the role in the same organization from a refreshed ID token, and drops an organization that it names no more', () => {
+    const idToken = (claims: Record<string, unknown>) =>
+      `header.${Base64.fromString(JSON.stringify({ email: 'user@example.com', sub: 'user_1', ...claims }), { pad: false, url: true })}.signature`
+    const tokens = (idToken?: string) => ({
+      accessToken: 'access-token',
+      expiresAt: 0,
+      ...(idToken ? { idToken } : {}),
+      refreshToken: 'refresh-token',
+    })
+    const id = 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB'
+    const current = {
+      email: 'user@example.com',
+      id: 'user_1',
+      organization: { id, role: 'member' },
+    } as const
+
+    const results = {
+      changed: Api.refreshed(
+        current,
+        tokens(idToken({ org_id: id, org_role: 'admin' })),
+      ),
+      noIdToken: Api.refreshed(current, tokens()) === current,
+      none: Api.refreshed(current, tokens(idToken({}))),
+      other:
+        Api.refreshed(
+          current,
+          tokens(
+            idToken({
+              org_id: 'org_0000000000000000000000ab',
+              org_role: 'owner',
+            }),
+          ),
+        ) === current,
+      otherUser:
+        Api.refreshed(
+          current,
+          tokens(idToken({ org_id: id, org_role: 'admin', sub: 'user_2' })),
+        ) === current,
+      unknownRole:
+        Api.refreshed(
+          current,
+          tokens(idToken({ org_id: id, org_role: 'billing' })),
+        ) === current,
+      unparsed:
+        Api.refreshed(current, tokens('header.@.signature')) === current,
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "changed": {
+          "email": "user@example.com",
+          "id": "user_1",
+          "organization": {
+            "id": "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+            "role": "admin",
+          },
+        },
+        "noIdToken": true,
+        "none": {
+          "email": "user@example.com",
+          "id": "user_1",
+        },
+        "other": true,
+        "otherUser": true,
+        "unknownRole": true,
+        "unparsed": true,
+      }
+    `)
+  })
+
   test('throws server_error for an ID token whose claims parse to no user', () => {
     const tokens = {
       accessToken: 'access-token',
@@ -853,6 +1291,23 @@ describe('user', () => {
 })
 
 describe('tokens', () => {
+  test('keeps the rotated refresh token and omits a non-string ID token', () => {
+    const response = {
+      access_token: 'access-token',
+      expires_in: 300,
+      id_token: {},
+      refresh_token: 'rotated',
+    } as unknown as Api.TokenResponse
+    const { idToken, refreshToken } = Api.tokens(response)
+
+    expect({ idToken, refreshToken }).toMatchInlineSnapshot(`
+      {
+        "idToken": undefined,
+        "refreshToken": "rotated",
+      }
+    `)
+  })
+
   test('counts expires_in from sentAt, the start of the request that issued the tokens', () => {
     const sentAt = Date.now() - 1_000
 
@@ -941,7 +1396,7 @@ describe('tokens', () => {
 })
 
 describe('tokenHeaders', () => {
-  test("signs a proof with the device's current `iat` for an app's API, and one 60 seconds earlier for Tempo ID", async () => {
+  test("signs a proof with the device's current `iat` for an app's API, and one 60 seconds earlier for Tempo ID, also at another address", async () => {
     const dpop = await Dpop.create()
     const auth = Accounts.from({
       clientId: 'https://app.example.com',
@@ -960,13 +1415,18 @@ describe('tokenHeaders', () => {
 
     const ages = await Promise.all(
       [
-        'https://api.example.com/me',
-        'https://id.example.com/oauth2/userinfo',
-      ].map(async (url) => {
+        { url: 'https://api.example.com/me' },
+        { url: 'https://id.example.com/oauth2/userinfo' },
+        // A route of Tempo ID through another address, such as the sessions' own URL of Tempo ID.
+        {
+          tempoId: true,
+          url: 'https://proxy.example.com/v1/connection/disconnect',
+        },
+      ].map(async (options) => {
         const headers = await Api.tokenHeaders(auth, {
           accessToken,
           method: 'GET',
-          url,
+          ...options,
         })
         const { iat } = decodeJwt(headers.dpop!)
         // A second can pass between the reads. Adding 0 turns the -0 of such a read into 0.
@@ -978,8 +1438,58 @@ describe('tokenHeaders', () => {
       [
         0,
         60,
+        60,
       ]
     `)
+  })
+
+  test('names the path at the issuer in the proof of a request to Tempo ID that `url` reaches at another address, and the URL itself for an API, also at the origin of `url`', async () => {
+    const dpop = await Dpop.create()
+    const auth = Accounts.from({
+      clientId: 'https://app.example.com',
+      dpop,
+      issuer: 'https://id.example.com',
+      url: 'http://127.0.0.1:8787',
+    })
+    const accessToken = [
+      Base64.fromString(JSON.stringify({ alg: 'RS256' }), base64url),
+      Base64.fromString(
+        JSON.stringify({ cnf: { jkt: Dpop.thumbprint(dpop) } }),
+        base64url,
+      ),
+      'signature',
+    ].join('.')
+
+    const proofs = await Promise.all([
+      Api.dpop(auth, { method: 'POST', path: '/oauth2/token' }),
+      // A path that starts with `//` names no other host.
+      ...[
+        'http://127.0.0.1:8787/v1/connection/disconnect?client_id=app',
+        'http://127.0.0.1:8787//api.example.com/me',
+      ].map((url) =>
+        Api.tokenHeaders(auth, {
+          accessToken,
+          method: 'POST',
+          tempoId: true,
+          url,
+        }),
+      ),
+      // An app can serve its own API at the origin of `url`, beside a proxy of Tempo ID.
+      ...['http://127.0.0.1:8787/api/me', 'https://api.example.com/me'].map(
+        (url) => Api.tokenHeaders(auth, { accessToken, method: 'POST', url }),
+      ),
+    ])
+
+    expect(proofs.map((headers) => decodeJwt(headers.dpop!).htu))
+      .toMatchInlineSnapshot(`
+        [
+          "https://id.example.com/oauth2/token",
+          "https://id.example.com/v1/connection/disconnect",
+          "https://id.example.com//api.example.com/me",
+          "http://127.0.0.1:8787/api/me",
+          "https://api.example.com/me",
+        ]
+      `)
   })
 })
 

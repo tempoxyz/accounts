@@ -16,10 +16,10 @@ export type Store = {
    * Adds `listener` for the messages that other instances on the store post at `key`, and returns
    * the function that posts a message to them. Each listener receives each message in a later
    * microtask. The store holds no listener of an instance that the app dropped. An instance's
-   * session posts each saved change through it where no page's `BroadcastChannel` exists, such as in
-   * React Native or Node, so another instance's sign-out empties its session at once.
+   * session posts each saved change through it, so another instance's sign-out empties its session
+   * at once. On a page, the instance posts the change to other tabs through a `BroadcastChannel` too.
    * `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` of `accounts/cloudflare`, the store of `accounts/expo`, and the default store of a `cli:` client ID set it. Absent, an instance outside a page reads another's sign-out only from
-   * the store.
+   * the store. Without `WeakRef`, `Store.memory` omits it.
    */
   connect?:
     | ((
@@ -52,7 +52,7 @@ export type Store = {
    * its session through it, so two instances send one refresh: without Web Locks, such as in React
    * Native, and for a store that is not `local`, such as `Store.redis` that processes share, whose
    * Web Locks span one process only. The `viem` plugin holds it while a transaction carries an
-   * access key's key authorization, so one process registers the access key at a time. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` of `accounts/cloudflare`, and the store of `accounts/expo` set it. Absent, each instance
+   * access key's key authorization, so one process registers the access key at a time. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` and the `store` of `Sessions.durableObject` of `accounts/cloudflare`, and the store of `accounts/expo` set it. Absent, each instance
    * orders only its own writes and refreshes. A lock that a stale holder can lose, such as the lock
    * file of `Store.file` or the lease of `Store.postgres`, passes `fn` a `check`, which throws once
    * another process took the lock over, so the holder writes nothing after it. The lock then runs
@@ -75,6 +75,13 @@ export type Store = {
   private?: boolean | undefined
   /** Deletes the value at `key`. */
   removeItem: (key: string) => Promise<void>
+  /**
+   * Deletes the value at `key` only if it still matches. Resolves with the value it kept, or
+   * `undefined` if none remains. A concurrent write can run `matches` again.
+   */
+  removeItemIf?:
+    | ((key: string, matches: (value: unknown) => boolean) => Promise<unknown>)
+    | undefined
   /**
    * Writes `value` at `key`, without serializing it. A store that expires entries deletes it after
    * `options.expiresAt`, such as with a Durable Object's alarm.
@@ -102,7 +109,8 @@ export type Store = {
    * deletes the entry. The `backend` plugin writes the logout index of each `sid` with it, so
    * concurrent sign-ins of one `sid` on different processes keep each session, in the round trips
    * of a read and a write. The `redirect` plugin removes its sign-out flag with it, so where `update`
-   * is one conditional write, a newer flag of another instance stays. Absent, the plugin keeps the
+   * is one conditional write, a newer flag of another instance stays. On a `local` store, the plugin
+   * also writes the email of each sign-in with it, so a refresh writes no email that the store holds. Absent, the plugin keeps the
    * flag, except in IndexedDB, the default store in a browser, and stores the flag that the sign-in
    * answered, so a later sign-in through `open` asks for a new login only for a newer flag. The guest account's first key pair lands with it, so a stale holder of the lock never replaces a saved one, as does each guest session's revision, so each start ranks later. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, and the store of `accounts/expo` set it.
    */
@@ -116,6 +124,13 @@ export type Store = {
 
 export declare namespace lock {
   type Options = {
+    /**
+     * How long the call may hold an in-memory lock, in milliseconds from acquisition. A waiter
+     * can retire an expired owner even when its Worker request no longer runs. Omit for an
+     * operation that must finish before the next call starts. Other lock implementations may
+     * ignore this option.
+     */
+    lease?: number | undefined
     /**
      * Ends the wait for the lock once it aborts. The `viem` plugin aborts its wait for the lock of a
      * registration once the chain registered its access key.

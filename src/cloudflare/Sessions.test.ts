@@ -3,6 +3,8 @@
  * Miniflare, which runs workerd.
  * @module
  */
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
@@ -72,6 +74,84 @@ async function run(
 // Each test bundles a Worker and starts workerd for it, several at once, which outlasts the default
 // timeout on a loaded machine.
 describe('Sessions.durableObject', { timeout: 30_000 }, () => {
+  test('POST /logout ends a session once when a pending cookie still names its ID', async () => {
+    const result = await run([
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, user: { email: "user@example.com", id: "user_1" } }',
+      'const { id } = await accounts.backend.save({ session })',
+      'const origin = "https://app.example.com"',
+      'const cookie = `__Host-tempo-id.sid=${id}; __Host-tempo-id.pending=${id}`',
+      'names.length = 0',
+      'const response = await accounts.handler.fetch(new Request(`${origin}/api/auth/logout`, { headers: { cookie, origin }, method: "POST" }))',
+      'return Response.json({ calls: names.length, signedIn: !!(await accounts.backend.get({ id })), status: response.status })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "calls": 1,
+        "signedIn": false,
+        "status": 204,
+      }
+    `)
+  })
+
+  test('redeems with the Worker issuer and revokes once for concurrent sign-outs across issuer settings', async () => {
+    const issuer = 'https://public.example.com'
+    const revocations: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/oauth2/revoke') {
+        revocations.push(request.url)
+        response.end('{}')
+        return
+      }
+      const claims = Buffer.from(
+        JSON.stringify({
+          aud: 'app',
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: issuer,
+          sub: 'user',
+        }),
+      ).toString('base64url')
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          access_token: 'access',
+          expires_in: 600,
+          id_token: `e30.${claims}.signature`,
+          refresh_token: 'refresh',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const result = await run([
+      'const create = (issuer) => Accounts.create({',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  issuer,',
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      "  redirectUri: 'https://app.example.com/callback',",
+      `  url: 'http://127.0.0.1:${port}',`,
+      '})',
+      `const worker = create('${issuer}')`,
+      'const { id, url } = await worker.backend.start({ accessKey: false, par: false })',
+      "const state = new URL(url).searchParams.get('state')",
+      'const session = await worker.backend.complete({ id, url: `https://app.example.com/callback?code=1&state=${state}` })',
+      "const other = create('https://other.example.com')",
+      'await Promise.all([worker.backend.end({ id }), other.backend.end({ id })])',
+      'return Response.json(session.user.id)',
+    ])
+    expect(result).toMatchInlineSnapshot(`"user"`)
+    expect(revocations).toMatchInlineSnapshot(`
+      [
+        "/oauth2/revoke",
+      ]
+    `)
+  })
+
   test('behavior: redeems the callback of a sealed start in the object, which holds no stored sign-in', async () => {
     const result = await run([
       'const sealing = Accounts.create({',
@@ -705,6 +785,97 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
           "tag": "second",
         },
         "read": false,
+      }
+    `)
+  })
+
+  test('behavior: the lock of `store` runs the holds of two instances one at a time, as in two isolates', async () => {
+    const result = await run([
+      // Each adapter stands for the instance of another isolate, which shares no memory with the first.
+      "const stores = [0, 1].map(() => Sessions.durableObject(namespace)({ clientId: 'app', scope: 'openid', url: 'http://127.0.0.1:9' }).store)",
+      "const key = 'tempo-id:registration:hold'",
+      // Without `lock`, an instance orders only its own holds, as the `viem` plugin does.
+      'const lock = (store, fn) => (store.lock ? store.lock(key, fn) : fn())',
+      'const log = []',
+      'let release',
+      'const released = new Promise((resolve) => { release = resolve })',
+      'let start',
+      'const started = new Promise((resolve) => { start = resolve })',
+      "const first = lock(stores[0], async () => { log.push('first:start'); start(); await released; log.push('first:end'); return 'first' })",
+      'await started',
+      "const second = lock(stores[1], async () => { log.push('second:start'); return 'second' })",
+      // One round trip to the object, so the second call reaches it before the first hold ends.
+      'await stores[1].getItem(key)',
+      'release()',
+      'const results = await Promise.all([first, second])',
+      "const refused = await lock(stores[1], async () => { throw new TypeError('refused') }).catch((e) => e.name)",
+      'return Response.json({ log, refused, results })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "log": [
+          "first:start",
+          "first:end",
+          "second:start",
+        ],
+        "refused": "TypeError",
+        "results": [
+          "first",
+          "second",
+        ],
+      }
+    `)
+  })
+
+  test('behavior: the lock of `store` rejects with the error of an `fn` that throws synchronously, which keeps its class', async () => {
+    const result = await run([
+      "const store = Sessions.durableObject(namespace)({ clientId: 'app', scope: 'openid', url: 'http://127.0.0.1:9' }).store",
+      "class Refused extends Error { name = 'Refused' }",
+      "const refused = await store.lock('tempo-id:registration:hold', () => { throw new Refused('refused') }).catch((e) => e)",
+      "const next = await store.lock('tempo-id:registration:hold', async () => 'next')",
+      'return Response.json({ instance: refused instanceof Refused, message: refused.message, name: refused.name, next })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "instance": true,
+        "message": "refused",
+        "name": "Refused",
+        "next": "next",
+      }
+    `)
+  })
+
+  test('behavior: an abort ends the wait for the lock of `store`, which runs no `fn` of the waiter', async () => {
+    const result = await run([
+      "const stores = [0, 1].map(() => Sessions.durableObject(namespace)({ clientId: 'app', scope: 'openid', url: 'http://127.0.0.1:9' }).store)",
+      "const key = 'tempo-id:registration:hold'",
+      'const log = []',
+      'let release',
+      'const released = new Promise((resolve) => { release = resolve })',
+      'let start',
+      'const started = new Promise((resolve) => { start = resolve })',
+      "const first = stores[0].lock(key, async () => { log.push('first'); start(); await released })",
+      'await started',
+      'const controller = new AbortController()',
+      "const waiter = stores[1].lock(key, async () => { log.push('waiter') }, { signal: controller.signal })",
+      'await stores[1].getItem(key)',
+      "controller.abort(new Error('gave up'))",
+      'const aborted = await waiter.catch((e) => e.message)',
+      'release()',
+      'await first',
+      "await stores[1].lock(key, async () => { log.push('next') })",
+      'return Response.json({ aborted, log })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "aborted": "gave up",
+        "log": [
+          "first",
+          "next",
+        ],
       }
     `)
   })

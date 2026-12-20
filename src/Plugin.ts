@@ -279,7 +279,11 @@ export type Context = {
      * holds `exclusive`, so the empty write of an expired session takes no lock again.
      */
     load: (options?: {
+      /** Leaves an expired session in the store instead of taking the lock to empty it. */
+      expired?: 'keep' | undefined
       locked?: boolean | undefined
+      /** Runs only when this load starts the initial store read. */
+      onRead?: (() => void) | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * The key of the saved session in the instance's `store`. It names the deployment, the app, the
@@ -293,6 +297,30 @@ export type Context = {
      * `false` without one. Never rejects.
      */
     reads: () => Promise<boolean>
+    /**
+     * Refreshes the session's tokens after an API refused `refusedToken`, which its request read at
+     * `requestedAt`, as `session.fetch` does, and returns the session. The refresh sends no request
+     * if the store holds tokens received after `requestedAt`, such as from a refresh of another
+     * process. Tempo ID did not confirm the grant of those tokens since the refusal, so a caller
+     * that an API refuses again calls once more with `last`. Overlapping calls with one refused
+     * access token share one refresh. Rejects as `session.refresh` does.
+     */
+    recover: (options: {
+      /**
+       * Whether the refresh adopts no tokens that another context received before it, so Tempo ID
+       * checks the grant of the session. Defaults to `false`.
+       */
+      last?: boolean | undefined
+      /** The access token that the API refused. */
+      refusedToken: string
+      /** When the refused request read `refusedToken`, in milliseconds since the epoch. */
+      requestedAt: number
+    }) => Promise<{
+      /** Whether Tempo ID issued the tokens of `session` to this refresh, after the refusal. */
+      received: boolean
+      /** The session after the refresh. Absent without a session. */
+      session: Session.Any | undefined
+    }>
     /**
      * Refreshes the session's tokens after Tempo ID refused its live access token, and returns the
      * session. The call joins a refresh in progress in the instance, which then sends no second
@@ -380,6 +408,8 @@ export type Context = {
      * instance's later sign-in, which runs `afterSignIn`. Never rejects.
      */
     signedOut: () => Promise<boolean>
+    /** Returns the number of sign-outs started, or no version while a sign-out or its hooks run. */
+    signOutVersion?: (() => number | undefined) | undefined
     /**
      * The session's status, as `accounts.session.status` returns it: `pending` before the instance
      * reads its saved session, and while a sign-in runs.

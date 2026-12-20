@@ -4,6 +4,7 @@
  */
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
+import { createHook } from 'node:async_hooks'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs/promises'
 import * as Os from 'node:os'
@@ -17,6 +18,65 @@ import * as Session from '../Session.js'
 import * as File from './File.js'
 
 describe('Store.file', () => {
+  test('behavior: parallel reads of the chain and session open the file once', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const store = File.create(Path.join(directory, 'store.json'))
+    await store.setItem('session', { id: 'first' })
+    let opens = 0
+    const hook = createHook({
+      init(_, type) {
+        if (type === 'FILEHANDLE') opens++
+      },
+    })
+
+    hook.enable()
+    const [chain, session] = await Promise.all([
+      store.getItem('session:chain'),
+      store.getItem('session'),
+    ]).finally(() => hook.disable())
+
+    expect(opens).toMatchInlineSnapshot(`1`)
+    expect(chain).toMatchInlineSnapshot(`undefined`)
+    expect(session).toMatchInlineSnapshot(`
+      {
+        "id": "first",
+      }
+    `)
+  })
+
+  test('behavior: parallel reads of one entry return separate objects', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const store = File.create(Path.join(directory, 'store.json'))
+    await store.setItem('session', { id: 'first' })
+
+    const [first, second] = await Promise.all([
+      store.getItem('session'),
+      store.getItem('session'),
+    ])
+
+    expect(first === second).toMatchInlineSnapshot(`false`)
+  })
+
+  test('behavior: parallel reads of a deeply nested entry both return its value', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const path = Path.join(directory, 'store.json')
+    const store = File.create(path)
+    const nested = '{"child":'.repeat(1_800) + 'null' + '}'.repeat(1_800)
+    await Fs.writeFile(path, '{"session":{"value":' + nested + '}}')
+
+    const [first, second] = await Promise.all([
+      store.getItem('session'),
+      store.getItem('session'),
+    ])
+
+    expect(JSON.stringify(first)).toBe(nested)
+    expect(JSON.stringify(second)).toBe(nested)
+    expect(first === second).toMatchInlineSnapshot(`false`)
+  })
+
   test('behavior: in a Worker with `nodejs_compat`, whose file system each isolate keeps in memory, creation throws NodeRequiredError', async () => {
     // A Worker's `node:fs` writes to memory of its isolate, which other isolates never read and
     // which an eviction drops, so a session there would vanish.
@@ -240,6 +300,32 @@ describe('Store.file', () => {
         true,
       ]
     `)
+  })
+
+  test('behavior: absent keys named constructor and toString create no file on removal or take', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const store = File.create(Path.join(directory, 'store.json'))
+
+    await store.removeItem('constructor')
+    await store.takeItem?.('toString')
+
+    expect(await Fs.readdir(directory)).toMatchInlineSnapshot('[]')
+  })
+
+  test('behavior: a key named __proto__ survives a reopen and a write to another key', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const path = Path.join(directory, 'store.json')
+    const store = File.create(path)
+
+    await store.setItem('session', 'first')
+    await store.setItem('__proto__', 'second')
+    await store.setItem('session', 'third')
+
+    expect(
+      await File.create(path).takeItem?.('__proto__'),
+    ).toMatchInlineSnapshot('"second"')
   })
 
   test('behavior: a removal of an absent entry writes no file, creates no folder, and leaves the file as it was', async () => {
@@ -746,6 +832,22 @@ describe('Store.file', () => {
       ]
     `)
   }, 30_000)
+
+  test('error: an already aborted lock rejects with the signal reason even when the store directory is a file', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const path = Path.join(directory, 'blocked')
+    await Fs.writeFile(path, '')
+    const store = File.create(Path.join(path, 'store.json'))
+    const signal = AbortSignal.abort(new Error('gave up'))
+
+    const result = store.lock!('session', () => Promise.resolve('held'), {
+      signal,
+    })
+
+    const error = await result.catch((error: unknown) => error)
+    expect(error === signal.reason).toMatchInlineSnapshot(`true`)
+  })
 
   test('behavior: an aborted signal ends the wait for the lock that another store of the file holds, which then runs no fn', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))

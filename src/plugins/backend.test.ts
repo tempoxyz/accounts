@@ -25,6 +25,87 @@ import { backend } from './backend.js'
 const redirectUri = 'https://app.example.com/callback'
 
 describe('backend', () => {
+  test('keeps the session another instance saves while a read expires the old session', async () => {
+    const store = Store.memory()
+    const a = instance({ store })
+    const b = instance({ store })
+    const { id } = await a.backend.save({
+      session: session({ expiresAt: Date.now(), expiry: 3600 }),
+    })
+
+    await Promise.all([
+      a.backend.get({ id }),
+      b.backend.save({ id, session: session({ expiry: 3600 }) }),
+    ])
+
+    expect((await a.backend.get({ id }))?.method).toMatchInlineSnapshot(
+      '"tempo-id"',
+    )
+  })
+
+  test('keeps a fresh save between the refresh read and the expiry of its access key', async () => {
+    const base = Store.memory()
+    const peer = instance({ store: base })
+    const id = 'existing_session'
+    const store = Store.from({
+      ...base,
+      async update(key, fn) {
+        await peer.backend.save({ id, session: session({ expiry: 3600 }) })
+        return base.update!(key, fn)
+      },
+    })
+    const accounts = instance({ store })
+    await accounts.backend.save({
+      id,
+      session: session({ expiry: -60, refreshToken: 'refresh-token' }),
+    })
+
+    const read = await accounts.backend.get({ id })
+    const saved = await peer.backend.get({ id })
+
+    expect(read?.method).toBe('tempo-id')
+    expect(saved?.method).toBe('tempo-id')
+  })
+
+  test('stops refresh when the read and the conditional deletion keep finding different expired access keys', async () => {
+    const primary = Store.memory()
+    const replica = Store.memory()
+    const id = 'existing_session'
+    let comparisons = 0
+    const accounts = instance({
+      store: Store.from({
+        ...replica,
+        update(key, fn) {
+          if (++comparisons > 3) throw new Error('Unexpected extra comparison.')
+          return primary.update!(key, fn)
+        },
+      }),
+    })
+    await Promise.all([
+      instance({ store: primary }).backend.save({
+        id,
+        session: session({ expiry: -60, refreshToken: 'primary-token' }),
+      }),
+      accounts.backend.save({
+        id,
+        session: session({ expiry: -60, refreshToken: 'replica-token' }),
+      }),
+    ])
+
+    await expect(
+      accounts.backend.get({ id }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: Session expiry could not confirm the stored session.]`,
+    )
+    expect(comparisons).toMatchInlineSnapshot(`3`)
+    expect(await primary.getItem(`tempo-id:session:${id}`)).toBeDefined()
+
+    await accounts.backend.save({ id, session: session({ expiry: 3600 }) })
+    expect((await accounts.backend.get({ id }))?.method).toMatchInlineSnapshot(
+      `"tempo-id"`,
+    )
+  })
+
   test('returns undefined for a session whose access key expired, and deletes it', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
@@ -63,6 +144,96 @@ describe('backend', () => {
         "reason": "invalid_target",
         "status": 0,
       }
+    `)
+  })
+
+  test('sends organization with a session grant, and rejects tokens without its org_id with organization_membership_required, after the revocation of their refresh token', async () => {
+    const organization = 'org_0123456789abcdefghijklmn'
+    const requests: string[] = []
+    const url = await listen((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        const fields = new URLSearchParams(body)
+        if (request.url === '/oauth2/revoke') {
+          requests.push(`revoke ${fields.get('token')}`)
+          response.end('{}')
+          return
+        }
+        const grant = fields.get('session_grant')
+        requests.push(
+          `token ${fields.get('grant_type')} ${fields.get('organization')} ${grant}`,
+        )
+        const claims = Base64.fromString(
+          JSON.stringify({
+            aud: 'https://app.example.com',
+            email: 'user@example.org',
+            exp: Math.floor(Date.now() / 1000) + 60,
+            iss: url,
+            sub: 'user_1',
+            ...(grant === 'member'
+              ? { org_id: organization, org_role: 'member' }
+              : {}),
+          }),
+          { pad: false, url: true },
+        )
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token',
+            expires_in: 60,
+            id_token: `e30.${claims}.signature`,
+            refresh_token: `refresh-${grant}`,
+          }),
+        )
+      })
+    })
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      clientSecret: 'secret',
+      plugins: [backend({ store: Store.memory() })],
+      url,
+    })
+
+    const member = await accounts.backend.exchange({
+      accessKey: false,
+      grant: 'member',
+      organization,
+    })
+    const error = await accounts.backend
+      .exchange({ accessKey: false, grant: 'earlier', organization })
+      .then(() => undefined)
+      .catch((error: Accounts.RequestError) => error)
+
+    expect(
+      member.session.method === 'tempo-id' && member.session.user.organization,
+    ).toMatchInlineSnapshot(`
+      {
+        "id": "org_0123456789abcdefghijklmn",
+        "role": "member",
+      }
+    `)
+    expect({
+      code: error?.code,
+      meta: error?.meta,
+      reason: error?.reason,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "access_denied",
+        "meta": {
+          "organization": "org_0123456789abcdefghijklmn",
+        },
+        "reason": "organization_membership_required",
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "token urn:tempo:params:oauth:grant-type:session org_0123456789abcdefghijklmn member",
+        "token urn:tempo:params:oauth:grant-type:session org_0123456789abcdefghijklmn earlier",
+        "revoke refresh-earlier",
+      ]
     `)
   })
 
@@ -948,6 +1119,50 @@ describe('backend', () => {
     `)
   })
 
+  test('disconnect names the path at the issuer in the DPoP proof, when `url` reaches Tempo ID at another address', async () => {
+    const dpop = await Dpop.create()
+    const accessToken = boundToken(dpop)
+    const proofs: string[] = []
+    // A proxy of Tempo ID, whose public issuer is `https://id.example.com`.
+    const server = Http.createServer((request, response) => {
+      const proof = String(request.headers.dpop ?? '')
+      const { htu } = JSON.parse(
+        Base64.toString(proof.split('.')[1] ?? ''),
+      ) as { htu?: string | undefined }
+      proofs.push(`${request.method} ${request.url} htu=${htu}`)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end('{"remaining":[]}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop,
+      issuer: 'https://id.example.com',
+      plugins: [backend({ store: Store.memory() })],
+      url: `http://127.0.0.1:${port}`,
+    })
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 3600 }), accessToken },
+    })
+
+    const report = await accounts.backend.disconnect({ id })
+
+    expect({ proofs, report }).toMatchInlineSnapshot(`
+      {
+        "proofs": [
+          "POST /v1/connection/disconnect htu=https://id.example.com/v1/connection/disconnect",
+        ],
+        "report": {
+          "remaining": [],
+        },
+      }
+    `)
+  })
+
   test('ends a session with sid only while the session names that sid, so a session that replaced it under its ID stays', async () => {
     const accounts = instance({ store: Store.memory() })
     const part = (value: unknown) =>
@@ -1630,6 +1845,7 @@ describe('backend', () => {
               return response.end('{"ok":true}')
             }
             response.writeHead(401, {
+              'content-encoding': 'gzip',
               'content-type': 'application/json',
               'dpop-nonce': 'nonce-1',
               'www-authenticate': 'DPoP error="use_dpop_nonce"',
@@ -1672,6 +1888,16 @@ describe('backend', () => {
       const accounts = Accounts.create({
         clientId: 'https://app.example.com',
         dpop,
+        fetch: (async (input, init) => {
+          const response = await fetch(input, init)
+          if (response.status === 401)
+            await expect(
+              response.clone().text(),
+            ).rejects.toThrowErrorMatchingInlineSnapshot(
+              `[TypeError: terminated]`,
+            )
+          return response
+        }) as typeof globalThis.fetch,
         plugins: [
           backend(kind === 'a store' ? { store } : { sessions: adapter }),
         ],
@@ -2297,6 +2523,36 @@ describe('backend', () => {
     `)
   })
 
+  test('start names the organization in the authorization request of a sealed start without an access key', async () => {
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({
+          secret: 'a-secret-of-at-least-32-characters!',
+          store: Store.memory(),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+
+    const { sealed, url } = await accounts.backend.start({
+      accessKey: false,
+      organization: 'org_7Hq2LmN9pR4sT6vW8xY0zA1b',
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+
+    expect({
+      organization: new URL(url).searchParams.get('organization'),
+      sealed: typeof sealed,
+    }).toMatchInlineSnapshot(`
+      {
+        "organization": "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+        "sealed": "string",
+      }
+    `)
+  })
+
   test('complete redeems no sealed start of another app with the same secret, and sends no request', async () => {
     const secret = 'a-secret-of-at-least-32-characters!'
     const [first, second] = [
@@ -2328,6 +2584,36 @@ describe('backend', () => {
       )
 
     expect(error).toMatchInlineSnapshot(`"Accounts.PendingNotFoundError"`)
+  })
+
+  test('complete names the lifetime of a sign-in with `funding` in Accounts.PendingNotFoundError after a denial', async () => {
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id, url } = await accounts.backend.start({
+      accessKey: false,
+      funding: { amount: '5' },
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+    const callback = `https://app.example.com/callback?error=access_denied&state=${state}`
+
+    const denied = await accounts.backend.complete({ id, url: callback }).then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.code,
+    )
+    const again = await accounts.backend.complete({ id, url: callback }).then(
+      () => undefined,
+      (error: Error) => error.message,
+    )
+
+    expect(denied).toMatchInlineSnapshot(`"access_denied"`)
+    expect(again).toMatchInlineSnapshot(
+      `"No sign-in in progress for this session ID, or it started more than 10 minutes ago, or 20 with a funding hint. Start the sign-in again."`,
+    )
   })
 
   test('complete redeems no callback of a redirect in progress under an ID that is no session ID', async () => {
@@ -2495,6 +2781,102 @@ describe('backend', () => {
         "requests": [
           "/oauth2/token",
         ],
+      }
+    `)
+  })
+
+  test('session.get(request) returns undefined, and keeps the session, when another DPoP key binds its tokens', async () => {
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop: await Dpop.create(),
+      plugins: [backend({ store })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id } = await accounts.backend.save({
+      session: {
+        ...session({ expiresAt: 0, expiry: 60, refreshToken: 'refresh-token' }),
+        accessToken: boundToken(await Dpop.create()),
+      },
+    })
+    const request = new Request('https://app.example.com/', {
+      headers: { cookie: `__Host-tempo-id.sid=${id}` },
+    })
+
+    // The refusal repeats at each read, as `GET /auth/session` reads it, so the page shows a sign-in.
+    const read = await accounts.session
+      .get(request)
+      .catch((error: Error) => error.name)
+
+    expect({
+      read,
+      stored: Boolean(await store.getItem(`tempo-id:session:${id}`)),
+    }).toMatchInlineSnapshot(`
+      {
+        "read": undefined,
+        "stored": true,
+      }
+    `)
+  })
+
+  test('session.get(request) throws for a refresh that receives HTTP 408, keeps the session, and returns it at the next read', async () => {
+    const requests: string[] = []
+    // A proxy times out the first refresh, and the next refresh passes.
+    const url = await listen((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      if (requests.length === 1) {
+        response.writeHead(408)
+        response.end()
+        return
+      }
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token-2',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-2',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store })],
+      url,
+    })
+    const { id } = await accounts.backend.save({
+      session: session({
+        expiresAt: 0,
+        expiry: 60,
+        refreshToken: 'refresh-token',
+      }),
+    })
+    const request = () =>
+      new Request('https://app.example.com/', {
+        headers: { cookie: `__Host-tempo-id.sid=${id}` },
+      })
+
+    const first = await accounts.session
+      .get(request())
+      .catch((error: Accounts.RequestError) => `${error.name} ${error.status}`)
+    const stored = Boolean(await store.getItem(`tempo-id:session:${id}`))
+    const second = await accounts.session.get(request())
+
+    expect({
+      first,
+      requests,
+      second: second?.method,
+      stored,
+    }).toMatchInlineSnapshot(`
+      {
+        "first": "Accounts.RequestError 408",
+        "requests": [
+          "POST /oauth2/token",
+          "POST /oauth2/token",
+        ],
+        "second": "tempo-id",
+        "stored": true,
       }
     `)
   })

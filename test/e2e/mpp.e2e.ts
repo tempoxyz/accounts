@@ -4,7 +4,8 @@
  * challenge. The cases cover a charge that the merchant broadcasts and one that the page
  * broadcasts, a proof of the account, the maximum of a call, which rejects before a signature, a
  * charge above the limit of the access key, which Tempo ID's payment page pays from the account, a
- * charge whose challenge follows another tab's sign-out, and one
+ * charge whose challenge follows another tab's sign-out, a backend's charge after a reverted charge
+ * that registered the access key, and one
  * in each mode whose transaction waits for its fill at a sign-out, which reject too, the screen for
  * a charge above the limit that remains, a session that pays each request with a voucher of one
  * channel, and a subscription that the merchant charges after one approval. Each case reads the
@@ -15,9 +16,10 @@ import type { Page } from '@playwright/test'
 import { Accounts, Session, Store } from 'accounts'
 import { mpp } from 'accounts/mpp'
 import { viem } from 'accounts/plugins'
+import { Credential } from 'mppx'
 import { Mppx, Store as MppxStore, tempo } from 'mppx/server'
 import { Address, Secp256k1 } from 'ox'
-import { KeyAuthorization } from 'ox/tempo'
+import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import { createClient, http, parseUnits } from 'viem'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
@@ -590,6 +592,218 @@ test.describe('mpp', () => {
           `mpp.LimitError: The charge of 0.6 exceeds the access key's limit of <left> left for token ${pathUsd}. Sign in with an access key whose limit covers the charge.`,
         ])
         await capture('rejected with LimitError')
+      })
+    })
+
+    test('attaches no key authorization to the charge after a charge whose transaction registered the access key and reverted', async ({
+      capture,
+      page,
+    }) => {
+      // The charge spends the whole limit, and the network fee in the same token exceeds it, so its
+      // transaction lands and reverts. The chain still applies its key authorization.
+      const owner = generatePrivateKey()
+      await Chain.fund({ address: privateKeyToAddress(owner) })
+      const session = backendSession({ limit: parseUnits('1', 6), owner })
+      // The JSON-RPC methods that the payer sends to the node.
+      const methods: string[] = []
+      const charge = merchant({
+        recipient: privateKeyToAddress(generatePrivateKey()),
+      })
+      // Whether the transaction of each credential carries the key authorization.
+      const carried: boolean[] = []
+      const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const header = new Request(input, init).headers.get('authorization')
+        if (header) {
+          const signed = Credential.deserialize<{ signature: `0x${string}` }>(
+            header,
+          ).payload.signature as TxEnvelopeTempo.Serialized
+          carried.push(!!TxEnvelopeTempo.deserialize(signed).keyAuthorization)
+        }
+        return charge(input, init)
+      }) as typeof globalThis.fetch
+      const payer = Accounts.create({
+        chain: Chain.chain.id,
+        clientId: 'https://app.example.com',
+        plugins: [
+          viem({
+            transport: http(Chain.rpcUrl, {
+              async onFetchRequest(request) {
+                const body = (await request.clone().json()) as
+                  | { method: string }
+                  | readonly { method: string }[]
+                for (const entry of Array.isArray(body) ? body : [body])
+                  methods.push(entry.method)
+              },
+            }),
+          }),
+          mpp({ fetch }),
+        ],
+        store: Store.memory(),
+      }).mpp({ session })
+
+      await test.step('rejects a charge of the whole limit with LimitError, and the chain holds the access key', async () => {
+        const outcome = await payer.fetch('https://merchant.test/1').then(
+          (response) => String(response.status),
+          (error: Error) => error.name,
+        )
+        await show(page, [outcome])
+
+        expect(outcome).toBe('mpp.LimitError')
+        // The transaction carried the key authorization, and the node holds the access key, where
+        // it returns the zero address for one that it does not hold.
+        expect(carried[0]).toBe(true)
+        const metadata = await Chain.accessKey({
+          accessKey: session.accessKey.keyAuthorization.keyId!,
+          address: session.accessKey.account,
+        })
+        expect(metadata.isRevoked).toBe(false)
+        expect(
+          Address.isEqual(
+            metadata.address,
+            session.accessKey.keyAuthorization.keyId!,
+          ),
+        ).toBe(true)
+        await capture('rejected with LimitError')
+      })
+
+      await test.step('pays a charge of 0.5 with one fill, which attaches no key authorization', async () => {
+        carried.length = 0
+        methods.length = 0
+        const response = await payer.fetch('https://merchant.test/0.5')
+        await show(page, [String(response.status)])
+
+        expect(response.status).toBe(200)
+        expect(carried).toEqual([false])
+        // A fill that attaches the key authorization again fails with `KeyAlreadyExists`, and Viem
+        // fills a second time.
+        expect(
+          methods.filter((method) => method === 'eth_fillTransaction'),
+        ).toEqual(['eth_fillTransaction'])
+        await capture('paid 0.5')
+      })
+    })
+
+    test('attaches the key authorization of a new access key to one charge at a time across instances on one store', async ({
+      capture,
+      page,
+    }) => {
+      // The instances of a Node or Worker server's requests share one `Store.memory`. Each pays
+      // its first charge with the same access key, which the chain does not hold yet. The node
+      // keeps one transaction that carries the key authorization, so only one may carry it.
+      const owner = generatePrivateKey()
+      await Chain.fund({ address: privateKeyToAddress(owner) })
+      const session = backendSession({ owner })
+      const store = Store.memory()
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const charge = merchant({ recipient })
+      // Whether the transaction of each credential carries the key authorization.
+      const carried: boolean[] = []
+      const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const header = new Request(input, init).headers.get('authorization')
+        if (header) {
+          const signed = Credential.deserialize<{ signature: `0x${string}` }>(
+            header,
+          ).payload.signature as TxEnvelopeTempo.Serialized
+          carried.push(!!TxEnvelopeTempo.deserialize(signed).keyAuthorization)
+        }
+        return charge(input, init)
+      }) as typeof globalThis.fetch
+      const payers = [0, 1, 2].map(() =>
+        Accounts.create({
+          chain: Chain.chain.id,
+          clientId: 'https://app.example.com',
+          plugins: [viem({ transport: http(Chain.rpcUrl) }), mpp({ fetch })],
+          store,
+        }).mpp({ session }),
+      )
+
+      await test.step('pays one charge of 0.1 from each of three instances at once', async () => {
+        const started = Date.now()
+        const statuses = await Promise.all(
+          payers.map(async (payer) => {
+            const response = await payer.fetch('https://merchant.test/0.1')
+            return response.status
+          }),
+        )
+        const elapsed = Date.now() - started
+        await show(page, statuses.map(String))
+
+        expect(statuses).toEqual([200, 200, 200])
+        expect(carried.filter(Boolean)).toEqual([true])
+        await expect
+          .poll(() => Chain.balance({ address: recipient, token: pathUsd }))
+          .toBe(parseUnits('0.3', 6))
+        // A dropped transaction holds its send for about 20 seconds.
+        expect(elapsed).toBeLessThan(10_000)
+        expect(
+          await Chain.accessKey({
+            accessKey: session.accessKey.keyAuthorization.keyId!,
+            address: session.accessKey.account,
+          }),
+        ).toMatchObject({ isRevoked: false })
+        await capture('paid from each instance')
+      })
+    })
+
+    test('releases a canceled registration wait and pays the next charge on the shared store', async ({
+      capture,
+      page,
+    }) => {
+      const owner = generatePrivateKey()
+      await Chain.fund({ address: privateKeyToAddress(owner) })
+      const session = backendSession({ owner })
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const fetch = merchant({ recipient })
+      const memory = Store.memory()
+      const release = Promise.withResolvers<void>()
+      const queued = Promise.withResolvers<AbortSignal>()
+      // Hold the real store lock ahead of the canceled payment, so it cannot fill by chance.
+      const waiting = Store.from({
+        ...memory,
+        lock(key, fn, options) {
+          if (key.endsWith(':hold')) {
+            void memory.lock!(key, () => release.promise)
+            queued.resolve(options!.signal!)
+          }
+          return memory.lock!(key, fn, options)
+        },
+      })
+      const payer = (store: Store.Store) =>
+        Accounts.create({
+          chain: Chain.chain.id,
+          clientId: 'https://app.example.com',
+          plugins: [viem({ transport: http(Chain.rpcUrl) }), mpp({ fetch })],
+          store,
+        }).mpp({ session })
+
+      await test.step('cancels the queued charge before the store lock opens', async () => {
+        const controller = new AbortController()
+        const canceled = payer(waiting).fetch('https://merchant.test/0.6', {
+          signal: controller.signal,
+        })
+        const result = Promise.allSettled([canceled])
+        try {
+          const lock = await queued.promise
+          controller.abort()
+          await expect.poll(() => lock.aborted).toBe(true)
+          expect(await result).toMatchObject([
+            { status: 'rejected', reason: controller.signal.reason },
+          ])
+        } finally {
+          release.resolve()
+        }
+        await show(page, ['canceled'])
+        await capture('canceled before filling')
+      })
+
+      await test.step('settles only the next charge on the chain', async () => {
+        const response = await payer(memory).fetch('https://merchant.test/0.1')
+        expect(response.status).toBe(200)
+        await expect
+          .poll(() => Chain.balance({ address: recipient, token: pathUsd }))
+          .toBe(parseUnits('0.1', 6))
+        await show(page, [String(response.status)])
+        await capture('next charge paid')
       })
     })
 

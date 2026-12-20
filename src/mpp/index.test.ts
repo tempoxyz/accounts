@@ -3,6 +3,7 @@
  * named account outside a page, which the payer refuses before any request.
  * @module
  */
+import { AbortController as NativeAbortController } from 'abort-controller'
 import { PGlite } from '@electric-sql/pglite'
 import Esbuild from 'esbuild'
 import { Challenge, Credential } from 'mppx'
@@ -36,6 +37,7 @@ import * as Guest from '../actions/guest.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as DefaultAccounts from '../internal/DefaultAccounts.js'
 import * as Dpop from '../internal/Dpop.js'
+import * as Payer from '../internal/mpp/Payer.js'
 import * as Plugin from '../Plugin.js'
 import { backend } from '../plugins/backend.js'
 import { device } from '../plugins/device.js'
@@ -1000,7 +1002,7 @@ describe('mpp', () => {
     )
   })
 
-  test("reads the registration mark of a fixed session's access key from the store of `backend({ store })` without the `viem` plugin", async () => {
+  test("reads only the fixed session's active registration mark from the store of `backend({ store })` without the `viem` plugin", async () => {
     const memory = Store.memory()
     const reads: string[] = []
     const store = Store.from({
@@ -1017,16 +1019,17 @@ describe('mpp', () => {
       url: 'http://127.0.0.1:9',
     })
 
-    // Nothing listens at the URL, so a request that the payer sends rejects with a network error.
-    await accounts
-      .mpp({ session: session({ expiry: 3600 }) })
-      .fetch('http://127.0.0.1:9/fortune')
-      .catch(() => undefined)
+    const owner = Secp256k1.randomPrivateKey()
+    const fixed = Session.from({
+      ...session({ expiry: 3600, owner }),
+      accessKeys: [session({ chainId: 4217, expiry: 3600, owner }).accessKey!],
+    })
 
-    expect(reads.map((key) => key.split(':').slice(0, 2).join(':')))
-      .toMatchInlineSnapshot(`
+    await accounts.mpp({ session: fixed }).fetch('data:text/plain,fortune')
+
+    expect(reads.map((key) => key.split(',')[0])).toMatchInlineSnapshot(`
       [
-        "tempo-id:registered",
+        "tempo-id:registered:[42431",
       ]
     `)
   })
@@ -1099,6 +1102,82 @@ describe('mpp', () => {
     )
 
     expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
+  })
+
+  test.each(['default', 'explicit'] as const)(
+    'adopts a session saved before a %s payer joins an earlier hydration',
+    async (plugin) => {
+      const memory = Store.memory()
+      const started = Promise.withResolvers<void>()
+      const gate = Promise.withResolvers<void>()
+      const store = Store.from({
+        getItem: async (key) => {
+          const snapshot = await memory.getItem(key)
+          if (key === name) {
+            started.resolve()
+            await gate.promise
+          }
+          return snapshot
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      })
+      const accounts =
+        plugin === 'explicit'
+          ? instance({ store })
+          : DefaultAccounts.create({
+              chain: 42431,
+              clientId: 'https://app.example.com',
+              store,
+              url: 'http://127.0.0.1:9',
+            })
+
+      const first = accounts
+        .fetch('data:text/plain,first')
+        .catch((error: Error) => error.name)
+      await started.promise
+      await memory.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const second = accounts.fetch('data:text/plain,second')
+      gate.resolve()
+
+      expect(await first).toMatchInlineSnapshot(`"Accounts.SignedOutError"`)
+      expect(await (await second).text()).toMatchInlineSnapshot(`"second"`)
+    },
+  )
+
+  test('reads the session only at load and under the lock when the first payment finds an expired access key', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      getItem: (key) => {
+        if (key === name) reads.push(key)
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value, options) => memory.setItem(key, value, options),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: -60 }) },
+      version: 0,
+    })
+    const accounts = DefaultAccounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts
+      .fetch('http://127.0.0.1:9/content')
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+    expect(reads.length).toMatchInlineSnapshot(`2`)
   })
 
   test('reads the stored session once before the first request of a session manager of a new instance', async () => {
@@ -1510,6 +1589,24 @@ describe('mpp', () => {
     expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
   })
 
+  test('requires the original active Tempo Account and chain when a payment retries', () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const started = session({ expiry: 3600, owner })
+    const parked = [started.accessKey!]
+    const switched = Session.from({
+      ...session({ chainId: 4217, expiry: 3600 }),
+      accessKeys: parked,
+    })
+    const otherChain = session({ chainId: 4217, expiry: 3600, owner })
+    const otherAccount = session({ expiry: 3600 })
+    const renewed = session({ expiry: 3600, owner })
+
+    expect(Payer.active(switched, started)).toBe(false)
+    expect(Payer.active(otherChain, started)).toBe(false)
+    expect(Payer.active(otherAccount, started)).toBe(false)
+    expect(Payer.active(renewed, started)).toBe(true)
+  })
+
   test('keeps a session manager paying with its access key once a chain switch moves the access key to `accessKeys`', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
@@ -1754,6 +1851,256 @@ describe('mpp', () => {
     `)
   })
 
+  test(
+    'aborts a session manager request while its Postgres read waits for a transaction',
+    { timeout: 30_000 },
+    async () => {
+      const database = new PGlite()
+      onTestFinished(() => database.close())
+      const reads: string[] = []
+      const store = Store.postgres({
+        query: (text, values) => {
+          reads.push(text)
+          return database.query(text, [...values])
+        },
+      })
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const accounts = instance({ store })
+      await accounts.session.get()
+      const manager = accounts.mpp.session()
+      const controller = new AbortController()
+      const errors: unknown[] = []
+
+      // The transaction holds the connection until the request rejects.
+      await database.transaction(async () => {
+        reads.length = 0
+        const request = manager
+          .fetch('http://127.0.0.1:9', {
+            signal: controller.signal,
+          })
+          .catch((error: unknown) => errors.push(error))
+        await expect.poll(() => reads.length).toBe(1)
+        controller.abort(new Error('The request timed out.'))
+
+        await expect.poll(() => errors.length).toBe(1)
+        await request
+        expect(errors).toMatchInlineSnapshot(`
+        [
+          [Error: The request timed out.],
+        ]
+      `)
+      })
+    },
+  )
+
+  test(
+    'aborts the first request of a session manager while the Postgres read of its start waits for a transaction',
+    { timeout: 30_000 },
+    async () => {
+      const database = new PGlite()
+      onTestFinished(() => database.close())
+      const reads: string[] = []
+      const store = Store.postgres({
+        query: (text, values) => {
+          reads.push(text)
+          return database.query(text, [...values])
+        },
+      })
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const accounts = instance({ store })
+      const manager = accounts.mpp.session()
+      const controller = new AbortController()
+      const errors: unknown[] = []
+
+      // The transaction holds the connection until the request rejects.
+      await database.transaction(async () => {
+        reads.length = 0
+        const request = manager
+          .fetch('http://127.0.0.1:9', {
+            signal: controller.signal,
+          })
+          .catch((error: unknown) => errors.push(error))
+        await expect.poll(() => reads.length).toBeGreaterThan(0)
+        controller.abort(new Error('The request timed out.'))
+
+        await expect.poll(() => errors.length).toBe(1)
+        await request
+        expect(errors).toMatchInlineSnapshot(`
+          [
+            [Error: The request timed out.],
+          ]
+        `)
+      })
+    },
+  )
+
+  test('reads the store at the next request of a session manager after its first request aborts during the Postgres read of its start', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const reads: string[] = []
+    const store = Store.postgres({
+      query: (text, values) => {
+        reads.push(text)
+        return database.query(text, [...values])
+      },
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const accounts = instance({ store })
+    const manager = accounts.mpp.session()
+    const controller = new AbortController()
+
+    // The transaction holds the connection until the first request rejects.
+    const first = await database.transaction(async () => {
+      reads.length = 0
+      const request = manager
+        .fetch('http://127.0.0.1:9', { signal: controller.signal })
+        .catch((error: unknown) => error)
+      await expect.poll(() => reads.length).toBeGreaterThan(0)
+      controller.abort(new Error('The request timed out.'))
+      return request
+    })
+    // The start's load then reads the session.
+    await expect.poll(() => accounts.session.get()).toBeDefined()
+    // Another process signs out, with no message to this instance.
+    await store.removeItem(name)
+    const second = await manager
+      .fetch('http://127.0.0.1:9')
+      .catch((error: unknown) => error)
+
+    expect({ first, second }).toMatchInlineSnapshot(`
+      {
+        "first": [Error: The request timed out.],
+        "second": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
+  test('rejects with the abort reason during the first session read without cancelling a concurrent restore', async () => {
+    const controller = new AbortController()
+    const memory = Store.memory()
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        if (key === name) controller.abort(new Error('The request timed out.'))
+        return memory.getItem(key)
+      },
+    })
+    const accounts = instance({ store })
+
+    const [error, restored] = await Promise.all([
+      accounts
+        .fetch('http://mpp.test/proof', { signal: controller.signal })
+        .catch((error: unknown) => error),
+      accounts.session.get(),
+    ])
+
+    expect({ error, restored }).toMatchInlineSnapshot(`
+      {
+        "error": [Error: The request timed out.],
+        "restored": undefined,
+      }
+    `)
+  })
+
+  test('rejects the aborted first request of a session manager with an AbortError for a signal without a reason', async () => {
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const accounts = instance({ store })
+    const manager = accounts.mpp.session()
+    // React Native installs this polyfill as its global `AbortController`.
+    const controller =
+      new NativeAbortController() as unknown as globalThis.AbortController
+    controller.abort()
+
+    const error = await manager
+      .fetch('http://127.0.0.1:9', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[AbortError: The operation was aborted.]`,
+    )
+  })
+
+  test('reads the store at the next request of a session manager after its first request aborts', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const accounts = instance({ store })
+    const manager = accounts.mpp.session()
+
+    const first = await manager
+      .fetch('http://127.0.0.1:9', {
+        signal: AbortSignal.abort(new Error('The request timed out.')),
+      })
+      .catch((error: unknown) => error)
+    // Another process signs out, with no message to this instance.
+    await store.removeItem(name)
+    const second = await manager
+      .fetch('http://127.0.0.1:9')
+      .catch((error: unknown) => error)
+
+    expect({ first, second }).toMatchInlineSnapshot(`
+      {
+        "first": [Error: The request timed out.],
+        "second": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
+  test("sends a session manager's request whose `init` clears the aborted signal of its `Request` with null", async () => {
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const accounts = instance({ store })
+    await accounts.session.get()
+    const manager = accounts.mpp.session()
+    const request = new Request('http://127.0.0.1:9/content', {
+      signal: AbortSignal.abort(new Error('The request timed out.')),
+    })
+
+    // Nothing listens at the URL, so a request that the manager sends rejects with a network error.
+    const error = await manager
+      .fetch(request, { signal: null })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
+  })
+
+  test('ignores the aborted signal of a `Request` whose `init` passes `signal: null`', async () => {
+    const accounts = instance({ store: Store.memory() })
+    const request = new Request('http://mpp.test/proof', {
+      signal: AbortSignal.abort(new Error('The request timed out.')),
+    })
+
+    const error = await accounts
+      .fetch(request, { signal: null })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+  })
+
   test("rejects a charge with the reason of the request's signal when it aborts during a store read that stalls", async () => {
     const memory = Store.memory()
     const controller = new AbortController()
@@ -1875,6 +2222,76 @@ describe('mpp', () => {
     `)
   })
 
+  test("rejects an MCP tool call with an AbortError once its signal without `throwIfAborted` or `reason` aborts during the charge's preparation", async () => {
+    // React Native installs this polyfill as its global `AbortController`.
+    const controller =
+      new NativeAbortController() as unknown as globalThis.AbortController
+    const events: string[] = []
+    // The node aborts the call at the first read of the charge's preparation.
+    const transport = custom({
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string }) {
+        if (!controller.signal.aborted) {
+          events.push(`abort at ${request.method}`)
+          controller.abort()
+        }
+        throw new Error(`The node does not answer ${request.method}.`)
+      },
+    })
+    const store = Store.memory()
+    const accounts = instance({ store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'charge',
+      realm: 'mcp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    // The tool answers each call without a credential with a charge of 0.01.
+    const client = {
+      callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+        if (params._meta?.['org.paymentauth/credential'] !== undefined) {
+          events.push('paid call')
+          return Promise.resolve({ content: [] })
+        }
+        events.push('payment required')
+        return Promise.reject(
+          Object.assign(new Error('Payment Required'), {
+            code: -32042,
+            data: { challenges: [challenge] },
+          }),
+        )
+      },
+    }
+
+    const error = await accounts
+      .mpp()
+      .mcp(client)
+      .callTool({ arguments: {}, name: 'fortune' }, undefined, {
+        signal: controller.signal,
+      })
+      .catch((error: unknown) => error)
+
+    expect({ error, events }).toMatchInlineSnapshot(`
+      {
+        "error": [AbortError: The operation was aborted.],
+        "events": [
+          "payment required",
+          "abort at eth_call",
+        ],
+      }
+    `)
+  })
+
   test("signs and sends no charge of a request in `push` mode once the request's signal aborts during the charge's preparation", async () => {
     const controller = new AbortController()
     const events: string[] = []
@@ -1932,6 +2349,47 @@ describe('mpp', () => {
         "events": [
           "abort at eth_fillTransaction",
         ],
+      }
+    `)
+  })
+
+  test('rejects a charge with an AbortError, and sends no credential, once its signal without `throwIfAborted` or `reason` aborts at the challenge', async () => {
+    // React Native installs this polyfill as its global `AbortController`.
+    const controller =
+      new NativeAbortController() as unknown as globalThis.AbortController
+    const endpoint = server({ amount: '0.01' })
+    const store = Store.memory()
+    // Node's `Request` takes only its own `AbortSignal`, so the endpoint drops the polyfill's. The
+    // request aborts once the endpoint answers it with the challenge.
+    const accounts = instance({
+      fetch: (async (input, init) => {
+        const response = await endpoint.fetch(input, { ...init, signal: null })
+        if (response.status === 402) controller.abort()
+        return response
+      }) as typeof globalThis.fetch,
+      store,
+      transport: fill(),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .mpp()
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect({
+      credentials: endpoint.credentials,
+      error,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [AbortError: The operation was aborted.],
       }
     `)
   })
@@ -3885,6 +4343,41 @@ describe('mpp', () => {
     `)
   })
 
+  test('signs once per request after the API supplies a DPoP nonce', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    let reads = 0
+    const accounts = instance({
+      dpop: {
+        ...dpop,
+        get privateKey() {
+          reads++
+          return dpop.privateKey
+        },
+      },
+      fetch: api.fetch,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+    const payer = accounts.mpp()
+    await payer.fetch('https://api.example.com/notes')
+
+    const before = reads
+    const response = await payer.fetch('https://api.example.com/notes')
+
+    expect({
+      privateKeyReads: reads - before,
+      requests: api.requests.length,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "privateKeyReads": 1,
+        "requests": 3,
+        "status": 200,
+      }
+    `)
+  })
+
   test('refreshes the access token and sends the current nonce from `fetch` to an origin of `identity.scope` that refuses the DPoP nonce and the access token in either order, as `session.fetch` does', async () => {
     const dpop = await Dpop.create()
     // Runs a request against Tempo ID's token endpoint and an API that refuses the first access
@@ -4008,6 +4501,1038 @@ describe('mpp', () => {
           ],
           "status": 200,
         },
+      }
+    `)
+  })
+
+  test('adopts the tokens of another process on `Store.file` from `fetch` to an origin of `identity.scope` that refuses the access token, as `session.fetch` does', async () => {
+    // Runs a request whose refusal arrives after another instance on the same file refreshed the
+    // tokens, as a CLI does beside a server on the user's file.
+    async function run(caller: 'mpp' | 'session') {
+      const requests: string[] = []
+      let origin = ''
+      let version = 1
+      let other: (() => Promise<unknown>) | undefined
+      const token = (version: number) =>
+        [
+          { alg: 'RS256', typ: 'at+jwt' },
+          {
+            aud: [origin],
+            exp: Math.floor(Date.now() / 1000) + 3600,
+            iss: origin,
+            sub: 'user_1',
+            version,
+          },
+        ]
+          .map((part) =>
+            Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+          )
+          .concat('signature')
+          .join('.')
+      const server = Http.createServer((request, response) => {
+        const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+        if (pathname === '/oauth2/token') {
+          version++
+          requests.push(`POST /oauth2/token -> token ${version}`)
+          response.setHeader('content-type', 'application/json')
+          return response.end(
+            JSON.stringify({
+              access_token: token(version),
+              expires_in: 3600,
+              refresh_token: `refresh-token-${version}`,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        const sent = JSON.parse(
+          Base64.toString(
+            request.headers.authorization?.split(' ')[1]?.split('.')[1] ?? '',
+          ),
+        ) as { version: number }
+        requests.push(`${request.method} ${pathname} token ${sent.version}`)
+        if (sent.version !== 1) return response.end('notes')
+        // The other process refreshes before the API answers the refusal.
+        const refreshing = other ?? (() => Promise.resolve())
+        other = undefined
+        // The callback of the server returns nothing, so the answer follows the refresh.
+        void refreshing().then(() => {
+          response.writeHead(401, {
+            'www-authenticate': 'Bearer error="invalid_token"',
+          })
+          response.end()
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+      onTestFinished(
+        () => new Promise<void>((resolve) => server.close(() => resolve())),
+      )
+      const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+      onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+      const path = Path.join(directory, 'store.json')
+      await Store.file(path).setItem(
+        `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+        {
+          state: {
+            session: {
+              ...session({ chainId: 1337, expiry: 3600 }),
+              accessToken: token(1),
+              refreshToken: 'refresh-token-1',
+            },
+          },
+          version: 0,
+        },
+      )
+      const create = () =>
+        Accounts.create({
+          chain: 1337,
+          clientId: 'https://app.example.com',
+          plugins: [
+            viem({ transport: http('http://127.0.0.1:9') }),
+            mpp({ identity: { scope: [origin] } }),
+          ],
+          store: Store.file(path),
+          url: origin,
+        })
+      const accounts = create()
+      const otherAccounts = create()
+      other = () => otherAccounts.session.refresh()
+      await Promise.all([accounts.session.get(), otherAccounts.session.get()])
+
+      const url = `${origin}/notes`
+      const response =
+        caller === 'mpp'
+          ? await accounts.mpp().fetch(url)
+          : await accounts.session.fetch({ url })
+
+      return { requests, status: response.status }
+    }
+
+    const [mppFetch, sessionFetch] = await Promise.all([
+      run('mpp'),
+      run('session'),
+    ])
+
+    expect({ mppFetch, sessionFetch }).toMatchInlineSnapshot(`
+      {
+        "mppFetch": {
+          "requests": [
+            "GET /notes token 1",
+            "POST /oauth2/token -> token 2",
+            "GET /notes token 2",
+          ],
+          "status": 200,
+        },
+        "sessionFetch": {
+          "requests": [
+            "GET /notes token 1",
+            "POST /oauth2/token -> token 2",
+            "GET /notes token 2",
+          ],
+          "status": 200,
+        },
+      }
+    `)
+  })
+
+  test('refreshes once more from `fetch` to an origin of `identity.scope` that refuses the tokens of another process on `Store.file` too, and sends the request again or ends the session at the refusal of its refresh token, as `session.fetch` does', async () => {
+    // Runs a request whose refusal arrives after another instance on the same file refreshed the
+    // tokens. The API refuses the tokens of both versions. With `ended`, Tempo ID then ends the
+    // grant, so it refuses each refresh token too.
+    async function run(caller: 'mpp' | 'session', ended: boolean) {
+      const requests: string[] = []
+      let origin = ''
+      let revoked = false
+      let version = 1
+      let other: (() => Promise<unknown>) | undefined
+      const token = (version: number) =>
+        [
+          { alg: 'RS256', typ: 'at+jwt' },
+          {
+            aud: [origin],
+            exp: Math.floor(Date.now() / 1000) + 3600,
+            iss: origin,
+            sub: 'user_1',
+            version,
+          },
+        ]
+          .map((part) =>
+            Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+          )
+          .concat('signature')
+          .join('.')
+      const server = Http.createServer((request, response) => {
+        const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+        if (pathname === '/oauth2/token') {
+          response.setHeader('content-type', 'application/json')
+          if (revoked) {
+            requests.push('POST /oauth2/token -> invalid_grant')
+            response.statusCode = 400
+            return response.end(JSON.stringify({ error: 'invalid_grant' }))
+          }
+          version++
+          requests.push(`POST /oauth2/token -> token ${version}`)
+          return response.end(
+            JSON.stringify({
+              access_token: token(version),
+              expires_in: 3600,
+              refresh_token: `refresh-token-${version}`,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        if (!request.headers.authorization) {
+          requests.push(`${request.method} ${pathname}`)
+          return response.end()
+        }
+        const sent = JSON.parse(
+          Base64.toString(
+            request.headers.authorization.split(' ')[1]?.split('.')[1] ?? '',
+          ),
+        ) as { version: number }
+        requests.push(`${request.method} ${pathname} token ${sent.version}`)
+        if (sent.version === 3) return response.end('notes')
+        // The other process refreshes before the API answers the refusal, and Tempo ID can end
+        // the grant after it.
+        const refreshing = other ?? (() => Promise.resolve())
+        other = undefined
+        // The callback of the server returns nothing, so the answer follows the refresh.
+        void refreshing().then(() => {
+          revoked = ended
+          response.writeHead(401, {
+            'www-authenticate': 'Bearer error="invalid_token"',
+          })
+          response.end()
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+      onTestFinished(
+        () => new Promise<void>((resolve) => server.close(() => resolve())),
+      )
+      const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+      onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+      const path = Path.join(directory, 'store.json')
+      await Store.file(path).setItem(
+        `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+        {
+          state: {
+            session: {
+              ...session({ chainId: 1337, expiry: 3600 }),
+              accessToken: token(1),
+              refreshToken: 'refresh-token-1',
+            },
+          },
+          version: 0,
+        },
+      )
+      const create = () =>
+        Accounts.create({
+          chain: 1337,
+          clientId: 'https://app.example.com',
+          plugins: [
+            viem({ transport: http('http://127.0.0.1:9') }),
+            mpp({ identity: { scope: [origin] } }),
+          ],
+          store: Store.file(path),
+          url: origin,
+        })
+      const accounts = create()
+      const otherAccounts = create()
+      other = () => otherAccounts.session.refresh()
+      await Promise.all([accounts.session.get(), otherAccounts.session.get()])
+
+      const url = `${origin}/notes`
+      const response =
+        caller === 'mpp'
+          ? await accounts.mpp().fetch(url)
+          : await accounts.session.fetch({ url })
+
+      return {
+        requests,
+        session: accounts.session.status.get().status,
+        status: response.status,
+      }
+    }
+
+    const [mppFetch, sessionFetch, mppEnded, sessionEnded] = await Promise.all([
+      run('mpp', false),
+      run('session', false),
+      run('mpp', true),
+      run('session', true),
+    ])
+
+    expect({ mppEnded, mppFetch, sessionEnded, sessionFetch })
+      .toMatchInlineSnapshot(`
+        {
+          "mppEnded": {
+            "requests": [
+              "GET /notes token 1",
+              "POST /oauth2/token -> token 2",
+              "GET /notes token 2",
+              "POST /oauth2/token -> invalid_grant",
+            ],
+            "session": "signedOut",
+            "status": 401,
+          },
+          "mppFetch": {
+            "requests": [
+              "GET /notes token 1",
+              "POST /oauth2/token -> token 2",
+              "GET /notes token 2",
+              "POST /oauth2/token -> token 3",
+              "GET /notes token 3",
+            ],
+            "session": "signedIn",
+            "status": 200,
+          },
+          "sessionEnded": {
+            "requests": [
+              "GET /notes token 1",
+              "POST /oauth2/token -> token 2",
+              "GET /notes token 2",
+              "POST /oauth2/token -> invalid_grant",
+            ],
+            "session": "signedOut",
+            "status": 401,
+          },
+          "sessionFetch": {
+            "requests": [
+              "GET /notes token 1",
+              "POST /oauth2/token -> token 2",
+              "GET /notes token 2",
+              "POST /oauth2/token -> token 3",
+              "GET /notes token 3",
+            ],
+            "session": "signedIn",
+            "status": 200,
+          },
+        }
+      `)
+  })
+
+  test('refreshes with a request from `fetch` to an origin of `identity.scope` that refuses the access token of the resend at a `use_dpop_nonce` refusal, when another process saved its tokens before the resend read its access token', async () => {
+    const dpop = await Dpop.create()
+    const memory = Store.memory()
+    // Each version of the tokens holds the same access key.
+    const held = session({ chainId: 1337, expiry: 3600 })
+    const requests: string[] = []
+    let key = ''
+    let origin = ''
+    let version = 2
+    // The token of each version binds the instance's DPoP key, and names Tempo ID's origin.
+    const token = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        {
+          aud: [origin],
+          cnf: { jkt: Dpop.thumbprint(dpop) },
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          iss: origin,
+          sub: 'user_1',
+          version,
+        },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+      if (pathname === '/oauth2/token') {
+        version++
+        requests.push(`POST /oauth2/token -> token ${version}`)
+        response.setHeader('content-type', 'application/json')
+        return response.end(
+          JSON.stringify({
+            access_token: token(version),
+            expires_in: 3600,
+            refresh_token: `refresh-token-${version}`,
+            token_type: 'DPoP',
+          }),
+        )
+      }
+      // The revocation of the refresh token that the adoption replaced runs beside the call.
+      if (pathname === '/oauth2/revoke') return response.end()
+      const read = (value: string | undefined) =>
+        JSON.parse(Base64.toString(value?.split('.')[1] ?? '')) as {
+          nonce?: string | undefined
+          version?: number | undefined
+        }
+      const { nonce } = read(request.headers.dpop as string | undefined)
+      const { version: sent } = read(
+        request.headers.authorization?.split(' ')[1],
+      )
+      requests.push(
+        `${request.method} ${pathname} token ${sent} nonce ${nonce}`,
+      )
+      const refuse = (error: string) => {
+        response.writeHead(401, {
+          'dpop-nonce': 'nonce-1',
+          'www-authenticate': `DPoP error="${error}"`,
+        })
+        response.end()
+      }
+      if (sent === 1 && nonce === 'nonce-1') return refuse('invalid_token')
+      if (nonce === 'nonce-1') return response.end('notes')
+      // Another process saves the tokens of version 2 after the request read its access token,
+      // and before the API answers the refusal of the proof.
+      void (async () => {
+        const arrived = Date.now()
+        await expect.poll(() => Date.now()).toBeGreaterThan(arrived)
+        await memory.setItem(key, {
+          state: {
+            session: {
+              ...held,
+              accessToken: token(2),
+              expiresAt: Date.now() + 3_600_000,
+              receivedAt: Date.now(),
+              refreshToken: 'refresh-token-2',
+            },
+          },
+          version: 0,
+        })
+        refuse('use_dpop_nonce')
+      })()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    key = `tempo-id:session:["${origin}","https://app.example.com",1337]`
+    await memory.setItem(key, {
+      state: {
+        session: {
+          ...held,
+          accessToken: token(1),
+          refreshToken: 'refresh-token-1',
+        },
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      dpop,
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: [origin] } }),
+      ],
+      // The store holds no lock and sends no change, as a store of another process.
+      store: Store.from({
+        getItem: (item) => memory.getItem(item),
+        removeItem: (item) => memory.removeItem(item),
+        setItem: (item, value) => memory.setItem(item, value),
+      }),
+      url: origin,
+    })
+    await accounts.session.get()
+
+    const response = await accounts.mpp().fetch(`${origin}/notes`)
+
+    expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes token 1 nonce undefined",
+          "GET /notes token 1 nonce nonce-1",
+          "POST /oauth2/token -> token 3",
+          "GET /notes token 3 nonce nonce-1",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test('sends the tokens of a refresh beside the call from `fetch` to an origin of `identity.scope` that refuses the tokens of another process too, with the current ID token, and rotates the refresh token no more', async () => {
+    const memory = Store.memory()
+    // Each version of the tokens holds the same access key.
+    const held = session({ chainId: 1337, expiry: 3600 })
+    const requests: string[] = []
+    let key = ''
+    let origin = ''
+    let release: () => void = () => {}
+    const released = new Promise<void>((resolve) => (release = resolve))
+    let version = 2
+    const jwt = (typ: string, version: number) =>
+      [
+        { alg: 'RS256', typ },
+        {
+          aud: [origin],
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          iss: origin,
+          sub: 'user_1',
+          version,
+        },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+      if (pathname === '/oauth2/token') {
+        version++
+        requests.push(`POST /oauth2/token -> token ${version}`)
+        response.setHeader('content-type', 'application/json')
+        return response.end(
+          JSON.stringify({
+            access_token: jwt('at+jwt', version),
+            expires_in: 3600,
+            id_token: jwt('JWT', version),
+            refresh_token: `refresh-token-${version}`,
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      // The revocation of the refresh token that the adoption replaced runs beside the call.
+      if (pathname === '/oauth2/revoke') return response.end()
+      const read = (value: string | string[] | undefined) =>
+        typeof value === 'string'
+          ? (
+              JSON.parse(Base64.toString(value.split('.')[1] ?? '')) as {
+                version?: number | undefined
+              }
+            ).version
+          : undefined
+      const sent = read(request.headers.authorization?.split(' ')[1])
+      const id = read(request.headers['tempo-id-token'])
+      requests.push(`${request.method} ${pathname} token ${sent} id ${id}`)
+      const refuse = () => {
+        response.writeHead(401, {
+          'www-authenticate': 'Bearer error="invalid_token"',
+        })
+        response.end()
+      }
+      if (sent === 3) return response.end('notes')
+      if (pathname === '/other') return refuse()
+      // The API answers the resend with the tokens of version 2 after another call refreshed them.
+      if (sent === 2) return void released.then(refuse)
+      // Another process saves the tokens of version 2 after the request read its access token,
+      // and before the API answers the refusal.
+      void (async () => {
+        const arrived = Date.now()
+        await expect.poll(() => Date.now()).toBeGreaterThan(arrived)
+        await memory.setItem(key, {
+          state: {
+            session: {
+              ...held,
+              accessToken: jwt('at+jwt', 2),
+              expiresAt: Date.now() + 3_600_000,
+              idToken: jwt('JWT', 2),
+              receivedAt: Date.now(),
+              refreshToken: 'refresh-token-2',
+            },
+          },
+          version: 0,
+        })
+        refuse()
+      })()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    key = `tempo-id:session:["${origin}","https://app.example.com",1337]`
+    await memory.setItem(key, {
+      state: {
+        session: {
+          ...held,
+          accessToken: jwt('at+jwt', 1),
+          idToken: jwt('JWT', 1),
+          refreshToken: 'refresh-token-1',
+        },
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: [origin] } }),
+      ],
+      // The store holds no lock and sends no change, as a store of another process.
+      store: Store.from({
+        getItem: (item) => memory.getItem(item),
+        removeItem: (item) => memory.removeItem(item),
+        setItem: (item, value) => memory.setItem(item, value),
+      }),
+      url: origin,
+    })
+    await accounts.session.get()
+
+    const pending = accounts.mpp().fetch(`${origin}/notes`)
+    await expect.poll(() => requests.at(-1)).toMatch(/^GET \/notes token 2/)
+    // Another call refreshes the tokens of version 2 while the API holds the resend.
+    const other = await accounts.session.fetch({ url: `${origin}/other` })
+    release()
+    const response = await pending
+
+    expect({ other: other.status, requests, status: response.status })
+      .toMatchInlineSnapshot(`
+        {
+          "other": 200,
+          "requests": [
+            "GET /notes token 1 id 1",
+            "GET /notes token 2 id 2",
+            "GET /other token 2 id undefined",
+            "POST /oauth2/token -> token 3",
+            "GET /other token 3 id undefined",
+            "GET /notes token 3 id 3",
+          ],
+          "status": 200,
+        }
+      `)
+  })
+
+  test('refreshes once more from `fetch` to an origin of `identity.scope` that refuses the tokens of another process in the resend at a `use_dpop_nonce` refusal of the resend of mppx', async () => {
+    const dpop = await Dpop.create()
+    const memory = Store.memory()
+    // Each version of the tokens holds the same access key.
+    const held = session({ chainId: 1337, expiry: 3600 })
+    const requests: string[] = []
+    let key = ''
+    let origin = ''
+    let version = 2
+    // The token of each version binds the instance's DPoP key, and names Tempo ID's origin.
+    const token = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        {
+          aud: [origin],
+          cnf: { jkt: Dpop.thumbprint(dpop) },
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          iss: origin,
+          sub: 'user_1',
+          version,
+        },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+      if (pathname === '/oauth2/token') {
+        version++
+        requests.push(`POST /oauth2/token -> token ${version}`)
+        response.setHeader('content-type', 'application/json')
+        return response.end(
+          JSON.stringify({
+            access_token: token(version),
+            expires_in: 3600,
+            refresh_token: `refresh-token-${version}`,
+            token_type: 'DPoP',
+          }),
+        )
+      }
+      // The revocation of the refresh token that the adoption replaced runs beside the call.
+      if (pathname === '/oauth2/revoke') return response.end()
+      const read = (value: string | undefined) =>
+        JSON.parse(Base64.toString(value?.split('.')[1] ?? '')) as {
+          nonce?: string | undefined
+          version?: number | undefined
+        }
+      const { nonce } = read(request.headers.dpop as string | undefined)
+      const { version: sent } = read(
+        request.headers.authorization?.split(' ')[1],
+      )
+      requests.push(
+        `${request.method} ${pathname} token ${sent} nonce ${nonce}`,
+      )
+      const refuse = (error: string) => {
+        response.writeHead(401, {
+          'dpop-nonce': 'nonce-1',
+          'www-authenticate': `DPoP error="${error}"`,
+        })
+        response.end()
+      }
+      if (sent === 3) return response.end('notes')
+      if (sent === 2 && nonce !== 'nonce-1') return refuse('use_dpop_nonce')
+      if (sent === 2) return refuse('invalid_token')
+      // Another process saves the tokens of version 2 after the request read its access token,
+      // and before the API answers the refusal.
+      void (async () => {
+        const arrived = Date.now()
+        await expect.poll(() => Date.now()).toBeGreaterThan(arrived)
+        await memory.setItem(key, {
+          state: {
+            session: {
+              ...held,
+              accessToken: token(2),
+              expiresAt: Date.now() + 3_600_000,
+              receivedAt: Date.now(),
+              refreshToken: 'refresh-token-2',
+            },
+          },
+          version: 0,
+        })
+        response.writeHead(401, {
+          'www-authenticate': 'DPoP error="invalid_token"',
+        })
+        response.end()
+      })()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    key = `tempo-id:session:["${origin}","https://app.example.com",1337]`
+    await memory.setItem(key, {
+      state: {
+        session: {
+          ...held,
+          accessToken: token(1),
+          refreshToken: 'refresh-token-1',
+        },
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      dpop,
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: [origin] } }),
+      ],
+      // The store holds no lock and sends no change, as a store of another process.
+      store: Store.from({
+        getItem: (item) => memory.getItem(item),
+        removeItem: (item) => memory.removeItem(item),
+        setItem: (item, value) => memory.setItem(item, value),
+      }),
+      url: origin,
+    })
+    await accounts.session.get()
+
+    const response = await accounts.mpp().fetch(`${origin}/notes`)
+
+    expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes token 1 nonce undefined",
+          "GET /notes token 2 nonce undefined",
+          "GET /notes token 2 nonce nonce-1",
+          "POST /oauth2/token -> token 3",
+          "GET /notes token 3 nonce nonce-1",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test('settles `fetch` to an origin of `identity.scope` that refuses the access token, and a later sign-out, when the access key of the tokens that another process saved expires while the refresh reads the store', async () => {
+    const memory = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const requests: string[] = []
+    let origin = ''
+    let key = ''
+    // The read of the rotations waits until the access key of the stored tokens expires, after
+    // the refresh adopted them.
+    let expiring: Session.Session | undefined
+    const store = Store.from({
+      async getItem(item) {
+        if (expiring && item === `${key}:rotated`) {
+          const stored = expiring
+          expiring = undefined
+          await expect
+            .poll(() => Session.expired(stored), { timeout: 5_000 })
+            .toBeTruthy()
+        }
+        return memory.getItem(item)
+      },
+      removeItem: (item) => memory.removeItem(item),
+      setItem: (item, value) => memory.setItem(item, value),
+    })
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+      const authorization = request.headers.authorization?.split(' ')[1]
+      requests.push(
+        `${request.method} ${pathname}${authorization ? ` ${authorization}` : ''}`,
+      )
+      if (pathname.startsWith('/oauth2/') || authorization !== 'access-token')
+        return response.end()
+      // Another process saves tokens of the same account before the API answers the refusal.
+      // Their access key expires within two seconds.
+      void (async () => {
+        const arrived = Date.now()
+        await expect.poll(() => Date.now()).toBeGreaterThan(arrived)
+        const stored = {
+          ...session({ chainId: 1337, expiry: 2, owner }),
+          accessToken: 'access-token-2',
+          receivedAt: Date.now(),
+          refreshToken: 'refresh-token-2',
+        }
+        await memory.setItem(key, { state: { session: stored }, version: 0 })
+        expiring = stored
+        response.writeHead(401, {
+          'www-authenticate': 'Bearer error="invalid_token"',
+        })
+        response.end()
+      })()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    key = `tempo-id:session:["${origin}","https://app.example.com",1337]`
+    await memory.setItem(key, {
+      state: {
+        session: {
+          ...session({ chainId: 1337, expiry: 3600, owner }),
+          refreshToken: 'refresh-token',
+        },
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: [origin] } }),
+      ],
+      store,
+      url: origin,
+    })
+    await accounts.session.get()
+
+    const response = await accounts.mpp().fetch(`${origin}/notes`)
+    await accounts.signOut()
+
+    expect({
+      requests,
+      session: accounts.session.status.get().status,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes access-token",
+          "POST /oauth2/revoke",
+        ],
+        "session": "signedOut",
+        "status": 401,
+      }
+    `)
+  })
+
+  test('rejects `fetch` with the reason of an abort while the access token for an origin of `identity.scope` waits for its refresh', async () => {
+    const controller = new AbortController()
+    const requests: string[] = []
+    // Tempo ID answers no refresh until the test ends, and the request aborts once the refresh
+    // reaches it.
+    const stalled: Http.ServerResponse[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      controller.abort(new Error('The request timed out.'))
+      stalled.push(response)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const response of stalled) response.destroy()
+          server.close(() => resolve())
+        }),
+    )
+    const store = Store.memory()
+    // The access token expires within 5 seconds, so its read waits for the refresh.
+    await store.setItem(
+      `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: {
+            ...session({ chainId: 1337, expiry: 3600 }),
+            expiresAt: Date.now() + 1_000,
+            refreshToken: 'refresh-token-1',
+          },
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: ['https://api.example.com'] } }),
+      ],
+      store,
+      url: origin,
+    })
+    let result: unknown = 'pending'
+
+    const settled = accounts
+      .mpp()
+      .fetch('https://api.example.com/notes', { signal: controller.signal })
+      .then(
+        (response) => (result = response.status),
+        (error: Error) => (result = error.message),
+      )
+    await expect.poll(() => result).not.toBe('pending')
+    await settled
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /oauth2/token",
+        ],
+        "result": "The request timed out.",
+      }
+    `)
+  })
+
+  test('starts no read of the access token for an origin of `identity.scope` once the signal of the request aborted, so a refused refresh leaves no unhandled rejection', async () => {
+    const controller = new AbortController()
+    const requests: string[] = []
+    // Tempo ID refuses each refresh, so each read of the access token rejects.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response
+        .writeHead(400, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ error: 'invalid_grant' }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    const unhandled: unknown[] = []
+    const listener = (reason: unknown) => unhandled.push(reason)
+    process.on('unhandledRejection', listener)
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          process.off('unhandledRejection', listener)
+          server.close(() => resolve())
+        }),
+    )
+    const store = Store.memory()
+    // The access token expires within 5 seconds, so its read refreshes it.
+    await store.setItem(
+      `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: {
+            ...session({ chainId: 1337, expiry: 3600 }),
+            expiresAt: Date.now() + 1_000,
+            refreshToken: 'refresh-token-1',
+          },
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: ['https://api.example.com'] } }),
+      ],
+      store,
+      url: origin,
+    })
+    await accounts.session.get()
+    controller.abort(new Error('The request timed out.'))
+
+    const error = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes', { signal: controller.signal })
+      .catch((error: Error) => error.message)
+    // A read of the access token joins a refresh in flight, so it settles after the refresh that an
+    // aborted request would start. Node reports an unhandled rejection after the microtasks run.
+    await accounts.session.accessToken().catch(() => undefined)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect({ error, requests, unhandled }).toMatchInlineSnapshot(`
+      {
+        "error": "The request timed out.",
+        "requests": [
+          "POST /oauth2/token",
+        ],
+        "unhandled": [],
+      }
+    `)
+  })
+
+  test('cancels the streamed body of a request to an origin of `identity.scope` with the reason of an abort while the access token waits for its refresh', async () => {
+    const controller = new AbortController()
+    // Tempo ID answers no refresh until the test ends, and the request aborts once the refresh
+    // reaches it.
+    const stalled: Http.ServerResponse[] = []
+    const server = Http.createServer((_request, response) => {
+      controller.abort(new Error('The request timed out.'))
+      stalled.push(response)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const response of stalled) response.destroy()
+          server.close(() => resolve())
+        }),
+    )
+    const store = Store.memory()
+    // The access token expires within 5 seconds, so its read waits for the refresh.
+    await store.setItem(
+      `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: {
+            ...session({ chainId: 1337, expiry: 3600 }),
+            expiresAt: Date.now() + 1_000,
+            refreshToken: 'refresh-token-1',
+          },
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: ['https://api.example.com'] } }),
+      ],
+      store,
+      url: origin,
+    })
+    const cancels: unknown[] = []
+    const body = new ReadableStream<Uint8Array>({
+      cancel(reason) {
+        cancels.push(reason instanceof Error ? reason.message : reason)
+      },
+    })
+
+    const error = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes', {
+        body,
+        duplex: 'half',
+        method: 'POST',
+        signal: controller.signal,
+      } as RequestInit)
+      .catch((error: Error) => error.message)
+    await expect.poll(() => cancels.length).toBe(1)
+
+    expect({ cancels, error, locked: body.locked }).toMatchInlineSnapshot(`
+      {
+        "cancels": [
+          "The request timed out.",
+        ],
+        "error": "The request timed out.",
+        "locked": false,
       }
     `)
   })

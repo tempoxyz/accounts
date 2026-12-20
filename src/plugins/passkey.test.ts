@@ -5,10 +5,11 @@
  * @module
  */
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { P256, PublicKey, Secp256k1 } from 'ox'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -16,6 +17,100 @@ import * as Store from '../Store.js'
 import { passkey } from './index.js'
 
 describe('passkey', () => {
+  test('signInNative requires a native client and an explicit transport before any proof or prompt', async () => {
+    for (const redirectUri of ['https://app.example.com', 'example:/login']) {
+      const accounts = Accounts.create({
+        clientId: 'example',
+        plugins: [passkey()],
+        redirectUri,
+        ...(redirectUri.startsWith('https') ? { fetch } : {}),
+      })
+      await expect(
+        accounts.passkey.signInNative({
+          attest: () => Promise.reject(new Error('Unexpected attestation')),
+          getFn: () => Promise.reject(new Error('Unexpected prompt')),
+        }),
+      ).rejects.toThrowErrorMatchingInlineSnapshot(
+        `[Error: Native sign-in requires a custom redirect URI, an HTTPS issuer and a transport that refuses redirects.]`,
+      )
+    }
+  })
+
+  test.each([
+    { attestation: '', proof: '' },
+    { attestation: ' \t', proof: 'proof' },
+    { attestation: 'attestation', proof: '\t ' },
+  ])(
+    'signInNative rejects a blank attestation or proof before the options request (%#)',
+    async (credentials) => {
+      const accounts = Accounts.create({
+        clientId: 'example',
+        fetch,
+        plugins: [passkey()],
+        redirectUri: 'example:/login',
+        url: 'https://127.0.0.1:9',
+      })
+
+      const result = accounts.passkey.signInNative({
+        attest: () => Promise.resolve(credentials),
+        getFn: () => Promise.reject(new Error('Unexpected prompt')),
+      })
+
+      await expect(result).rejects.toThrowErrorMatchingInlineSnapshot(
+        `[Error: Supply the client attestation and a fresh proof.]`,
+      )
+    },
+  )
+
+  test('signInNative checks the ceremony before it requests a proof', async () => {
+    const accounts = Accounts.create({
+      clientId: 'example',
+      fetch,
+      plugins: [passkey()],
+      redirectUri: 'example:/login',
+    })
+    await expect(
+      accounts.passkey.signInNative({
+        attest: () => Promise.reject(new Error('Unexpected proof')),
+        getFn: undefined as never,
+      }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: Supply the native passkey ceremony.]`,
+    )
+  })
+
+  test('signInNative tolerates a corrupt chain selection and preserves other storage errors', async () => {
+    for (const error of [
+      new Store.InvalidValueError(),
+      new Error('Unavailable'),
+    ]) {
+      const memory = Store.memory()
+      const accounts = Accounts.create({
+        clientId: 'example',
+        fetch,
+        plugins: [passkey()],
+        redirectUri: 'example:/login',
+        store: Store.from({
+          ...memory,
+          getItem: (name) =>
+            name.endsWith(':chain')
+              ? Promise.reject(error)
+              : memory.getItem(name),
+        }),
+      })
+      await expect(
+        accounts.passkey.signInNative({
+          attest: () => Promise.reject(new Error('Proof requested')),
+          getFn: () => Promise.reject(new Error('Unexpected prompt')),
+        }),
+      ).rejects.toThrow(
+        error instanceof Store.InvalidValueError
+          ? 'Proof requested'
+          : 'Unavailable',
+      )
+    }
+  })
+
   // Nothing listens at the URL, so each request rejects with a network error.
   function create() {
     return Accounts.create({
@@ -53,7 +148,7 @@ describe('passkey', () => {
       .catch((error: unknown) => error)
 
     expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The sign-in received no response. Check the connection, and sign in again.]`,
+      `[Accounts.RequestError: The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.]`,
     )
     expect({
       session: await accounts.session.get(),
@@ -66,6 +161,117 @@ describe('passkey', () => {
         "status": 0,
       }
     `)
+  })
+
+  test('signIn cancels the options request and rejects with the abort reason', async () => {
+    const controller = new AbortController()
+    const reason = new Error('The page closed.')
+    const requests: Request[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        const request = new Request(input, init)
+        requests.push(request)
+        const response = fetch(request)
+        controller.abort(reason)
+        return response
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect({
+      aborted: requests.map((request) => request.signal.aborted),
+      reason: error === reason,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "aborted": [
+          true,
+        ],
+        "reason": true,
+        "session": undefined,
+      }
+    `)
+  })
+
+  test('signIn rejects with the abort reason when the fetch rejects the abort of the options request with its own error', async () => {
+    const controller = new AbortController()
+    const reason = new Error('The page closed.')
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      // An app's fetch can reject an abort with its own error, as a polyfill such as whatwg-fetch does.
+      fetch: (input, init) => {
+        const response = fetch(input, init).catch(() => {
+          throw new DOMException('Aborted', 'AbortError')
+        })
+        controller.abort(reason)
+        return response
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error === reason).toMatchInlineSnapshot(`true`)
+  })
+
+  test('signIn rejects with the abort reason when the app aborts while the options response body reads', async () => {
+    const controller = new AbortController()
+    const reason = new Error('The page closed.')
+    let release = () => {}
+    const released = new Promise<void>((resolve) => (release = resolve))
+    // Sends the headers of the options response at once, and its body after the abort.
+    const server = Http.createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.flushHeaders()
+      void released.then(() =>
+        response.end(
+          JSON.stringify({
+            options: { challenge: `0x${'00'.repeat(16)}` },
+          }),
+        ),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('No port.')
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      // Aborts after the response returns to the sign-in, while its body reads.
+      fetch: async (input, init) => {
+        const response = await fetch(input, init)
+        setImmediate(() => {
+          controller.abort(reason)
+          release()
+        })
+        return response
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${address.port}`,
+    })
+
+    const error = await accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error === reason).toMatchInlineSnapshot(`true`)
   })
 
   test('signIn rejects with the reason of a signal that aborted, before any request or prompt, and keeps the user signed out', async () => {
@@ -295,7 +501,7 @@ describe('passkey', () => {
 
     expect(available).toMatchInlineSnapshot(`false`)
     expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The sign-in received no response. Check the connection, and sign in again.]`,
+      `[Accounts.RequestError: The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.]`,
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
   })
@@ -339,9 +545,9 @@ describe('passkey', () => {
     `)
   })
 
-  test("available and prepare resolve false, and never reject, when the instance's fetch throws at once", async () => {
+  test('returns false for availability and reports unanswered passkey requests when fetch throws at once', async () => {
     const accounts = Accounts.create({
-      chain: 42431,
+      chain: 1337,
       clientId: 'https://app.example.com',
       // An app's fetch wrapper that allows only HTTPS checks its input before it returns a promise, so it throws at once for this http URL.
       fetch: (input, init) => {
@@ -364,6 +570,40 @@ describe('passkey', () => {
       [
         false,
         false,
+      ]
+    `)
+
+    const errors = await Promise.all(
+      [
+        accounts.passkey.signIn({ accessKey: false }),
+        accounts.passkey.prepare({ accessKey: false }).signIn(),
+        accounts.passkey.register(),
+      ].map((call) =>
+        call.catch((error: unknown) =>
+          error instanceof Accounts.RequestError
+            ? [error.code, error.status, error.cause instanceof TypeError]
+            : error,
+        ),
+      ),
+    )
+
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        [
+          "server_error",
+          0,
+          true,
+        ],
+        [
+          "server_error",
+          0,
+          true,
+        ],
+        [
+          "server_error",
+          0,
+          true,
+        ],
       ]
     `)
   })
@@ -401,6 +641,244 @@ describe('passkey', () => {
         "/v1/realms",
       ]
     `)
+  })
+
+  test('available and prepare send no second GET /v1/realms once a read answered true, such as for the sign-in form that shows after a signOut', async () => {
+    const paths: string[] = []
+    const server = Http.createServer((request, response) => {
+      paths.push(new URL(request.url!, 'http://localhost').pathname)
+      response.writeHead(request.url!.startsWith('/v1/realms') ? 200 : 503, {
+        'content-type': 'application/json',
+      })
+      response.end(JSON.stringify({ passkeys: true }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    const result = await (async () => {
+      try {
+        const first = await accounts.passkey.available()
+        const later = await accounts.passkey.available()
+        const prepared = accounts.passkey.prepare({ accessKey: false })
+        const available = await prepared.available
+        await expect.poll(() => paths.at(-1)).toBe('/v1/auth/passkey/options')
+        // Another Tempo ID has realms of its own, so its first call reads them. The closed port
+        // answers nothing, so the read returns `false`.
+        accounts.config.url = 'http://127.0.0.1:9'
+        const moved = await accounts.passkey.available()
+        return { available, first, later, moved }
+      } finally {
+        server.close()
+      }
+    })()
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "available": true,
+        "first": true,
+        "later": true,
+        "moved": false,
+      }
+    `)
+    expect(paths).toMatchInlineSnapshot(`
+      [
+        "/v1/realms",
+        "/v1/auth/passkey/options",
+      ]
+    `)
+  })
+
+  test('available reads the realms of the url and clientId at its call, also after a change during its read', async () => {
+    const clientIds: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      const clientId = new URL(
+        request.url!,
+        'http://localhost',
+      ).searchParams.get('client_id')
+      clientIds.push(clientId)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({ passkeys: clientId === 'https://b.example' }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://a.example',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    const result = await (async () => {
+      try {
+        // The app of the read offers no passkey, though the app of the change does.
+        const pending = accounts.passkey.available()
+        accounts.config.clientId = 'https://b.example'
+        return await pending
+      } finally {
+        server.close()
+      }
+    })()
+
+    expect({ clientIds, result }).toMatchInlineSnapshot(`
+      {
+        "clientIds": [
+          "https://a.example",
+        ],
+        "result": false,
+      }
+    `)
+  })
+
+  test('available sends a read of its own for another url or clientId while a read of the first runs, and returns its answer', async () => {
+    const clientIds: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      const clientId = new URL(
+        request.url!,
+        'http://localhost',
+      ).searchParams.get('client_id')
+      clientIds.push(clientId)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({ passkeys: clientId === 'https://b.example' }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.close()
+    })
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://a.example',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    // The app of the first read offers no passkey. The app of the switch offers them.
+    const first = accounts.passkey.available()
+    accounts.config.clientId = 'https://b.example'
+    const second = accounts.passkey.available()
+    const results = await Promise.all([first, second])
+
+    // The two reads run at once, so their requests can arrive in either order.
+    const sorted = clientIds.toSorted((a, b) =>
+      String(a).localeCompare(String(b)),
+    )
+
+    expect({ clientIds: sorted, results }).toMatchInlineSnapshot(`
+      {
+        "clientIds": [
+          "https://a.example",
+          "https://b.example",
+        ],
+        "results": [
+          false,
+          true,
+        ],
+      }
+    `)
+  })
+
+  test('available shares the read of a url and clientId that runs, also after a call for another clientId between them', async () => {
+    const clientIds: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      const clientId = new URL(
+        request.url!,
+        'http://localhost',
+      ).searchParams.get('client_id')
+      clientIds.push(clientId)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({ passkeys: clientId === 'https://b.example' }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.close()
+    })
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://a.example',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    // The third call is for the app of the first, whose read still runs.
+    const first = accounts.passkey.available()
+    accounts.config.clientId = 'https://b.example'
+    const second = accounts.passkey.available()
+    accounts.config.clientId = 'https://a.example'
+    const third = accounts.passkey.available()
+    const results = await Promise.all([first, second, third])
+
+    // The two reads run at once, so their requests can arrive in either order.
+    const sorted = clientIds.toSorted((a, b) =>
+      String(a).localeCompare(String(b)),
+    )
+
+    expect({ clientIds: sorted, results }).toMatchInlineSnapshot(`
+      {
+        "clientIds": [
+          "https://a.example",
+          "https://b.example",
+        ],
+        "results": [
+          false,
+          true,
+          false,
+        ],
+      }
+    `)
+  })
+
+  test('prepare requests the options from the url of its call, whose realms read decides them, also after a change during the read', async () => {
+    const paths: string[] = []
+    const server = Http.createServer((request, response) => {
+      paths.push(new URL(request.url!, 'http://localhost').pathname)
+      response.writeHead(request.url!.startsWith('/v1/realms') ? 200 : 503, {
+        'content-type': 'application/json',
+      })
+      response.end(JSON.stringify({ passkeys: true }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch,
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      const prepared = accounts.passkey.prepare({ accessKey: false })
+      // The closed port answers nothing, so an options request there never reaches the server.
+      accounts.config.url = 'http://127.0.0.1:9'
+      expect(await prepared.available).toBe(true)
+      await expect
+        .poll(() => paths)
+        .toEqual(['/v1/realms', '/v1/auth/passkey/options'])
+    } finally {
+      server.close()
+    }
   })
 
   test('prepare with available sends no GET /v1/realms, and with true requests the options at once', async () => {
@@ -825,6 +1303,42 @@ describe('passkey', () => {
     `)
   })
 
+  test('register without an access key checks the sign-out of another instance without reading its chain', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        reads.push(key.slice(key.lastIndexOf(':') + 1))
+        return memory.getItem(key)
+      },
+    })
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [passkey()],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await create().signOut()
+    reads.length = 0
+
+    const error = await create()
+      .passkey.register()
+      .catch((error: unknown) => error)
+
+    expect((error as Accounts.RequestError).reason).toMatchInlineSnapshot(
+      `"session_required"`,
+    )
+    expect(reads).toMatchInlineSnapshot(`
+      [
+        "signed-out",
+        "logout",
+      ]
+    `)
+  })
+
   test('register throws session_required, and sends no request, after the instance signs out, also in a new instance on the same store', async () => {
     const paths: string[] = []
     const store = Store.memory()
@@ -954,7 +1468,7 @@ describe('passkey', () => {
     await expect.poll(() => signIns.length).toBe(3)
     expect({ after, during, locked, paths, signIns }).toMatchInlineSnapshot(`
       {
-        "after": "The registration received no response. Check the connection, and register the passkey again.",
+        "after": "The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.",
         "during": "session_required",
         "locked": true,
         "paths": [
@@ -1625,9 +2139,44 @@ describe('passkey', () => {
       .catch((error: unknown) => error)
 
     expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The registration received no response. Check the connection, and register the passkey again.]`,
+      `[Accounts.RequestError: The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.]`,
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
+  })
+
+  test('signIn, prepare, and register name a page of no first-party app in the error of an options request without a response, since the browser reads a refused CORS preflight as no response', async () => {
+    const accounts = create()
+
+    const errors = await Promise.all(
+      [
+        accounts.passkey.signIn({ accessKey: false }),
+        accounts.passkey.prepare({ accessKey: false }).signIn(),
+        accounts.passkey.register(),
+      ].map((call) =>
+        call.then(
+          () => undefined,
+          (error: unknown) => error as Accounts.RequestError,
+        ),
+      ),
+    )
+
+    expect(errors.map((error) => [error?.status, error?.message]))
+      .toMatchInlineSnapshot(`
+        [
+          [
+            0,
+            "The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.",
+          ],
+          [
+            0,
+            "The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.",
+          ],
+          [
+            0,
+            "The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.",
+          ],
+        ]
+      `)
   })
 
   test('throws invalid_public_key, which quotes no part of the value, for a private key passed as `accessKey.publicKey` to `passkey.signIn` and `passkey.register`', async () => {

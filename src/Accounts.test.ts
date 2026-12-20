@@ -14,7 +14,9 @@ import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Url from 'node:url'
 import * as Util from 'node:util'
+import * as Vm from 'node:vm'
 import {
   afterEach,
   beforeEach,
@@ -3431,49 +3433,62 @@ describe('pay', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
-  test('rejects a memo over 32 bytes with `invalid_request`, before it reads the account', async () => {
-    const requests: string[] = []
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'client_1',
-      fetch: (input, init) => {
-        requests.push(
-          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
-        )
-        return globalThis.fetch(input, init)
-      },
-      store: Store.memory(),
-      url: 'http://127.0.0.1:9',
-    })
-
-    const error = await accounts
-      .pay({
-        account: '0x7a3f0000000000000000000000000000000000aa',
-        amount: '5',
-        memo: 'an order number that is longer than 32 bytes',
-        to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
-        token: 'ousd',
+  test.each([
+    '',
+    '0x',
+    'an order number that is longer than 32 bytes',
+    // An app without types can pass the order number itself.
+    123 as never,
+  ])(
+    'rejects the memo %j with `invalid_field` before it reads the account',
+    async (memo) => {
+      const requests: string[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'client_1',
+        fetch: (input, init) => {
+          requests.push(
+            `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+          )
+          return globalThis.fetch(input, init)
+        },
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
       })
-      .then(
-        () => undefined,
-        (error: Accounts.RequestError) => error,
-      )
 
-    expect({
-      code: error?.code,
-      field: error?.field,
-      message: error?.message,
-      name: error?.name,
-    }).toMatchInlineSnapshot(`
-      {
-        "code": "invalid_request",
-        "field": "memo",
-        "message": "Invalid \`memo\`: it holds no byte, or more than 32 bytes. Pass text or hex of 1 to 32 bytes.",
-        "name": "Accounts.RequestError",
-      }
-    `)
-    expect(requests).toMatchInlineSnapshot(`[]`)
-  })
+      const error = await accounts
+        .pay({
+          account: '0x7a3f0000000000000000000000000000000000aa',
+          amount: '5',
+          memo,
+          to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+          token: 'ousd',
+        })
+        .then(
+          () => undefined,
+          (error: Accounts.RequestError) => error,
+        )
+
+      expect({
+        code: error?.code,
+        field: error?.field,
+        message: error?.message,
+        name: error?.name,
+        reason: error?.reason,
+        status: error?.status,
+      }).toMatchInlineSnapshot(`
+        {
+          "code": "invalid_request",
+          "field": "memo",
+          "message": "Invalid \`memo\`: expected a string of 1 to 32 bytes. Pass text or hex, or omit the memo.",
+          "name": "Accounts.RequestError",
+          "reason": "invalid_field",
+          "status": 0,
+        }
+      `)
+      expect(requests).toMatchInlineSnapshot(`[]`)
+    },
+  )
 
   test('rejects a `to` that is no address with `invalid_field`, before it opens a page', async () => {
     const requests: string[] = []
@@ -3596,18 +3611,23 @@ describe('pay', () => {
       user: { email: 'user@example.com', id: 'user_1' },
     })
 
-    const error = await accounts
-      .pay({
-        amount: '5',
-        session,
-        to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
-        token: '0x20c0000000000000000000000000000000000000',
-      })
-      .then(
-        () => undefined,
-        (error: Error) => error,
-      )
+    const payment = {
+      amount: '5',
+      session,
+      to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+      token: '0x20c0000000000000000000000000000000000000',
+    } as const
+    const signal = AbortSignal.abort(new Error('Payment cancelled.'))
 
+    const cancelled = await accounts
+      .pay({ ...payment, signal })
+      .catch((error: unknown) => error)
+    const error = await accounts.pay(payment).then(
+      () => undefined,
+      (error: Error) => error,
+    )
+
+    expect(cancelled).toMatchInlineSnapshot(`[Error: Payment cancelled.]`)
     expect({ message: error?.message, name: error?.name })
       .toMatchInlineSnapshot(`
       {
@@ -3616,6 +3636,145 @@ describe('pay', () => {
       }
     `)
     expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test("rejects a payment of a token that the access key's limits leave out outside a page with a PageRequiredError whose message names the token, and sends no request", async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const privateKey =
+      '0x0123456789012345678901234567890123456789012345678901234567890124'
+    const accessKey = Account.fromSecp256k1(privateKey, { access: owner })
+    const requests: string[] = []
+    const session = Session.from({
+      accessKey: {
+        account: owner.address,
+        chainId: 1337,
+        keyAuthorization: KeyAuthorization.toRpc(
+          await owner.signKeyAuthorization(accessKey, {
+            chainId: 1337n,
+            expiry: Math.floor(Date.now() / 1000) + 86_400,
+            limits: [
+              {
+                limit: 100_000_000n,
+                token: '0x20c0000000000000000000000000000000000000',
+              },
+            ],
+          }),
+        ),
+        privateKey,
+      },
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+      {
+        state: { session },
+        version: 0,
+      },
+    )
+    // A native app's instance, such as an Expo app's, whose access key sends up to 100 pathUSD.
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      plugins: [viem()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    // 1 alphaUSD, a listed token that the limits leave out, is below the limit of pathUSD.
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        token: '0x20c0000000000000000000000000000000000001',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      )
+
+    expect({ message: error?.message, name: error?.name })
+      .toMatchInlineSnapshot(`
+        {
+          "message": "No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, and its limits leave out the payment's token, so this payment needs a sign-in for an access key whose limits name the token.",
+          "name": "Actions.account.PageRequiredError",
+        }
+      `)
+    const payment = {
+      amount: '1',
+      to: owner.address,
+      token: '0x20c0000000000000000000000000000000000001',
+    } as const
+    const failures = await Promise.all(
+      [
+        accounts.pay({
+          ...payment,
+          account: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        }),
+        accounts.pay({
+          ...payment,
+          session: {
+            ...session,
+            accessKey: { ...session.accessKey!, privateKey: undefined },
+          },
+        }),
+      ].map((result) => result.catch((error: Error) => error.name)),
+    )
+    expect(failures).toMatchInlineSnapshot(`
+      [
+        "Accounts.AccessKeyRequiredError",
+        "Accounts.AccessKeyRequiredError",
+      ]
+    `)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('reports the missing access key of a session that signs in between payment hooks', async () => {
+    const account = '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326'
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            pay: async (context) => {
+              await context.session.change().commit(
+                Session.from({
+                  accessToken: 'access-token',
+                  expiresAt: Date.now() + 3_600_000,
+                  user: { email: 'user@example.com', id: 'user_1' },
+                }),
+              )
+              return undefined
+            },
+          },
+          id: 'test',
+        }),
+        viem(),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .pay({ account, amount: '1', to: account, token: 'pathusd' })
+      .catch((error: Error) => error.name)
+
+    expect(error).toMatchInlineSnapshot(`"Accounts.AccessKeyRequiredError"`)
   })
 
   test("rejects a backend session's payment of a token that the chain does not list with invalid_field on `token`, rather than a sign-in, and sends no request", async () => {
@@ -4752,8 +4911,12 @@ describe('RequestError', () => {
       'body_too_large',
       'challenge_not_permitted',
       'checkout_cancelled',
+      'claim_conflict',
+      'claim_expired',
+      'claim_pending',
       'config_conflict',
       'configurable_accounts_disabled',
+      'configured_passkey',
       'connection_mismatch',
       'consent_required',
       'cross_site_request',
@@ -4763,6 +4926,7 @@ describe('RequestError', () => {
       'employee_required',
       'empty_limits',
       'empty_scopes',
+      'events_expired',
       'expiry_exceeds_maximum',
       'expiry_passed',
       'foreign_account',
@@ -4773,6 +4937,7 @@ describe('RequestError', () => {
       'invalid_access_key_endpoint',
       'invalid_app',
       'invalid_chain',
+      'invalid_claim',
       'invalid_client',
       'invalid_client_attestation',
       'invalid_client_metadata',
@@ -4790,14 +4955,24 @@ describe('RequestError', () => {
       'invalid_resource',
       'invalid_scope',
       'invalid_session_grant',
+      'invalid_signature',
+      'invalid_sso_provider',
       'invalid_target',
       'invalid_token',
+      'last_owner',
       'limit_exceeds_maximum',
       'localhost_not_permitted',
       'logout_not_permitted',
       'malformed_body',
+      'member_exists',
       'missing_key',
       'missing_permissions',
+      'name_unavailable',
+      'organization_exists',
+      'organization_has_providers',
+      'organization_membership_required',
+      'organization_retired',
+      'organization_role_required',
       'origin_required',
       'owner_exists',
       'passkey_limit',
@@ -4820,11 +4995,15 @@ describe('RequestError', () => {
       'relying_party_taken',
       'resource_exists',
       'scope_without_limit',
+      'sentinel_unavailable',
       'session_changed',
       'session_required',
       'sign_not_permitted',
       'sign_out_link_expired',
       'signing_key_in_use',
+      'sso_domain_verification_failed',
+      'sso_provider_exists',
+      'sso_required',
       'subject_token_invalid',
       'token_exchange_not_permitted',
       'too_many_signing_keys',
@@ -4833,13 +5012,18 @@ describe('RequestError', () => {
       'unknown_app',
       'unknown_code',
       'unknown_endpoint',
+      'unknown_invitation',
       'unknown_key',
+      'unknown_member',
       'unknown_order',
+      'unknown_organization',
+      'unknown_passkey',
       'unknown_realm',
       'unknown_resource',
       'unknown_screening',
       'unknown_session',
       'unknown_signing_key',
+      'unknown_sso_provider',
       'unknown_user',
       'unsupported_call',
       'unsupported_token',
@@ -4858,6 +5042,112 @@ describe('RequestError', () => {
 })
 
 describe('session.fetch', () => {
+  // Read a copy as a diagnostics client would. The 401 body fails to decompress
+  // before the SDK discards it, but the challenge headers remain readable.
+  const readRefusal = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await fetch(input, init)
+    if (response.status === 401)
+      await expect(
+        response.clone().text(),
+      ).rejects.toThrowErrorMatchingInlineSnapshot(`[TypeError: terminated]`)
+    return response
+  }) as typeof globalThis.fetch
+
+  test('loads no chunk at the first call, so the request waits for no download', async () => {
+    // The program runs the package split into chunks, as an app's bundler splits it. A resolve hook
+    // records each chunk that the program loads, so the program prints the chunks of the first call.
+    // The real path, as Node reports the URL of each chunk, such as under `/private` on macOS.
+    const directory = Fs.realpathSync(
+      Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      metafile: true,
+      outdir: directory,
+      platform: 'node',
+      splitting: true,
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          'const store = Store.memory()',
+          'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\', {',
+          "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          'const accounts = Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'https://app.example.com',",
+          '  fetch: async () => Response.json({ ok: true }),',
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'await accounts.session.get()',
+          'const before = new Set(globalThis.chunks)',
+          "const response = await accounts.session.fetch({ url: 'https://api.example.com/notes' })",
+          'const loaded = [...new Set(globalThis.chunks)].filter((url) => !before.has(url))',
+          'console.log(JSON.stringify({ loaded, status: response.status }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: true,
+    })
+    const hook = [
+      "import { registerHooks } from 'node:module'",
+      'globalThis.chunks = []',
+      'registerHooks({',
+      '  resolve(specifier, context, next) {',
+      '    const result = next(specifier, context)',
+      '    globalThis.chunks.push(result.url)',
+      '    return result',
+      '  },',
+      '})',
+    ].join('\n')
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      [
+        '--import',
+        `data:text/javascript,${encodeURIComponent(hook)}`,
+        Path.join(directory, 'stdin.js'),
+      ],
+      { encoding: 'utf8' },
+    )
+    const { loaded, status } = JSON.parse(result.stdout) as {
+      loaded: string[]
+      status: number
+    }
+    // The modules of each loaded chunk: the package's own, and the name of each dependency.
+    const modules = new Set<string>()
+    for (const url of loaded) {
+      // A file path, so a directory with a space, such as `%20` in the URL, still matches.
+      const path = Url.fileURLToPath(url)
+      const file = Path.relative(process.cwd(), path)
+      const chunk = output.metafile.outputs[file]
+      // A loaded chunk of the build without an entry would hide its modules, so it fails the test.
+      if (!chunk && path.startsWith(directory + Path.sep))
+        throw new Error(`No metafile entry for ${path}`)
+      for (const input of Object.keys(chunk?.inputs ?? {}))
+        modules.add(
+          /node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?((?:@[^/]+\/)?[^/]+)\//.exec(
+            input,
+          )?.[1] ?? input,
+        )
+    }
+    Fs.rmSync(directory, { force: true, recursive: true })
+
+    expect({ modules: [...modules].sort(), status }).toMatchInlineSnapshot(`
+      {
+        "modules": [],
+        "status": 200,
+      }
+    `)
+  }, 20_000)
+
   test('refreshes once, and sends the request again with the new access token, when the API refuses the live access token', async () => {
     const store = Store.memory()
     const name =
@@ -5552,18 +5842,19 @@ describe('session.fetch', () => {
     `)
   })
 
-  test('keeps the refusal of a newer token, when a call resumes from the cancel of its first body after another call refreshed', async () => {
+  test('keeps the refusal of a newer token when the first resend finishes later, without waiting for body cancellation', async () => {
     const store = Store.memory()
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
     const requests: string[] = []
     let refreshes = 0
-    // The cancel of the first response body waits, so another call refreshes in between.
+    // Hold the first resend until another call refreshes. Its discarded body is still cancelling.
     let release = () => {}
     const released = new Promise<void>((resolve) => {
       release = resolve
     })
     let cancels = 0
+    let resends = 0
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
@@ -5605,6 +5896,12 @@ describe('session.fetch', () => {
               { headers, status: 401 },
             ),
           )
+        if (requests.length === 3) {
+          resends++
+          return released.then(
+            () => new Response(null, { headers, status: 401 }),
+          )
+        }
         return Promise.resolve(
           new Response(JSON.stringify({ error: 'invalid_token' }), {
             headers,
@@ -5630,7 +5927,7 @@ describe('session.fetch', () => {
 
     const url = 'https://app.example.com/api'
     const pending = accounts.session.fetch({ url })
-    await expect.poll(() => cancels).toBe(1)
+    await expect.poll(() => [cancels, resends]).toEqual([1, 1])
     // Another call refreshes, and the API refuses the token of its refresh.
     const statuses = [(await accounts.session.fetch({ url })).status]
     await new Promise((resolve) => setTimeout(resolve))
@@ -5646,9 +5943,9 @@ describe('session.fetch', () => {
           "GET /api Bearer access-token",
           "POST /oauth2/token",
           "GET /api Bearer access-token-1",
+          "GET /api Bearer access-token-1",
           "POST /oauth2/token",
           "GET /api Bearer access-token-2",
-          "GET /api Bearer access-token-1",
           "GET /api Bearer access-token-2",
         ],
         "statuses": [
@@ -10443,7 +10740,7 @@ describe('session.fetch', () => {
     `)
   })
 
-  test('sends the DPoP nonce of the last refusal of the API in the proof of the next request, so the next request needs no second round trip', async () => {
+  test('retries with the DPoP nonce despite a corrupt refusal body and reuses it on the next request', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.
     const jkt = Dpop.thumbprint(dpop)
@@ -10478,6 +10775,7 @@ describe('session.fetch', () => {
             return response.end('{"ok":true}')
           }
           response.writeHead(401, {
+            'content-encoding': 'gzip',
             'content-type': 'application/json',
             'dpop-nonce': 'nonce-1',
             'www-authenticate': 'DPoP error="use_dpop_nonce"',
@@ -10498,6 +10796,7 @@ describe('session.fetch', () => {
       chain: 42431,
       clientId: 'https://app.example.com',
       dpop,
+      fetch: readRefusal,
       store,
       url: 'http://127.0.0.1:9',
     })
@@ -10540,6 +10839,284 @@ describe('session.fetch', () => {
       `)
     } finally {
       await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('signs a new DPoP proof for each same-origin redirect, so the API at the final URL accepts the request', async () => {
+    const dpop = await Dpop.create()
+    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
+    const jkt = Dpop.thumbprint(dpop)
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const requests: string[] = []
+    const jtis = new Set<string>()
+    // A proof names the hash of the access token that it goes with in `ath`.
+    const ath = Base64.fromBytes(Hash.sha256(Bytes.fromString(accessToken)), {
+      pad: false,
+      url: true,
+    })
+    // The API moved `/notes` to `/v2/notes`. It verifies each proof: its signature, the key that
+    // the token binds, the token, its method, its URL, and a `jti` that it did not accept before.
+    const server = Http.createServer((request, response) => {
+      const url = `http://${request.headers.host}${request.url}`
+      if (request.url === '/notes') {
+        requests.push(`${request.method} ${request.url}`)
+        response.writeHead(308, { location: '/v2/notes' })
+        return response.end()
+      }
+      const proof = String(request.headers.dpop ?? '')
+      jwtVerify(proof, EmbeddedJWK, { typ: 'dpop+jwt' })
+        .then(async ({ payload, protectedHeader }) => {
+          const fresh = !jtis.has(String(payload.jti))
+          jtis.add(String(payload.jti))
+          const bound =
+            request.headers.authorization === `DPoP ${accessToken}` &&
+            (await calculateJwkThumbprint(protectedHeader.jwk!)) === jkt &&
+            payload.ath === ath &&
+            payload.htm === request.method &&
+            payload.htu === url &&
+            fresh
+          requests.push(`${request.method} ${request.url} bound=${bound}`)
+          response.writeHead(bound ? 200 : 401).end()
+        })
+        .catch(() => {
+          requests.push(`${request.method} ${request.url} invalid proof`)
+          response.writeHead(401).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      dpop,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const response = await accounts.session.fetch({
+        init: { body: 'note', method: 'POST' },
+        url: `http://127.0.0.1:${port}/notes`,
+      })
+
+      expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /notes",
+            "POST /v2/notes bound=true",
+          ],
+          "status": 200,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('signs the proof after a same-origin redirect with the nonce that the redirect names, and sends it at the next call', async () => {
+    const dpop = await Dpop.create()
+    const jkt = Dpop.thumbprint(dpop)
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const requests: string[] = []
+    let count = 0
+    let nonce = 'nonce-0'
+    // The API requires a nonce, and names a new one in each refusal and redirect (RFC 9449 §8.2).
+    // It moved `/notes` to `/v2/notes`.
+    const server = Http.createServer((request, response) => {
+      const proof = String(request.headers.dpop ?? '')
+      const sent = (
+        Json.parse(Base64.toString(proof.split('.')[1] ?? '')) as {
+          nonce?: string | undefined
+        }
+      ).nonce
+      const valid = sent === nonce
+      requests.push(`${request.method} ${request.url} nonce=${sent}`)
+      if (valid && request.url !== '/notes')
+        return response.writeHead(200).end()
+      nonce = `nonce-${++count}`
+      if (!valid) {
+        response.writeHead(401, {
+          'dpop-nonce': nonce,
+          'www-authenticate': 'DPoP error="use_dpop_nonce"',
+        })
+        return response.end()
+      }
+      response.writeHead(308, { 'dpop-nonce': nonce, location: '/v2/notes' })
+      response.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      dpop,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const response = await accounts.session.fetch({
+        init: { body: 'note', method: 'POST' },
+        url: `http://127.0.0.1:${port}/notes`,
+      })
+      const next = await accounts.session.fetch({
+        url: `http://127.0.0.1:${port}/v2/notes`,
+      })
+
+      expect({
+        requests,
+        status: [response.status, next.status],
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /notes nonce=undefined",
+            "POST /notes nonce=nonce-1",
+            "POST /v2/notes nonce=nonce-2",
+            "GET /v2/notes nonce=nonce-2",
+          ],
+          "status": [
+            200,
+            200,
+          ],
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('sends no access token after a redirect to another origin, also at a later redirect to the same origin', async () => {
+    const dpop = await Dpop.create()
+    const jkt = Dpop.thumbprint(dpop)
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const requests: string[] = []
+    // The API at the first origin redirects to another origin, which redirects to itself and back.
+    const listen = async (
+      route: (request: Http.IncomingMessage) => string | undefined,
+    ) => {
+      const server = Http.createServer((request, response) => {
+        const credentials = ['authorization', 'dpop']
+          .filter((name) => request.headers[name] !== undefined)
+          .join(',')
+        requests.push(`${request.url} ${credentials || 'none'}`)
+        const location = route(request)
+        if (location) response.writeHead(307, { location })
+        else response.writeHead(200)
+        response.end()
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      return server
+    }
+    const first = await listen((request) =>
+      request.url === '/start' ? `${other}/first` : undefined,
+    )
+    const second = await listen((request) =>
+      request.url === '/first'
+        ? '/second'
+        : `http://127.0.0.1:${(first.address() as AddressInfo).port}/back`,
+    )
+    const other = `http://localhost:${(second.address() as AddressInfo).port}`
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      dpop,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const response = await accounts.session.fetch({
+        url: `http://127.0.0.1:${(first.address() as AddressInfo).port}/start`,
+      })
+
+      expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "/start authorization,dpop",
+            "/first none",
+            "/second none",
+            "/back none",
+          ],
+          "status": 200,
+        }
+      `)
+    } finally {
+      await Promise.all(
+        [first, second].map(
+          (server) => new Promise((resolve) => server.close(resolve)),
+        ),
+      )
     }
   })
 
@@ -10687,6 +11264,7 @@ describe('session.fetch', () => {
       calls.push(auth === `Bearer ${firstToken}` ? 'first' : 'refreshed')
       if (auth === `Bearer ${firstToken}`) {
         response.writeHead(401, {
+          'content-encoding': 'gzip',
           'content-type': 'application/json',
           'www-authenticate': 'Bearer error="invalid_token"',
         })
@@ -10712,6 +11290,7 @@ describe('session.fetch', () => {
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'cli:mcp-example',
+      fetch: readRefusal,
       resource: 'https://mcp.example/mcp',
       store,
       url: origin,
@@ -12429,6 +13008,86 @@ describe('session.status', () => {
 })
 
 describe('session.refresh', () => {
+  test("refreshes the tokens on the `expo` preset's store in React Native, whose `crypto` holds only `getRandomValues`", async () => {
+    // The program runs in a new `node:vm` realm with the globals of React Native. Its `crypto` is
+    // the one that `react-native-get-random-values` installs, with `getRandomValues` only.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'iife',
+      globalName: 'program',
+      logLevel: 'silent',
+      // Metro resolves the `react-native` condition, then the browser form of each package.
+      conditions: ['react-native'],
+      platform: 'browser',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as DeviceStore from './internal/DeviceStore.ts'",
+          "import * as Session from './Session.ts'",
+          'export async function run() {',
+          '  const values = new Map()',
+          '  const store = DeviceStore.create({',
+          '    deleteItemAsync: async (key) => void values.delete(key),',
+          '    getItemAsync: async (key) => values.get(key) ?? null,',
+          '    setItemAsync: async (key, value) => void values.set(key, value),',
+          '  })',
+          '  const requests = []',
+          '  const accounts = Accounts.create({',
+          '    chain: 1337,',
+          "    clientId: 'https://app.example.com',",
+          '    async fetch(input, init) {',
+          "      requests.push(new URL(String(input)).pathname + ' ' + new URLSearchParams(String(init?.body)).get('refresh_token'))",
+          "      return Response.json({ access_token: 'access-token-1', expires_in: 3600, refresh_token: 'refresh-token-1', token_type: 'Bearer' })",
+          '    },',
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\', {',
+          "    state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '    version: 0,',
+          '  })',
+          '  await accounts.session.get()',
+          '  const result = await accounts.session.refresh().then(',
+          '    (session) => session?.refreshToken,',
+          "    (error) => error.name + ': ' + error.message,",
+          '  )',
+          '  return JSON.stringify({ requests, result })',
+          '}',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = await Vm.runInNewContext(
+      `${output.outputFiles[0]!.text};program.run()`,
+      {
+        AbortController,
+        clearTimeout,
+        crypto: { getRandomValues: crypto.getRandomValues.bind(crypto) },
+        Headers,
+        queueMicrotask,
+        Request,
+        Response,
+        setTimeout,
+        TextDecoder,
+        TextEncoder,
+        URL,
+        URLSearchParams,
+      },
+    )
+
+    expect(JSON.parse(result)).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/oauth2/token refresh-token",
+        ],
+        "result": "refresh-token-1",
+      }
+    `)
+  }, 20_000)
+
   test("runs `afterSignOut` in an instance whose refresh another instance's sign-out overtakes, and returns no session", async () => {
     const store = Store.memory()
     await store.setItem(
@@ -16279,6 +16938,126 @@ describe('signOut', () => {
       }
     `)
   }, 20_000)
+  test("signs out another instance on the page's `Store.memory` at a sign-out without `everywhere`, and overtakes its sign-in, but not another tab's sign-in", async () => {
+    // Two instances of the page share one `Store.memory`, and a third stands for another tab, whose
+    // own store holds no session while it signs in. The sign-out ends the session that the page's
+    // instances share, so it overtakes the sign-in of the other instance on the store, and runs its
+    // hooks. It ends no session of the other tab's store, so that tab's sign-in stays. A page outside
+    // a secure context, such as one on `http:`, has no `crypto.randomUUID`, and behaves the same.
+    // A store without `connect` cannot tell the instance on it from the other tab, so the sign-out
+    // overtakes both sign-ins.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          'const fetch = async () => new Response(null, { status: 200 })',
+          'const run = async (clientId, memory = () => Store.memory()) => {',
+          '  const signedOut = { b: 0, c: 0 }',
+          '  const create = (id, store) => Accounts.create({',
+          '    chain: 1337,',
+          '    clientId,',
+          '    fetch,',
+          '    plugins: [',
+          '      Plugin.from({',
+          '        actions: (context) => ({ change: () => context.session.change({ signIn: true }) }),',
+          '        hooks: { afterSignOut: () => { if (id) signedOut[id]++ } },',
+          "        id: 'tab',",
+          '      }),',
+          '    ],',
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  const shared = memory()',
+          '  await shared.setItem(`tempo-id:session:["http://127.0.0.1:9","${clientId}",1337]`, {',
+          "    state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '    version: 0,',
+          '  })',
+          '  const a = create(undefined, shared)',
+          "  const b = create('b', shared)",
+          "  const c = create('c', memory())",
+          '  await Promise.all([a.session.get(), b.session.get(), c.session.get()])',
+          '  const pending = { b: b.tab.change(), c: c.tab.change() }',
+          '  await a.signOut()',
+          // The page's channel delivers in a later task than the store's `connect`.
+          '  await new Promise((resolve) => setTimeout(resolve, 100))',
+          '  return {',
+          '    overtaken: { b: pending.b.overtaken(), c: pending.c.overtaken() },',
+          '    session: { b: (await b.session.get())?.refreshToken ?? null },',
+          '    signedOut,',
+          '  }',
+          '}',
+          "const secure = await run('tempo-wallet')",
+          "const connectless = await run('tempo-id', () => ({ ...Store.memory(), connect: undefined }))",
+          "Object.defineProperty(crypto, 'randomUUID', { configurable: true, value: undefined })",
+          "const insecure = await run('tempo-cash')",
+          'console.log(JSON.stringify({ connectless, insecure, secure }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "connectless": {
+          "overtaken": {
+            "b": true,
+            "c": true,
+          },
+          "session": {
+            "b": null,
+          },
+          "signedOut": {
+            "b": 1,
+            "c": 1,
+          },
+        },
+        "insecure": {
+          "overtaken": {
+            "b": true,
+            "c": false,
+          },
+          "session": {
+            "b": null,
+          },
+          "signedOut": {
+            "b": 1,
+            "c": 0,
+          },
+        },
+        "secure": {
+          "overtaken": {
+            "b": true,
+            "c": false,
+          },
+          "session": {
+            "b": null,
+          },
+          "signedOut": {
+            "b": 1,
+            "c": 0,
+          },
+        },
+      }
+    `)
+  }, 20_000)
+
   test("ends another tab's session at the end of a logout with `everywhere` that started before a change of that tab", async () => {
     // The other tab begins a change, such as a refresh, while the logout runs. The end of the logout
     // still empties its session, and a sign-in that the change then commits stays.
@@ -18417,6 +19196,55 @@ describe('switchChain', () => {
         },
         "hookCalls": 1,
       }
+    `)
+  })
+})
+
+describe('Plugin.Context.session.recover', () => {
+  test('resolves without a session from a call in the `actions` and the `setup` of a plugin', async () => {
+    const calls: Promise<unknown>[] = []
+    Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          actions(context) {
+            calls.push(
+              context.session.recover({
+                refusedToken: 'access-token',
+                requestedAt: Date.now(),
+              }),
+            )
+            return {}
+          },
+          id: 'record',
+          setup(context) {
+            calls.push(
+              context.session.recover({
+                refusedToken: 'access-token',
+                requestedAt: Date.now(),
+              }),
+            )
+          },
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const results = await Promise.all(calls)
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "received": false,
+          "session": undefined,
+        },
+        {
+          "received": false,
+          "session": undefined,
+        },
+      ]
     `)
   })
 })

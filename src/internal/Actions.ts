@@ -11,6 +11,7 @@ import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
 import * as ClientId from './ClientId.js'
+import * as Fetch from './Fetch.js'
 import * as Headless from './Headless.js'
 import * as Login from './Login.js'
 import * as Presence from './Presence.js'
@@ -18,11 +19,20 @@ import { permissions, request } from './Request.js'
 import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
 import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
+import * as User from './User.js'
+
+/** Sends a request with an access token, such as to the app's API. See `Fetch.fetch`. */
+export const fetch = Fetch.fetch
+
+export declare namespace fetch {
+  type Options = Fetch.fetch.Options
+  type Parameters = Fetch.fetch.Parameters
+}
 
 /**
  * Authorizes a first-party app for a user already signed in to Tempo ID, from a page on a redirect
  * URI's origin. Returns `undefined` without a session. The access key must fit the headless ceiling.
- * An access key with empty limits or scopes, a passed expiry, a negative limit, or a malformed
+ * An access key with empty limits or scopes, a passed expiry, a limit outside the uint256 range, or a malformed
  * `publicKey` throws before any request, also without a session.
  *
  * With an access key, a user without a Tempo Account in the app's realms receives a first one in the app's
@@ -45,7 +55,7 @@ export async function authorize<
   const accessKey extends WithAccount | undefined = undefined,
   const passkey extends authorize.Passkey | undefined = undefined,
 >(
-  auth: Config,
+  instance: Config,
   options: authorize.Options<accessKey, passkey> = {},
 ): Promise<
   authorize.ReturnType<
@@ -53,6 +63,9 @@ export async function authorize<
     passkey extends 'skip' ? boolean : HasAccessKey<accessKey>
   >
 > {
+  // Keep the request, claim checks and any revocation on the same client and
+  // issuer even when the app changes its configuration while awaiting the reply.
+  const auth = Api.grantConfig(instance)
   const { accessKey } = options
   // Tempo ID refuses a headless authorization of a third-party app, whose page also has no CORS
   // grant for the browser's session, so the request could only fail.
@@ -128,6 +141,7 @@ export async function authorize<
       accessKey && { ...accessKey, account: resolved.signer },
     account: options.account,
     challenge: options.challenge,
+    organization: options.organization,
   })
   // The access key's lifetime counts from the request, so a renewal after a slow response requests
   // the same lifetime again.
@@ -195,17 +209,26 @@ export async function authorize<
   // A refused response's refresh token is revoked, since no session holds it.
   const authorization = await Headless.revoking(auth, {
     body,
-    fn: () =>
-      keyed && resolved
-        ? ApiAccount.authorization(body, {
-            ...resolved,
-            challenged: options.challenge !== undefined,
-            sentAt,
-          })
-        : Api.withoutAccessKey(body, {
-            challenged: options.challenge !== undefined,
-            sentAt,
-          }),
+    fn: () => {
+      const authorization =
+        keyed && resolved
+          ? ApiAccount.authorization(body, {
+              ...resolved,
+              challenged: options.challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: Api.issuer(auth),
+              sentAt,
+            })
+          : Api.withoutAccessKey(body, {
+              challenged: options.challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: Api.issuer(auth),
+              sentAt,
+            })
+      // A Tempo ID that ignores `organization` issues tokens of no organization.
+      User.assertOrganization(authorization.user, options.organization)
+      return authorization
+    },
   })
   const result: Headless.Result & {
     account?: TempoAccount.TempoAccount | undefined
@@ -288,6 +311,13 @@ export declare namespace authorize {
      */
     hint?: boolean | undefined
     /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+     * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+     * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+     * Absent, the request names no organization.
+     */
+    organization?: string | undefined
+    /**
      * Whether a passkey that owns the account signs the access key or the challenge on the page, with
      * `getFn` or `navigator.credentials.get`. The ceremony prompts the user, so the call needs a click.
      * With `'skip'`, a call with an access key and without a challenge authorizes without the access
@@ -323,127 +353,6 @@ export declare namespace authorize {
         upgradeAvailable: boolean
       })
     | undefined
-}
-
-/**
- * Sends a request with an access token, such as to the app's API. A DPoP token goes with the `DPoP`
- * scheme and a new proof of the instance's `dpop` key for the request's method and URL. Any other
- * token goes as a Bearer token. Calls the instance's `fetch`. Throws `invalid_dpop_proof`, and
- * sends no request, for a DPoP token that the instance's key does not bind, or without a key.
- * A redirect to another origin drops the access token, also in a runtime whose `fetch` keeps it.
- *
- * If the API refuses a DPoP proof with status 401, `use_dpop_nonce`, and a `DPoP-Nonce` header
- * (RFC 9449 §9), the call sends the request once more with a proof of that nonce. A stream body
- * reads once, so the call returns the refusal. With `nonces`, the next call to the API sends the
- * nonce in its first proof, so it needs no second request. A cross-origin API must list `DPoP-Nonce` and
- * `WWW-Authenticate` in `Access-Control-Expose-Headers`.
- *
- * @example
- * ```ts
- * const response = await Actions.fetch(auth, {
- *   accessToken: tokens.accessToken,
- *   url: 'https://api.example.com/me',
- * })
- * ```
- */
-export async function fetch(
-  auth: Config,
-  options: fetch.Options,
-): Promise<Response> {
-  const { accessToken, init = {}, nonces } = options
-  // A relative URL resolves against the page, as `fetch` resolves it, so the proof names the URL
-  // that the request reaches. Only a relative URL reads `location`, whose getter throws in Deno
-  // without `--location`.
-  const url = (() => {
-    // Outside a page, such as in React Native or Node, no URL resolves a relative one. The check
-    // reads the scheme before `location` and before any parse, since React Native's own `URL`
-    // accepts a relative URL. As the URL parser does, it drops every tab and newline, and skips
-    // leading C0 controls and spaces.
-    const text = String(options.url).replace(/[\t\n\r]/g, '')
-    let index = 0
-    while (text.charCodeAt(index) <= 0x20) index++
-    if (!/^[a-z][a-z\d+.-]*:/i.test(text.slice(index))) {
-      const base = page()
-      // The message never names the URL: its userinfo, query, or fragment can hold a token, and an
-      // app shows or logs the message.
-      if (base === undefined)
-        throw new TypeError(
-          'Invalid URL: the URL is relative, and no page resolves it. Pass an absolute URL.',
-        )
-      return new URL(options.url, base)
-    }
-    try {
-      return new URL(options.url)
-    } catch {
-      // Outside a page, a malformed URL with a scheme throws its own error. The parse error holds
-      // the whole URL in `input`, so the error replaces it and never names the URL.
-      const base = page()
-      if (base === undefined)
-        throw new TypeError(
-          'Invalid URL: the URL is malformed. Pass a valid absolute URL.',
-        )
-      return new URL(options.url, base)
-    }
-  })()
-  const method = (init.method ?? 'GET').toUpperCase()
-  const send = async (nonce: string | undefined) => {
-    const tokenHeaders = await Api.tokenHeaders(auth, {
-      accessToken,
-      method,
-      nonce,
-      url,
-    })
-    const headers = Api.requestHeaders(init.headers, { tokenHeaders })
-    const response = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
-      init: { ...init, headers, method },
-      url,
-    })
-    const proved = 'dpop' in tokenHeaders
-    // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. An API that sends
-    // `DPoP-Nonce` without that refusal can refuse the nonce once it expires, so the proofs to it
-    // hold none. After the refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2).
-    const next = proved ? response.headers.get('dpop-nonce') : null
-    if (
-      next &&
-      (nonces?.get(url.origin) !== undefined || Api.dpopNonce(response))
-    )
-      nonces?.set(url.origin, next)
-    return { proved, response }
-  }
-
-  const { proved, response } = await send(nonces?.get(url.origin))
-  // An API that requires a DPoP nonce refuses a proof without its current one, and names it in
-  // `DPoP-Nonce` (RFC 9449 §9). Only that refusal sends the request again, once.
-  const nonce = proved ? Api.dpopNonce(response) : undefined
-  if (nonce === undefined || !Api.resendable(init.body)) return response
-  await response.body?.cancel()
-  return (await send(nonce)).response
-}
-
-export declare namespace fetch {
-  type Options = Parameters & {
-    /** The access token, from any sign-in or refresh. */
-    accessToken: string
-    /**
-     * The DPoP nonce of each API, by origin. The first proof holds the nonce of the URL's origin.
-     * A `use_dpop_nonce` refusal sets the nonce, and then each `DPoP-Nonce` header of a DPoP
-     * request replaces it. Absent, each call starts without a nonce.
-     */
-    nonces?: Pick<Map<string, string>, 'get' | 'set'> | undefined
-  }
-
-  type Parameters = {
-    /**
-     * The request's other options, such as `method` and `body`. It keeps its other headers, and
-     * its `Authorization` and `DPoP` headers are replaced.
-     */
-    init?: RequestInit | undefined
-    /**
-     * The request's URL. A relative URL resolves against the page's URL, as `fetch` resolves it.
-     * Outside a page, such as in React Native, a relative URL throws a `TypeError`.
-     */
-    url: string | URL
-  }
 }
 
 /** Milliseconds before {@link refresh} sends a refused refresh again. */
@@ -500,16 +409,4 @@ export declare namespace refresh {
 export async function signOut(auth: Config): Promise<void> {
   // A JSON body keeps the request out of Tempo ID's CSRF check for cross-site form posts.
   await Api.json(await Api.post(auth, '/v1/auth/logout', { json: {} }))
-}
-
-/**
- * Returns the page's URL, or `undefined` outside a page. A `location` getter that throws, as in
- * Deno without `--location`, counts as no page.
- */
-function page(): string | undefined {
-  try {
-    return globalThis.location?.href
-  } catch {
-    return undefined
-  }
 }
