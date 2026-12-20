@@ -3439,6 +3439,240 @@ describe('redirect', () => {
     }
   }, 20_000)
 
+  test("session.get keeps another page's own code and state, such as another provider's callback, and drops an unsolicited code at the redirect URI of each instance, also with a trailing slash, or with Tempo ID's iss, and keeps the callback of another app's redirect", async () => {
+    const directory = Fs.mkdtempSync(
+      Path.join(Os.tmpdir(), 'accounts-redirect-'),
+    )
+    // The program runs in a process of its own, with the globals of a page that Node lacks. Each
+    // page load is a new instance on the same file store, at the URL that the page loads.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Http from 'node:http'",
+          "import * as Path from 'node:path'",
+          "import { Base64 } from 'ox'",
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Actions from '../actions/index.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { redirect } from './index.ts'",
+          'const storage = new Map()',
+          'const replaced = []',
+          'let assigned',
+          "globalThis.document = { cookie: '' }",
+          'globalThis.window = globalThis',
+          '// A replacement changes the URL that a later instance of the page reads.',
+          'globalThis.history = { replaceState: (_state, _title, path) => { replaced.push(path); load(new URL(path, location.href).href) }, state: null }',
+          'globalThis.sessionStorage = {',
+          '  getItem: (key) => storage.get(key) ?? null,',
+          '  removeItem: (key) => { storage.delete(key) },',
+          '  setItem: (key, value) => { storage.set(key, String(value)) },',
+          '}',
+          'function load(href) {',
+          '  const url = new URL(href)',
+          '  globalThis.location = {',
+          '    assign: (target) => { assigned = String(target) },',
+          '    href: url.href,',
+          '    origin: url.origin,',
+          '    pathname: url.pathname,',
+          '    search: url.search,',
+          '  }',
+          '}',
+          'const requests = []',
+          'const server = Http.createServer((request, response) => {',
+          '  requests.push(request.url)',
+          "  response.writeHead(200, { connection: 'close', 'content-type': 'application/json' })",
+          "  if (request.url !== '/oauth2/token') return response.end('{}')",
+          "  const claims = Base64.fromString(JSON.stringify({ aud: 'example-web', email: 'user@example.com', exp: Math.floor(Date.now()/1000) + 600, iss: url, sub: 'user_1' }), { pad: false, url: true })",
+          '  response.end(JSON.stringify({',
+          "    access_token: 'access-token',",
+          '    expires_in: 3600,',
+          '    id_token: `header.${claims}.signature`,',
+          "    refresh_token: 'refresh-token',",
+          "    token_type: 'Bearer',",
+          '  }))',
+          '})',
+          "await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))",
+          'const url = `http://127.0.0.1:${server.address().port}`',
+          `const path = ${JSON.stringify(Path.join(directory, 'session.json'))}`,
+          "const create = ({ clientId = 'example-web', issuer, redirectUri = 'https://app.example/callback' } = {}, store = Store.file(path)) => Accounts.create({",
+          '  chain: 42431,',
+          '  clientId,',
+          '  ...(issuer ? { issuer } : {}),',
+          '  plugins: [redirect()],',
+          '  redirectUri,',
+          '  store,',
+          '  url,',
+          '})',
+          '// The user signs in once, and returns later to pages of the app.',
+          "load('https://app.example/')",
+          'await create().redirect.signIn({ accessKey: false })',
+          "load(`https://app.example/callback?code=code&state=${new URL(assigned).searchParams.get('state')}`)",
+          'await create().session.get()',
+          '// The instances of a page load share one store, in the order of their options.',
+          'async function visit(href, instances = [{}]) {',
+          '  load(href)',
+          '  replaced.length = 0',
+          '  requests.length = 0',
+          '  const store = Store.file(path)',
+          '  let session',
+          '  for (const options of instances)',
+          '    session = await create(options, store).session.get()',
+          '  return { replaced: [...replaced], requests: [...requests], session: session?.user?.email ?? null }',
+          '}',
+          '// Two instances of another app share the store of the instance whose redirect returns, and complete first.',
+          'async function foreign() {',
+          "  load('https://app.example/')",
+          '  await create().redirect.signIn({ accessKey: false })',
+          "  load(`https://app.example/callback?code=code&state=${new URL(assigned).searchParams.get('state')}`)",
+          '  replaced.length = 0',
+          '  requests.length = 0',
+          '  const store = Store.file(path)',
+          "  await create({ clientId: 'other-web', redirectUri: 'https://app.example/other' }, store).session.get()",
+          "  await create({ clientId: 'other-web' }, store).session.get()",
+          '  const session = await create({}, store).session.get()',
+          '  return { replaced: [...replaced], requests: [...requests], session: session?.user?.email ?? null }',
+          '}',
+          '// The app navigates in the page while the first instance reads the store.',
+          'async function navigated() {',
+          "  load('https://app.example/shop?state=app')",
+          '  replaced.length = 0',
+          '  requests.length = 0',
+          '  const store = Store.file(path)',
+          '  const first = Actions.redirect.complete(create({}, store).config)',
+          "  load('https://app.example/offer?code=PROMO&state=offer&iss=https%3A%2F%2Fid.example')",
+          '  await first',
+          "  await Actions.redirect.complete(create({ issuer: 'https://id.example' }, store).config)",
+          '  return { href: location.href, replaced: [...replaced], requests: [...requests] }',
+          '}',
+          '// The app changes the fragment while the first instance reads the store.',
+          'async function fragment() {',
+          "  load('https://app.example/callback?code=crafted#intro')",
+          '  replaced.length = 0',
+          '  requests.length = 0',
+          '  const store = Store.file(path)',
+          "  const first = Actions.redirect.complete(create({ redirectUri: 'https://app.example/other' }, store).config)",
+          "  load('https://app.example/callback?code=crafted#details')",
+          '  await first',
+          '  await Actions.redirect.complete(create({}, store).config)',
+          '  return { href: location.href, replaced: [...replaced], requests: [...requests] }',
+          '}',
+          'const results = {',
+          '  foreign: await foreign(),',
+          '  fragment: await fragment(),',
+          "  issuer: await visit(`https://app.example/popup?code=late&state=popup&iss=${encodeURIComponent(url)}`, [{ redirectUri: 'https://app.example/other' }]),",
+          '  navigated: await navigated(),',
+          "  otherIssuer: await visit('https://app.example/integrations/github/callback?code=gh_code&state=gh_state&iss=https%3A%2F%2Fgithub.com'),",
+          "  otherPage: await visit('https://app.example/integrations/github/callback?code=gh_code&state=gh_state'),",
+          "  publicIssuer: await visit('https://app.example/other?code=crafted&iss=https%3A%2F%2Fid.example', [{}, { issuer: 'https://id.example' }]),",
+          "  redirectUri: await visit('https://app.example/callback?code=crafted&tab=1'),",
+          "  registeredCode: await visit('https://app.example/callback?code=PROMO&code=crafted&tab=1', [{ redirectUri: 'https://app.example/callback?code=PROMO' }, {}]),",
+          "  sharedStore: await visit('https://app.example/callback?code=crafted&state=unknown&tab=1', [{ redirectUri: 'https://app.example/other' }, {}]),",
+          "  trailingSlash: await visit('https://app.example/callback/?code=crafted&tab=1'),",
+          '}',
+          'server.closeAllConnections()',
+          'server.close()',
+          'console.log(JSON.stringify(results))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    try {
+      const result = ChildProcess.spawnSync(
+        process.execPath,
+        ['--input-type=module'],
+        { encoding: 'utf8', input: output.outputFiles[0]!.text },
+      )
+
+      expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+        {
+          "foreign": {
+            "replaced": [
+              "/callback",
+            ],
+            "requests": [
+              "/oauth2/token",
+            ],
+            "session": "user@example.com",
+          },
+          "fragment": {
+            "href": "https://app.example/callback#details",
+            "replaced": [
+              "/callback#details",
+            ],
+            "requests": [],
+          },
+          "issuer": {
+            "replaced": [
+              "/popup",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "navigated": {
+            "href": "https://app.example/offer?code=PROMO&state=offer&iss=https%3A%2F%2Fid.example",
+            "replaced": [],
+            "requests": [],
+          },
+          "otherIssuer": {
+            "replaced": [],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "otherPage": {
+            "replaced": [],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "publicIssuer": {
+            "replaced": [
+              "/other",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "redirectUri": {
+            "replaced": [
+              "/callback?tab=1",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "registeredCode": {
+            "replaced": [
+              "/callback?tab=1&code=PROMO",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "sharedStore": {
+            "replaced": [
+              "/callback?tab=1",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "trailingSlash": {
+            "replaced": [
+              "/callback/?tab=1",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  }, 20_000)
+
   test('loads the stored session on `session.status.subscribe` when `open` is provided, and leaves it pending without `open`', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'session.json')
