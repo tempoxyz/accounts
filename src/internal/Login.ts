@@ -260,7 +260,8 @@ export declare namespace url {
 /**
  * Returns `value` if it names the site proxy's sign-in page of a handoff that a logout started: an
  * `https` or `http` URL of a `/login` page with `handoff`, whose `return_to` is on `origin`.
- * Returns `undefined` for any other value, such as a `javascript:` URL.
+ * With `chain`, the returned URL names that chain. Returns `undefined` for any other value, such as
+ * a `javascript:` URL.
  */
 export function signInUrl(
   value: string | undefined,
@@ -281,11 +282,18 @@ export function signInUrl(
     return undefined
   const returnTo = parse(url.searchParams.get('return_to') ?? '')
   if (returnTo?.origin !== options.origin) return undefined
+
+  if (options.chain) url.searchParams.set('chain', options.chain)
   return url.href
 }
 
 export declare namespace signInUrl {
   type Options = {
+    /**
+     * The name of the chain that the sign-in creates an account on, such as `testnet`. It replaces
+     * the chain that `value` names. Without it, the URL keeps the chain of `value`, if any.
+     */
+    chain?: string | undefined
     /** The origin of the page that the sign-in returns to. */
     origin: string
   }
