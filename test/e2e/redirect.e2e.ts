@@ -621,6 +621,50 @@ test.describe('redirect', () => {
     })
   })
 
+  test('drops a code that the page did not request after an abandoned sign-in of another redirect URI', async ({
+    capture,
+    page,
+  }) => {
+    const exchanges: string[] = []
+    page.on('request', (request) => {
+      if (request.url() === `${TempoId.url}/oauth2/token`)
+        exchanges.push(request.method())
+    })
+    await page.goto(url)
+
+    await test.step('leaves for Tempo ID, and returns without a callback', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await page.waitForURL(`${TempoId.url}/**`)
+      await page.goto(url)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+
+      // The tab keeps the ticket of the abandoned sign-in. An earlier configuration of the app named
+      // another redirect URI.
+      const redirectUri = await page.evaluate((redirectUri) => {
+        const ticket = JSON.parse(
+          sessionStorage.getItem('tempo-id:redirect') ?? 'null',
+        ) as { redirectUri: string } | null
+        if (!ticket) return null
+        sessionStorage.setItem(
+          'tempo-id:redirect',
+          JSON.stringify({ ...ticket, redirectUri }),
+        )
+        return ticket.redirectUri
+      }, `${Apps.web.url}/old-callback/`)
+      expect(redirectUri).toBe(url)
+      await capture('abandoned sign-in')
+    })
+
+    await test.step('removes the code from the URL, and redeems nothing', async () => {
+      await page.goto(`${url}?tab=send&code=crafted`)
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(page).toHaveURL(`${url}?tab=send`)
+      expect(exchanges).toEqual([])
+      await capture('clean URL')
+    })
+  })
+
   test('cleans the visible and internal Pages Router URLs before Back replays them', async ({
     capture,
     page,

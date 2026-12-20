@@ -46,8 +46,8 @@ import * as Session from '../Session.js'
  * of a page load. It checks the callback's state, redeems its code once, and removes `code`, `iss`,
  * and `state` from the address bar. An app calls `session.get()` before any routing that reads the
  * URL. Without `code` or `state`, the app’s `error` and `guest` parameters load no redirect actions.
- * A page other than the redirect URI keeps a `code` that it did not request, such as the callback of
- * another provider.
+ * A page other than a redirect URI keeps a `code` that it did not request, such as the callback of
+ * another provider, unless its `iss` names Tempo ID.
  *
  * @example
  * ```ts

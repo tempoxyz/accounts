@@ -3057,7 +3057,7 @@ describe('redirect', () => {
     }
   }, 20_000)
 
-  test("session.get keeps another page's own code and state, such as another provider's callback, and drops an unsolicited code only at the redirect URI", async () => {
+  test("session.get keeps another page's own code and state, such as another provider's callback, and drops an unsolicited code at the redirect URI of each instance, also with a trailing slash, or with Tempo ID's iss", async () => {
     const directory = Fs.mkdtempSync(
       Path.join(Os.tmpdir(), 'accounts-redirect-'),
     )
@@ -3114,12 +3114,12 @@ describe('redirect', () => {
           "await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))",
           'const url = `http://127.0.0.1:${server.address().port}`',
           `const path = ${JSON.stringify(Path.join(directory, 'session.json'))}`,
-          'const create = () => Accounts.create({',
+          "const create = (redirectUri = 'https://app.example/callback', store = Store.file(path)) => Accounts.create({",
           '  chain: 42431,',
           "  clientId: 'example-web',",
           '  plugins: [redirect()],',
-          "  redirectUri: 'https://app.example/callback',",
-          '  store: Store.file(path),',
+          '  redirectUri,',
+          '  store,',
           '  url,',
           '})',
           '// The user signs in once, and returns later to pages of the app.',
@@ -3127,16 +3127,24 @@ describe('redirect', () => {
           'await create().redirect.signIn({ accessKey: false })',
           "load(`https://app.example/callback?code=code&state=${new URL(assigned).searchParams.get('state')}`)",
           'await create().session.get()',
-          'async function visit(href) {',
+          '// The instances of a page load share one store, in the order of their redirect URIs.',
+          'async function visit(href, redirectUris = [undefined]) {',
           '  load(href)',
           '  replaced.length = 0',
           '  requests.length = 0',
-          '  const session = await create().session.get()',
+          '  const store = Store.file(path)',
+          '  let session',
+          '  for (const redirectUri of redirectUris)',
+          '    session = await create(redirectUri, store).session.get()',
           '  return { replaced: [...replaced], requests: [...requests], session: session?.user?.email ?? null }',
           '}',
           'const results = {',
+          "  issuer: await visit(`https://app.example/popup?code=late&state=popup&iss=${encodeURIComponent(url)}`, ['https://app.example/other']),",
+          "  otherIssuer: await visit('https://app.example/integrations/github/callback?code=gh_code&state=gh_state&iss=https%3A%2F%2Fgithub.com'),",
           "  otherPage: await visit('https://app.example/integrations/github/callback?code=gh_code&state=gh_state'),",
           "  redirectUri: await visit('https://app.example/callback?code=crafted&tab=1'),",
+          "  sharedStore: await visit('https://app.example/callback?code=crafted&state=unknown&tab=1', ['https://app.example/other', undefined]),",
+          "  trailingSlash: await visit('https://app.example/callback/?code=crafted&tab=1'),",
           '}',
           'server.closeAllConnections()',
           'server.close()',
@@ -3158,6 +3166,18 @@ describe('redirect', () => {
 
       expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
         {
+          "issuer": {
+            "replaced": [
+              "/popup",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "otherIssuer": {
+            "replaced": [],
+            "requests": [],
+            "session": "user@example.com",
+          },
           "otherPage": {
             "replaced": [],
             "requests": [],
@@ -3166,6 +3186,20 @@ describe('redirect', () => {
           "redirectUri": {
             "replaced": [
               "/callback?tab=1",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "sharedStore": {
+            "replaced": [
+              "/callback?tab=1",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "trailingSlash": {
+            "replaced": [
+              "/callback/?tab=1",
             ],
             "requests": [],
             "session": "user@example.com",
