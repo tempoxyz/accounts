@@ -9,7 +9,8 @@ export function App() {
   const connection = useConnection()
   const [connector] = useConnectors()
   const connect = useConnect()
-  const disconnect = useDisconnect()
+  // The sign-out also runs offline, so it fails with an error, not a silent pause.
+  const disconnect = useDisconnect({ mutation: { networkMode: 'always' } })
   const send = Hooks.token.useTransferSync()
 
   if (connection.status === 'reconnecting') return null
