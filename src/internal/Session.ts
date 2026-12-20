@@ -1147,6 +1147,7 @@ export function create(options: create.Options): create.ReturnType {
       machines.signsOut({
         at: options.at,
         connected: options.connected,
+        connects: post !== undefined,
         everywhere: options.everywhere,
         local: store?.local,
         logout: options.logout,
@@ -7465,8 +7466,11 @@ export namespace machines {
    * store holds no session, or the message of its logout's end when the store is local, the message
    * came from another tab and not through the store's `connect`, and the instance signed in before
    * the logout. A local store, such as `Store.memory`, holds each tab's own session, which the other
-   * tab's sign-out cannot empty. So on a local store, another tab's sign-out without `everywhere`
-   * signs out no tab whose store holds no session, and overtakes none of its sign-ins. A logout
+   * tab's sign-out cannot empty. So on a local store with a `connect`, another tab's sign-out
+   * without `everywhere` signs out no tab whose store holds no session, and overtakes none of its
+   * sign-ins. Without one, a message of another instance on the store, such as one in the same
+   * page, comes only through the page's channel, as another tab's does, so such a sign-out signs
+   * the instance out, as on a shared store. A logout
    * that succeeded, or received no answer, can have revoked the tokens of the browser's Tempo ID
    * session, also those of that store. One that Tempo ID refused revoked none, so the session stays,
    * and its own sign-out revokes it. A sign-in after the logout started, such as while the message
@@ -7479,6 +7483,7 @@ export namespace machines {
     const {
       at,
       connected,
+      connects,
       everywhere,
       local,
       logout,
@@ -7489,7 +7494,11 @@ export namespace machines {
     if (!signOut && !logout) return false
     if (!stored)
       return (
-        signOut && (everywhere === true || local !== true || connected === true)
+        signOut &&
+        (everywhere === true ||
+          local !== true ||
+          connects !== true ||
+          connected === true)
       )
     // A message through the store's `connect` comes from an instance on the same store, so the
     // stored session is the sender's too, as on a shared store.
@@ -7508,6 +7517,11 @@ export namespace machines {
       at: number | undefined
       /** Whether the message came through the store's `connect`, from an instance on the same store. */
       connected: boolean | undefined
+      /**
+       * Whether the store's `connect` carries the messages of the other instances on the store, so a
+       * message that came without it came from another store.
+       */
+      connects: boolean | undefined
       /** Whether the other tab's sign-out ends the Tempo ID session too. */
       everywhere: boolean | undefined
       /** Whether the store holds only this tab's values, as `Store.memory` does. */

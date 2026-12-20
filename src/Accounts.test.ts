@@ -16804,6 +16804,8 @@ describe('signOut', () => {
     // instances share, so it overtakes the sign-in of the other instance on the store, and runs its
     // hooks. It ends no session of the other tab's store, so that tab's sign-in stays. A page outside
     // a secure context, such as one on `http:`, has no `crypto.randomUUID`, and behaves the same.
+    // A store without `connect` cannot tell the instance on it from the other tab, so the sign-out
+    // overtakes both sign-ins.
     const output = await Esbuild.build({
       bundle: true,
       format: 'esm',
@@ -16817,7 +16819,7 @@ describe('signOut', () => {
           "import * as Store from './Store.ts'",
           "globalThis.document = { cookie: '' }",
           'const fetch = async () => new Response(null, { status: 200 })',
-          'const run = async (clientId) => {',
+          'const run = async (clientId, memory = () => Store.memory()) => {',
           '  const signedOut = { b: 0, c: 0 }',
           '  const create = (id, store) => Accounts.create({',
           '    chain: 1337,',
@@ -16833,14 +16835,14 @@ describe('signOut', () => {
           '    store,',
           "    url: 'http://127.0.0.1:9',",
           '  })',
-          '  const shared = Store.memory()',
+          '  const shared = memory()',
           '  await shared.setItem(`tempo-id:session:["http://127.0.0.1:9","${clientId}",1337]`, {',
           "    state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
           '    version: 0,',
           '  })',
           '  const a = create(undefined, shared)',
           "  const b = create('b', shared)",
-          "  const c = create('c', Store.memory())",
+          "  const c = create('c', memory())",
           '  await Promise.all([a.session.get(), b.session.get(), c.session.get()])',
           '  const pending = { b: b.tab.change(), c: c.tab.change() }',
           '  await a.signOut()',
@@ -16853,9 +16855,10 @@ describe('signOut', () => {
           '  }',
           '}',
           "const secure = await run('tempo-wallet')",
+          "const connectless = await run('tempo-id', () => ({ ...Store.memory(), connect: undefined }))",
           "Object.defineProperty(crypto, 'randomUUID', { configurable: true, value: undefined })",
           "const insecure = await run('tempo-cash')",
-          'console.log(JSON.stringify({ insecure, secure }))',
+          'console.log(JSON.stringify({ connectless, insecure, secure }))',
           'process.exit(0)',
         ].join('\n'),
         loader: 'ts',
@@ -16872,6 +16875,19 @@ describe('signOut', () => {
 
     expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
       {
+        "connectless": {
+          "overtaken": {
+            "b": true,
+            "c": true,
+          },
+          "session": {
+            "b": null,
+          },
+          "signedOut": {
+            "b": 1,
+            "c": 1,
+          },
+        },
         "insecure": {
           "overtaken": {
             "b": true,
