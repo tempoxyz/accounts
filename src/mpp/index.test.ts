@@ -2222,6 +2222,76 @@ describe('mpp', () => {
     `)
   })
 
+  test("rejects an MCP tool call with an AbortError once its signal without `throwIfAborted` or `reason` aborts during the charge's preparation", async () => {
+    // React Native installs this polyfill as its global `AbortController`.
+    const controller =
+      new NativeAbortController() as unknown as globalThis.AbortController
+    const events: string[] = []
+    // The node aborts the call at the first read of the charge's preparation.
+    const transport = custom({
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string }) {
+        if (!controller.signal.aborted) {
+          events.push(`abort at ${request.method}`)
+          controller.abort()
+        }
+        throw new Error(`The node does not answer ${request.method}.`)
+      },
+    })
+    const store = Store.memory()
+    const accounts = instance({ store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'charge',
+      realm: 'mcp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    // The tool answers each call without a credential with a charge of 0.01.
+    const client = {
+      callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+        if (params._meta?.['org.paymentauth/credential'] !== undefined) {
+          events.push('paid call')
+          return Promise.resolve({ content: [] })
+        }
+        events.push('payment required')
+        return Promise.reject(
+          Object.assign(new Error('Payment Required'), {
+            code: -32042,
+            data: { challenges: [challenge] },
+          }),
+        )
+      },
+    }
+
+    const error = await accounts
+      .mpp()
+      .mcp(client)
+      .callTool({ arguments: {}, name: 'fortune' }, undefined, {
+        signal: controller.signal,
+      })
+      .catch((error: unknown) => error)
+
+    expect({ error, events }).toMatchInlineSnapshot(`
+      {
+        "error": [AbortError: The operation was aborted.],
+        "events": [
+          "payment required",
+          "abort at eth_call",
+        ],
+      }
+    `)
+  })
+
   test("signs and sends no charge of a request in `push` mode once the request's signal aborts during the charge's preparation", async () => {
     const controller = new AbortController()
     const events: string[] = []
@@ -2279,6 +2349,47 @@ describe('mpp', () => {
         "events": [
           "abort at eth_fillTransaction",
         ],
+      }
+    `)
+  })
+
+  test('rejects a charge with an AbortError, and sends no credential, once its signal without `throwIfAborted` or `reason` aborts at the challenge', async () => {
+    // React Native installs this polyfill as its global `AbortController`.
+    const controller =
+      new NativeAbortController() as unknown as globalThis.AbortController
+    const endpoint = server({ amount: '0.01' })
+    const store = Store.memory()
+    // Node's `Request` takes only its own `AbortSignal`, so the endpoint drops the polyfill's. The
+    // request aborts once the endpoint answers it with the challenge.
+    const accounts = instance({
+      fetch: (async (input, init) => {
+        const response = await endpoint.fetch(input, { ...init, signal: null })
+        if (response.status === 402) controller.abort()
+        return response
+      }) as typeof globalThis.fetch,
+      store,
+      transport: fill(),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .mpp()
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect({
+      credentials: endpoint.credentials,
+      error,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [AbortError: The operation was aborted.],
       }
     `)
   })

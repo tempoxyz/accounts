@@ -3128,7 +3128,7 @@ function create(options: {
     const { challenge, signal } = options
     const signing = checked(account, {
       check: () => {
-        signal?.throwIfAborted()
+        if (signal?.aborted) throw Retry.aborted(signal)
         if (challenge.expires) Expires.assert(challenge.expires, challenge.id)
       },
     })
@@ -3261,7 +3261,7 @@ function create(options: {
       // its transaction, so the request's own account reads the signal and the expiry, as `signer`
       // describes. A retry of the same challenge reuses its credential, as mppx's own credential
       // does, and an abort refuses the reuse too.
-      request.signal?.throwIfAborted()
+      if (request.signal?.aborted) throw Retry.aborted(request.signal)
       request.credential ??= createCredential({
         account: signer(account, { challenge, signal: request.signal }),
       })
@@ -3644,7 +3644,7 @@ function create(options: {
           if (!call.sent) call.end?.()
           // Viem wraps the reason of an abort before a signature in its own error.
           const signal = SessionManager.signalOf(input, init)
-          if (signal?.aborted && !call.sent) throw signal.reason
+          if (signal?.aborted && !call.sent) throw Retry.aborted(signal)
           throw (
             elsewhere(call) ??
             (await spent(error, { charge: call.charge, mark: marks })) ??
@@ -3709,7 +3709,7 @@ function create(options: {
                 createCredential: async (
                   parameters: Parameters<typeof method.createCredential>[0],
                 ) => {
-                  signal?.throwIfAborted()
+                  if (signal?.aborted) throw Retry.aborted(signal)
                   return (credential = await method.createCredential({
                     ...parameters,
                     context: {
@@ -3743,7 +3743,7 @@ function create(options: {
             })
             .catch(async (error: unknown) => {
               // Viem wraps the reason of an abort before a signature in its own error.
-              if (signal?.aborted) throw signal.reason
+              if (signal?.aborted) throw Retry.aborted(signal)
               throw (
                 (await spent(error, { charge: current, mark: false })) ??
                 refusal(error)
