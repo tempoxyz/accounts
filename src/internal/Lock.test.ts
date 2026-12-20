@@ -380,6 +380,43 @@ describe('create', () => {
     `)
   })
 
+  test('hands the lock to the next call at a renewal of 0, which no later renewal restores', async () => {
+    const queues: NonNullable<Parameters<typeof Lock.create>[0]> = new Map()
+    const lock = Lock.create(queues)
+    const end = Promise.withResolvers<void>()
+    const calls: string[] = []
+    const first = lock(
+      'key',
+      async (_, renew) => {
+        await expect.poll(() => queues.get('key')?.waiters.size).toBe(1)
+        // The holder learns that its lock is gone, then renews again before the waiter resumes.
+        renew(0)
+        renew(60_000)
+        await end.promise
+        calls.push('first ended')
+      },
+      { lease: 60_000 },
+    )
+    // The sweep of expired leases runs each second, later than this wait ends.
+    const second = lock('key', () => Promise.resolve(calls.push('second')), {
+      signal: AbortSignal.timeout(500),
+    })
+
+    try {
+      await second
+    } finally {
+      end.resolve()
+      await first
+    }
+
+    expect(calls).toMatchInlineSnapshot(`
+      [
+        "second",
+        "first ended",
+      ]
+    `)
+  })
+
   test('rejects without a wait for a signal that already aborted', async () => {
     const lock = Lock.create()
     const controller = new AbortController()

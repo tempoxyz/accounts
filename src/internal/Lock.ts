@@ -149,11 +149,12 @@ export function create(queues = new Map<string, Queue>()): create.ReturnType {
           turn.lease?.send({ at: performance.now(), type: 'turn.claimed' })
           // A lock in memory has no holder in another process, so it passes no `check`.
           return await fn(undefined, (lease) => {
-            turn.lease?.send({
-              at: performance.now(),
-              lease,
-              type: 'lease.renewed',
-            })
+            const at = performance.now()
+            turn.lease?.send({ at, lease, type: 'lease.renewed' })
+            // A lease that ended hands the lock to the next call at once, and no later renewal
+            // restores it.
+            if (lease <= 0)
+              return release(queue, turn, { at, type: 'lease.checked' })
             // Each waiter armed its timer for at most `queue.longest`, so a shorter lease wakes
             // every waiter, and none depends on another to observe the earlier deadline.
             if (
@@ -193,8 +194,8 @@ export declare namespace create {
     name: string,
     /**
      * Runs once the call holds the lock. `renew(lease)` restarts the lease of the call at `lease`
-     * milliseconds, such as when the holder confirms a lock of its own. After a waiter retired the
-     * call, `renew` does nothing.
+     * milliseconds, such as when the holder confirms a lock of its own. A `lease` of 0 or less
+     * ends the hold at once, and the next call runs. After the lease ended, `renew` does nothing.
      */
     fn: (check: undefined, renew: (lease: number) => void) => Promise<result>,
     options?: Store.lock.Options,
