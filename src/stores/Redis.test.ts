@@ -1205,6 +1205,57 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: a hold whose renewals fail keeps the other holds of the key on the store waiting only until its lock in Redis expires', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    // Each renewal of a lease fails, such as on a connection that drops each script that extends it.
+    const store = Redis.create({
+      async sendCommand(args) {
+        if (args[0] === 'EVAL' && args[1]?.includes('PEXPIRE'))
+          throw new Error('connection lost')
+        return client.call(...(args as [string, ...string[]]))
+      },
+    })
+    const calls: string[] = []
+    const end = Promise.withResolvers<void>()
+
+    // A hold whose `fn` stays pending past the lease of its lock in Redis.
+    const first = store.lock!('key', async () => {
+      await end.promise
+      calls.push('first ended')
+    })
+    const second = await (async () => {
+      try {
+        return await store.lock!(
+          'key',
+          () => Promise.resolve(calls.push('second')),
+          { signal: AbortSignal.timeout(60_000) },
+        )
+      } finally {
+        end.resolve()
+        await first
+        client.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({ calls, second }).toMatchInlineSnapshot(`
+      {
+        "calls": [
+          "second",
+          "first ended",
+        ],
+        "second": 1,
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a process whose hold never settles exits once nothing else keeps it alive', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
