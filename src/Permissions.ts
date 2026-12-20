@@ -266,9 +266,10 @@ export function fromAccessKey(
   const authorization = KeyAuthorization.fromRpc(accessKey.keyAuthorization)
   return {
     chainId: Number(authorization.chainId),
+    // A key authorization holds a period of 0 for a limit without a period.
     limits: authorization.limits?.map((entry) => ({
       limit: entry.limit,
-      period: entry.period || undefined,
+      ...(entry.period ? { period: entry.period } : {}),
       token: entry.token,
     })),
     scopes: authorization.scopes ?? 'any',
