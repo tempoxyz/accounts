@@ -474,7 +474,8 @@ export function device(options: device.Options = {}) {
          *   sign-in was pending. A sign-out of the instance throws it once the sign-out completes,
          *   also while the code request or `onCode` is pending, and no poll follows. A sign-in that
          *   starts while a sign-out runs requests no code until the sign-out settles. It then throws
-         *   for a sign-out with `everywhere`, and continues after one without.
+         *   for a sign-out with `everywhere`, and continues after one without, unless another
+         *   sign-out started here, or another tab signed in or out, while it ran.
          *   An instance without a session, such as a backend's, keeps its sign-ins.
          * @throws {Error} With the reason of `signal` once it aborts, or an `AbortError` where the
          *   platform's `AbortSignal` has no `reason`. An aborted call shows no code.

@@ -350,7 +350,9 @@ export function plugin(): Dialog {
           if (reserved?.popup.closed)
             throw new DOMException('The user closed the sign-in.', 'AbortError')
           handed = true
-          return await hand({ accessKey, reserved }, () => invoke(loaded!))
+          return await hand({ accessKey, change, reserved }, () =>
+            invoke(loaded!),
+          )
         } finally {
           detach()
           if (!handed) reserved?.popup.close()

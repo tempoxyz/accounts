@@ -576,52 +576,44 @@ describe('machines.session', () => {
       `)
     })
 
-    test("counts the runs that emptied the session apart from joins, and another tab's sign-outs that applied during a sign-out apart from both", () => {
+    test('counts the runs that emptied the session apart from joins, and the starts of runs and the messages that arrived during them apart from both', () => {
       const actor = createActor(machines.session).start()
       const counts = () => {
-        const { classifying, cleared, remoteJoins, signOuts } =
-          actor.getSnapshot().context
-        return { classifying, cleared, remoteJoins, signOuts }
+        const { cleared, interrupts, signOuts } = actor.getSnapshot().context
+        return { cleared, interrupts, signOuts }
       }
 
       actor.send({ session: renewed, signIn: true, type: 'set' })
       actor.send({ everywhere: false, type: 'signOut.start' })
+      const started = counts()
       actor.send({ everywhere: false, type: 'signOut.join' })
       const joined = counts()
-      actor.send({ type: 'signOut.remote_arrive' })
-      actor.send({ type: 'signOut.remote_arrive' })
-      const arrived = counts()
-      actor.send({ applies: true, type: 'signOut.remote_settle' })
-      actor.send({ applies: false, type: 'signOut.remote_settle' })
-      const settled = counts()
+      actor.send({ type: 'signOut.interrupt' })
+      const interrupted = counts()
       actor.send({ type: 'signOut' })
       const emptied = counts()
 
-      expect({ arrived, emptied, joined, settled }).toMatchInlineSnapshot(`
+      expect({ emptied, interrupted, joined, started }).toMatchInlineSnapshot(`
         {
-          "arrived": {
-            "classifying": 2,
-            "cleared": 0,
-            "remoteJoins": 0,
-            "signOuts": 1,
-          },
           "emptied": {
-            "classifying": 0,
             "cleared": 1,
-            "remoteJoins": 1,
+            "interrupts": 2,
             "signOuts": 2,
           },
-          "joined": {
-            "classifying": 0,
+          "interrupted": {
             "cleared": 0,
-            "remoteJoins": 0,
+            "interrupts": 2,
             "signOuts": 1,
           },
-          "settled": {
-            "classifying": 0,
+          "joined": {
             "cleared": 0,
-            "remoteJoins": 1,
+            "interrupts": 1,
             "signOuts": 1,
+          },
+          "started": {
+            "cleared": 0,
+            "interrupts": 1,
+            "signOuts": 0,
           },
         }
       `)
@@ -1772,6 +1764,51 @@ describe('machines.session', () => {
       })
   })
 
+  describe('interrupts', () => {
+    const cases = [
+      ['a sign-in or a sign-out on a shared store', {}, true],
+      [
+        "a sign-in or a sign-out on a local store, through the store's connect",
+        { connected: true, connects: true, local: true },
+        true,
+      ],
+      [
+        "a sign-in or a sign-out without everywhere on another tab's local store",
+        { connects: true, local: true },
+        false,
+      ],
+      [
+        "a sign-out with everywhere on another tab's local store",
+        { connects: true, everywhere: true, local: true },
+        true,
+      ],
+      [
+        "the end of a logout on another tab's local store",
+        { connects: true, local: true, logout: true },
+        true,
+      ],
+      [
+        'a sign-in or a sign-out on a local store without connect, such as from an instance in the same page',
+        { local: true },
+        true,
+      ],
+    ] as const
+
+    for (const [name, options, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.interrupts({
+          connected: undefined,
+          connects: undefined,
+          everywhere: undefined,
+          local: undefined,
+          logout: undefined,
+          ...options,
+        })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   describe('overtaken', () => {
     const cases = [
       ['an update, after any change', { update: true }, { version: 1 }, true],
@@ -1836,31 +1873,12 @@ describe('machines.session', () => {
         true,
       ],
       [
-        "a sign-in that follows a sign-out without a logout that ran as it started, after that sign-out and another tab's that joined it",
+        "a sign-in that follows a sign-out without a logout that ran as it started, after that sign-out and the start of another, or another context's message during it",
         {
           followsSignOut: true,
           started: { everywhere: false, pending: 1, runs: 1 },
         },
-        { cleared: 1, remoteJoins: 1, signOuts: 1 },
-        true,
-      ],
-      [
-        "a sign-in that follows a sign-out without a logout that ran as it started, after that sign-out and the end of another tab's logout that started before it and joined that sign-out",
-        {
-          excusedJoins: 1,
-          followsSignOut: true,
-          started: { everywhere: false, pending: 1, runs: 1 },
-        },
-        { cleared: 1, remoteJoins: 1, signOuts: 1 },
-        false,
-      ],
-      [
-        "a sign-in that follows a sign-out without a logout that ran as it started, after that sign-out, while the read for another tab's sign-out runs",
-        {
-          followsSignOut: true,
-          started: { everywhere: false, pending: 1, runs: 1 },
-        },
-        { classifying: 1, cleared: 1, signOuts: 1 },
+        { cleared: 1, interrupts: 1, signOuts: 1 },
         true,
       ],
       [
@@ -1913,7 +1931,6 @@ describe('machines.session', () => {
         const result = machines.overtaken({
           current: context(current),
           excused: 'excused' in change ? change.excused : 0,
-          excusedJoins: 'excusedJoins' in change ? change.excusedJoins : 0,
           followsSignOut:
             'followsSignOut' in change ? change.followsSignOut : undefined,
           restore: 'restore' in change ? change.restore : undefined,
@@ -3978,21 +3995,9 @@ describe('machines.session', () => {
       { marked: false, type: 'signOut.remote' },
       { marked: true, type: 'signOut.remote' },
     ],
-    // The runner sends it only before a run of this instance empties the session, one at a time in
-    // the graph.
-    'signOut.remote_arrive': (snapshot) =>
-      (snapshot.context.signingOut?.pending ?? 0) > 0 &&
-      snapshot.context.classifying === 0
-        ? [{ type: 'signOut.remote_arrive' }]
-        : [],
-    // A read ends only after its arrival.
-    'signOut.remote_settle': (snapshot) =>
-      snapshot.context.classifying > 0
-        ? [
-            { applies: false, type: 'signOut.remote_settle' },
-            { applies: true, type: 'signOut.remote_settle' },
-          ]
-        : [],
+    // The runner sends it only while a sign-out of this instance runs.
+    'signOut.interrupt': (snapshot) =>
+      snapshot.context.signingOut ? [{ type: 'signOut.interrupt' }] : [],
     // At most two runs overlap, so the traversal is finite.
     'signOut.start': (snapshot) =>
       (snapshot.context.signingOut?.runs ?? 0) < 2
@@ -4019,14 +4024,10 @@ describe('machines.session', () => {
   const traversal = {
     events: (
       snapshot: machines.session.Snapshot,
-    ): readonly machines.session.Event[] => {
-      // During the read for another tab's sign-out, which changes no value of `select`, the
-      // traversal explores only the read's end, so the graph stays finite and small.
-      if (snapshot.context.classifying > 0)
-        return events['signOut.remote_settle'](snapshot)
-      // During an authorization's `before`, which changes no value of `select` either, it explores
-      // only its end and its authorization's start.
-      return snapshot.context.preflights > 0
+    ): readonly machines.session.Event[] =>
+      // During an authorization's `before`, which changes no value of `select`, the traversal
+      // explores only its end and its authorization's start, so the graph stays finite and small.
+      snapshot.context.preflights > 0
         ? [
             ...events['authorize.start'](snapshot),
             ...events['preflight.end'](snapshot),
@@ -4065,20 +4066,17 @@ describe('machines.session', () => {
             ...events.signOut(snapshot),
             ...events['signOut.empty'](snapshot),
             ...events['signOut.finish'](snapshot),
+            ...events['signOut.interrupt'](snapshot),
             ...events['signOut.join'](snapshot),
             ...events['signOut.reject'](snapshot),
             ...events['signOut.remote'](snapshot),
-            ...events['signOut.remote_arrive'](snapshot),
-            ...events['signOut.remote_settle'](snapshot),
             ...events['signOut.start'](snapshot),
             ...(snapshot.matches('signedIn') ? [expiry] : []),
-          ]
-    },
+          ],
     serializeState: (snapshot: machines.session.Snapshot) => {
       const {
         authorizations,
         checked,
-        classifying,
         deferred,
         delegations,
         exclusives,
@@ -4100,7 +4098,6 @@ describe('machines.session', () => {
         snapshot.value,
         authorizations,
         checked === version,
-        classifying,
         deferred,
         delegations,
         snapshot.matches('signedIn') && authorizations === 0 && !signingOut
@@ -4473,9 +4470,8 @@ describe('create', () => {
       const signIn = a.change({ followsSignOut: true, signIn: true })
       await expect.poll(() => store.waiting()).toBe(1)
       await b.signOut()
-      await expect
-        .poll(() => a.actor!.getSnapshot().context.remoteJoins)
-        .toBe(1)
+      // The start of the sign-out here counted one, and the message of the other one counts one.
+      await expect.poll(() => a.actor!.getSnapshot().context.interrupts).toBe(2)
       release()
       await signOut
       const overtaken = signIn.overtaken()
@@ -4499,31 +4495,21 @@ describe('create', () => {
       `)
     })
 
-    test("follows that one at another instance's sign-out that arrives after a later sign-in in the store", async () => {
+    test("yields to another instance's sign-in that saves before that one empties the session", async () => {
       const backing = Store.memory()
       const store = holding(backing)
       const a = create({ ...options, store: store.store })
       const c = create({ ...options, store: backing })
       await a.change().commit(session('held'))
       await c.load()
-      // Another instance's message of a sign-out that arrives late, after the store holds a sign-in.
-      const post = backing.connect!('tempo-id:session', () => {})
-
-      const reads: number[] = []
-      a.actor!.subscribe(({ context }) => {
-        if (context.classifying !== reads.at(-1))
-          reads.push(context.classifying)
-      })
 
       const release = store.hold()
       const signOut = a.signOut()
       const signIn = a.change({ followsSignOut: true, signIn: true })
       await expect.poll(() => store.waiting()).toBe(1)
       await c.change({ signIn: true }).commit(session('later'))
-      post({ at: Date.now(), signOut: true })
-      // The read of the store for the message starts and ends.
-      await expect.poll(() => reads.join()).toBe('0,1,0')
-      const remoteJoins = a.actor!.getSnapshot().context.remoteJoins
+      // The start of the sign-out here counted one, and the message of the sign-in counts one.
+      await expect.poll(() => a.actor!.getSnapshot().context.interrupts).toBe(2)
       release()
       await signOut
       const overtaken = signIn.overtaken()
@@ -4534,22 +4520,18 @@ describe('create', () => {
 
       expect({
         overtaken,
-        remoteJoins,
         result,
         session: a.get()?.refreshToken,
-        status: a.status.get().status,
       }).toMatchInlineSnapshot(`
         {
-          "overtaken": false,
-          "remoteJoins": 0,
-          "result": "committed",
-          "session": "refresh-next",
-          "status": "signedIn",
+          "overtaken": true,
+          "result": "Accounts.SupersededError",
+          "session": undefined,
         }
       `)
     })
 
-    test("yields to another instance's sign-out that arrived before that one emptied the session, also when its read of the store ends after that", async () => {
+    test("yields to another instance's sign-out that arrives after that one empties the session, before it ends", async () => {
       const backing = Store.memory()
       const store = holding(backing)
       const a = create({ ...options, store: store.store })
@@ -4557,28 +4539,65 @@ describe('create', () => {
       await a.change().commit(session('held'))
       await b.load()
 
-      const releaseSignOut = store.hold()
+      // The sign-out here empties the session, and then waits for its read of the store under the
+      // lock.
+      store.hold()()
+      const release = store.hold()
       const signOut = a.signOut()
       const signIn = a.change({ followsSignOut: true, signIn: true })
+      await expect.poll(() => a.status.get().status).toBe('signedOut')
       await expect.poll(() => store.waiting()).toBe(1)
-      // The read of the store for the other instance's sign-out waits too.
-      const releaseRead = store.hold()
-      await b.signOut()
-      await expect.poll(() => store.waiting()).toBe(2)
-      releaseSignOut()
-      await signOut
-      const result = signIn.commit(session('next')).then(
+      const signingOut = b.signOut()
+      await expect.poll(() => a.actor!.getSnapshot().context.interrupts).toBe(2)
+      release()
+      await Promise.all([signOut, signingOut])
+      const result = await signIn.commit(session('next')).then(
         () => 'committed',
         (error: Error) => error.name,
       )
-      releaseRead()
 
       expect({
-        result: await result,
+        result,
         session: a.get()?.refreshToken,
         status: a.status.get().status,
       }).toMatchInlineSnapshot(`
         {
+          "result": "Accounts.SupersededError",
+          "session": undefined,
+          "status": "signedOut",
+        }
+      `)
+    })
+
+    test('yields to a sign-out that starts here after it, before that one empties the session', async () => {
+      const backing = Store.memory()
+      const store = holding(backing)
+      const instance = create({ ...options, store: store.store })
+      await instance.change().commit(session('held'))
+
+      const first = instance.signOut()
+      const signIn = instance.change({ followsSignOut: true, signIn: true })
+      await first
+      // The later sign-out waits for its read of the store, so it has not emptied the session yet.
+      const release = store.hold()
+      const second = instance.signOut({ everywhere: true })
+      await expect.poll(() => store.waiting()).toBe(1)
+      const overtaken = signIn.overtaken()
+      const result = await signIn.commit(session('next')).then(
+        () => 'committed',
+        (error: Error) => error.name,
+      )
+      release()
+      await second
+
+      expect({
+        overtaken,
+        result,
+        session: instance.get()?.refreshToken,
+        status: instance.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "overtaken": true,
           "result": "Accounts.SupersededError",
           "session": undefined,
           "status": "signedOut",

@@ -711,7 +711,8 @@ export function passkey(options: passkey.Options = {}) {
          *   the passkey prompt, the call shows no prompt. If it completes during the prompt, the
          *   call sends no assertion. A sign-in that starts before a sign-out empties the
          *   session sends no request until the session empties. It then throws for a sign-out
-         *   with `everywhere`, and continues after one without.
+         *   with `everywhere`, and continues after one without, unless another sign-out started
+         *   here, or another tab signed in or out, while it ran.
          * @throws {Store.InvalidFileError} Before any request, when the `Store.file` file holds no
          *   valid JSON object. Remove the file, and sign in again.
          * @throws {Error} Before any request, with the store's error, when the read of the store
