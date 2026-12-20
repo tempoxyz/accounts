@@ -174,11 +174,11 @@ export async function complete(
       upgradeAvailable: signed.upgrade_available === true,
     }
   } catch (error) {
-    if (aborted !== undefined && error === aborted) throw error
     // The change that superseded the sign-in decides its outcome, whatever failed after it, such as
-    // the proof of a redemption.
+    // the proof of a redemption, or a prompt that closed while the user was read.
     if (error instanceof SupersededError) throw error
     if (options.superseded?.()) throw new SupersededError()
+    if (aborted !== undefined && error === aborted) throw error
     return Api.signedIn(error)
   }
 }

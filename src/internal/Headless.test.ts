@@ -174,6 +174,69 @@ describe('closedStep', () => {
   })
 })
 
+describe('complete', () => {
+  test('throws SupersededError for a closed prompt of the passkey step that a change supersedes while the user is read', async () => {
+    const credential = 'Y3JlZGVudGlhbC0x'
+    const requests: string[] = []
+    let signedOut = false
+    const auth = {
+      clientId: 'example',
+      fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return Promise.resolve(Response.json({}))
+      },
+      redirectUri: 'https://app.example.com/',
+      url: 'https://id.example.com',
+    } as Config
+    const options = Authentication.serializeOptions(
+      Authentication.getOptions({
+        challenge: '0x01',
+        credentialId: credential,
+        rpId: 'example.com',
+      }),
+    )
+
+    const error = await Headless.complete(auth, {
+      accessKey: undefined,
+      authorize: request(auth, {}),
+      body: {
+        result: {
+          authorization: { next: { options, type: 'webAuthn' } },
+          type: 'authorization',
+        },
+        user: { id: 'user_1' },
+      },
+      credential,
+      request: {
+        // The user closes the prompt of the passkey step.
+        getFn: () =>
+          Promise.reject(
+            new DOMException(
+              'The operation was not allowed.',
+              'NotAllowedError',
+            ),
+          ),
+      },
+      sentAt: Date.now(),
+      superseded: () => signedOut,
+      // The sign-out completes while the user is read.
+      user: () => {
+        signedOut = true
+        return Promise.resolve(null)
+      },
+    }).catch((error: Error) => error.name)
+
+    expect({ error, requests }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.SupersededError",
+        "requests": [],
+      }
+    `)
+  })
+})
+
 describe('lifetime', () => {
   test('returns none without an access key', () => {
     expect(Headless.lifetime({})).toMatchInlineSnapshot(`undefined`)
