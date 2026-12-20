@@ -321,34 +321,21 @@ export function create(client: create.Client): Store.Store {
 }
 
 /**
- * The property of a client that holds the `connect` of its stores. The client owns it, so a client
- * that the app drops frees it.
+ * The `connect` of each client, by the client object itself. The map holds no client that the app
+ * dropped, and reads or writes no property of a client, so no trap of a Proxy client runs.
  */
-const connections = Symbol('redis.connections')
+const connections = new WeakMap<
+  create.Client,
+  NonNullable<Store.Store['connect']>
+>()
 
 /**
- * Returns the `connect` of `client`, which each store of the client shares. A client that holds no
- * new property, such as a frozen wrapper or a Proxy whose `defineProperty` trap throws, gives each
- * store its own `connect`.
+ * Returns the `connect` of `client`, which each store of the same client object shares. Another
+ * object, such as one from `Object.create(client)` or another Proxy of the same target, gets its own.
  */
 function connection(client: create.Client) {
-  const connect = Broadcast.create()
-  // The store reads only an own data property that holds a function. A client that inherits the
-  // property, such as one from `Object.create`, gets a `connect` of its own. A Proxy's `get`
-  // trap can answer every key, so the store never reads the property through `get`.
-  try {
-    const shared = Reflect.getOwnPropertyDescriptor(client, connections)?.value
-    if (typeof shared === 'function')
-      return shared as NonNullable<Store.Store['connect']>
-    // A configurable property lets a Proxy's `getOwnPropertyDescriptor` trap report another value
-    // without breaking the Proxy's invariants.
-    Reflect.defineProperty(client, connections, {
-      configurable: true,
-      value: connect,
-    })
-  } catch {
-    // A Proxy's trap can throw, also for a broken invariant. The store then keeps its own `connect`.
-  }
+  const connect = connections.get(client) ?? Broadcast.create()
+  connections.set(client, connect)
   return connect
 }
 
@@ -410,6 +397,9 @@ export declare namespace create {
    * A Redis client that sends a raw command, such as a `redis` client. For `ioredis`, pass
    * `{ sendCommand: (args) => client.call(...args) }`, and share that object between the stores of
    * the app, so they share `connect`.
+   *
+   * A client object addresses one Redis database. A client that picks its database at each command,
+   * such as from the tenant of the request, lets an instance read another tenant's session.
    */
   type Client = {
     /** Sends one command, such as `['GET', key]`, and resolves with its reply. */

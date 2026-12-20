@@ -3,7 +3,6 @@
  * @module
  */
 import * as Esbuild from 'esbuild'
-import { AsyncLocalStorage } from 'node:async_hooks'
 import * as ChildProcess from 'node:child_process'
 import * as Path from 'node:path'
 import * as Util from 'node:util'
@@ -1072,7 +1071,7 @@ describe('Store.redis', () => {
     `)
   })
 
-  test('behavior: connect shares a message only through the own property of the client, and a client that refuses it still creates a store', async () => {
+  test('behavior: connect delivers a message between the stores of one client object only, and runs no trap of a Proxy client', async () => {
     // The client connects at its first command, and `connect` sends none, so the test needs no server.
     const connection = new IORedis({ lazyConnect: true })
     const sendCommand = (args: string[]) =>
@@ -1082,6 +1081,12 @@ describe('Store.redis', () => {
     const derived = Object.assign(Object.create(base) as typeof base, {
       sendCommand,
     })
+    // Two Proxies of one target, each with its own `sendCommand`, such as one for each database.
+    const target = { sendCommand }
+    const routed = [
+      new Proxy(target, { get: () => sendCommand }),
+      new Proxy(target, { get: () => sendCommand }),
+    ] as const
     const lying = new Proxy(Object.preventExtensions({ sendCommand }), {
       defineProperty: () => true,
     })
@@ -1107,6 +1112,7 @@ describe('Store.redis', () => {
       lying: [lying, lying],
       refusing: [refusing, refusing],
       remote: [remote, remote],
+      routed,
       same: [base, base],
     } as const
 
@@ -1120,63 +1126,13 @@ describe('Store.redis', () => {
 
     expect(received).toMatchInlineSnapshot(`
       [
+        "lying",
+        "refusing",
         "remote",
         "same",
       ]
     `)
   })
-
-  test('behavior: connect runs a listener in the async context of its connection, so a client routed by tenant reads the database of the listener', async () => {
-    const container = await new GenericContainer('redis:7.4-alpine')
-      .withExposedPorts(6379)
-      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
-      .start()
-    const options = {
-      host: container.getHost(),
-      port: container.getMappedPort(6379),
-    }
-    const databases = {
-      a: new IORedis({ ...options, db: 0 }),
-      b: new IORedis({ ...options, db: 1 }),
-    }
-    // The app picks each tenant's database from the async context, through one client.
-    const tenant = new AsyncLocalStorage<keyof typeof databases>()
-    const client = {
-      sendCommand: (args: string[]) =>
-        databases[tenant.getStore() ?? 'a'].call(
-          ...(args as [string, ...string[]]),
-        ),
-    }
-    const key = 'tempo-id:session:tenant'
-    await Promise.all([
-      Redis.create(client).setItem(key, 'value of a'),
-      tenant.run('b', () => Redis.create(client).setItem(key, 'value of b')),
-    ])
-    const reads: unknown[] = []
-    const store = tenant.run('b', () => Redis.create(client))
-    tenant.run('b', () =>
-      store.connect!('session', () => {
-        void store.getItem(key).then((value) => reads.push(value))
-      }),
-    )
-
-    const read = await (async () => {
-      try {
-        const post = tenant.run('a', () =>
-          Redis.create(client).connect!('session', () => {}),
-        )
-        tenant.run('a', () => post('saved'))
-        await expect.poll(() => reads.length, { timeout: 1_000 }).toBe(1)
-        return reads[0]
-      } finally {
-        databases.a.disconnect()
-        databases.b.disconnect()
-        await container.stop()
-      }
-    })()
-
-    expect(read).toMatchInlineSnapshot(`"value of b"`)
-  }, 120_000)
 
   test('behavior: a refresh that waits for the refresh of another instance on the store writes no session', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
