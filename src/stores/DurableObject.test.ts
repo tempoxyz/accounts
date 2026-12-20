@@ -546,6 +546,51 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
+  test('behavior: instances on two stores of one storage send one refresh, and a sign-out of one empties the session of the other at once', async () => {
+    const { result } = await run([
+      'const name = \'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\'',
+      'const requests = []',
+      // Each instance creates its own store on the object's storage, as a handler of each request does.
+      'const create = () => Accounts.create({',
+      '  chain: 1337,',
+      "  clientId: 'https://app.example.com',",
+      '  async fetch(input, init) {',
+      '    const body = new URLSearchParams(String(init?.body))',
+      "    requests.push(new URL(String(input)).pathname + ' ' + (body.get('refresh_token') ?? body.get('token')))",
+      "    if (new URL(String(input)).pathname !== '/oauth2/token') return new Response(null, { status: 200 })",
+      "    return Response.json({ access_token: 'access-token-1', expires_in: 3600, refresh_token: 'refresh-token-1', token_type: 'Bearer' })",
+      '  },',
+      '  store: DurableObjectStore.create(this.ctx.storage),',
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'await store.setItem(name, {',
+      "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() - 1, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+      '  version: 0,',
+      '})',
+      'const first = create()',
+      'const second = create()',
+      'const tokens = await Promise.all([first.session.accessToken(), second.session.accessToken()])',
+      'await first.signOut()',
+      // The message reaches the other instance in a later microtask.
+      'await new Promise((resolve) => queueMicrotask(resolve))',
+      'return Response.json({ requests, status: second.session.status.get().status, tokens })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/oauth2/token refresh-token",
+          "/oauth2/revoke refresh-token-1",
+        ],
+        "status": "signedOut",
+        "tokens": [
+          "access-token-1",
+          "access-token-1",
+        ],
+      }
+    `)
+  }, 30_000)
+
   test('behavior: session.refresh that Tempo ID refuses throws after one request', async () => {
     const { result } = await run([
       'const requests = []',
