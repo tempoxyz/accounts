@@ -19883,3 +19883,116 @@ describe('Plugin.Context.session.reload', () => {
     `)
   })
 })
+
+describe('account.unlink', () => {
+  const wallet = '0x00000000000000000000000000000000000000cc'
+  const other = '0x00000000000000000000000000000000000000dd'
+  const name =
+    'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+
+  /** Returns a session whose account only the linked wallet owns. */
+  function linked() {
+    return Session.from({
+      account: {
+        address: wallet,
+        keys: [{ address: wallet, type: 'linked' }],
+        owner: 'linked',
+        owners: [],
+        publicKey: '0x',
+        realm: { id: 'default', name: 'Tempo' },
+        source: 'configurable',
+        type: 'local',
+      } as never,
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+  }
+
+  test('drops the account at the address that the unlink sent, after the caller changes its parameters during the call', async () => {
+    const store = Store.memory()
+    await store.setItem(name, { state: { session: linked() }, version: 0 })
+    const parameters: { address: `0x${string}` } = { address: wallet }
+    const sent: unknown[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (_input, init) => {
+        sent.push(JSON.parse(String(init?.body)).address)
+        // The app reuses its options object for another wallet while the unlink runs.
+        parameters.address = other
+        return Promise.resolve(Response.json({ address: wallet }))
+      },
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    await accounts.account.unlink(parameters)
+    const session = await accounts.session.get()
+
+    expect({
+      account: session?.account?.address,
+      sent,
+      unlinks: session && 'unlinks' in session ? session.unlinks : undefined,
+    }).toMatchInlineSnapshot(`
+      {
+        "account": undefined,
+        "sent": [
+          "0x00000000000000000000000000000000000000cc",
+        ],
+        "unlinks": 1,
+      }
+    `)
+  })
+
+  test("throws Tempo ID's refusal, not the store's failure, when the session's invalidation fails after the refusal", async () => {
+    const memory = Store.memory()
+    await memory.setItem(name, { state: { session: linked() }, version: 0 })
+    let refusing = false
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: () => {
+        refusing = true
+        return Promise.resolve(
+          Response.json(
+            {
+              error: 'invalid_request',
+              error_description: 'The app linked no such wallet.',
+              field: 'address',
+              reason: 'invalid_field',
+            },
+            { status: 400 },
+          ),
+        )
+      },
+      store: Store.from({
+        async getItem(key) {
+          // The store fails each read of the session after Tempo ID's refusal.
+          if (refusing && key === name)
+            throw new Error('The store refused the read.')
+          return await memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const error = await accounts.account
+      .unlink({ address: wallet })
+      .catch((error: unknown) => error)
+
+    expect({
+      message: error instanceof Error ? error.message : error,
+      reason: (error as { reason?: string }).reason,
+    }).toMatchInlineSnapshot(`
+      {
+        "message": "The app linked no such wallet.",
+        "reason": "invalid_field",
+      }
+    `)
+  })
+})

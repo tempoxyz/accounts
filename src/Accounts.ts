@@ -3318,6 +3318,9 @@ export function create<
       unlink: async (
         parameters: Omit<AccountActions.unlink.Options, 'accessToken'>,
       ) => {
+        // The unlink and the session's invalidation name the same address, also when the caller
+        // changes `parameters` during the call.
+        const request = { ...parameters }
         // The user whose access token sent the unlink. The count rises only in that user's session.
         let subject: string | undefined
         const unlinked = withSessionToken(
@@ -3325,7 +3328,7 @@ export function create<
           (AccountActions, token, current) => {
             subject = Session.subject(current)
             return AccountActions.unlink(config, {
-              ...parameters,
+              ...request,
               accessToken: token,
             })
           },
@@ -3337,10 +3340,11 @@ export function create<
         // wallet that stays linked. A refusal before Tempo ID reads the wallet's link, such as
         // `rate_limited`, leaves the wallet linked, so the session keeps it. So does
         // `wallet_owns_account`, which Tempo ID returns before any write.
-        const error = await unlinked.then(
-          () => undefined,
-          (error: unknown) => error,
+        const outcome = await unlinked.then(
+          () => ({ failed: false }) as const,
+          (error: unknown) => ({ error, failed: true }) as const,
         )
+        const error = outcome.failed ? outcome.error : undefined
         if (
           error instanceof RequestError &&
           error.status >= 400 &&
@@ -3348,12 +3352,12 @@ export function create<
           (error.field !== 'address' || error.reason === 'wallet_owns_account')
         )
           throw error
-        await session.exclusive(async (hold) => {
+        const invalidated = session.exclusive(async (hold) => {
           const latest = await session.reload()
           if (!latest || !Session.tempoId(latest)) return
           if (Session.subject(latest) !== subject) return
           // The account at the wallet's address, or one whose `linked` key is the wallet.
-          const address = parameters.address.toLowerCase()
+          const address = request.address.toLowerCase()
           const held =
             latest.account?.address.toLowerCase() === address ||
             latest.account?.keys.some(
@@ -3366,7 +3370,13 @@ export function create<
             unlinks: InternalSession.machines.unlinks(latest) + 1,
           })
         })
-        await unlinked
+        // The unlink's own failure, such as Tempo ID's refusal, stays the error, also when the
+        // invalidation fails.
+        if (outcome.failed) {
+          await invalidated.catch(() => undefined)
+          throw outcome.error
+        }
+        await invalidated
       },
       upgrade: async (parameters?: Core.upgradeAccount.Parameters) => {
         const current = await context.session.load()

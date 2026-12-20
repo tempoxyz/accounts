@@ -2922,6 +2922,20 @@ describe('machines.session', () => {
         },
       ],
       [
+        "drops the held account of a chain without an access key at another context's higher count of unlinks",
+        {
+          chainId: 42431,
+          current: held,
+          stored: Session.from({ ...refreshed, unlinks: 1 }),
+        },
+        {
+          accessKey: undefined,
+          accessKeys: ['1337:0xa:3600'],
+          accessToken: 'refreshed',
+          account: false,
+        },
+      ],
+      [
         'drops the held account when the store authorizes its `accessKey` for another account',
         {
           chainId: 42431,

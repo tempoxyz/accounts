@@ -6950,13 +6950,16 @@ export namespace machines {
     const { accessKey, accessKeys } = current
     // The account belongs to `accessKey`, or without one to the instance's chain, where no entry
     // sits. A stored authorization of `accessKey` for another account drops it, and the first
-    // signature reads the account again.
-    const account =
-      !accessKey ||
-      latest(accessKey).account.toLowerCase() ===
+    // signature reads the account again. Without `accessKey`, another context's unlink, which a
+    // higher stored count shows, can have removed the account, so a later read sets it again.
+    const account = (() => {
+      if (!accessKey)
+        return unlinks(stored) > unlinks(current) ? undefined : current.account
+      return latest(accessKey).account.toLowerCase() ===
         accessKey.account.toLowerCase()
         ? current.account
         : undefined
+    })()
     return {
       ...tokens,
       ...(account ? { account } : {}),

@@ -89,6 +89,9 @@ export function funding(options: funding.Options = {}) {
        * session without either, it throws {@link AddressRequiredError}.
        */
       const resolve = (chainId: number) => {
+        /** Returns the count of unlinks of `session`, which each `account.unlink` raises. */
+        const unlinksOf = (session: Session.Any) =>
+          'unlinks' in session ? (session.unlinks ?? 0) : 0
         const own = (session: Session.Any | undefined) => {
           // An unlink can remove an account that only linked wallets own, or that an access key
           // names, so it is read again.
@@ -118,7 +121,7 @@ export function funding(options: funding.Options = {}) {
 
         // The store loads the session, and a sign-in that read no account, such as through a
         // redirect, reads it with a live access token.
-        return async () => {
+        const load = async (): Promise<`0x${string}`> => {
           // The instance's chain when the call starts, which a switch during the reads below leaves.
           const selected = context.config.chainId
           const session =
@@ -141,18 +144,27 @@ export function funding(options: funding.Options = {}) {
             chainId,
             selected,
           })?.address
+          const unlinks = unlinksOf(session)
           const account = await AccountActions.get(context.config, {
             accessToken: await accessToken(context, { session }),
             chain: chainId,
             ...(named ? { preferred: named } : {}),
           })
           if (!account) throw new SignedOutError()
+          // An unlink during the read can remove the account that the read returns, so the call
+          // reads the account again for the session that the unlink left.
+          const current = context.session.get()
+          if (current && unlinksOf(current) !== unlinks) return await load()
           // Only an account that the app reuses stays for the next call, so an account that only
-          // linked wallets own is read at each call.
-          const address = LinkedWallet.reusable(account)
+          // linked wallets own is read at each call. An account in place of the session's named
+          // one stays for no call, so the next call reads the named account again.
+          const preferred =
+            !named || account.address.toLowerCase() === named.toLowerCase()
+          const address = preferred ? LinkedWallet.reusable(account) : undefined
           read = address ? { address, chainId, session } : undefined
           return account.address
         }
+        return load
       }
 
       return {
@@ -222,7 +234,9 @@ export function funding(options: funding.Options = {}) {
                 ? (parameters.address ?? resolve(chainId))
                 : parameters.address,
               amount: parameters.amount,
-              chainId: parameters.chainId,
+              // The page opens on the chain that the account's read names, also after a switch
+              // during the read.
+              chainId,
               currency: parameters.currency,
               mode: parameters.mode ?? options.mode,
               redirectUri: parameters.redirectUri ?? options.redirectUri,
@@ -299,7 +313,7 @@ export function funding(options: funding.Options = {}) {
           await FundingActions.preload(context.config, {
             address,
             amount: parameters.amount,
-            chainId: parameters.chainId,
+            chainId,
             currency: parameters.currency,
             redirectUri,
             token: parameters.token,
