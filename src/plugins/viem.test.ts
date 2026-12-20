@@ -12,6 +12,7 @@ import * as Os from 'node:os'
 import * as Path from 'node:path'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
+import { AbortController as NativeAbortController } from 'abort-controller'
 import { Address, Base64, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
@@ -3349,6 +3350,69 @@ describe('viem', () => {
           "eth_sendRawTransactionSync",
         ],
         "transaction": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      }
+    `)
+  })
+
+  test("sends a payment with React Native's AbortSignal, which has no `throwIfAborted` or `reason`, and rejects with an AbortError once it aborts", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [viem({ transport: payTransport({ sent, sponsored: true }) })],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    // React Native installs this polyfill as its global `AbortController`.
+    const signal = () =>
+      new NativeAbortController() as unknown as globalThis.AbortController
+    const [live, before] = [signal(), signal()]
+    before.abort()
+    const payment = {
+      amount: '1',
+      session,
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    } as const
+
+    const results = [
+      await accounts.pay({ ...payment, signal: live.signal }).then(
+        (result) => result.transaction,
+        (error: Error) => `${error.name}: ${error.message}`,
+      ),
+      await accounts.pay({ ...payment, signal: before.signal }).then(
+        (result) => result.transaction,
+        (error: Error) => `${error.name}: ${error.message}`,
+      ),
+    ]
+
+    expect({ results, sent }).toMatchInlineSnapshot(`
+      {
+        "results": [
+          "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "AbortError: The operation was aborted.",
+        ],
+        "sent": [
+          "eth_fillTransaction",
+          "eth_sendRawTransactionSync",
+          "feePayerSignature",
+        ],
       }
     `)
   })

@@ -2286,7 +2286,7 @@ describe('mpp', () => {
         "error": [AbortError: The operation was aborted.],
         "events": [
           "payment required",
-          "abort at eth_call",
+          "abort at eth_fillTransaction",
         ],
       }
     `)
