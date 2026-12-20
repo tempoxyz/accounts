@@ -885,6 +885,16 @@ describe('relay guard', () => {
     `)
   })
 
+  test('relays a Bearer request with `url` as a URL that is not HTTP(S) and so has no origin', async () => {
+    const keys = await issuer()
+    const token = await keys.sign()
+    const accounts = instance(keys, { url: 'custom://relay.example/' })
+
+    const response = await accounts.relay.fetch(request({ token }))
+
+    expect(response.status).toMatchInlineSnapshot(`503`)
+  })
+
   test('verifies a DPoP proof of a public route at the root, which a proxy maps to another path, with `url` as a function', async () => {
     const keys = await issuer()
     const dpop = await Dpop.create()

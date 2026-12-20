@@ -81,11 +81,13 @@ const maxProofsPerKey = 1_000
 export function create(options: create.Options): Handler.Handler {
   const { authorize, url, verifier, ...rest } = options
   // An origin, as the `tokens` plugin takes `url`, names no path, so the request's path and query
-  // apply to it. A URL with a path or a query names the route itself, and a `url` that does not
-  // parse goes to the verifier as it is, which refuses each proof.
+  // apply to it. A URL with a path or a query names the route itself. A `url` that does not parse,
+  // or that is not HTTP(S) and so has no origin, goes to the verifier as it is.
   const origin = (() => {
     if (typeof url !== 'string' || !URL.canParse(url)) return undefined
     const parsed = new URL(url)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+      return undefined
     return parsed.pathname === '/' && !parsed.search ? parsed.origin : undefined
   })()
   const route = (() => {
