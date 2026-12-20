@@ -305,7 +305,8 @@ describe('Actions.device.authorize.wait', () => {
     expect(
       ((await second) as Accounts.RequestError).code,
     ).toMatchInlineSnapshot(`"access_denied"`)
-    expect(polls[1]! - polls[0]! >= 200).toMatchInlineSnapshot(`true`)
+    // A timer may fire a few milliseconds early, so the bound keeps 20 milliseconds of slack.
+    expect(polls[1]! - polls[0]! >= 180).toMatchInlineSnapshot(`true`)
   })
 
   test('keeps the doubled interval of a failed poll, for a wait that follows an aborted one', async () => {
@@ -343,7 +344,8 @@ describe('Actions.device.authorize.wait', () => {
 
     expect(first.name).toMatchInlineSnapshot(`"AbortError"`)
     expect(second.code).toMatchInlineSnapshot(`"access_denied"`)
-    expect(polls[1]! - polls[0]! >= 400).toMatchInlineSnapshot(`true`)
+    // A timer may fire a few milliseconds early, so the bound keeps 20 milliseconds of slack.
+    expect(polls[1]! - polls[0]! >= 380).toMatchInlineSnapshot(`true`)
   })
 
   test('names no transaction in `expired_token` after a handover that Tempo ID recovered without one', async () => {

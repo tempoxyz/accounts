@@ -279,7 +279,6 @@ export async function authorize<
         timer.handle = setTimeout(arm, Math.min(left, 2 ** 31 - 1))
       }
       arm()
-      polled = performance.now()
       // Only a fetch that rejects is a poll without a response. A fault before it, such as in the
       // client assertion or the DPoP proof, rejects the poll at once.
       // An abort of `signal` lets a poll in flight finish, so an approval that it carries reaches
@@ -297,6 +296,7 @@ export async function authorize<
           handedOver: claimed
             ? machines.submitted(lifecycle.getSnapshot())
             : undefined,
+          onSend: () => (polled = performance.now()),
           signal: expiry.signal,
         },
       )
@@ -841,10 +841,10 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
   auth: Config,
   options: request.Options,
 ): Promise<poll.ReturnType<chainId, hasAccessKey, true>> {
-  const { accessKey: resolved, claim, deviceCode, signal } = options
+  const { accessKey: resolved, claim, deviceCode, onSend, signal } = options
   // The pending claim of a `claim_pending` refusal, which only a poll with `claim` returns.
   let pending: Claim.Pending | undefined
-  const body = await Api.token(answered(auth, { signal }), {
+  const body = await Api.token(answered(auth, { onSend, signal }), {
     device_code: deviceCode,
     grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
   }).catch((error: unknown) => {
@@ -957,6 +957,8 @@ declare namespace request {
      * before it throws. Absent, as for a poll, no approval is refused for it.
      */
     handedOver?: boolean | undefined
+    /** Runs as the poll's request leaves, at each fetch. */
+    onSend?: (() => void) | undefined
     /** Aborts the wait for the poll's response. Absent, the poll ends only with its response. */
     signal?: AbortSignal | undefined
   }
@@ -1014,11 +1016,12 @@ function bounded<value>(
  * continues, and an approval that it carries reaches the caller.
  */
 function answered(auth: Config, options: answered.Options = {}): Config {
-  const { signal } = options
+  const { onSend, signal } = options
   return {
     ...auth,
     fetch: ((input, init) => {
       const controller = signal ? new AbortController() : undefined
+      onSend?.()
       // A fetch that throws at once, such as at a fault in its own setup, keeps its error.
       const response = (auth.fetch ?? fetch)(
         input,
@@ -1044,6 +1047,8 @@ function answered(auth: Config, options: answered.Options = {}): Config {
 
 declare namespace answered {
   type Options = {
+    /** Runs as each request leaves. */
+    onSend?: (() => void) | undefined
     /** Aborts the wait for each response of the poll. Absent, a request ends only with its response. */
     signal?: AbortSignal | undefined
   }
