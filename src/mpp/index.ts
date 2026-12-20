@@ -3573,10 +3573,12 @@ function create(options: {
    * as an error of the endpoint, a refusal of another token or the fee token, or one without amounts.
    *
    * The node names only the first transfer that the balance does not cover, with the balance before
-   * it. The transfers before it spent part of the balance, so the amount counts them. If several
-   * transfers have the refused amount, the refused one is unknown, so one read of the balance gives
-   * the amount. A failed read returns `undefined`. An abort of `options.signal` during the read
-   * rejects with its reason.
+   * it. The transfers before it spent part of the balance, so the amount counts them.
+   *
+   * If several transfers have the refused amount, the refused one is unknown, so one read of the
+   * balance selects it. If the read selects none, such as after a failed read or a change of the
+   * balance, the first one gives the largest amount, which covers the whole charge. An abort of
+   * `options.signal` during the read rejects with its reason.
    */
   async function insufficient(
     error: unknown,
@@ -3608,19 +3610,24 @@ function create(options: {
       !Address.isEqual(token, charge.token)
     )
       return undefined
-    const indexes = charge.transfers.flatMap((amount, index) =>
-      amount === required ? [index] : [],
+    // The balance before the charge, for each transfer that the node can have refused.
+    const balances = charge.transfers.flatMap((amount, index) =>
+      amount === required
+        ? [
+            charge.transfers
+              .slice(0, index)
+              .reduce((sum, transfer) => sum + transfer, available),
+          ]
+        : [],
     )
     // The Tempo Account whose balance pays the charge.
     const owner = account?.address ?? address
-    if (indexes.length === 0 || available >= required || !owner)
-      return undefined
+    const [first] = balances
+    if (first === undefined || available >= required || !owner) return undefined
 
-    const balance =
-      indexes.length === 1
-        ? charge.transfers
-            .slice(0, indexes[0])
-            .reduce((sum, amount) => sum + amount, available)
+    const read =
+      balances.length === 1
+        ? undefined
         : await Retry.abortable(
             Actions.token
               .getBalance(getClient({ chainId }), {
@@ -3629,11 +3636,11 @@ function create(options: {
                 decimals: 6,
                 token: charge.token,
               })
-              .then((read) => read.amount)
+              .then((result) => result.amount)
               .catch(() => undefined),
             { signal },
           )
-    if (balance === undefined) return undefined
+    const balance = balances.find((entry) => entry === read) ?? first
     const amount = charge.amount - balance
     if (amount <= 0n) return undefined
     return new BalanceError({

@@ -3330,9 +3330,22 @@ describe('mpp', () => {
     // The recipient's transfer of 0.5 leaves 0.25 for the first split of 0.5. Each transfer is 0.5,
     // so the payer reads the balance.
     { balance: 750_000n, expected: '0.75', splits: ['0.5', '0.5'] },
-  ])(
+    // A deposit arrives before the read, so the read selects no transfer, and the amount covers the
+    // whole charge from the lowest balance that the refusal admits.
+    {
+      balance: 750_000n,
+      expected: '1.25',
+      read: 2_000_000n,
+      splits: ['0.5', '0.5'],
+    },
+  ] as {
+    balance: bigint
+    expected: string
+    read?: bigint
+    splits: string[]
+  }[])(
     'rejects a charge with splits of $splits that a balance of $balance does not cover with mpp.BalanceError, whose amount is what the whole charge lacks',
-    async ({ balance, expected, splits }) => {
+    async ({ balance, expected, read = balance, splits }) => {
       const token = '0x20c0000000000000000000000000000000000000'
       // The node runs the transaction's transfers in order, and refuses the fill at the first one
       // that the rest of the balance does not cover, as a TIP-20 transfer does.
@@ -3344,7 +3357,7 @@ describe('mpp', () => {
               return encodeFunctionResult({
                 abi: Abis.tip20,
                 functionName: 'balanceOf',
-                result: balance,
+                result: read,
               })
             if (request.method !== 'eth_fillTransaction')
               throw new Error(`The node does not answer ${request.method}.`)
