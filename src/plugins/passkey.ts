@@ -710,7 +710,9 @@ export function passkey(options: passkey.Options = {}) {
          *   this sign-in was pending, also after the email step. If a sign-out completes before
          *   the passkey prompt, the call shows no prompt. If it completes during the prompt, the
          *   call sends no assertion. A sign-in that starts before a sign-out empties the
-         *   session sends no request, and throws it once the session empties.
+         *   session sends no request until the session empties. It then throws for a sign-out
+         *   with `everywhere`, and continues after one without, unless another sign-out started
+         *   here, or another tab signed in or out, while it ran.
          * @throws {Store.InvalidFileError} Before any request, when the `Store.file` file holds no
          *   valid JSON object. Remove the file, and sign in again.
          * @throws {Error} Before any request, with the store's error, when the read of the store
@@ -757,9 +759,13 @@ export function passkey(options: passkey.Options = {}) {
             (error: unknown) => ({ error }),
           )
           const loading = reading.then(() => undefined)
-          const change = context.session.change({ loading })
-          // A sign-out that has not emptied the session yet overtakes the sign-in once it does, so the
-          // sign-in waits for that beside the read of the chain, and sends no options request in vain.
+          const change = context.session.change({
+            followsSignOut: true,
+            loading,
+          })
+          // A sign-out with `everywhere` that has not emptied the session yet overtakes the sign-in once
+          // it does, so the sign-in waits for any such sign-out beside the read of the chain, and sends
+          // no options request in vain.
           // The wait skips the sign-out's revocation and logout. Without such a sign-out, it ends at
           // once.
           const emptying = context.session.emptied()

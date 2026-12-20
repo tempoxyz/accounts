@@ -9,6 +9,7 @@ import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { P256, PublicKey, Secp256k1 } from 'ox'
+import { Authentication } from 'ox/webauthn'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
@@ -964,7 +965,7 @@ describe('passkey', () => {
     `)
   })
 
-  test('signIn that starts while a signOut runs sends no options request, and throws SupersededError once the sign-out settles', async () => {
+  test('signIn that starts while a signOut without `everywhere` runs sends its options request once the sign-out empties the session', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({
       chain: 42431,
@@ -980,11 +981,12 @@ describe('passkey', () => {
       url: 'http://127.0.0.1:9',
     })
 
-    // The sign-out empties the session after the sign-in starts, so it overtakes the sign-in.
+    // The sign-out started first and keeps the Tempo ID session, so the sign-in follows it. Tempo
+    // ID is unreachable, so the options request fails.
     const signingOut = accounts.signOut()
     const error = await accounts.passkey
       .signIn({ accessKey: false })
-      .catch((error: unknown) => error)
+      .catch((error: Error) => error.name)
     await signingOut
 
     expect({
@@ -993,8 +995,10 @@ describe('passkey', () => {
       session: await accounts.session.get(),
     }).toMatchInlineSnapshot(`
       {
-        "error": [Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.],
-        "requests": [],
+        "error": "Accounts.RequestError",
+        "requests": [
+          "/v1/auth/passkey/options",
+        ],
         "session": undefined,
       }
     `)
@@ -1197,6 +1201,99 @@ describe('passkey', () => {
           "type": "all",
         },
       ]
+    `)
+  })
+
+  test("prepare's signIn throws SupersededError, and sends no assertion, for a handle of the signed-in user that a signOut without everywhere in the same handler runs beside", async () => {
+    const allows: unknown[] = []
+    const paths: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input)
+        paths.push(url.pathname)
+        if (url.pathname !== '/v1/auth/passkey/options')
+          return fetch(input, init)
+        allows.push(
+          (JSON.parse(String(init?.body)) as { allow?: unknown }).allow ?? null,
+        )
+        return Response.json({
+          options: Authentication.serializeOptions(
+            Authentication.getOptions({
+              challenge: '0x01',
+              rpId: 'example.com',
+            }),
+          ),
+        })
+      },
+      plugins: [
+        passkey({
+          // The user confirms a passkey that the options offer, once the sign-out emptied the
+          // session during the prompt.
+          getFn: async () => {
+            await expect
+              .poll(() => accounts.session.status.get().status)
+              .toBe('signedOut')
+            return {
+              authenticatorAttachment: 'platform',
+              id: 'Y3JlZGVudGlhbC0x',
+              rawId: new TextEncoder().encode('credential-1').buffer,
+              response: {
+                authenticatorData: new TextEncoder().encode('data').buffer,
+                clientDataJSON: new TextEncoder().encode(
+                  '{"type":"webauthn.get","challenge":"AQ"}',
+                ).buffer,
+                signature: new Uint8Array([
+                  0x30,
+                  0x44,
+                  0x02,
+                  0x20,
+                  ...new Uint8Array(32).fill(0x11),
+                  0x02,
+                  0x20,
+                  ...new Uint8Array(32).fill(0x22),
+                ]).buffer,
+              },
+              type: 'public-key',
+            } as never
+          },
+        }),
+        committer(),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.test.commit()
+    // The options of the signed-in user name only that user's passkeys.
+    const prepared = accounts.passkey.prepare({
+      accessKey: false,
+      available: true,
+    })
+    await expect.poll(() => allows.length).toBe(1)
+
+    // Nothing answers the revocation, so the sign-out rejects once it emptied the session.
+    const signingOut = accounts.signOut().catch((error: Error) => error.name)
+    const error = await prepared.signIn().catch((error: Error) => error.name)
+    await signingOut
+
+    expect({
+      allows,
+      error,
+      paths,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "allows": [
+          null,
+        ],
+        "error": "Accounts.SupersededError",
+        "paths": [
+          "/v1/auth/passkey/options",
+          "/oauth2/revoke",
+        ],
+        "session": undefined,
+      }
     `)
   })
 
