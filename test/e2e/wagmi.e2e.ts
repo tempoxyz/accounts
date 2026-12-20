@@ -19,6 +19,10 @@ import * as Web from '../Web.js'
 /** The message that the page's "Sign a message" control signs. */
 const message = 'Sign in to the wagmi page'
 
+/** The message of the error of a revocation without an answer, which the wagmi example shows. */
+const unanswered =
+  'The revocation received no response. Check the connection, and sign out again.'
+
 /**
  * Connects wagmi on the wagmi page with a sign-in of `email` through the dialog, and funds the
  * Tempo Account, as the first step of a test. Returns the Tempo Account that wagmi shows.
@@ -245,38 +249,38 @@ test.describe('wagmi', () => {
       })
     })
 
-    test('shows the error of a disconnection without an answer in the wagmi example, and disconnects at the retry', async ({
+    test('shows the error of a disconnection offline in the wagmi example, and disconnects at the retry', async ({
       capture,
       code,
+      context,
       email,
       errors,
       page,
     }) => {
       const account = await connect(page, { capture, code, email, fund: false })
-      const revoke = `${TempoId.url}/oauth2/revoke`
 
       await test.step('shows the error of the disconnection, and stays connected', async () => {
         await page.goto(Web.url({ example: '1', path: Apps.web.paths.wagmi }))
         await expect(page.getByText(`Tempo Account ${account}`)).toBeVisible()
-        await page.route(revoke, (route) => route.abort('internetdisconnected'))
+        // The browser's offline event pauses a mutation of TanStack Query's default network mode.
+        await context.setOffline(true)
 
         await page.getByRole('button', { name: 'Disconnect' }).click()
 
-        await expect(
-          page.getByText(
-            'The revocation received no response. Check the connection, and sign out again.',
-          ),
-        ).toBeVisible()
+        await expect(page.getByText(unanswered)).toBeVisible()
         await expect(page.getByText(`Tempo Account ${account}`)).toBeVisible()
-        // The browser logs the aborted revocation.
+        await expect(
+          page.getByRole('button', { name: 'Disconnect' }),
+        ).toBeEnabled()
+        // The browser logs the revocation that failed offline.
         expect(errors.splice(0)).toEqual([
           expect.stringContaining('ERR_INTERNET_DISCONNECTED'),
         ])
-        await capture('disconnection without an answer')
+        await capture('disconnection offline')
       })
 
       await test.step('disconnects at the retry', async () => {
-        await page.unroute(revoke)
+        await context.setOffline(false)
 
         await page.getByRole('button', { name: 'Disconnect' }).click()
 
@@ -284,6 +288,59 @@ test.describe('wagmi', () => {
           page.getByRole('button', { name: 'Connect with Tempo' }),
         ).toBeVisible()
         await capture('disconnected at the retry')
+      })
+    })
+
+    test('drops the error of a failed disconnection in the wagmi example at a connection of another account', async ({
+      capture,
+      code,
+      context,
+      email,
+      errors,
+      page,
+    }) => {
+      const account = await connect(page, { capture, code, email, fund: false })
+      const other = `accounts-test+${crypto.randomUUID()}@example.org`
+
+      await test.step('shows the error of a disconnection offline', async () => {
+        await page.goto(Web.url({ example: '1', path: Apps.web.paths.wagmi }))
+        await expect(page.getByText(`Tempo Account ${account}`)).toBeVisible()
+        await context.setOffline(true)
+
+        await page.getByRole('button', { name: 'Disconnect' }).click()
+
+        await expect(page.getByText(unanswered)).toBeVisible()
+        await context.setOffline(false)
+        // The browser logs the revocation that failed offline.
+        errors.splice(0)
+        await capture('disconnection offline')
+      })
+
+      await test.step('disconnects in another tab', async () => {
+        const tab = await context.newPage()
+        await tab.goto(Web.url({ path: Apps.web.paths.wagmi }))
+        await expect(status(tab)).toHaveText('connected')
+
+        const disconnected = await Playwright.run(tab, { name: 'Disconnect' })
+
+        expect(disconnected.state).toBe('fulfilled')
+        await expect(
+          page.getByRole('button', { name: 'Connect with Tempo' }),
+        ).toBeVisible()
+        await capture('disconnected in the other tab', tab)
+      })
+
+      await test.step('connects another account, and shows no error of the last one', async () => {
+        await page.getByRole('button', { name: 'Connect with Tempo' }).click()
+        await Playwright.signIn(await Playwright.dialog(page), {
+          code,
+          email: other,
+        })
+
+        await expect(page.getByText(/^Tempo Account 0x/)).toBeVisible()
+        await expect(page.getByText(`Tempo Account ${account}`)).toHaveCount(0)
+        await expect(page.getByText(unanswered)).toHaveCount(0)
+        await capture('connected another account')
       })
     })
 
