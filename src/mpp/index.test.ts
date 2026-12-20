@@ -4838,6 +4838,289 @@ describe('mpp', () => {
     `)
   })
 
+  test('sends the tokens of a refresh beside the call from `fetch` to an origin of `identity.scope` that refuses the tokens of another process too, with the current ID token, and rotates the refresh token no more', async () => {
+    const memory = Store.memory()
+    // Each version of the tokens holds the same access key.
+    const held = session({ chainId: 1337, expiry: 3600 })
+    const requests: string[] = []
+    let key = ''
+    let origin = ''
+    let release: () => void = () => {}
+    const released = new Promise<void>((resolve) => (release = resolve))
+    let version = 2
+    const jwt = (typ: string, version: number) =>
+      [
+        { alg: 'RS256', typ },
+        {
+          aud: [origin],
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          iss: origin,
+          sub: 'user_1',
+          version,
+        },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+      if (pathname === '/oauth2/token') {
+        version++
+        requests.push(`POST /oauth2/token -> token ${version}`)
+        response.setHeader('content-type', 'application/json')
+        return response.end(
+          JSON.stringify({
+            access_token: jwt('at+jwt', version),
+            expires_in: 3600,
+            id_token: jwt('JWT', version),
+            refresh_token: `refresh-token-${version}`,
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      // The revocation of the refresh token that the adoption replaced runs beside the call.
+      if (pathname === '/oauth2/revoke') return response.end()
+      const read = (value: string | string[] | undefined) =>
+        typeof value === 'string'
+          ? (
+              JSON.parse(Base64.toString(value.split('.')[1] ?? '')) as {
+                version?: number | undefined
+              }
+            ).version
+          : undefined
+      const sent = read(request.headers.authorization?.split(' ')[1])
+      const id = read(request.headers['tempo-id-token'])
+      requests.push(`${request.method} ${pathname} token ${sent} id ${id}`)
+      const refuse = () => {
+        response.writeHead(401, {
+          'www-authenticate': 'Bearer error="invalid_token"',
+        })
+        response.end()
+      }
+      if (sent === 3) return response.end('notes')
+      if (pathname === '/other') return refuse()
+      // The API answers the resend with the tokens of version 2 after another call refreshed them.
+      if (sent === 2) return void released.then(refuse)
+      // Another process saves the tokens of version 2 after the request read its access token,
+      // and before the API answers the refusal.
+      void (async () => {
+        const arrived = Date.now()
+        await expect.poll(() => Date.now()).toBeGreaterThan(arrived)
+        await memory.setItem(key, {
+          state: {
+            session: {
+              ...held,
+              accessToken: jwt('at+jwt', 2),
+              expiresAt: Date.now() + 3_600_000,
+              idToken: jwt('JWT', 2),
+              receivedAt: Date.now(),
+              refreshToken: 'refresh-token-2',
+            },
+          },
+          version: 0,
+        })
+        refuse()
+      })()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    key = `tempo-id:session:["${origin}","https://app.example.com",1337]`
+    await memory.setItem(key, {
+      state: {
+        session: {
+          ...held,
+          accessToken: jwt('at+jwt', 1),
+          idToken: jwt('JWT', 1),
+          refreshToken: 'refresh-token-1',
+        },
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: [origin] } }),
+      ],
+      // The store holds no lock and sends no change, as a store of another process.
+      store: Store.from({
+        getItem: (item) => memory.getItem(item),
+        removeItem: (item) => memory.removeItem(item),
+        setItem: (item, value) => memory.setItem(item, value),
+      }),
+      url: origin,
+    })
+    await accounts.session.get()
+
+    const pending = accounts.mpp().fetch(`${origin}/notes`)
+    await expect.poll(() => requests.at(-1)).toMatch(/^GET \/notes token 2/)
+    // Another call refreshes the tokens of version 2 while the API holds the resend.
+    const other = await accounts.session.fetch({ url: `${origin}/other` })
+    release()
+    const response = await pending
+
+    expect({ other: other.status, requests, status: response.status })
+      .toMatchInlineSnapshot(`
+        {
+          "other": 200,
+          "requests": [
+            "GET /notes token 1 id 1",
+            "GET /notes token 2 id 2",
+            "GET /other token 2 id undefined",
+            "POST /oauth2/token -> token 3",
+            "GET /other token 3 id undefined",
+            "GET /notes token 3 id 3",
+          ],
+          "status": 200,
+        }
+      `)
+  })
+
+  test('refreshes once more from `fetch` to an origin of `identity.scope` that refuses the tokens of another process in the resend at a `use_dpop_nonce` refusal of the resend of mppx', async () => {
+    const dpop = await Dpop.create()
+    const memory = Store.memory()
+    // Each version of the tokens holds the same access key.
+    const held = session({ chainId: 1337, expiry: 3600 })
+    const requests: string[] = []
+    let key = ''
+    let origin = ''
+    let version = 2
+    // The token of each version binds the instance's DPoP key, and names Tempo ID's origin.
+    const token = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        {
+          aud: [origin],
+          cnf: { jkt: Dpop.thumbprint(dpop) },
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          iss: origin,
+          sub: 'user_1',
+          version,
+        },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+      if (pathname === '/oauth2/token') {
+        version++
+        requests.push(`POST /oauth2/token -> token ${version}`)
+        response.setHeader('content-type', 'application/json')
+        return response.end(
+          JSON.stringify({
+            access_token: token(version),
+            expires_in: 3600,
+            refresh_token: `refresh-token-${version}`,
+            token_type: 'DPoP',
+          }),
+        )
+      }
+      // The revocation of the refresh token that the adoption replaced runs beside the call.
+      if (pathname === '/oauth2/revoke') return response.end()
+      const read = (value: string | undefined) =>
+        JSON.parse(Base64.toString(value?.split('.')[1] ?? '')) as {
+          nonce?: string | undefined
+          version?: number | undefined
+        }
+      const { nonce } = read(request.headers.dpop as string | undefined)
+      const { version: sent } = read(
+        request.headers.authorization?.split(' ')[1],
+      )
+      requests.push(
+        `${request.method} ${pathname} token ${sent} nonce ${nonce}`,
+      )
+      const refuse = (error: string) => {
+        response.writeHead(401, {
+          'dpop-nonce': 'nonce-1',
+          'www-authenticate': `DPoP error="${error}"`,
+        })
+        response.end()
+      }
+      if (sent === 3) return response.end('notes')
+      if (sent === 2 && nonce !== 'nonce-1') return refuse('use_dpop_nonce')
+      if (sent === 2) return refuse('invalid_token')
+      // Another process saves the tokens of version 2 after the request read its access token,
+      // and before the API answers the refusal.
+      void (async () => {
+        const arrived = Date.now()
+        await expect.poll(() => Date.now()).toBeGreaterThan(arrived)
+        await memory.setItem(key, {
+          state: {
+            session: {
+              ...held,
+              accessToken: token(2),
+              expiresAt: Date.now() + 3_600_000,
+              receivedAt: Date.now(),
+              refreshToken: 'refresh-token-2',
+            },
+          },
+          version: 0,
+        })
+        response.writeHead(401, {
+          'www-authenticate': 'DPoP error="invalid_token"',
+        })
+        response.end()
+      })()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    key = `tempo-id:session:["${origin}","https://app.example.com",1337]`
+    await memory.setItem(key, {
+      state: {
+        session: {
+          ...held,
+          accessToken: token(1),
+          refreshToken: 'refresh-token-1',
+        },
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      dpop,
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: [origin] } }),
+      ],
+      // The store holds no lock and sends no change, as a store of another process.
+      store: Store.from({
+        getItem: (item) => memory.getItem(item),
+        removeItem: (item) => memory.removeItem(item),
+        setItem: (item, value) => memory.setItem(item, value),
+      }),
+      url: origin,
+    })
+    await accounts.session.get()
+
+    const response = await accounts.mpp().fetch(`${origin}/notes`)
+
+    expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes token 1 nonce undefined",
+          "GET /notes token 2 nonce undefined",
+          "GET /notes token 2 nonce nonce-1",
+          "POST /oauth2/token -> token 3",
+          "GET /notes token 3 nonce nonce-1",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
   test('settles `fetch` to an origin of `identity.scope` that refuses the access token, and a later sign-out, when the access key of the tokens that another process saved expires while the refresh reads the store', async () => {
     const memory = Store.memory()
     const owner = Secp256k1.randomPrivateKey()
