@@ -44,10 +44,14 @@ describe('examples/cli', () => {
   /**
    * Runs a command of the CLI example for a returning user, whose session an earlier `login` saved
    * to the file that every CLI of the user shares. Each request goes to a proxy that refuses it, so
-   * no request leaves the machine, as offline. Returns the result, and whether the file still holds
-   * the session.
+   * no request leaves the machine, as offline. `options.preload` is the source of a module that runs
+   * before the program, such as one that answers its requests. Returns the result, and whether the
+   * file still holds the session.
    */
-  async function run(command: string) {
+  async function run(
+    command: string,
+    options: { preload?: string | undefined } = {},
+  ) {
     const home = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const file = Path.join(home, 'id', 'store.json')
     const key =
@@ -98,7 +102,17 @@ describe('examples/cli', () => {
     const proxy = 'http://127.0.0.1:9'
     const result = ChildProcess.spawnSync(
       process.execPath,
-      ['--input-type=module', '-', command],
+      [
+        ...(options.preload
+          ? [
+              '--import',
+              `data:text/javascript,${encodeURIComponent(options.preload)}`,
+            ]
+          : []),
+        '--input-type=module',
+        '-',
+        command,
+      ],
       {
         encoding: 'utf8',
         env: {
@@ -107,6 +121,9 @@ describe('examples/cli', () => {
           HTTPS_PROXY: proxy,
           http_proxy: proxy,
           https_proxy: proxy,
+          // An inherited rule that matches Tempo ID would send its requests past the proxy.
+          NO_PROXY: '',
+          no_proxy: '',
           NODE_USE_ENV_PROXY: '1',
           TEMPO_HOME: home,
         },
@@ -152,6 +169,28 @@ describe('examples/cli', () => {
         "stderr": "",
         "stdout": "Signed out on this device. Tempo ID did not answer the revocation. Run \`logout\` again to revoke the session.
       ",
+      }
+    `)
+  }, 20_000)
+
+  test('logout shows the refused redirect of the revocation, which a retry meets again, in place of the offline message', async () => {
+    const { result, signedIn } = await run('logout', {
+      preload: `globalThis.fetch = async () => new Response(null, { headers: { location: 'https://example.com/oauth2/revoke' }, status: 307 })`,
+    })
+
+    expect({
+      refused: result.stderr.includes(
+        "Refused redirect: the request goes only to the issuer's origin.",
+      ),
+      signedIn,
+      status: result.status,
+      stdout: result.stdout,
+    }).toMatchInlineSnapshot(`
+      {
+        "refused": true,
+        "signedIn": false,
+        "status": 1,
+        "stdout": "",
       }
     `)
   }, 20_000)

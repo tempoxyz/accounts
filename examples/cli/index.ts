@@ -52,8 +52,13 @@ if (command === 'login' && session?.accessKey) {
     console.log('Signed out.')
   } catch (error) {
     // Offline, the sign-out still forgets the session, and the next `logout` revokes its refresh
-    // token.
-    if (!(error instanceof Accounts.RequestError) || error.status !== 0)
+    // token. A refused redirect also has status 0, but a retry meets the same redirect, so its
+    // message, which names the fix, shows.
+    if (
+      !(error instanceof Accounts.RequestError) ||
+      error.code !== 'server_error' ||
+      error.status !== 0
+    )
       throw error
     console.log(
       'Signed out on this device. Tempo ID did not answer the revocation. Run `logout` again to revoke the session.',
