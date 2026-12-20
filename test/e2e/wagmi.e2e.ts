@@ -311,8 +311,10 @@ test.describe('wagmi', () => {
 
         await expect(page.getByText(unanswered)).toBeVisible()
         await context.setOffline(false)
-        // The browser logs the revocation that failed offline.
-        errors.splice(0)
+        // The browser logs each load that failed offline, such as the revocation.
+        expect(new Set(errors.splice(0))).toEqual(
+          new Set(['Failed to load resource: net::ERR_INTERNET_DISCONNECTED']),
+        )
         await capture('disconnection offline')
       })
 
