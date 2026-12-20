@@ -2819,6 +2819,68 @@ describe('backend', () => {
     `)
   })
 
+  test('session.get(request) throws for a refresh that receives HTTP 408, keeps the session, and returns it at the next read', async () => {
+    const requests: string[] = []
+    // A proxy times out the first refresh, and the next refresh passes.
+    const url = await listen((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      if (requests.length === 1) {
+        response.writeHead(408)
+        response.end()
+        return
+      }
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token-2',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-2',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store })],
+      url,
+    })
+    const { id } = await accounts.backend.save({
+      session: session({
+        expiresAt: 0,
+        expiry: 60,
+        refreshToken: 'refresh-token',
+      }),
+    })
+    const request = () =>
+      new Request('https://app.example.com/', {
+        headers: { cookie: `__Host-tempo-id.sid=${id}` },
+      })
+
+    const first = await accounts.session
+      .get(request())
+      .catch((error: Accounts.RequestError) => `${error.name} ${error.status}`)
+    const stored = Boolean(await store.getItem(`tempo-id:session:${id}`))
+    const second = await accounts.session.get(request())
+
+    expect({
+      first,
+      requests,
+      second: second?.method,
+      stored,
+    }).toMatchInlineSnapshot(`
+      {
+        "first": "Accounts.RequestError 408",
+        "requests": [
+          "POST /oauth2/token",
+          "POST /oauth2/token",
+        ],
+        "second": "tempo-id",
+        "stored": true,
+      }
+    `)
+  })
+
   test('get reads no session that an instance of another client ID stored in a shared store, and keeps it', async () => {
     const store = Store.memory()
     const [own, other] = [

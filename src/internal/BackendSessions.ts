@@ -1987,8 +1987,9 @@ export function keeps(error: RequestError) {
 }
 
 /**
- * Returns whether a refusal of a session's read can pass at a later read: no response, a rate limit,
- * or a server error. A refusal that {@link keeps} the session and is not transient, such as
+ * Returns whether a refusal of a session's read can pass at a later read: no response, a request
+ * timeout, a rate limit, or a server error. A proxy can answer 408 or 429 without a `reason` of the
+ * issuer. A refusal that {@link keeps} the session and is not transient, such as
  * `invalid_dpop_proof`, repeats at each read.
  *
  * @example
@@ -1997,7 +1998,12 @@ export function keeps(error: RequestError) {
  * ```
  */
 export function transient(error: RequestError) {
-  return error.status === 0 || error.status === 429 || error.status >= 500
+  return (
+    error.status === 0 ||
+    error.status === 408 ||
+    error.status === 429 ||
+    error.status >= 500
+  )
 }
 
 /**

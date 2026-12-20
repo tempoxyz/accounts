@@ -244,7 +244,7 @@ export function create(options: create.Options): create.ReturnType {
    * the organization whose member signs in, and `prompt=login`
    * requests a new sign-in, as `GET /login?prompt=login` does for a switch to another account. The
    * route drops any other `prompt`. A refusal of Tempo ID answers with its error body and status, or 503
-   * `temporarily_unavailable` for a push without a response, a 429, a 5xx, or a response below 400
+   * `temporarily_unavailable` for a push without a response, a 408, a 429, a 5xx, or a response below 400
    * without a valid body. It sets no cookie and redirects nowhere, so a page that sends a
    * signed-out user to this route does not loop. A fault of the instance, such as an expired
    * `accessKey.expiry`, throws, since its message states the fix.
@@ -1422,7 +1422,7 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Returns the cookie's user and Tempo Account, or `null`, and deletes a cookie whose session
    * ended. In the token mode, a request without the cookie reads the SIWE session of its bearer
-   * token. A refresh with a 429 status, or a refused redirect, keeps the session, so the route
+   * token. A refresh with a 408 or 429 status, or a refused redirect, keeps the session, so the route
    * answers 503 `temporarily_unavailable` and keeps the cookie for the next request. A refresh
    * without a response, or with a 5xx status, ends the session, so the route returns `null` and
    * deletes the cookie. Any other refusal, such as `invalid_dpop_proof`, repeats at each read, so

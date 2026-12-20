@@ -890,7 +890,8 @@ export function backend(options: backend.Options) {
             const id = idOf(request)
             // A refresh without a response, or with a 5xx status, ends the session, and a refusal that
             // repeats at each read, such as `invalid_dpop_proof`, never serves it, so the request names
-            // none, as `GET /auth/session` answers. A rate limit keeps the session for the next read.
+            // none, as `GET /auth/session` answers. A request timeout or a rate limit keeps the session
+            // for the next read.
             const current = id
               ? await sessions.get({ id }).catch((error: unknown) => {
                   if (
@@ -1013,8 +1014,8 @@ export declare namespace backend {
      * `invalid_dpop_proof` for tokens that another DPoP key binds, also reads as without the cookie,
      * as `GET /auth/session` answers, and keeps the session. The instance calls it as
      * `session.get(request)`, beside the form without a request.
-     * @throws {Accounts.RequestError} When a refresh of the cookie's session fails with status 429,
-     *   or with `redirect_refused` and status 0 for a refused redirect. Both keep the session for a
+     * @throws {Accounts.RequestError} When a refresh of the cookie's session fails with status 408
+     *   or 429, or with `redirect_refused` and status 0 for a refused redirect. Both keep the session for a
      *   later read. With status 0, when the key set of the access token's verifier cannot be fetched.
      *
      * @example
