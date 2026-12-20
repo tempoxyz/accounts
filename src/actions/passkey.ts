@@ -475,8 +475,11 @@ export async function register<
   const authorization = await Headless.revoking(auth, {
     body: signed,
     fn: () => {
+      // An account that is no address is a fault of the response, which `Address.isEqual` would
+      // throw as its own error.
       if (
         !signed.account ||
+        !Address.validate(signed.account, { strict: false }) ||
         !Address.isEqual(signed.account, registered.address)
       )
         throw new RequestError({

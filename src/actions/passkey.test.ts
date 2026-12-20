@@ -302,6 +302,58 @@ describe('register', () => {
       ]
     `)
   })
+
+  test('refuses an account in the verify response that is no address with server_error, and revokes its refresh token', async () => {
+    const { accessKey, auth, createFn, getFn } = await setup()
+    const revoked: string[] = []
+    // Answers the verify request as a proxy could, with an authorization whose account is no
+    // address.
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { pathname } = new URL(String(input))
+      if (pathname === '/oauth2/revoke') {
+        revoked.push(new URLSearchParams(String(init?.body)).get('token')!)
+        return new Response(null)
+      }
+      const response = await auth.fetch!(input, init)
+      if (pathname !== '/v1/account/passkey/verify') return response
+      const body = await response.json()
+      return Response.json({
+        ...body,
+        authorization: { ...body.authorization, account: 'invalid' },
+      })
+    }) as typeof globalThis.fetch
+
+    const result = await Passkey.register(
+      { ...auth, fetch },
+      {
+        accessKey: { account: accessKey, expiry: 0 },
+        createFn: createFn as never,
+        getFn: getFn as never,
+      },
+    ).then(
+      () => undefined,
+      (error: RequestError) => ({
+        code: error.code,
+        message: error.message,
+        name: error.name,
+        status: error.status,
+      }),
+    )
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "message": "Account mismatch: Tempo ID signed the access key for another account than the new passkey. The passkey is registered, so sign in with it.",
+        "name": "Accounts.RequestError",
+        "status": 200,
+      }
+    `)
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-token",
+      ]
+    `)
+  })
 })
 
 describe('prepare', () => {
