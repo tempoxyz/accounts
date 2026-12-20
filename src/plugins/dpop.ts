@@ -43,9 +43,9 @@ const key = 'tempo-id:dpop'
  * and writes nothing over the stored one. If the store rejects the write, such as on a full quota,
  * the new DPoP key lasts for the page only.
  *
- * A call that finds a stored DPoP key in a `private` store with a `lock` takes no lock. Concurrent
- * calls that find none read and write the entry under one lock, so a first load in each returns one
- * DPoP key: the `lock` of a store with `private`, which spans the processes of `Store.file`, such as
+ * A call that finds a stored DPoP key takes no lock, so a page's load never waits for another tab's.
+ * Concurrent calls that find none read and write the entry under one lock, so a first load in each
+ * returns one DPoP key: the `lock` of a store with `private`, which spans the processes of `Store.file`, such as
  * two first runs of a CLI, and otherwise Web Locks, which span the tabs of a browser and one
  * process outside it. Without either, concurrent first calls can each create a DPoP key, and only
  * the last write stays. A sign-in of the other call then binds tokens that the next run cannot
@@ -113,17 +113,22 @@ export async function dpop(options: dpop.Options = {}) {
     // the lock that its caller holds. The `lock` of a `private` store spans its processes, such as
     // the lock file of `Store.file`, so two first runs of a CLI keep one DPoP key. A shared store
     // keeps no DPoP key, so its lock only adds rounds. A refused lock reads the store without it.
-    if (store.private && store.lock) {
-      // A stored DPoP key never changes, so a later run, such as each run of a CLI, reads it
-      // without the lock. Only a call that finds no DPoP key takes the lock, and reads again there.
-      // A read that throws before it returns a promise takes the lock too, whose `load` reads again.
-      const restored = await read(store).catch((): typeof failed => failed)
-      if (restored !== failed && restored) return restored
-      return await store.lock(`${key}:exclusive`, load).catch(() => load())
-    }
-    if (!locks) return await load()
+    const lock = (() => {
+      const name = `${key}:exclusive`
+      const own = store.private ? store.lock : undefined
+      if (own) return (fn: typeof load) => own(name, fn)
+      if (locks) return (fn: typeof load) => locks.request(name, fn)
+      return undefined
+    })()
+    if (!lock) return await load()
+    // A stored DPoP key never changes, so a later call, such as each load of a page or each run of
+    // a CLI, reads it without the lock, and never waits for another context's first load. Only a
+    // call that finds no DPoP key takes the lock, and reads again there. A read that throws before
+    // it returns a promise takes the lock too, whose `load` reads again.
+    const restored = await read(store).catch((): typeof failed => failed)
+    if (restored !== failed && restored) return restored
     // A page without site storage, such as an opaque origin, refuses the lock before `load` runs.
-    return await locks.request(`${key}:exclusive`, load).catch(() => load())
+    return await lock(load).catch(() => load())
   })()
 
   // Outside a browser, only a `private` store, such as `Store.file`, keeps the DPoP key across runs.

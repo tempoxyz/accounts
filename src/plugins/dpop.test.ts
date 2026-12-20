@@ -274,6 +274,39 @@ describe('dpop', () => {
     `)
   })
 
+  test('returns the stored DPoP key while another context holds the Web Lock, which only a call that finds no DPoP key takes', async () => {
+    const store = Store.memory()
+    const first = keyOf(await dpop({ store }))
+    // Another context, such as a tab at its first load, holds the lock until the test releases it.
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await new Promise<void>((acquired) => {
+      void navigator.locks.request('tempo-id:dpop:exclusive', () => {
+        acquired()
+        return held
+      })
+    })
+
+    let second: Dpop.Dpop | undefined
+    const call = dpop({ store }).then((plugin) => {
+      second = keyOf(plugin)
+    })
+    try {
+      await expect
+        .poll(() => second !== undefined, { timeout: 1_000 })
+        .toBe(true)
+    } finally {
+      release()
+      await call
+    }
+
+    expect(
+      Dpop.thumbprint(second!) === Dpop.thumbprint(first),
+    ).toMatchInlineSnapshot(`true`)
+  })
+
   test('returns one DPoP key for concurrent first calls on one store', async () => {
     const store = Store.memory()
 
