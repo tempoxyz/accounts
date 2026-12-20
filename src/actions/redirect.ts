@@ -88,11 +88,12 @@ export function complete(
   const pending = results.get(owner)
   if (pending) {
     const result = pending.then((authorization) => {
-      // The instance that completed first leaves a code at a redirect URI other than its own.
+      // The instance that completed first leaves a code at a redirect URI other than its own. A
+      // navigation since then is a page that it did not read.
       const url = new URL(window.location.href)
       const redirectUri = auth.redirectUri ?? url.origin
       if (
-        outcomes.get(pending)?.skipped &&
+        outcomes.get(pending)?.skipped === url.href &&
         url.searchParams.has('code') &&
         returned(auth, url, [redirectUri])
       )
@@ -222,7 +223,7 @@ export function complete(
     } else {
       // An instance that shares this completion, with another redirect URI, removes the code at its
       // own redirect URI.
-      outcome.skipped = true
+      outcome.skipped = url.href
     }
 
     // A denial of this page's redirect throws, so the app never mistakes it for a page load
@@ -1338,10 +1339,10 @@ const completed = new WeakMap<
 /** What a completion did, which an instance that shares it reads. */
 type Outcome = {
   /**
-   * `true` when the completion left the URL as it was, since the page is none of its redirect URIs.
-   * Absent after a cleanup, and for the redirect of another app's instance, whose callback stays.
+   * The URL that the completion left as it was, since the page is none of its redirect URIs. Absent
+   * after a cleanup, and for the redirect of another app's instance, whose callback stays.
    */
-  skipped?: true | undefined
+  skipped?: string | undefined
 }
 
 /** The outcome of each completion. */
