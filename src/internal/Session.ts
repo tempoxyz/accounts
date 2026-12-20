@@ -534,6 +534,10 @@ export function create(options: create.Options): create.ReturnType {
   // count of sign-outs with it. A sign-in that started after such a logout follows it, so that
   // sign-out overtakes no such sign-in.
   const remoteEnds: { at: number; signOuts: number }[] = []
+  // The ends of other tabs' logouts that joined a sign-out here before it emptied the session: when
+  // each logout started, and the count of such joins with it. A sign-in that started after such a
+  // logout follows it, so that join ends no follow of the sign-in.
+  const remoteJoinEnds: { at: number; remoteJoins: number }[] = []
   let held = actor?.getSnapshot().context.session
   actor?.subscribe((snapshot) => {
     if (snapshot.context.session === held) return
@@ -1129,31 +1133,37 @@ export function create(options: create.Options): create.ReturnType {
   }): Promise<(() => Promise<void>) | undefined> {
     if (!actor || !writes) return undefined
     // A sign-out in progress here reads the store again under the lock, and handles later saves.
-    // Another tab's sign-out that arrives before this one empties the session still ends the follow
-    // of the sign-ins in progress that follow this one. The store decides whether it applies, as in
-    // an adoption, so one that a later sign-in followed ends none. Those sign-ins commit only once
-    // the read ends, and the arrival alone checks the run, which can empty the session meanwhile.
+    // Another tab's sign-out, or the end of its logout, that arrives before this one empties the
+    // session still ends the follow of the sign-ins in progress that follow this one. The store
+    // decides whether it applies, as in an adoption, so one that a later sign-in followed ends none.
+    // Until the read ends, no sign-in follows. The arrival alone checks the run, which can empty the
+    // session meanwhile, so the end of a logout reads the session held at the arrival.
     if (context().signingOut) {
-      if (!options.signOut || !context().signingOut?.pending) return undefined
+      if (!(options.signOut || options.logout)) return undefined
+      if (!context().signingOut?.pending) return undefined
+      const held = context().session
       actor.send({ type: 'signOut.remote_arrive' })
       const stored = await (async () => writes.storage.getItem(name))().then(
         (value) => value?.session,
         () => undefined,
       )
-      actor.send({
-        applies: machines.signsOut({
-          at: options.at,
-          connected: options.connected,
-          connects: post !== undefined,
-          everywhere: options.everywhere,
-          local: store?.local,
-          logout: options.logout,
-          signedIn,
-          signOut: options.signOut,
-          stored,
-        }),
-        type: 'signOut.remote_settle',
+      const applies = machines.signsOut({
+        at: options.at,
+        connected: options.connected,
+        connects: post !== undefined,
+        everywhere: options.everywhere,
+        local: store?.local,
+        logout: options.logout,
+        signedIn,
+        signOut: options.signOut,
+        stored: stored ?? (options.logout ? held : undefined),
       })
+      actor.send({ applies, type: 'signOut.remote_settle' })
+      if (applies && options.logout && options.at !== undefined)
+        remoteJoinEnds.push({
+          at: options.at,
+          remoteJoins: context().remoteJoins,
+        })
       return undefined
     }
     // The first read of the store that the message starts follows the save that the message
@@ -2491,6 +2501,10 @@ export function create(options: create.Options): create.ReturnType {
           excused: remoteEnds.filter(
             (end) => end.at < startedAt && end.signOuts > started.signOuts,
           ).length,
+          excusedJoins: remoteJoinEnds.filter(
+            (end) =>
+              end.at < startedAt && end.remoteJoins > started.remoteJoins,
+          ).length,
           followsSignOut: options.followsSignOut,
           restore: options.restore,
           started,
@@ -2694,13 +2708,6 @@ export function create(options: create.Options): create.ReturnType {
           signIns.delete(overtaken)
         },
         async commit(session, failure) {
-          // Another tab's sign-out that arrived during a sign-out here ends the follow once the read
-          // of the store shows that it applies, so a sign-in that follows commits after that read.
-          if (options.followsSignOut && context().classifying > 0)
-            await waitFor(
-              actor,
-              (snapshot) => snapshot.context.classifying === 0,
-            )
           signIns.delete(overtaken)
           if (overtaken()) {
             if (session) throw await superseded(session)
@@ -5432,7 +5439,7 @@ export namespace machines {
       checked: number | undefined
       /**
        * The number of other tabs' sign-outs that arrived during a sign-out here, whose read of the
-       * store runs. A sign-in that follows the sign-out here commits once none runs.
+       * store runs. No sign-in follows the sign-out here while one runs.
        */
       classifying: number
       /**
@@ -6885,8 +6892,15 @@ export namespace machines {
   export function overtaken(
     options: machines.overtaken.Options,
   ): machines.overtaken.ReturnType {
-    const { current, excused, followsSignOut, restore, started, update } =
-      options
+    const {
+      current,
+      excused,
+      excusedJoins,
+      followsSignOut,
+      restore,
+      started,
+      update,
+    } = options
     if (update) return current.version !== started.version
     if (restore && current.signIns !== started.signIns) return true
     if (restore && current.signingOut) return true
@@ -6897,11 +6911,13 @@ export namespace machines {
     // session that the sign-in sets, so a sign-in that starts during one still yields to it. The runs
     // empty the session in the order that they started, once each, so the first emptying runs since
     // the start are those that ran then. A join counts in `signOuts` only, so it is never followed.
-    // Another tab's sign-out that joins those runs ends the follow.
+    // Another tab's sign-out that joins those runs ends the follow, and so does one whose read of the
+    // store runs, which can join them.
     const followed =
       followsSignOut &&
       started.logouts.running === 0 &&
-      current.remoteJoins === started.remoteJoins
+      current.classifying === 0 &&
+      current.remoteJoins - started.remoteJoins <= excusedJoins
         ? Math.min(
             current.cleared - started.cleared,
             started.signingOut?.pending ?? 0,
@@ -6919,6 +6935,12 @@ export namespace machines {
        * started before the change. A sign-in follows such a logout, so those overtake no sign-in.
        */
       excused: number
+      /**
+       * The number of other tabs' joins of a sign-out here since the change started that ended
+       * another tab's logout, which started before the change. A sign-in follows such a logout, so
+       * those end no follow.
+       */
+      excusedJoins: number
       /** Whether the change follows this instance's sign-outs, as {@link ChangeOptions} describes. */
       followsSignOut?: boolean | undefined
       /** Whether the change restores the browser's Tempo ID session, as {@link ChangeOptions} describes. */

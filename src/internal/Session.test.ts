@@ -1845,6 +1845,25 @@ describe('machines.session', () => {
         true,
       ],
       [
+        "a sign-in that follows a sign-out without a logout that ran as it started, after that sign-out and the end of another tab's logout that started before it and joined that sign-out",
+        {
+          excusedJoins: 1,
+          followsSignOut: true,
+          started: { everywhere: false, pending: 1, runs: 1 },
+        },
+        { cleared: 1, remoteJoins: 1, signOuts: 1 },
+        false,
+      ],
+      [
+        "a sign-in that follows a sign-out without a logout that ran as it started, after that sign-out, while the read for another tab's sign-out runs",
+        {
+          followsSignOut: true,
+          started: { everywhere: false, pending: 1, runs: 1 },
+        },
+        { classifying: 1, cleared: 1, signOuts: 1 },
+        true,
+      ],
+      [
         'a change that started while a sign-out without a logout ran, after that sign-out',
         { started: { everywhere: false, pending: 1, runs: 1 } },
         { cleared: 1, signOuts: 1 },
@@ -1894,6 +1913,7 @@ describe('machines.session', () => {
         const result = machines.overtaken({
           current: context(current),
           excused: 'excused' in change ? change.excused : 0,
+          excusedJoins: 'excusedJoins' in change ? change.excusedJoins : 0,
           followsSignOut:
             'followsSignOut' in change ? change.followsSignOut : undefined,
           restore: 'restore' in change ? change.restore : undefined,
@@ -3999,10 +4019,14 @@ describe('machines.session', () => {
   const traversal = {
     events: (
       snapshot: machines.session.Snapshot,
-    ): readonly machines.session.Event[] =>
-      // During an authorization's `before`, which changes no value of `select`, the traversal
-      // explores only its end and its authorization's start, so the graph stays finite and small.
-      snapshot.context.preflights > 0
+    ): readonly machines.session.Event[] => {
+      // During the read for another tab's sign-out, which changes no value of `select`, the
+      // traversal explores only the read's end, so the graph stays finite and small.
+      if (snapshot.context.classifying > 0)
+        return events['signOut.remote_settle'](snapshot)
+      // During an authorization's `before`, which changes no value of `select` either, it explores
+      // only its end and its authorization's start.
+      return snapshot.context.preflights > 0
         ? [
             ...events['authorize.start'](snapshot),
             ...events['preflight.end'](snapshot),
@@ -4048,7 +4072,8 @@ describe('machines.session', () => {
             ...events['signOut.remote_settle'](snapshot),
             ...events['signOut.start'](snapshot),
             ...(snapshot.matches('signedIn') ? [expiry] : []),
-          ],
+          ]
+    },
     serializeState: (snapshot: machines.session.Snapshot) => {
       const {
         authorizations,
