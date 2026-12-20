@@ -78,6 +78,8 @@ export type Accounts<
  *     expiry: '1d',
  *     limits: [{ limit: '10', token: 'ousd' }],
  *   },
+ *   // The ID of the app's first-party registration. Only a first-party app signs in with `email`.
+ *   clientId: 'example-app',
  *   plugins: [email(), viem()],
  * })
  *

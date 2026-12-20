@@ -43,7 +43,6 @@ bun add accounts wagmi @wagmi/core viem @tanstack/react-query react react-dom
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
-import { viem } from 'accounts/plugins'
 import { wagmi } from 'accounts/wagmi' // [!code ++]
 
 export const accounts = Accounts.create({
@@ -53,16 +52,18 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
-  plugins: [
-    viem(),
-    wagmi(), // [!code ++]
-  ],
+  plugins: [wagmi()], // [!code ++]
 })
 ```
 
+:::tip
+
+<SourceLink name="wagmi" path="src/wagmi/index.ts">`wagmi()`</SourceLink> adds the Viem client of the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin, as <SourceLink name="viem" path="src/plugins/viem.ts">`accounts.viem`</SourceLink>. If the client needs other options, such as a fee token, pass the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin with them before <SourceLink name="wagmi" path="src/wagmi/index.ts">`wagmi()`</SourceLink>.
+:::
+
 ### Provide the config
 
-Pass <SourceLink name="wagmi.wagmi" path="src/wagmi/index.ts">`accounts.wagmi`</SourceLink> to wagmi's provider, which restores the connection of a saved [session](/docs/guides/user-session) at mount.
+Pass <SourceLink name="wagmi.wagmi" path="src/wagmi/index.ts">`accounts.wagmi`</SourceLink> to wagmi's provider, which restores the connection of a saved [session](/docs/guides/user-session) at mount. While wagmi reconnects, hide the sign-in button.
 
 :::code-group
 
@@ -94,6 +95,7 @@ export function App() {
   const [connector] = useConnectors()
   const connect = useConnect()
 
+  if (connection.status === 'reconnecting') return null
   if (connection.status !== 'connected')
     return (
       <button
@@ -111,7 +113,6 @@ export function App() {
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
-import { viem } from 'accounts/plugins'
 import { wagmi } from 'accounts/wagmi'
 
 export const accounts = Accounts.create({
@@ -121,7 +122,7 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
-  plugins: [viem(), wagmi()],
+  plugins: [wagmi()],
 })
 ```
 
@@ -141,6 +142,7 @@ export function App() {
   const [connector] = useConnectors()
   const connect = useConnect()
 
+  if (connection.status === 'reconnecting') return null
   if (connection.status !== 'connected')
     return (
       <button
@@ -174,6 +176,7 @@ export function App() {
   const connect = useConnect()
   const send = Hooks.token.useTransferSync() // [!code ++]
 
+  if (connection.status === 'reconnecting') return null
   if (connection.status !== 'connected')
     return (
       <button
@@ -212,7 +215,7 @@ export function App() {
 
 ### Disconnect
 
-`disconnect.mutate` signs the user out of the app with <SourceLink name="signOut" path="src/Accounts.ts">`accounts.signOut`</SourceLink>.
+`disconnect.mutate` signs the user out of the app with <SourceLink name="signOut" path="src/Accounts.ts">`accounts.signOut`</SourceLink>. If the instance already signed out, the connector emits no second disconnect event for its own config. If several configs reuse one connector object, cleanup can emit again for a listener that may belong to another config.
 
 ```tsx [Disconnect.tsx]
 import { useDisconnect } from 'wagmi'
@@ -255,7 +258,6 @@ export function connectWithoutAccessKey() {
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
-import { viem } from 'accounts/plugins'
 import { wagmi } from 'accounts/wagmi'
 
 export const accounts = Accounts.create({
@@ -265,7 +267,7 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
-  plugins: [viem(), wagmi()],
+  plugins: [wagmi()],
 })
 ```
 
@@ -277,7 +279,6 @@ export const accounts = Accounts.create({
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
-import { viem } from 'accounts/plugins'
 import { wagmi } from 'accounts/wagmi'
 import { injected } from 'wagmi/connectors'
 
@@ -288,7 +289,7 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
-  plugins: [viem(), wagmi({ connectors: [injected()] })], // [!code hl]
+  plugins: [wagmi({ connectors: [injected()] })], // [!code hl]
 })
 ```
 
@@ -320,7 +321,6 @@ export function Providers(props: { children: ReactNode }) {
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
-import { viem } from 'accounts/plugins'
 import { wagmi } from 'accounts/wagmi'
 
 export const accounts = Accounts.create({
@@ -330,7 +330,7 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
-  plugins: [viem(), wagmi()],
+  plugins: [wagmi()],
 })
 ```
 
@@ -338,7 +338,7 @@ export const accounts = Accounts.create({
 
 ### Add Tempo ID to an existing config
 
-An app with its own wagmi config adds the <SourceLink name="tempoId" path="src/wagmi/index.ts">`tempoId`</SourceLink> connector, which takes the options of <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> but <SourceLink name="from.chain" path="src/Accounts.ts">`chain`</SourceLink>. It creates the instance on the config's first chain, unless its options name another chain of the config.
+An app with its own wagmi config adds the <SourceLink name="tempoId" path="src/wagmi/index.ts">`tempoId`</SourceLink> connector, which takes the options of <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> but <SourceLink name="from.chain" path="src/Accounts.ts">`chain`</SourceLink>. The instance starts on the first chain unless the connector names another chain.
 
 ```ts [config.ts]
 import { tempoId } from 'accounts/wagmi'

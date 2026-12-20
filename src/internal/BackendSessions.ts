@@ -83,29 +83,10 @@ export type Challenge = {
   statement?: string | undefined
 }
 
-/**
- * Creates the sessions of one backend. Concurrent `get` calls of one session share one refresh. The
- * instance holds the refreshes in progress, so one instance serves every request of a session: one
- * for a single process, or one per Durable Object on Cloudflare Workers. Several processes or
- * replicas that share `store` need session affinity, so each session reaches one process, since
- * `end` orders itself only against the refreshes of its own instance. If `store` has `lock`, as
- * `Store.file`, `Store.memory`, and `Store.redis` do, the instances on `store` refresh a session one
- * at a time, so they send one refresh, and writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
- * lands only over the index it read, so no session drops out either. Without either, instances that
- * share `store` can lose a `link` that runs at the same time as another write to the same index, so
- * `end` writes no index there, and the ended session's entry stays until a logout token drops it.
- *
- * @example
- * ```ts
- * const sessions = BackendSessions.create(accounts.config, { store })
- * ```
+/** Creates the in-flight operations of one store, client ID and transport origin.
+ * Issuer settings for that same owner coordinate refresh, callback and sign-out here.
  */
-export function create(
-  auth: Config,
-  options: create.Options,
-): create.ReturnType {
-  const { indexes = true, shared = false, store } = options
-
+export function operations() {
   // The `complete` call in progress for each session ID, so a second callback redeems no code, and
   // `end` awaits it before it deletes the session.
   const completing = new Map<string, Promise<BackendSession>>()
@@ -115,7 +96,7 @@ export function create(
   const spent = new Map<string, number>()
   // The `end` call in progress for each session ID, which concurrent calls share, and for which no
   // refresh starts. `end` awaits a refresh that started before it, and revokes the token it stored.
-  const ending = new Map<string, Promise<void>>()
+  const ending = new Map<string, Promise<end.ReturnType>>()
   // The `sid` guard of each `end` in progress. A call with another guard reads the session again
   // once that call settles, since its own guard can decide otherwise.
   const endingSid = new Map<string, string | undefined>()
@@ -149,6 +130,68 @@ export function create(
   // rewrites the index, so each waits for the one before it. The store's `lock` also orders the
   // writes of other instances on `store`.
   const indexing = new Map<string, Promise<unknown>>()
+
+  return {
+    completing,
+    ending,
+    endingIssuedAt,
+    endingSid,
+    indexing,
+    refreshes,
+    revoked,
+    saving,
+    spent,
+    taking,
+    unknown,
+    unrevoked,
+    unrevokedSids,
+  }
+}
+
+/**
+ * Creates the sessions of one backend. Concurrent `get` calls of one session share one refresh. The
+ * instances of a session must share `operations` when a Durable Object serves several issuer settings. Several processes or
+ * replicas that share `store` need session affinity, so each session reaches one process, since
+ * `end` orders itself only against the refreshes of its own instance. If `store` has `lock`, as
+ * `Store.file`, `Store.memory`, and `Store.redis` do, the instances on `store` refresh a session one
+ * at a time, so they send one refresh, and writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
+ * lands only over the index it read, so no session drops out either. A refresh then writes its
+ * tokens only over the session it read, so an `end` of another process keeps the session ended.
+ * Without either, instances that share `store` can lose a `link` that runs at the same time as another write to the same index, so
+ * `end` writes no index there, and the ended session's entry stays until a logout token drops it.
+ *
+ * @example
+ * ```ts
+ * const sessions = BackendSessions.create(accounts.config, { store })
+ * ```
+ */
+export function create(
+  auth: Config,
+  options: create.Options,
+): create.ReturnType {
+  const { indexes = true, shared = false, store } = options
+  // The app and the Tempo ID deployment of this instance. Each Tempo ID session that it stores
+  // records both, and each SIWE session records the app, so another owner on the store reads none.
+  const owner: Owner = {
+    clientId: auth.clientId,
+    issuer: Verifier.issuerOf(auth),
+  }
+
+  const {
+    completing,
+    ending,
+    endingIssuedAt,
+    endingSid,
+    indexing,
+    refreshes,
+    revoked,
+    saving,
+    spent,
+    taking,
+    unknown,
+    unrevoked,
+    unrevokedSids,
+  } = options.operations ?? operations()
 
   /** Runs `fn` on the index of `sid` after the call before it, and returns its result. */
   function queue<result>(sid: string, fn: () => Promise<result>) {
@@ -256,13 +299,30 @@ export function create(
   }
 
   /**
-   * Reads the stored session of `id`. A session that an earlier release stored names `accessKey`
-   * as `key`, and `accessKeys` as `keys`. Under a value that is no session ID, only a session
-   * counts, which an earlier release stored under a custom ID. Any other entry reads as absent,
-   * such as the session of an instance that shares the store.
+   * Reads the stored session of `id`, as {@link entry} does, if this instance owns it. A session of
+   * another app or Tempo ID deployment on the store reads as absent, so its refresh token is never
+   * sent with this instance's configuration.
    */
   async function read(id: string): Promise<Stored | undefined> {
-    const value = await store.getItem(sessionKey(id))
+    const stored = await entry(id)
+    return stored && owns(owner, stored) ? stored : undefined
+  }
+
+  /**
+   * Reads the stored session of `id`, of any owner, as {@link parse} returns it.
+   */
+  async function entry(id: string): Promise<Stored | undefined> {
+    return parse(id, await store.getItem(sessionKey(id)))
+  }
+
+  /**
+   * Returns the session that `value`, the store's entry of the session `id`, holds, of any owner. A
+   * session that an earlier release stored names `accessKey` as `key`, and `accessKeys` as `keys`.
+   * Under a value that is no session ID, only a session counts, which an earlier release stored
+   * under a custom ID. Any other entry reads as absent, such as the session of an instance that
+   * shares the store.
+   */
+  function parse(id: string, value: unknown): Stored | undefined {
     if (!sessionIdPattern.test(id) && !holdsSession(value)) return undefined
 
     const stored = value as
@@ -290,17 +350,71 @@ export function create(
    * runs without it.
    */
   async function exclusive(id: string, refused?: string) {
-    if (!store.lock) return refresh(id, refused)
+    if (!store.lock) return refresh(id, { refused })
     let started = false
     return await store
       .lock(refreshKey(id), () => {
         started = true
-        return refresh(id, refused)
+        return refresh(id, { refused })
       })
       .catch((error: unknown) => {
         if (started) throw error
-        return refresh(id, refused)
+        return refresh(id, { refused })
       })
+  }
+
+  /**
+   * Replaces or deletes a matching session. With `update`, the check and the write form one step.
+   * A replacement by another instance returns as it is, without a write that could change its expiry.
+   */
+  async function replace(
+    id: string,
+    options: {
+      matches: (current: Stored | undefined) => boolean
+      next?: Stored | undefined
+    },
+  ) {
+    const { matches, next } = options
+    if (!next && store.removeItemIf) {
+      const owned = (value: unknown) => {
+        const stored = parse(id, value)
+        return stored && owns(owner, stored) ? stored : undefined
+      }
+      return owned(
+        await store.removeItemIf(sessionKey(id), (value) =>
+          matches(owned(value)),
+        ),
+      )
+    }
+    const update = store.update?.bind(store)
+    if (update) {
+      const replaced = Symbol('replaced')
+      // A custom store's `update` can run `fn` and throw before it returns a promise, so the
+      // call runs in one, and the `catch` below also receives that throw.
+      return await Promise.resolve()
+        .then(() =>
+          update(sessionKey(id), (value) => {
+            const parsed = parse(id, value)
+            // A session of another owner reads as absent, as `read` reads it.
+            const current = parsed && owns(owner, parsed) ? parsed : undefined
+            if (!matches(current)) throw { current, tag: replaced }
+            return {
+              ...(next ? lifetime(next) : {}),
+              result: next,
+              value: next,
+            }
+          }),
+        )
+        .catch((error: unknown) => {
+          if ((error as { tag?: unknown } | null)?.tag !== replaced) throw error
+          return (error as { current: Stored | undefined }).current
+        })
+    }
+    const current = await read(id)
+    if (!matches(current)) return current
+    if (next) await store.setItem(sessionKey(id), next, lifetime(next))
+    else await store.removeItem(sessionKey(id))
+    return next
   }
 
   /**
@@ -309,12 +423,18 @@ export function create(
    * stays, and one of them that can refresh refreshes under the lock.
    */
   async function expire(id: string) {
-    const stored = await read(id)
-    if (!stored) return stored
-    if (renewable(stored)) return usable(stored) ? stored : exclusive(id)
-    if (serves(stored)) return stored
-    await store.removeItem(sessionKey(id))
-    return undefined
+    for (let attempt = 0; attempt < expiryAttempts; attempt++) {
+      const stored = await replace(id, {
+        matches: (current) => {
+          if (!current || renewable(current)) return false
+          return !serves(current)
+        },
+      })
+      if (!stored || usable(stored)) return stored
+      if (renewable(stored)) return exclusive(id)
+      // The replacement expired after the comparison. Compare again rather than remove it by ID.
+    }
+    throw new Error('Session expiry could not confirm the stored session.')
   }
 
   /**
@@ -322,14 +442,28 @@ export function create(
    * a read before this refresh started can hold a refresh token that an earlier refresh rotated. A
    * session that still holds `refused`, an access token that an API refused, refreshes while fresh.
    */
-  async function refresh(id: string, refused?: string) {
+  async function refresh(
+    id: string,
+    options: { attempt?: number | undefined; refused?: string | undefined },
+  ): Promise<Stored | undefined> {
+    const { attempt = 1, refused } = options
+    // Replicas may disagree on every read. Release the refresh lock rather than retry forever.
+    function replacement(current: Stored | undefined) {
+      if (!current || usable(current)) return current
+      if (attempt >= expiryAttempts)
+        throw new Error('Session expiry could not confirm the stored session.')
+      return refresh(id, { attempt: attempt + 1, refused })
+    }
+
     const stored = await read(id)
     if (!stored) return stored
     // A SIWE session holds no tokens, so it ends at its expiry.
     if (stored.method === 'siwe') {
       if (stored.expiresAt > Date.now()) return stored
-      await store.removeItem(sessionKey(id))
-      return undefined
+      const current = await replace(id, {
+        matches: (value) => value?.method === 'siwe' && !serves(value),
+      })
+      return replacement(current)
     }
     if (stored.accessKey && AccessKey.expired(stored.accessKey)) {
       // The session can no longer act, so it ends without a refresh. The deletion comes first, so no
@@ -337,7 +471,15 @@ export function create(
       // A failed revocation leaves a token that nothing holds, which rejects nothing. A token that
       // `end` revoked or a refresh may have rotated is never sent, since a second send is a reuse.
       const { refreshToken } = stored
-      await store.removeItem(sessionKey(id))
+      const current = await replace(id, {
+        matches: (value) =>
+          !!value &&
+          value.method !== 'siwe' &&
+          value.refreshToken === refreshToken &&
+          !!value.accessKey &&
+          AccessKey.expired(value.accessKey),
+      })
+      if (current) return replacement(current)
       if (!refreshToken) return undefined
       const sent = unknown.has(refreshToken) || revoked.has(refreshToken)
       revoked.delete(refreshToken)
@@ -353,22 +495,31 @@ export function create(
       unknown.has(refreshToken) ||
       revoked.has(refreshToken)
     ) {
-      await store.removeItem(sessionKey(id))
+      const current = await replace(id, {
+        matches: (value) =>
+          !!value &&
+          value.method !== 'siwe' &&
+          value.refreshToken === refreshToken &&
+          (refreshToken
+            ? !fresh(value) || value.accessToken === refused
+            : !serves(value)),
+      })
+      if (current) return replacement(current)
       if (refreshToken) revoked.delete(refreshToken)
       return undefined
     }
 
     /**
      * Writes the refresh's result, or deletes the session when `next` is absent, only while the store
-     * still holds the refresh token that the refresh read. Otherwise a save or another sign-in
-     * replaced the session, which stays.
+     * still holds the refresh token that the refresh read. Otherwise a save, another sign-in, or an
+     * `end` replaced or deleted the session, which stays so. With `update`, the check and the write
+     * are one step, so an `end` of another process between them keeps the session ended.
      */
     async function settle(next: Stored | undefined) {
-      const current = await read(id)
-      if (refreshTokenOf(current) !== refreshToken) return current
-      if (next) await store.setItem(sessionKey(id), next, lifetime(next))
-      else await store.removeItem(sessionKey(id))
-      return next
+      return replace(id, {
+        matches: (current) => refreshTokenOf(current) === refreshToken,
+        next,
+      })
     }
 
     // Tokens that another DPoP key binds, such as a key that the backend created at an earlier start,
@@ -413,9 +564,13 @@ export function create(
     const { idToken: _, ...rest } = tokens
     const { renewed: __, ...base } = stored
     // If the write fails, store still holds the rotated token, which `unknown` keeps unsent.
+    // A session of an earlier release records its owner from here on. The ID token names the user's
+    // role in the organization now, which only the user keeps.
     const next = await settle({
       ...base,
       ...rest,
+      owner,
+      user: Api.refreshed(base.user, tokens),
       ...(refused === undefined ? {} : { renewed: true }),
     })
     unknown.delete(refreshToken)
@@ -466,7 +621,7 @@ export function create(
     return next && view(next, id)
   }
 
-  return {
+  const sessions: create.ReturnType = {
     close(options) {
       const { sid } = options
       // A `link` of another process rewrites the index, so the close writes a key of its own, which
@@ -565,19 +720,31 @@ export function create(
           // Durable Object. Its lock spans the processes that share it, so of callbacks that
           // arrive at once, only one passes. A store without a lock orders only this instance.
           const key = spentKey(options.pending.state)
+          // A write can commit before it rejects, so once it starts, a failure may have spent the
+          // state, and a retry could only find it spent.
+          let writing = false
           const record = async (check?: () => Promise<void>) => {
             if (await store.getItem(key)) throw new PendingNotFoundError()
             await check?.()
+            writing = true
             await store.setItem(key, 1, {
               expiresAt: now + pendingLifetime + fundingLifetime,
             })
           }
           // A refusal, such as `login_required`, holds no code to send again, so it writes nothing.
           if (parsed.searchParams.has('code'))
-            await (store.lock ? store.lock(key, record) : record())
+            await (store.lock ? store.lock(key, record) : record()).catch(
+              (error: unknown) => {
+                if (error instanceof PendingNotFoundError || writing)
+                  throw error
+                // The state stays unspent for a failed store call, so the callback can come again.
+                spent.delete(options.pending!.state)
+                throw unavailable(error)
+              },
+            )
           return redeem(options.pending)
         }
-        const pending = (await store.getItem(pendingKey(id))) as
+        const pending = (await spending(store.getItem(pendingKey(id)))) as
           | StoredPending
           | undefined
         if (
@@ -592,12 +759,14 @@ export function create(
         check(pending.pending)
         // Consume before any token exchange, including one whose outcome may be unknown. A store
         // with `takeItem` spends it in one step, so of processes that share the store, only one
-        // redeems the code.
-        const taken = (
-          store.takeItem
-            ? await store.takeItem(pendingKey(id))
-            : await store.removeItem(pendingKey(id)).then(() => pending)
-        ) as StoredPending | null | undefined
+        // redeems the code. A take can commit before it rejects, so its failure throws, as a
+        // retry could only find the redirect spent.
+        const taken = (await (store.takeItem
+          ? store.takeItem(pendingKey(id))
+          : store.removeItem(pendingKey(id)).then(() => pending))) as
+          | StoredPending
+          | null
+          | undefined
         // A custom store can resolve `null` for a key that another process took.
         if (!taken) throw new PendingNotFoundError()
         // A start under the same ID can replace the entry after the read, so the take spent the new
@@ -611,15 +780,17 @@ export function create(
       })
 
       /**
-       * Checks the callback's `state` against `pending`. Another Tempo ID deployment's redirect in a
-       * shared store redeems its code only at that deployment, so this instance leaves it for that
-       * deployment's instance. The check follows the state's, so a callback of another `state`
-       * refuses on `state`, and the handler keeps that redirect's cookie. A redirect that names no
+       * Checks the callback's `state` against `pending`. The redirect of another app or another
+       * Tempo ID deployment in a shared store completes only at its own instance, so this instance
+       * leaves it there. The check follows the state's, so a callback of another `state` refuses on
+       * `state`, and the handler keeps that redirect's cookie. A redirect that names no app or no
        * issuer completes.
        */
       function check(pending: StoredPending['pending']) {
         Callback.checkState(parsed, { state: pending.state })
-        const { issuer } = pending
+        const { clientId, issuer } = pending
+        if (clientId !== undefined && clientId !== auth.clientId)
+          throw new PendingNotFoundError()
         if (issuer !== undefined && issuer !== Verifier.issuerOf(auth))
           throw new PendingNotFoundError()
       }
@@ -632,7 +803,10 @@ export function create(
         })
         // The ID token holds the user's personal data, so only its `sid` stays, for a logout token.
         // The access key rebuilds from `accessKey`.
-        const stored = toStored(authorization)
+        const stored = {
+          ...tagged(toStored(authorization), options.tag),
+          owner,
+        }
         await saved?.catch(() => undefined)
         // A refresh in progress can delete the session that it read, such as one whose access key
         // expired, so the callback's session waits for it. A later refresh reads this session.
@@ -660,9 +834,12 @@ export function create(
       completing.set(id, completed)
       return completed
     },
-    end(options) {
+    async end(options) {
+      await sessions.end_unlink(options)
+    },
+    end_unlink(options) {
       const { id } = options
-      const run = (): Promise<void> => {
+      const run = (): Promise<end.ReturnType> => {
         // Concurrent calls share one revocation, since a second revocation of a refresh token revokes
         // every refresh token of the app for the user. Only a call of the same `sid` guard shares it,
         // and stops its revocation.
@@ -698,7 +875,9 @@ export function create(
           await completing.get(id)?.catch(() => undefined)
           await refreshes.get(id)?.catch(() => undefined)
           await saved?.catch(() => undefined)
-          const stored = await read(id)
+          // A session of another app or Tempo ID deployment on the store ends too, so a logout token
+          // that unlinks its ID from the index of a shared `sid` leaves no session behind.
+          const stored = await entry(id)
           // Under a value that is no session ID, an entry that is no session belongs to another owner,
           // so the store keeps it.
           if (!stored && !sessionIdPattern.test(id)) return
@@ -717,7 +896,13 @@ export function create(
             issuedAfter(issuedAt(stored.accessToken), options.issuedAt)
           )
             return
-          const refreshToken = refreshTokenOf(stored)
+          // A session that holds a refresh token stays redeemable until it is gone, so a failed
+          // deletion writes an ended marker in its place, also for a session of another app.
+          const refreshable = refreshTokenOf(stored)
+          // Tempo ID issued the refresh token of another app's session to that app, so only its own
+          // instance revokes it, and this one sends it nowhere.
+          const refreshToken =
+            stored && owns(owner, stored) ? refreshable : undefined
           // A session that Tempo ID ended holds a revoked refresh token, whose revocation reads as reuse.
           const storedIssuedAt =
             stored && 'accessToken' in stored
@@ -777,7 +962,7 @@ export function create(
           await store
             .removeItem(sessionKey(id))
             .catch(async (error: unknown) => {
-              if (refreshToken) {
+              if (refreshable) {
                 const written = await store
                   .setItem(
                     sessionKey(id),
@@ -788,7 +973,7 @@ export function create(
                     () => true,
                     () => false,
                   )
-                if (!written) revoked.add(refreshToken)
+                if (!written && refreshToken) revoked.add(refreshToken)
               }
               throw error
             })
@@ -798,6 +983,14 @@ export function create(
           // names `sid`, and `logout` drops its IDs itself. A failed deletion keeps the entry, so a
           // logout token still finds the session.
           if (sid && tag !== undefined) await unindex({ id, sid, tag })
+          // Without indexes of its own, the store keeps no index of the `sid`, so the caller that keeps
+          // it elsewhere drops the ID, such as `Sessions.durableObject` in the object of the `sid`.
+          if (!indexes && stored && 'sid' in stored && stored.sid)
+            return {
+              sid: stored.sid,
+              ...('tag' in stored && stored.tag ? { tag: stored.tag } : {}),
+            }
+          return undefined
         })().finally(() => {
           ending.delete(id)
           endingIssuedAt.delete(id)
@@ -832,6 +1025,7 @@ export function create(
         accessToken: session.accessToken,
         method: options.method,
         nonce: options.nonce,
+        tempoId: options.tempoId,
         url: options.url,
       })
     },
@@ -846,7 +1040,7 @@ export function create(
       const { id, sid } = options
       // Each `link` writes a tag of its own, so an `end` removes only the entry that it read before
       // the deletion, and never drops a same-ID replacement's entry.
-      const tag = crypto.randomUUID()
+      const tag = options.tag ?? crypto.randomUUID()
       // A closed index keeps the ID too, so a retry of the logout token finds it until its end
       // succeeds and `unlink` removes it.
       const linked = await updateIndex<link.ReturnType>(sid, (index) => ({
@@ -898,7 +1092,9 @@ export function create(
         // The save revokes no replaced refresh token. Nothing holds that token any more, and Tempo ID
         // reads a second revocation of a token as reuse, which revokes the user's other sessions.
         const { session } = options
-        const stored = siwe(session) ? session : toStored(session)
+        const stored = siwe(session)
+          ? { ...session, owner: { clientId: owner.clientId } }
+          : { ...tagged(toStored(session), options.tag), owner }
         await store.setItem(sessionKey(id), stored, lifetime(stored))
         return 'sid' in stored ? stored.sid : undefined
       })().finally(() => {
@@ -915,10 +1111,11 @@ export function create(
       return updateIndex(options.sid, (index) => ({
         index: {
           ...index,
-          entries: index.entries.filter(
-            (entry) =>
-              !ids.has(entry.id) ||
-              issuedAfter(entry.issuedAt, options.issuedAt),
+          entries: index.entries.filter((entry) =>
+            options.tag === undefined
+              ? !ids.has(entry.id) ||
+                issuedAfter(entry.issuedAt, options.issuedAt)
+              : !ids.has(entry.id) || entry.tag !== options.tag,
           ),
         },
         result: undefined,
@@ -958,6 +1155,7 @@ export function create(
         // No backend sign-in starts a guest session, so none offers one.
         guest: false,
         loginHint: options.loginHint,
+        organization: options.organization,
         par: options.par,
         prompt: options.prompt,
         redirectUri: options.redirectUri,
@@ -977,7 +1175,11 @@ export function create(
       return { id, ...(options.prompt ? { prompt: options.prompt } : {}), url }
     },
   }
+  return sessions
 }
+
+/** The operations that coordinate one session owner. */
+type ReturnTypeOfOperations = ReturnType<typeof operations>
 
 export declare namespace create {
   type Options = {
@@ -987,6 +1189,8 @@ export declare namespace create {
      * session object passes `false`, since each index lives in another object.
      */
     indexes?: boolean | undefined
+    /** Shared only by instances with the same store and session owner. */
+    operations?: ReturnTypeOfOperations | undefined
     /**
      * Whether other processes can share `store` and refresh a session at the same time. If so, a
      * refresh that Tempo ID refuses with `invalid_grant` goes once more after one second, which
@@ -1018,7 +1222,10 @@ export declare namespace create {
     /**
      * Redeems the callback of `start` for the session `id`, and stores its tokens and access key. Throws
      * {@link PendingNotFoundError} without a redirect in progress, and `Accounts.RequestError` for a
-     * forged `state` or a refused code.
+     * forged `state` or a refused code. A failed store read before the sign-in is spent throws
+     * `Accounts.RequestError` `temporarily_unavailable` with status 503, and the sign-in stays in
+     * progress. A failed write that spends it, which can commit before it rejects, or a later
+     * failure, such as of the session's write, rethrows the store's error.
      */
     complete: (options: complete.Options) => Promise<BackendSession>
     /**
@@ -1029,6 +1236,11 @@ export declare namespace create {
      * entry, and the end resolves.
      */
     end: (options: end.Options) => Promise<void>
+    /**
+     * Ends the session as `end` does, and returns the `sid` of the deleted session for a store
+     * without `indexes`, so the caller drops the session's ID from the index that it keeps elsewhere.
+     */
+    end_unlink: (options: end.Options) => Promise<end.ReturnType>
     /**
      * Sends a request with the session's access token, as `Actions.fetch` does, after a refresh if
      * necessary. Returns `undefined` without a session.
@@ -1143,6 +1355,11 @@ export declare namespace link {
     issuedAt?: number | undefined
     /** The Tempo ID session that signed the user in, as the ID token's `sid`. */
     sid: string
+    /**
+     * The tag of the entry, which an `unlink` with `tag` matches. A `link` again of the ID replaces
+     * it. Defaults to a random UUID.
+     */
+    tag?: string | undefined
   }
 }
 
@@ -1157,7 +1374,56 @@ export declare namespace unlink {
     issuedAt?: number | undefined
     /** The ended Tempo ID session, which a logout token names as `sid`. */
     sid: string
+    /**
+     * The tag that the `link` of the ended session wrote. Present, only an entry of `ids` that
+     * holds it goes, whatever its `issuedAt`, so a session that a `link` adds again under its ID
+     * stays.
+     */
+    tag?: string | undefined
   }
+}
+
+/**
+ * Returns whether `error` is the refusal of `complete` for a failed store call before the sign-in
+ * is spent, which keeps the sign-in in progress.
+ *
+ * @example
+ * ```ts
+ * BackendSessions.unspent(error) // true for a store that failed before the sign-in was spent
+ * ```
+ */
+export function unspent(error: unknown): error is RequestError {
+  return (
+    error instanceof RequestError &&
+    error.code === 'temporarily_unavailable' &&
+    error.status === 503 &&
+    !error.signedIn
+  )
+}
+
+/**
+ * Returns `promise`, whose rejection, of a store call before a sign-in is spent, becomes the
+ * refusal that {@link unspent} reads.
+ */
+function spending<value>(promise: Promise<value>): Promise<value> {
+  return promise.catch((error: unknown) => {
+    throw unavailable(error)
+  })
+}
+
+/**
+ * Returns the refusal of a failed store call before a sign-in is spent: `temporarily_unavailable`
+ * with status 503. Tempo ID's refusals of a callback have status 0, and those of its code exchange
+ * sign in, so the status and `signedIn` set it apart.
+ */
+function unavailable(error: unknown) {
+  return new RequestError({
+    cause: error,
+    code: 'temporarily_unavailable',
+    message:
+      'Store unavailable: the store failed before the sign-in was spent. Retry the callback.',
+    status: 503,
+  })
 }
 
 export declare namespace complete {
@@ -1169,6 +1435,11 @@ export declare namespace complete {
      * Absent, the store holds it.
      */
     pending?: Pending.WithoutAccessKey | undefined
+    /**
+     * The tag of the session's entry in the index of its `sid`, which the stored session keeps and
+     * `end_unlink` returns, for a store without `indexes` that keeps the index elsewhere.
+     */
+    tag?: string | undefined
     /** The callback URL that Tempo ID redirected to. */
     url: string | URL
   }
@@ -1195,6 +1466,20 @@ export declare namespace end {
      */
     sid?: string | undefined
   }
+
+  /**
+   * The `sid` of the session that `end_unlink` deleted. Present only for a store without
+   * `indexes`, so the caller removes the session ID from the index of the `sid` that it keeps
+   * elsewhere. A logout token's `logout` drops the IDs of its `sid` itself.
+   */
+  type ReturnType =
+    | {
+        /** The Tempo ID session that the session named. */
+        sid: string
+        /** The tag that the save or the callback of the session stored with it. */
+        tag?: string | undefined
+      }
+    | undefined
 }
 
 export declare namespace fetch {
@@ -1240,6 +1525,11 @@ export declare namespace headers {
      * §9), which the DPoP proof names. Absent for an API that requires no nonce.
      */
     nonce?: string | undefined
+    /**
+     * The request goes to a route of Tempo ID, such as the one of `backend.disconnect`. The DPoP
+     * proof then names the URL's path at Tempo ID's issuer. Absent for an app's own API.
+     */
+    tempoId?: boolean | undefined
     /** The request's URL, which the DPoP proof names. */
     url: string
   }
@@ -1261,6 +1551,8 @@ export declare namespace save {
     id?: string | undefined
     /** The session that a sign-in returned, or a SIWE session without its ID. */
     session: Session.TempoIdSession | Omit<SiweSession, 'id'>
+    /** The tag of the session's entry in the index of its `sid`, as for `complete`. */
+    tag?: string | undefined
   }
 
   type ReturnType = {
@@ -1301,6 +1593,8 @@ export declare namespace start {
     id?: string | undefined
     /** The address that Tempo ID's sign-in page fills in its email field, as `login_hint`. */
     loginHint?: string | undefined
+    /** The organization ID whose member signs in. Needs the `openid` scope. Absent, none. */
+    organization?: string | undefined
     /** Whether the request goes to `/oauth2/par` first. Defaults to the instance's `par`. */
     par?: boolean | undefined
     /**
@@ -1330,6 +1624,9 @@ export declare namespace start {
 /** Unpadded URL-safe Base64 for session IDs. */
 const base64url = { pad: false, url: true } as const
 
+/** Maximum comparisons before a session expiry defers to a later request. */
+const expiryAttempts = 3
+
 /**
  * A session ID: 1 to 128 characters of URL-safe Base64's alphabet. The name of an instance's own
  * session follows the prefix of {@link sessionKey} too, and starts with `[`. No session ID
@@ -1355,7 +1652,34 @@ const revocationGrace = 24 * 60 * 60 * 1000
 const fundingLifetime = 10 * 60 * 1000
 
 /** A session as `store` holds it: a Tempo ID sign-in's, or a SIWE sign-in's. */
-type Stored = StoredTempoId | Omit<SiweSession, 'id'>
+type Stored = StoredTempoId | StoredSiwe
+
+/**
+ * The app and the Tempo ID deployment of an instance, which each session that it stores records.
+ * The stored entry holds them apart from the session's own properties, so a property that an app
+ * added to a session of an earlier release, such as `clientId`, decides nothing.
+ */
+type Owner = {
+  /** The `clientId` of the instance. */
+  clientId: string
+  /**
+   * The origin of the Tempo ID deployment that issued the tokens, as the instance's `url` names
+   * it.
+   */
+  issuer: string
+}
+
+/**
+ * A SIWE session as `store` holds it, with the app that stored it. An entry of an earlier release
+ * holds no `owner`.
+ */
+type StoredSiwe = Omit<SiweSession, 'id'> & {
+  /**
+   * The app of the instance that stored the session. A SIWE session holds no tokens of a Tempo ID
+   * deployment, so it records none. Absent in an entry of an earlier release.
+   */
+  owner?: Pick<Owner, 'clientId'> | undefined
+}
 
 /**
  * A Tempo ID session as `store` holds it: with its refresh token, without its ID token, which holds
@@ -1367,6 +1691,11 @@ type StoredTempoId = Omit<BackendSession, 'account' | 'id' | 'method'> & {
   account?: TempoAccount.Serialized | undefined
   /** Absent: the entry holds a Tempo ID session. */
   method?: undefined
+  /**
+   * The app and the Tempo ID deployment of the instance that stored the session. Absent in an
+   * entry of an earlier release.
+   */
+  owner?: Owner | undefined
   /** Exchanges for new tokens, and rotates on each refresh. Absent without `offline_access`. */
   refreshToken?: string | undefined
   /**
@@ -1375,6 +1704,17 @@ type StoredTempoId = Omit<BackendSession, 'account' | 'id' | 'method'> & {
    * refresh. Absent after a sign-in or a refresh at expiry.
    */
   renewed?: true | undefined
+  /**
+   * The tag of the session's entry in the index of its `sid`, which a store without `indexes`
+   * keeps elsewhere. A refresh keeps it, and the deletion of the session drops it. Absent without
+   * a `sid`, and in an entry of an earlier release.
+   */
+  tag?: string | undefined
+}
+
+/** Returns `stored` with `tag`, which only a session with a `sid` keeps. */
+function tagged(stored: StoredTempoId, tag: string | undefined): StoredTempoId {
+  return tag !== undefined && stored.sid ? { ...stored, tag } : stored
 }
 
 /** Returns whether `session` is a SIWE session, whose stored form is itself. */
@@ -1423,7 +1763,10 @@ type StoredPending = {
    * earlier release, which waits `pendingLifetime`.
    */
   lifetime?: number | undefined
-  /** The state, the PKCE verifier, and any access key's material. */
+  /**
+   * The state, the PKCE verifier, any access key's material, and the organization that the callback
+   * checks.
+   */
   pending: Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey
 }
 
@@ -1516,6 +1859,47 @@ function holdsSession(value: unknown): value is Stored {
   return entry.method === 'siwe' || typeof entry.accessToken === 'string'
 }
 
+/**
+ * Returns whether `stored` belongs to `owner`, the app and the Tempo ID deployment of an instance.
+ * An entry of an earlier release records no `owner`, so the `client_id` claim of its access token
+ * names its app. Its `iss` claim can differ from the origin of the instance's `url`, so it decides
+ * nothing. An entry of an earlier release without that claim, or of a SIWE session, belongs to each
+ * instance.
+ */
+function owns(owner: Owner, stored: Stored) {
+  // An app can add an `owner` property to a session of an earlier release, so only the shape that
+  // `save` writes counts as the record of the instance.
+  const recorded: unknown = stored.owner
+  if (
+    typeof recorded === 'object' &&
+    recorded !== null &&
+    typeof (recorded as Owner).clientId === 'string'
+  )
+    return (
+      (recorded as Owner).clientId === owner.clientId &&
+      (stored.method === 'siwe' || (recorded as Owner).issuer === owner.issuer)
+    )
+  if (stored.method === 'siwe') return true
+  const { client_id } = claims(stored.accessToken) ?? {}
+  return typeof client_id !== 'string' || client_id === owner.clientId
+}
+
+/** Reads the claims of a JSON Web Token, or `undefined` for a value that is none. */
+function claims(token: string | undefined) {
+  const payload = token?.split('.')[1] ?? ''
+  // The decode strips padding in quadratic time on a long run of `=`, so a payload that is no
+  // unpadded base64url (RFC 7515 §2) holds no claims, and no decode runs.
+  if (!/^[\w-]*$/.test(payload)) return undefined
+  try {
+    const value: unknown = JSON.parse(Base64.toString(payload))
+    return typeof value === 'object' && value !== null
+      ? (value as Record<string, unknown>)
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** Returns the refresh token of a stored session, or `undefined` for a SIWE session or none. */
 function refreshTokenOf(stored: Stored | undefined) {
   return stored?.method === 'siwe' ? undefined : stored?.refreshToken
@@ -1530,14 +1914,8 @@ function refreshTokenOf(stored: Stored | undefined) {
  * ```
  */
 export function sessionId(idToken: string | undefined) {
-  try {
-    const claims = JSON.parse(
-      Base64.toString(idToken?.split('.')[1] ?? ''),
-    ) as { sid?: unknown }
-    return typeof claims.sid === 'string' ? claims.sid : undefined
-  } catch {
-    return undefined
-  }
+  const { sid } = claims(idToken) ?? {}
+  return typeof sid === 'string' ? sid : undefined
 }
 
 /**
@@ -1550,20 +1928,15 @@ export function sessionId(idToken: string | undefined) {
  * ```
  */
 export function issuedAt(accessToken: string | undefined) {
-  try {
-    const claims = JSON.parse(
-      Base64.toString(accessToken?.split('.')[1] ?? ''),
-    ) as { iat?: unknown }
-    return typeof claims.iat === 'number' ? claims.iat * 1000 : undefined
-  } catch {
-    return undefined
-  }
+  const { iat } = claims(accessToken) ?? {}
+  return typeof iat === 'number' ? iat * 1000 : undefined
 }
 
 /** Returns the session `id` without its refresh token. */
 function view(stored: Stored, id: string): BackendSession | SiweSession {
-  if (stored.method === 'siwe') return { ...stored, id }
-  return viewTempoId(stored, id)
+  if (stored.method !== 'siwe') return viewTempoId(stored, id)
+  const { owner: _, ...session } = stored
+  return { ...session, id }
 }
 
 /**
@@ -1582,8 +1955,10 @@ function viewTempoId(stored: StoredTempoId, id: string): BackendSession {
   const {
     account,
     method: _,
-    refreshToken: __,
-    renewed: ___,
+    owner: __,
+    refreshToken: ___,
+    renewed: ____,
+    tag: _____,
     ...session
   } = stored
   return {
@@ -1608,6 +1983,26 @@ function viewTempoId(stored: StoredTempoId, id: string): BackendSession {
 export function keeps(error: RequestError) {
   return (
     Api.redirectRefused(error) || (error.status >= 400 && error.status < 500)
+  )
+}
+
+/**
+ * Returns whether a refusal of a session's read can pass at a later read: no response, a request
+ * timeout, a rate limit, or a server error. A proxy can answer 408 or 429 without a `reason` of the
+ * issuer. A refusal that {@link keeps} the session and is not transient, such as
+ * `invalid_dpop_proof`, repeats at each read.
+ *
+ * @example
+ * ```ts
+ * if (BackendSessions.keeps(error) && BackendSessions.transient(error)) return unavailable()
+ * ```
+ */
+export function transient(error: RequestError) {
+  return (
+    error.status === 0 ||
+    error.status === 408 ||
+    error.status === 429 ||
+    error.status >= 500
   )
 }
 

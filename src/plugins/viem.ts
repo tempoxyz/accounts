@@ -8,12 +8,14 @@ import { KeyAuthorization } from 'ox/tempo'
 import {
   type Chain,
   type Client,
+  concat,
   custom,
   defineChain,
   formatUnits,
   http,
   type LocalAccount,
   parseUnits,
+  RpcRequestError,
   type Transport,
 } from 'viem'
 import { getTransaction, getTransactionReceipt } from 'viem/actions'
@@ -49,7 +51,6 @@ import type * as Accounts from '../Accounts.js'
 import {
   AccessKeyRequiredError,
   RequestError,
-  RevokedError,
   SignedOutError,
   SupersededError,
 } from '../Accounts.js'
@@ -64,7 +65,6 @@ import * as GuestKey from '../internal/GuestKey.js'
 import * as SignIn from '../internal/SignIn.js'
 import type { Payment } from '../internal/Payment.js'
 import * as ViemSettings from '../internal/ViemSettings.js'
-import type * as AccessKey from '../internal/viem/AccessKey.js'
 import * as Retry from '../internal/viem/Retry.js'
 import * as Token from '../internal/viem/Token.js'
 import * as Signer from '../internal/Signer.js'
@@ -126,7 +126,8 @@ export class OwnerRequiredError extends Error {
 /**
  * The sign-in for a new access key returned another user or Tempo Account, so the transaction did
  * not send. A transaction whose retry signed in for a new access key throws it. A retry also throws
- * it once the session holds another user or account than the transaction started with. The
+ * it once the session holds another user or account than the transaction started with, and outside
+ * a page for a session that names an organization, which the device grant cannot name. The
  * instance keeps its session. Its `cause` is the transaction's error. Match it by `name`.
  */
 export class RetryAccountError extends Error {
@@ -146,9 +147,10 @@ export class RetryAccountError extends Error {
 /**
  * The user closed the screen that a failed transaction showed, so the transaction did not send. A
  * transaction whose retry the user ended throws it: a close of the deposit page before a deposit,
- * **Continue to** the app without one, a close of the sign-in for a new access key, or, outside a
- * page, a denial of the retry's device code. Its `cause` is the transaction's error. The same
- * transaction, sent again, retries. Match it by `name`.
+ * **Continue to** the app without one, a close or a denial of the sign-in for a new access key, or,
+ * outside a page, a denial of the retry's device code. Its `cause` is the transaction's error. The
+ * same transaction, sent again, retries. Match it by `name`. A denial on the page for a session of an
+ * organization keeps Tempo ID's `Accounts.RequestError`, since a non-member's refusal has the same form.
  */
 export class RetryClosedError extends Error {
   override readonly name = 'Plugins.viem.RetryClosedError'
@@ -156,7 +158,9 @@ export class RetryClosedError extends Error {
   readonly kind: Retry.Kind
 
   constructor(options: RetryClosedError.Options) {
-    const messages = options.denied ? deniedMessages : closedMessages
+    const messages = options.denied
+      ? deniedMessages[options.denied]
+      : closedMessages
     super(
       `${messages[options.kind]} The transaction did not send. Send it again to retry.`,
       { cause: options.cause },
@@ -170,10 +174,10 @@ export declare namespace RetryClosedError {
     /** The transaction's error. */
     cause: unknown
     /**
-     * Whether the user denied the device code of the retry outside a page, in place of a close of
-     * its screen. Defaults to `false`.
+     * Where the user denied the retry, in place of a close of its screen: `device` for its device
+     * code outside a page, and `page` for Tempo ID's page in the dialog. Absent for a close.
      */
-    denied?: boolean | undefined
+    denied?: 'device' | 'page' | undefined
     /** The failure that the screen resolves. */
     kind: Retry.Kind
   }
@@ -201,12 +205,10 @@ export declare namespace RetryClosedError {
  *
  * The access key signs transactions, messages, and typed data, on a page or not, also before its
  * first transaction registers it on the chain. A session without an access key that signs on the
- * client's chain signs messages and typed data through the account's owner: the cloud wallet through
- * Tempo ID, or the account's passkey. Such a session holds no access key there, holds another app's
- * access key, or holds an expired access key beside a live one on another chain. A fixed session
- * always signs with its access key. A signature of a message or typed data reads nothing from the
- * chain. A cloud wallet signs only for an app with the `tempo-id:sign` scope, on a chain with
- * configurable accounts. If no owner signs alone, such as passkeys below the threshold, the
+ * client's chain signs messages and typed data through the account's passkey. Such a session holds
+ * no access key there, holds another app's access key, or holds an expired access key beside a live
+ * one on another chain. A fixed session always signs with its access key. A signature of a message
+ * or typed data reads nothing from the chain. If no owner signs alone, such as passkeys below the threshold, the
  * signature throws `Accounts.AccessKeyRequiredError`. A transaction of such a session throws it
  * before the node receives a fill, also through a standalone action, such as
  * `Actions.token.transferSync`. A prepare or an estimate of it still fills.
@@ -224,10 +226,8 @@ export declare namespace RetryClosedError {
  * before a signature that a verifier checks. `verifyHash`, `verifyMessage`, and `verifyTypedData`
  * take the user's `accessToken` for the app, and count a live access key's signature only
  * when the token names the access key. Each returns `false` for the zero address, which signs
- * nothing, as `verifySiweMessage` does for a message that names it. `Actions.account.signMessage`
- * and `signTypedData` of
- * `accounts/internal` sign as the owner explicitly, and that signature verifies before the
- * registration.
+ * nothing, as `verifySiweMessage` does for a message that names it. `verifySiweMessage` takes no
+ * token, so it returns `false` for an access key's signature.
  *
  * A transaction of an access key whose node fills its nonce, and that starts while another
  * transaction of the same account is in flight in the instance, takes an expiring nonce, as Viem's
@@ -258,9 +258,10 @@ export declare namespace RetryClosedError {
  * deletes the mark of each access key that leaves the instance's session, since the instance never
  * reads it again.
  *
- * `accessKey.revoke` and `accessKey.updateLimit`, and their `Sync` forms, change an access key
- * through Tempo ID with the account's owner, unless a call passes `account`, since the chain
- * refuses keychain changes from an access key.
+ * `accessKey.revoke` and `accessKey.updateLimit`, and their `Sync` forms, are Viem's own, and need
+ * the account's owner as `account`, since the chain refuses keychain changes from an access key.
+ * The `dialog` plugin's `revokeAccessKey` and `updateAccessKey` change the app's own access key on
+ * Tempo ID's approval page instead.
  *
  * On a page, a transaction of the session's access key that the node refuses for a low balance, a
  * spent limit, or an access key that the chain does not hold shows Tempo ID's screen that fixes it,
@@ -292,7 +293,8 @@ export declare namespace RetryClosedError {
  * it is a `USD` stablecoin other than MACH. A sponsoring `transport` counts as
  * no relay. Outside a page, the access key sends any amount below the whole limit, also up to it
  * with `relay`, a `transport`, or a fee token of another limit. With the `device` plugin, it also sends an amount
- * above the limit, and the retry of the spent limit raises it.
+ * above the limit, and the retry of the spent limit raises it. A transfer that the chain reverts
+ * since its fee spent the rest of the limit, such as one of the whole limit, retries in the same way.
  *
  * @example
  * ```ts
@@ -302,6 +304,8 @@ export declare namespace RetryClosedError {
  * import { Addresses } from 'viem/tempo'
  *
  * const accounts = Accounts.create({
+ *   // The ID of the app's first-party registration. Only a first-party app signs in with `email`.
+ *   clientId: 'example-app',
  *   plugins: [
  *     email(),
  *     // A function returns the options of each chain. `viem()` uses each chain's own RPC.
@@ -432,9 +436,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // and each restore builds a new account, whose own manager attaches the authorization again,
       // which the node refuses. The store keeps the set across page loads.
       const registrations = new Set<string>()
+      // The registrations that a transaction of this instance made, which a fill that waited for its
+      // hold trusts without the node. A mark of the store can be stale, such as after a reset of a
+      // local chain, so the node decides a fill that carries an authorization that only it covers.
+      const registeredHere = new Set<string>()
       // The store reads of registration marks in progress, by registration, which `hydrate` starts
       // when a client of the session is created, and which the access key's next fill awaits.
       const reads_mark = new Map<string, Promise<void>>()
+      // The marks of a restored session that a fill read before the session's status left
+      // `pending`. A fill reads each once, so a mark that `forget` dropped stays dropped, also
+      // while the deletion from the store runs or after it failed.
+      const restored = new Set<string>()
       // On a backend, the marks live in the backend plugin's store, which replicas and the instances
       // of other requests share, also when the instance has a store of its own process.
       const store = () =>
@@ -701,6 +713,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // the mark that `follow` deleted back for good.
         if (departed.has(name)) return
         remember(name)
+        if (registeredHere.size >= registeredLimit)
+          registeredHere.delete(registeredHere.values().next().value!)
+        registeredHere.add(name)
         // The write only saves a request of a later instance, and a remote store such as Redis
         // takes a round trip, so nothing awaits it, and a failed write changes nothing else.
         write(name, async () =>
@@ -737,6 +752,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        */
       function forget(name: string) {
         registrations.delete(name)
+        registeredHere.delete(name)
         // The next fill attaches the authorization whether the deletion lands or not.
         write(name, async () => store()?.removeItem(name))
       }
@@ -906,17 +922,21 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       /**
        * Waits until no other transaction carries the authorization of the registration `name`, and
        * holds it for the fill that starts. Returns the hold's count, and the function that reports
-       * the fill's result to its own hold. The hold lasts while its transaction can still register the access key, as
+       * the fill's result to its own hold, or `undefined` once a transaction of this instance
+       * registered the access key. The hold lasts while its transaction can still register the access key, as
        * `machines.hold` describes, and at most {@link turnLimit}.
        */
-      async function hold(name: string) {
-        // Two processes on one shared store, such as two runs of a CLI on `Store.file` or replicas
-        // on `Store.redis`, hold no actor in common. The node accepts both fills that carry the
-        // authorization before either lands, and drops the second transaction, whose send then
-        // waits until it times out. So the hold of an instance on a shared store also takes the
-        // store's lock of the registration, which ends with the hold.
+      async function hold(name: string, signal?: AbortSignal) {
+        signal?.throwIfAborted()
+        // Two instances on one store, such as two runs of a CLI on `Store.file`, replicas on
+        // `Store.redis`, or the instances of a server's requests on one `Store.memory`, hold no
+        // actor in common. The node accepts both fills that carry the authorization before either
+        // lands, and drops the second transaction, whose send then waits until it times out. So the
+        // hold of an instance on a store with `lock` also takes the store's lock of the
+        // registration, which ends with the hold. The lock of a `local` store runs in memory, so it
+        // adds no round trip.
         const shared = store()
-        const locks = shared?.lock && !shared.local ? shared : undefined
+        const locks = shared?.lock ? shared : undefined
         const actor =
           filling.get(name) ??
           createActor(
@@ -934,16 +954,41 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // Waiting fills of this instance wait for its hold in memory, also while the hold waits for
         // the store's lock, so one fill at a time takes the store's lock. The hold's own timer keeps
         // no process alive, so the timeout of the wait does, and the hold expires before it ends.
+        const wait = { ...(signal && { signal }), timeout: turnLimit }
         while (!machines.free(actor.getSnapshot()))
-          await waitFor(actor, machines.free, { timeout: turnLimit }).catch(
-            () => undefined,
+          await waitFor(actor, machines.free, wait).catch(() =>
+            signal?.throwIfAborted(),
           )
+        signal?.throwIfAborted()
+        // The transaction that held the registration registered the access key, so the fill
+        // carries no authorization, and takes no hold.
+        if (registeredHere.has(name)) return undefined
         actor.send({ type: 'fill.start' })
         // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
         const { holds } = actor.getSnapshot().context
-        // The hold waits for the store's lock until it holds it, and the wait of the store keeps the
-        // process alive. The store ends the lock of a stopped process, and its wait times out.
-        await waitFor(actor, (snapshot) => !snapshot.matches('locking'))
+        // Only an unsigned payment gives up its hold on abort. Once signed, its transaction can land.
+        if (signal)
+          void waitFor(
+            actor,
+            (snapshot) =>
+              machines.free(snapshot) ||
+              snapshot.matches('sending') ||
+              snapshot.context.holds !== holds,
+            { signal },
+          ).catch(() => {
+            if (signal.aborted)
+              actor.send({ hold: holds, type: 'fill.refused' })
+          })
+        // The hold waits for the store's lock until it holds it. The lock of a `local` store waits in
+        // memory, and the hold's own timer keeps no process alive, so the timeout of the wait does.
+        // The store ends the lock of a stopped process, and its wait times out.
+        const ready = (snapshot: machines.hold.Snapshot) =>
+          !snapshot.matches('locking') || snapshot.context.holds !== holds
+        while (!ready(actor.getSnapshot()))
+          await waitFor(actor, ready, wait).catch(() =>
+            signal?.throwIfAborted(),
+          )
+        signal?.throwIfAborted()
         return {
           hold: holds,
           settle: (type: 'fill.done' | 'fill.refused') =>
@@ -992,8 +1037,28 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 ? removed.get(registrationName(key))
                 : undefined)
             // The store's mark reaches `registrations` through `hydrate`, which starts its read when
-            // the client is created, so a transaction starts no store read.
+            // the client is created, so a transaction of a followed session starts no store read.
             if (!pending) return undefined
+            // A page reads its saved session at its start without a status, which stays `pending`
+            // until the first `session.get` or status subscription, so `follow` read no mark of a
+            // session that only a transaction reads, such as after a reload. Its first fill on a chain
+            // reads the mark of each access key of that chain, once. An access key of another chain
+            // stays unparsed until a fill on its own chain.
+            const session = context.session.get()
+            if (session && context.session.status.get().status === 'pending')
+              for (const accessKey of [
+                session.accessKey,
+                ...(session.accessKeys ?? []),
+              ]) {
+                if (!accessKey) continue
+                if (Number(accessKey.chainId) !== Number(key.chainId)) continue
+                const name = markName(accessKey)
+                if (restored.has(name)) continue
+                if (restored.size >= registeredLimit)
+                  restored.delete(restored.values().next().value!)
+                restored.add(name)
+                hydrateAccessKey(accessKey)
+              }
             // An instance that already holds the registration waits for no store.
             if (!registrations.has(registrationName(key)))
               await reads_mark.get(registrationName(key))
@@ -1143,7 +1208,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * Returns `value`, the transport of the client of `chainId`, whose landed transactions that
        * attach a key authorization mark their access key as registered.
        */
-      function watch(value: Transport, chainId: number): Transport {
+      function watch(
+        value: Transport,
+        chainId: number,
+        signal?: AbortSignal,
+      ): Transport {
         return (parameters) => {
           const instance = value(parameters)
           return {
@@ -1203,9 +1272,32 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
               })()
               // The fill waits for an earlier transaction that carries the same authorization. Once
-              // that one lands, the node refuses this fill as registered, and Viem fills it again
-              // without the authorization.
-              const held = carried ? await hold(carried) : undefined
+              // that one lands, Viem fills it again without the authorization.
+              let held = carried ? await hold(carried, signal) : undefined
+              // `hold` returns no hold for a registration it saw marked, but the mark can go before
+              // the fill resumes. The fill then waits for the hold again, so no fill sends the
+              // authorization without a hold, and none refuses it once the mark went.
+              while (carried && !held && !registeredHere.has(carried))
+                held = await hold(carried, signal)
+              // A transaction of this instance registered the access key while this fill waited for
+              // its hold, so the node would refuse the authorization. The fill refuses it as the node
+              // does, without the request, and Viem's recovery fills it again without it.
+              if (carried && registeredHere.has(carried)) {
+                // A hold taken before the registration ends, so it keeps no store lock.
+                held?.settle('fill.refused')
+                if (recovering.size >= registeredLimit)
+                  recovering.delete(recovering.values().next().value!)
+                recovering.add(carried)
+                throw new RpcRequestError({
+                  body: { method: args.method, params: args.params },
+                  error: {
+                    code: -32003,
+                    message: 'Account keychain error: KeyAlreadyExists',
+                  },
+                  url: '',
+                })
+              }
+              if (carried) signal?.throwIfAborted()
               const result = await instance
                 .request(args, options)
                 // The node holds a sent transaction once the send settles, so a later fill reads the
@@ -1218,6 +1310,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   // refused its authorization as registered. Its signature then takes the hold.
                   if (
                     held &&
+                    !signal?.aborted &&
                     !reverted(error) &&
                     !refusedWith(error, { name: 'KeyAlreadyExists' })
                   ) {
@@ -1265,6 +1358,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   throw error
                 })
               if (held) {
+                signal?.throwIfAborted()
                 const key = nonceName(
                   carried!,
                   (result as { tx?: Nonced } | undefined)?.tx ?? {},
@@ -1574,83 +1668,58 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /**
-       * Returns the access token of the instance's session for `accessKey` when the session holds
-       * it, on any chain, since Tempo ID revokes an app's own access key with that token for any app.
-       * Returns `undefined` for another access key, or without a session.
+       * Drops the material of the session's access key `accessKey` of `account` on chain `chainId`
+       * once an owner revoked it there, and keeps the access key as data. Its entries of other
+       * chains and accounts keep their material. The next transaction then rejects with
+       * `Accounts.AccessKeyRequiredError` before the node receives it, and the store keeps no
+       * private key that signs nothing.
        */
-      function ownAccessToken(
-        accessKey: AccessKey.revoke.Parameters['accessKey'],
-      ) {
-        const session = context.session.get()
-        if (!session) return undefined
-        const address =
-          typeof accessKey === 'string' ? accessKey : accessKey.accessKeyAddress
-        // A string comparison never throws, so a malformed address reaches Tempo ID, which refuses
-        // it with `invalid_field`.
-        const held = [session.accessKey, ...(session.accessKeys ?? [])].some(
-          (entry) =>
-            entry?.keyAuthorization.keyId.toLowerCase() ===
-            address.toLowerCase(),
-        )
-        return held ? () => accessToken(session) : undefined
-      }
-
-      /**
-       * Revokes `accessKey` with `fn`, given the access token of the session that holds it, and then
-       * drops the material of the session's access key that it revoked. The access key stays as
-       * data, as one that another app holds, so the next transaction rejects with
-       * `Accounts.AccessKeyRequiredError` before the node receives it, and the store keeps no private
-       * key that signs nothing. A {@link RevokedError}, for an access key that the chain holds
-       * revoked already, such as after a revocation on Tempo ID's connections page, drops it too.
-       */
-      async function revokeOwn<value>(
-        accessKey: AccessKey.revoke.Parameters['accessKey'],
-        fn: (
-          accessToken: (() => Promise<string | undefined>) | undefined,
-        ) => Promise<value>,
-      ) {
-        const result = await fn(ownAccessToken(accessKey)).catch(
-          async (error: unknown) => {
-            if (error instanceof RevokedError) await drop(accessKey)
-            throw error
-          },
-        )
-        await drop(accessKey)
-        return result
-      }
-
-      /**
-       * Drops the material of the session's access key `accessKey`, which the chain holds revoked,
-       * and keeps the access key as data.
-       */
-      async function drop(accessKey: AccessKey.revoke.Parameters['accessKey']) {
-        const session = context.session.get()
-        // A guest session holds no access key.
-        if (!session || Session.guest(session)) return
-        const address = (
-          typeof accessKey === 'string' ? accessKey : accessKey.accessKeyAddress
-        ).toLowerCase()
+      async function drop(options: {
+        accessKey: Address.Address
+        account: Address.Address
+        chainId: number
+      }) {
+        const { accessKey, account, chainId } = options
+        const address = accessKey.toLowerCase()
+        // One public access key can act on several chains and accounts, and a revocation covers only
+        // its own.
         const strip = <entry extends Session.Any['accessKey']>(
           entry: entry,
         ) => {
-          if (!entry || entry.keyAuthorization.keyId.toLowerCase() !== address)
+          if (
+            !entry ||
+            Number(entry.chainId) !== chainId ||
+            !Address.isEqual(entry.account, account) ||
+            entry.keyAuthorization.keyId.toLowerCase() !== address
+          )
             return entry
           const { keyPair: _keyPair, privateKey: _privateKey, ...data } = entry
           return data as entry
         }
-        const accessKeys = session.accessKeys?.map(strip)
-        const next = {
-          ...session,
-          accessKey: strip(session.accessKey),
-          ...(accessKeys ? { accessKeys } : {}),
-        }
-        if (
-          next.accessKey === session.accessKey &&
-          accessKeys?.every((entry, i) => entry === session.accessKeys![i]) !==
-            false
-        )
-          return
-        await context.session.change({ update: true }).commit(next)
+        // A refresh can rotate the tokens meanwhile, so the write takes the latest saved session
+        // under the lock that a refresh holds. The reload can adopt another user's session, and
+        // then commits nothing, so the reload runs the plugins' `afterSignIn` hooks for it.
+        await context.session.exclusive(async (hold) => {
+          const session = await context.session.reload({ hooks: true })
+          // A guest session holds no access key.
+          if (!session || Session.guest(session)) return
+          const accessKeys = session.accessKeys?.map(strip)
+          const next = {
+            ...session,
+            accessKey: strip(session.accessKey),
+            ...(accessKeys ? { accessKeys } : {}),
+          }
+          if (
+            next.accessKey === session.accessKey &&
+            accessKeys?.every(
+              (entry, i) => entry === session.accessKeys![i],
+            ) !== false
+          )
+            return
+          await context.session
+            .change({ hold, locked: true, update: true })
+            .commit(next)
+        })
       }
 
       /**
@@ -1945,6 +2014,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * Returns the fee allowance that a deposit of `token` holds besides a call, in base units:
        * {@link Retry.fees} if `options.feeToken` is `token`, or without `options.feeToken`, if
        * `token` pays the network fees of `options.account`, else `0n`. A failed read returns `0n`.
+       * `options.paying`, a read of {@link pays} for `token` that already started, takes the place of
+       * a read.
        */
       async function fee(
         token: `0x${string}`,
@@ -1952,14 +2023,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           account: `0x${string}`
           chainId: number
           feeToken: `0x${string}` | undefined
+          paying?: Promise<boolean> | undefined
           transport: Transport
         },
       ) {
         const { account, chainId, feeToken, transport } = options
         if (feeToken) return Address.isEqual(feeToken, token) ? Retry.fees : 0n
-        const paying = await pays(token, { account, chainId, transport }).catch(
-          () => false,
-        )
+        const paying = await (options.paying ??
+          pays(token, { account, chainId, transport }).catch(() => false))
         return paying ? Retry.fees : 0n
       }
 
@@ -2306,6 +2377,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     check: false,
                     // The renewed account's passkey signs through the instance's ceremony, as a restore's does.
                     getFn: config.getFn,
+                    // The renewal keeps the session's organization, so Tempo ID refuses a user who left it.
+                    organization: before.user?.organization?.id,
                   }),
                 )
                 .catch(() => undefined)
@@ -2336,14 +2409,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // A sign-out that runs as the renewal arrives would end the session after its commit, whose new
           // change clears the signed-out mark. The decision waits for it, so the renewal yields to it.
           if (renewal) await context.session.ended()
-          // Only the expired access key's user and account keep the renewal, so any other renewal ends.
-          const headless =
-            renewed?.accessKey &&
-            renewed.user.id === Session.subject(before) &&
-            onChain &&
-            Address.isEqual(renewed.accessKey.account, onChain.account)
-              ? renewed
-              : undefined
+          // Only the expired access key's user, organization, and account keep the renewal, so any
+          // other renewal ends.
+          const headless = Retry.keeps({
+            expired: {
+              account: onChain?.account,
+              organization: before.user?.organization?.id,
+              user: Session.subject(before),
+            },
+            renewed: renewed && {
+              account: renewed.accessKey?.account,
+              organization: renewed.user.organization?.id,
+              user: renewed.user.id,
+            },
+          })
+            ? renewed
+            : undefined
           // Another retry's commit on another chain leaves this chain's access key, so only a change that
           // replaced it, such as a sign-in or a sign-out, supersedes the renewal.
           const current = accessKeyOn(context.session.get(), { chainId })
@@ -2379,6 +2460,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // Only an instance with the `device` plugin retries outside a page, and its `onCode`
               // shows the code.
               if (!page) {
+                // The device grant names no organization, so its tokens never keep the session's.
+                // The retry refuses before a device code, which the user would approve in vain.
+                if (before.user?.organization)
+                  return change.fail(
+                    new RetryAccountError({ cause: error, kind: failure.kind }),
+                  )
                 const authorization = await deviceRequests.get(config)!({
                   // The new tokens keep the API audiences and the API scopes of the replaced session's
                   // tokens.
@@ -2400,7 +2487,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     return change.fail(
                       new RetryClosedError({
                         cause: error,
-                        denied: true,
+                        denied: 'device',
                         kind: failure.kind,
                       }),
                     )
@@ -2425,6 +2512,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               return await Dialog.signIn(config, {
                 accessKey,
                 mode: 'iframe',
+                organization: before.user?.organization?.id,
                 ...(grant.resource ? { resource: grant.resource } : {}),
                 // The dialog's `scope` replaces the instance's, so it names both, as the device grant
                 // adds the instance's.
@@ -2451,14 +2539,39 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       kind: failure.kind,
                     }),
                   )
+                // Only the user's denial on the page closes the retry. Another refusal of Tempo ID
+                // keeps its error.
+                if (
+                  Retry.denied(reason, {
+                    organization: before.user?.organization?.id,
+                  })
+                )
+                  return change.fail(
+                    new RetryClosedError({
+                      cause: error,
+                      denied: 'page',
+                      kind: failure.kind,
+                    }),
+                  )
                 return change.fail(reason)
               })
             })())
           const session = SignIn.toSession(result)
+          // A replacement keeps the session's organization, as the device grant names none.
           if (
-            Session.subject(session) !== Session.subject(before) ||
             !session.accessKey ||
-            (expected && !Address.isEqual(session.accessKey.account, expected))
+            !Retry.accepts({
+              expected,
+              original: {
+                organization: before.user?.organization?.id,
+                user: Session.subject(before),
+              },
+              replacement: {
+                account: session.accessKey.account,
+                organization: session.user?.organization?.id,
+                user: Session.subject(session),
+              },
+            })
           ) {
             // The instance keeps no session of the sign-in, so its refresh token ends.
             context.session.discard(session)
@@ -2936,11 +3049,33 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // The new access key holds no spend, so only the whole limit decides its limit, also for
           // a call whose spend the rest of another call's new access key did not hold.
           const limits = current.keyAuthorization.limits
+          // The node's bare refusal, with no revert data, refuses the fee, so only the limit of the fee
+          // token counts. A new access key holds the tokens of the old one's limits, so it pays no fee
+          // in a token outside them. A refusal with revert data names a spent limit, which a new
+          // access key resolves, also when a sponsor that the plugin's `transport` reaches pays the fee.
+          const refusedFee =
+            Retry.bare(error) === 'SpendingLimitExceeded' && !sponsored
+              ? feeToken
+              : undefined
+          if (
+            refusedFee &&
+            limits?.length &&
+            !limits.some((entry) => Address.isEqual(entry.token, refusedFee))
+          )
+            throw error
           const within = Retry.within(limits, {
             parameters: named === undefined ? parameters : named,
           })
           // A named spend within the whole limit, whose fee the limit pays too, needs a higher limit.
-          const fee = within === true && (await band(limits))
+          // A spend above it leaves the old limit for the fee, which a limit below the fee allowance
+          // does not hold.
+          const fee =
+            (within === true ||
+              (within === false &&
+                Retry.within(limits, {
+                  parameters: { amount: Retry.fees, token: named?.token },
+                }) === false)) &&
+            (await band(limits))
           // Only a spend that Viem's error or a transaction request's transfer names raises a limit,
           // since the call's own `amount` can be that of a mint or a DEX call, which spends none of
           // the limit. A named spend within the whole limit, whose fee the limit pays too, raises it
@@ -2948,6 +3083,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           raise = named
             ? Retry.raise(named, {
                 band: fee,
+                limits,
                 within,
               })
             : undefined
@@ -2963,7 +3099,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   chainId,
                   limits: Retry.counted(current.keyAuthorization, {
                     refused: requested ? undefined : named,
-                  }),
+                  }).filter(
+                    (entry) =>
+                      !refusedFee || Address.isEqual(entry.token, refusedFee),
+                  ),
                   transport,
                 }).catch(() => true))))
           )
@@ -3007,6 +3146,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 account: address,
                 chainId,
                 feeToken,
+                // The read of whether the named spend's token pays the fees, which started above,
+                // answers for the same token.
+                paying:
+                  named && Address.isEqual(named.token, failure.token)
+                    ? paying
+                    : undefined,
                 transport: options.transport,
               })
             : Promise.resolve(0n)
@@ -3404,6 +3549,84 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             ? {}
             : {
                 /**
+                 * Viem's `accessKey.revokeSync`. Once a successful receipt shows that the owner
+                 * revoked an access key that the instance's session holds, the session keeps it
+                 * without its private key, so the store holds no material that signs nothing. That
+                 * write waits for the session's lock, and the call returns without waiting for it.
+                 * `accessKey.revoke` returns only a transaction hash, which proves no revocation,
+                 * so it keeps the session as it is.
+                 */
+                accessKey: {
+                  ...client.accessKey,
+                  revokeSync: Object.assign(
+                    async (
+                      parameters: Parameters<
+                        typeof client.accessKey.revokeSync
+                      >[0],
+                    ) => {
+                      // `??` would read `account: null` as the client's account.
+                      const account =
+                        parameters.account === undefined
+                          ? client.account
+                          : parameters.account
+                      // The address of the live session's account is read before the send, since a
+                      // sign-out during the receipt's wait makes the read throw.
+                      // A JSON-RPC account's wallet picks the chain at the send, so only a local
+                      // account's revocation names the chain of the session's access key.
+                      const address = (() => {
+                        if (account === null || typeof account === 'string')
+                          return undefined
+                        if (account.type === 'json-rpc') return undefined
+                        try {
+                          return account.address
+                        } catch {
+                          return undefined
+                        }
+                      })()
+                      // The request is read before the send, so a change to it during the wait drops
+                      // no other access key.
+                      const { accessKey } = parameters
+                      const accessKeyAddress =
+                        typeof accessKey === 'string'
+                          ? accessKey
+                          : accessKey.accessKeyAddress
+                      // The send takes a copy of the caller's chain, so a change to the caller's
+                      // object during the wait moves neither the send nor the cleanup to another
+                      // chain.
+                      const chain =
+                        parameters.chain === null
+                          ? null
+                          : parameters.chain
+                            ? { ...parameters.chain }
+                            : client.chain
+                      const chainId = chain === null ? undefined : chain.id
+                      const result = await client.accessKey.revokeSync(
+                        parameters.chain
+                          ? ({ ...parameters, chain } as typeof parameters)
+                          : parameters,
+                      )
+                      // With `chain: null`, `account: null`, or a JSON-RPC account, the wallet picks
+                      // the chain or the account at the send, so the session stays as it is.
+                      if (
+                        chainId !== undefined &&
+                        address !== undefined &&
+                        result.receipt.status === 'success'
+                      )
+                        // The write waits for the session's lock, so the call returns first. A
+                        // caller that holds the lock, such as a refresh's `before`, then never waits
+                        // for itself. The revocation landed, so a failed write of the session returns
+                        // the receipt still. The material that stays signs nothing on the chain.
+                        void drop({
+                          accessKey: accessKeyAddress,
+                          account: address,
+                          chainId,
+                        }).catch(() => undefined)
+                      return result
+                    },
+                    client.accessKey.revokeSync,
+                  ),
+                },
+                /**
                  * Viem's `sendTransaction` and `sendTransactionSync`, where the user's passkey
                  * approves a coordinated transaction of a configurable account (TIP-1107) that
                  * names no `owner`: an approval by `hash` alone, or a transaction of an account
@@ -3477,114 +3700,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 },
               }
             : {}),
-          /**
-           * Viem's `accessKey` actions that change an access key, through Tempo ID with the
-           * account's owner. Each returns what Viem's own action returns. They need the app's
-           * `tempo-id:sign` scope, and an access key that Tempo ID signed for the user. Only
-           * `revoke` and `revokeSync` of an access key that the instance's session holds, the
-           * app's own, need no scope: they send the session's access token to
-           * `POST /v1/access-keys/revoke`, for any app. On a page without a live access token,
-           * such as after a failed refresh, they send the session cookie, as for any other access
-           * key. Once Tempo ID revokes the session's own access key, or finds it revoked already,
-           * the session keeps it without its private key, so the store holds no material that
-           * signs nothing. As for an access
-           * key of another app, the next transaction rejects with
-           * `Accounts.AccessKeyRequiredError`, and on a page a `token.transfer` opens Tempo ID's
-           * payment page. An access key that the chain has not
-           * registered registers with the new limit. With an `account` in the parameters, such as
-           * the account's root key, each is Viem's own action.
-           *
-           * @throws {Accounts.RevokedError} For `revoke` and `revokeSync` without `account`, when
-           *   the chain holds the access key revoked already.
-           * @throws {Accounts.RequestError} When Tempo ID refuses the change, with one of these
-           *   `reason` values, which
-           *   [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
-           *   - `sign_not_permitted`: The page is not the page of a first-party app with the
-           *     `tempo-id:sign` scope, or `clientId` names another app. For `revoke` and
-           *     `revokeSync` of the session's own access key, only without a live access token.
-           *   - `invalid_token`: For `revoke` and `revokeSync` of the session's own access key,
-           *     the access token is expired or revoked.
-           *   - `invalid_dpop_proof`: For `revoke` and `revokeSync` of the session's own access
-           *     key, with a DPoP access token, the proof is missing, invalid, or replayed.
-           *   - `session_required`: The user is not signed in to Tempo ID.
-           *   - `unknown_key`: The user holds no live access key at the address on the account and
-           *     chain, or, for the session's own access key, none that Tempo ID signed for the app.
-           *   - `foreign_account`: The account is not the user's in the realms of the app that
-           *     `clientId` names.
-           *   - `webauthn_required`: No cloud wallet of the user owns the account on the chain. The
-           *     account's passkey changes the access key, on Tempo ID's approval page or its
-           *     permissions page.
-           *   - `invalid_field`: An address or the chain ID is malformed. For `updateLimit` and
-           *     `updateLimitSync`, also a revoked access key, with `field: "address"`, or a token
-           *     that the access key has no limit of, with `field` on that token.
-           *   - An [access key rule](https://github.com/tempoxyz/id/blob/main/docs/errors.md#access-key-rules),
-           *     for `updateLimit` and `updateLimitSync`, such as `invalid_recipients`, with `field`
-           *     on the scope, such as `scopes.0.recipients`.
-           *   - `access_key_changing`: For `updateLimit` and `updateLimitSync`, another request
-           *     changes the same limit of the access key. Retry after that request ends.
-           *   - `insufficient_balance`: The account cannot pay the network fee of the transaction,
-           *     and no sponsor pays it. A deposit to the account resolves it.
-           *   - `rate_limited`: The user exceeded the limit of account requests. Retry after
-           *     `Retry-After` seconds.
-           *   - `upstream_unavailable`: The chain or the cloud wallet's provider failed. Retry
-           *     later.
-           *   - `unexpected`: An unexpected failure. Retry the request.
-           *
-           * @example
-           * ```ts
-           * import { Accounts } from 'accounts'
-           * import { email, viem } from 'accounts/plugins'
-           * import { Addresses } from 'viem/tempo'
-           *
-           * const accounts = Accounts.create({ plugins: [email(), viem()] })
-           *
-           * await accounts.accessKey.updateLimitSync({
-           *   accessKey,
-           *   limit: 5_000_000n,
-           *   token: Addresses.ousd,
-           * })
-           * const { receipt } = await accounts.accessKey.revokeSync({ accessKey })
-           * ```
-           */
-          accessKey: {
-            // A fixed session's access key is no access key of the instance's session.
-            revoke: async (parameters: AccessKey.revoke.Parameters) => {
-              const AccessKey = await import('../internal/viem/AccessKey.js')
-              return session
-                ? AccessKey.revoke(client as never, { config, parameters })
-                : revokeOwn(parameters.accessKey, (accessToken) =>
-                    AccessKey.revoke(client as never, {
-                      accessToken,
-                      config,
-                      parameters,
-                    }),
-                  )
-            },
-            revokeSync: async (parameters: AccessKey.revoke.Parameters) => {
-              const AccessKey = await import('../internal/viem/AccessKey.js')
-              return session
-                ? AccessKey.revokeSync(client as never, { config, parameters })
-                : revokeOwn(parameters.accessKey, (accessToken) =>
-                    AccessKey.revokeSync(client as never, {
-                      accessToken,
-                      config,
-                      parameters,
-                    }),
-                  )
-            },
-            updateLimit: async (parameters: AccessKey.updateLimit.Parameters) =>
-              (await import('../internal/viem/AccessKey.js')).updateLimit(
-                client as never,
-                { config, parameters },
-              ),
-            updateLimitSync: async (
-              parameters: AccessKey.updateLimit.Parameters,
-            ) =>
-              (await import('../internal/viem/AccessKey.js')).updateLimitSync(
-                client as never,
-                { config, parameters },
-              ),
-          },
         })) as viem.Client
         // Outside a page, Viem wraps the refusal of `refuse` or `expiring` in its own error, so each
         // transaction rejects with the instance's error among its causes, which the wrap surfaces.
@@ -3648,7 +3763,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         : { balance: false }
 
       /**
-       * Sends `transfer`, the transfer of `payment` that `Token.payable` returned, with the access
+       * Sends the `transfer` of `options`, the transfer of `payment` that `Token.payable` returned, with the access
        * key of the payment's fixed session, else of the instance's session, and returns the
        * transaction's hash. On a page, a low balance of the instance's session opens the deposit
        * page, unless the plugin's `retry` turns off `balance`, and the access key sends again once
@@ -3660,19 +3775,45 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `Actions.account.PageRequiredError`, whose cause is the refusal, except a low balance, which
        * rejects as it is, and a revoked access key, which rejects with
        * `Accounts.AccessKeyRequiredError`, whose cause is the refusal. A transfer that the chain reverts since its fee spent the rest of the
-       * limit counts as a spent limit, once one read of the limit confirms it.
+       * limit counts as a spent limit, once one read of the limit confirms it. With `raises`, outside
+       * a page, such a transfer retries through the client's retry once, such as a device grant.
        * Any other failure rejects, since the node may have taken the transaction.
        */
       async function send(
         payment: Payment,
-        transfer: Token.payable.ReturnType,
-      ) {
+        options: {
+          /**
+           * The account that a retry pinned, which sends the transfer in place of the client's.
+           * Absent, the client's account sends it.
+           */
+          account?: LocalAccount | undefined
+          /**
+           * Whether the transfer sends once again after a retry, so the client retries no refusal,
+           * which rejects as it is. Defaults to `false`.
+           */
+          again?: boolean | undefined
+          /**
+           * Whether a spent limit retries through the client's retry, such as a device grant, and
+           * the transfer sends once again. Defaults to `false`.
+           */
+          raises?: boolean | undefined
+          /** Whether a fee payer must sign the fill before the transfer sends. Defaults to `false`. */
+          sponsored?: boolean | undefined
+          /** The transfer of `payment` that `Token.payable` returned. */
+          transfer: Token.payable.ReturnType
+        },
+      ): Promise<{ transaction: `0x${string}` } | undefined> {
+        const { account, again, raises, sponsored, transfer } = options
         const { chainId, memo, session, signal, to } = payment
         signal?.throwIfAborted()
+        // The session that the transfer starts with, whose user and account send it.
+        const started = context.session.get()
         // A fixed session's client signs for one request, and a signal ends the deposit page of one
-        // payment, so no cache keeps either client.
+        // payment, so no cache keeps either client. A transfer that sends again after a retry
+        // retries no more, so a refusal holds no grant of its own.
         const client = (() => {
           if (session) return create({ chainId, session })
+          if (again) return create({ chainId, retry: false })
           if (signal && payerRetry)
             return create({ chainId, retry: { ...payerRetry, signal } })
           let cached = payers.get(chainId)
@@ -3685,13 +3826,72 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         })()
 
         try {
+          if (sponsored) {
+            // The fill shows whether a fee payer signs. One that none signs would spend the whole
+            // limit and its fee, so the chain would revert the transfer and charge the fee.
+            const call = Actions.token.transfer.call(client, {
+              ...transfer,
+              ...(memo ? { memo } : {}),
+              to,
+            })
+            // `sendTransactionSync` appends the client's `dataSuffix` to the calldata of
+            // `transferSync`, so this transfer appends it too.
+            const suffix =
+              typeof client.dataSuffix === 'string'
+                ? client.dataSuffix
+                : client.dataSuffix?.value
+            const data = suffix
+              ? concat([
+                  call.data,
+                  suffix.length % 2 ? `0x0${suffix.slice(2)}` : suffix,
+                ])
+              : call.data
+            const prepared = await client.prepareTransactionRequest({
+              calls: [{ ...call, data }],
+            } as never)
+            // A fill whose fee another token pays spends none of the transfer's limit on the fee.
+            const { feeToken } = prepared as { feeToken?: unknown }
+            const separate =
+              typeof feeToken === 'string' &&
+              Address.validate(feeToken) &&
+              !Address.isEqual(feeToken, transfer.token)
+            if (
+              !separate &&
+              !Retry.sponsored(prepared, {
+                account: client.account.address,
+                relayed: false,
+              })
+            ) {
+              const AccountActions = await import('../actions/account.js')
+              throw new AccountActions.PageRequiredError({ payment: true })
+            }
+            // The preparation holds the nonce, the gas, the fees, and any fee payer's signature. Viem
+            // fills again unless the chain's ID and the nonce are numbers, and the fill holds the nonce
+            // as a `bigint`.
+            const { nonce } = prepared as { nonce: bigint | number }
+            const receipt = await client.sendTransactionSync({
+              ...(prepared as object),
+              chainId: client.chain.id,
+              nonce: Number(nonce),
+              throwOnReceiptRevert: true,
+            } as never)
+            return { transaction: receipt.transactionHash }
+          }
           const { receipt } = await Actions.token.transferSync(client, {
             ...transfer,
+            ...(account ? { account } : {}),
             ...(memo ? { memo } : {}),
             to,
           })
           return { transaction: receipt.transactionHash }
         } catch (error) {
+          // The session after the failure, whose access key sent the transfer, such as one that the
+          // client's own retry granted. A session of another user or account since the start sent
+          // nothing, so the started session's access key names the limit, and no retry follows.
+          const now = context.session.get()
+          const live =
+            started && holds(now, started, { chainId }) ? now : undefined
+          const after = session ?? live ?? started
           // The retry's own error ends the payment, such as a close of the deposit page, or a refusal
           // or a failure of its device grant. Viem's error holds it among its causes, and its own
           // cause can be the node's refusal, which would otherwise show the payment page.
@@ -3723,11 +3923,87 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             (await reverted_limit(error, {
               chainId,
               client,
-              session: session ?? context.session.get(),
+              session: after,
               transfer,
             }))
           if (!resolvable && !limited) throw error
           if (page) return undefined
+          // The node's estimate holds a transfer whose fee the limit lacks, so no retry of the
+          // client sees a refusal. Outside a page, a client that raises a limit, as with the `device`
+          // plugin, retries the reverted transfer once, such as an amount of the whole limit.
+          // Tempo ID grants no access key of a local session, so its spent limit takes the error below.
+          // An access key that the client's own retry granted during the send spent its one retry of
+          // the limit, so its spent limit takes the error below too.
+          const spent = live
+            ? accessKeyOn(live, { chainId })?.keyAuthorization.keyId
+            : undefined
+          const granted =
+            spent !== undefined &&
+            spent !== accessKeyOn(started, { chainId })?.keyAuthorization.keyId
+          if (
+            limited &&
+            raises &&
+            !session &&
+            !granted &&
+            live &&
+            Session.tempoId(live)
+          ) {
+            // The read of the reverted receipt confirmed the spent limit, so the retry reads it no more.
+            // The payment's signal, else the plugin's `retry.signal`, ends the grant, as it ends
+            // the client's own retry.
+            const retries = kinds(
+              resolve(chainId).retry ?? true,
+              signal ? { ...payerRetry, signal } : payerRetry,
+            )
+            const retrySignal = retries === false ? signal : retries.signal
+            // A retry that rejects with the error itself fixes nothing, so the error below takes it.
+            const fixed = await fix_joined(
+              { kind: 'limit', spent },
+              {
+                address: client.account.address,
+                chainId,
+                error,
+                feeToken: feeTokenOf(chainId),
+                // The reverted receipt's fee spent the limit of the transfer's token, so that token
+                // pays the fees, and no read that can fail decides the fee allowance.
+                paying: Promise.resolve(true),
+                // The transfer names the spend, which raises the limit by the fee allowance.
+                parameters: Actions.token.transfer.call(client, {
+                  ...transfer,
+                  ...(memo ? { memo } : {}),
+                  to,
+                }),
+                relayed: false,
+                signal: retrySignal,
+                state: started,
+                transport: own.transport(chainId, { token: true }),
+              },
+            ).then(
+              (held) => ({ held }),
+              (reason: unknown) => {
+                if (reason === error) return undefined
+                throw reason
+              },
+            )
+            if (fixed) {
+              const { held } = fixed
+              const release = typeof held === 'function' ? held : held?.release
+              // The resend uses the account that the retry pinned, which rejects a change of the
+              // session's user or account since the grant.
+              const pinned =
+                typeof held === 'function' ? undefined : held?.account
+              try {
+                if (retrySignal?.aborted) throw Retry.aborted(retrySignal)
+                return await send(payment, {
+                  account: pinned as LocalAccount | undefined,
+                  again: true,
+                  transfer,
+                })
+              } finally {
+                release?.()
+              }
+            }
+          }
           // Outside a page, only the node's refusal of the access key, its limit, or its scopes takes
           // the error of a payment above the access key's known limits, since a sign-in for another
           // access key fixes it. A low balance, and the instance's own errors, reject as they are.
@@ -3749,6 +4025,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           throw new AccountActions.PageRequiredError({
             cause: error,
             payment: true,
+            // A refused call needs another scope, not a higher limit.
+            scopes: name !== 'CallNotAllowed',
           })
         }
       }
@@ -3762,27 +4040,36 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const retries = page
           ? false
           : kinds(resolve(payment.chainId).retry ?? true, payerRetry)
-        const transfer = Token.payable(
-          payment.session ?? context.session.get(),
-          {
-            ...payment,
-            // Outside a page, no payment page takes the payment, so the access key sends any amount
-            // below the whole limit, and the chain decides. An amount of the whole limit leaves no
-            // fee, so the chain would revert its transfer and charge the fee.
-            fee: page ? 'estimate' : 'any',
-            feeToken,
-            raises:
-              !payment.session && retries !== false && retries.limit !== false,
-            // Outside a page, a `transport` can sponsor the fee, such as a sponsor relay, so the
-            // access key sends up to the whole limit. Only the chain's own RPC leaves the fee to the
-            // limit.
-            relayed:
-              !!relayOf(payment.chainId) ||
-              (!page && resolve(payment.chainId).transport !== undefined),
-          },
-        )
-        if (!transfer || !chainOf(payment.chainId)) return undefined
-        return send(payment, transfer)
+        const session = payment.session ?? context.session.get()
+        const relayed = !!relayOf(payment.chainId)
+        const options = {
+          ...payment,
+          // Outside a page, no payment page takes the payment, so the access key sends any amount
+          // below the whole limit, and the chain decides. An amount of the whole limit leaves no
+          // fee, so the chain would revert its transfer and charge the fee.
+          fee: page ? ('estimate' as const) : ('any' as const),
+          feeToken,
+          raises:
+            !payment.session && retries !== false && retries.limit !== false,
+          relayed,
+        }
+        const transfer = Token.payable(session, options)
+        // Outside a page, a `transport` can sponsor the fee, such as a sponsor relay, so the access
+        // key sends up to the whole limit. Only a fill that a fee payer signs shows the sponsor, so
+        // an amount that leaves the limit no fee sends only after such a fill. Through the chain's
+        // own RPC, the fee spends the limit, and the payment sends nothing.
+        const sponsors =
+          !transfer &&
+          !relayed &&
+          !page &&
+          resolve(payment.chainId).transport !== undefined
+            ? Token.payable(session, { ...options, relayed: true })
+            : undefined
+        if (!chainOf(payment.chainId)) return undefined
+        if (transfer) return send(payment, { raises: options.raises, transfer })
+        if (sponsors)
+          return send(payment, { sponsored: true, transfer: sponsors })
+        return undefined
       })
 
       // A read of a member goes to the default client, built on first use. A call returns a client
@@ -3793,8 +4080,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // The settings key returns the plugin's chains and transports, which the wagmi plugin reads.
         // No client holds the key, so it shadows no member.
         get(_, key) {
-          if (key === settings) return own
-          if (key === attach) return attachInstance
+          if (key === ViemSettings.settings) return own
+          if (key === ViemSettings.attach) return attachInstance
           return Reflect.get(get(), key)
         },
         getOwnPropertyDescriptor(_, key) {
@@ -3813,7 +4100,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       attachInstance(instance)
       const namespace = (
         instance as unknown as {
-          viem: viem.Namespace & { [settings]: viem.Settings }
+          viem: viem.Namespace & { [ViemSettings.settings]: viem.Settings }
         }
       ).viem
       // A client on the first chain names the actions, since the instance's chain may be one that
@@ -3822,7 +4109,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const sample = build(
         {
           account: Signer.live(() => undefined),
-          chain: namespace[settings].chains[0],
+          chain: namespace[ViemSettings.settings].chains[0],
           transport: custom({ request: () => Promise.resolve(undefined) }),
         },
         {
@@ -3853,7 +4140,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
     id: 'viem',
   })
   // The options stay on the plugin, so the wagmi connector rebuilds it over the config's chains.
-  return Object.assign(plugin, { [pluginOptions]: options })
+  return Object.assign(plugin, { [ViemSettings.pluginOptions]: options })
 }
 
 export declare namespace viem {
@@ -4256,9 +4543,14 @@ export declare namespace viem {
     ) => Promise<(() => void) | undefined>
     /**
      * Returns `transport` of the chain of `chainId`, whose landed transactions record their
-     * registrations, and whose refused fills drop stale ones.
+     * registrations, and whose refused fills drop stale ones. Aborting `signal` releases an
+     * unsigned fill's hold.
      */
-    watch: (transport: Transport, chainId: number) => Transport
+    watch: (
+      transport: Transport,
+      chainId: number,
+      signal?: AbortSignal,
+    ) => Transport
   }
 
   namespace Registrations {
@@ -4290,8 +4582,7 @@ export declare namespace viem {
    * never receives it. The client takes the transaction's error from the causes of Viem's error.
    * The transaction's rejection then starts a read of the session, which empties the expired session
    * and revokes its refresh token, so the status changes to `signedOut`. Reads and the owner's
-   * signatures stay until that read. After it, `accessKey` changes that Tempo ID sends reject with
-   * `Accounts.SignedOutError`, and send nothing.
+   * signatures stay until that read.
    *
    * @throws {Error} When `chainId`, or the instance's `chainId`, is not a Tempo chain and its
    *   options name no `chain`. The chain's definition, returned as `chain`, resolves it.
@@ -4303,27 +4594,9 @@ export declare namespace viem {
    *   session, and, outside a page, for a transaction of an expired access key that this app holds
    *   on the client's chain. Before the instance reads its saved session, the message names
    *   `session.get`, which restores it.
-   * @throws {Accounts.ChainUnavailableError} When the account's owner signs on a chain that Tempo
-   *   ID does not list.
    * @throws {RetryAccountError} For a transaction whose retry signed in for a new access key, when
    *   the sign-in returned another user or Tempo Account.
    * @throws {RetryClosedError} For a transaction whose retry the user ended.
-   * @throws {Accounts.RequestError} When Tempo ID refuses a signature of `signMessage` or
-   *   `signTypedData`, with one of these `reason` values, which
-   *   [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
-   *   - `sign_not_permitted`: The page is not the page of a first-party app with the
-   *     `tempo-id:sign` scope, or `clientId` names another app.
-   *   - `session_required`: The user is not signed in to Tempo ID.
-   *   - `configurable_accounts_disabled`: The chain's accounts are not configurable.
-   *   - `foreign_account`: The account is not the user's in the app's realms.
-   *   - `webauthn_required`: No cloud wallet of the user owns the account on the chain. The
-   *     account's passkey signs.
-   *   - `config_conflict`: The chain holds a configuration that Tempo ID did not send.
-   *   - `invalid_field`: `message` is empty or too long, or `account` is not an address.
-   *   - `rate_limited`: The user exceeded the limit of account requests. Retry after `Retry-After`
-   *     seconds.
-   *   - `upstream_unavailable`: The chain or the cloud wallet's provider failed. Retry later.
-   *   - `unexpected`: An unexpected failure. Retry the request.
    *
    * @example
    * ```ts
@@ -4357,25 +4630,6 @@ export declare namespace viem {
 }
 
 /**
- * The key of `accounts.viem` that wires an instance's session and device hooks when another plugin
- * creates a fallback `viem` namespace without running `extend`.
- */
-export const attach: typeof ViemSettings.attach = ViemSettings.attach
-
-/**
- * The key of `accounts.viem` that returns the plugin's {@link viem.Settings}. The entries of the
- * package do not export it, so only the package's own plugins read it.
- */
-export const settings: typeof ViemSettings.settings = ViemSettings.settings
-
-/**
- * The key of a `viem` plugin that holds the options it was created with. The entries of the package
- * do not export it, so only the package's own plugins read it.
- */
-export const pluginOptions: typeof ViemSettings.pluginOptions =
-  ViemSettings.pluginOptions
-
-/**
  * Returns the retries of a client: the plugin's `retry`, with the call's `retry` over it. A call's
  * object turns on or off the kinds that it names, and keeps the plugin's other kinds.
  */
@@ -4401,15 +4655,25 @@ const closedMessages = {
 } as const satisfies Record<Retry.Kind, string>
 
 /**
- * What the user denied outside a page, for each kind of failure, in the message of
- * {@link RetryClosedError}.
+ * What the user denied, outside a page (`device`) or on Tempo ID's page (`page`), for each kind of
+ * failure, in the message of {@link RetryClosedError}.
  */
 const deniedMessages = {
-  accessKey: 'The user denied the device code for a new access key.',
-  balance: 'The user denied the device code for a deposit.',
-  limit:
-    'The user denied the device code for a new access key with a new limit.',
-} as const satisfies Record<Retry.Kind, string>
+  device: {
+    accessKey: 'The user denied the device code for a new access key.',
+    balance: 'The user denied the device code for a deposit.',
+    limit:
+      'The user denied the device code for a new access key with a new limit.',
+  },
+  page: {
+    accessKey: 'The user denied the new access key.',
+    balance: 'The user denied the deposit.',
+    limit: 'The user denied the new access key with a new limit.',
+  },
+} as const satisfies Record<
+  NonNullable<RetryClosedError.Options['denied']>,
+  Record<Retry.Kind, string>
+>
 
 /** Tempo's chains, which a chain ID without a `chain` in its options uses. */
 const defaultChains = [tempo, tempoTestnet, tempoDevnet, tempoLocalnet] as const
@@ -4705,8 +4969,8 @@ declare namespace Prepare {
  * Creates a Tempo client with an account and a chain, so its type holds both. Its `verifyHash`,
  * `verifyMessage`, and `verifyTypedData` take the app's `accessToken`, and count an access key's
  * signature only when the token names the access key, as `Verify.hash` describes. Its
- * `verifySiweMessage` refuses a message that names the zero address, as `Verify.siweMessage`
- * describes.
+ * `verifySiweMessage` refuses a message that names the zero address, and an access key's signature,
+ * as `Verify.siweMessage` describes.
  */
 function build(
   parameters: Omit<
@@ -4931,14 +5195,31 @@ async function reverted_limit(error: unknown, options: reverted_limit.Options) {
 
   const accessKey = accessKeyOn(session, { chainId })
   if (!accessKey?.keyAuthorization.limits) return false
-  const read = await Actions.accessKey
-    .getRemainingLimit(client, {
-      accessKey: accessKey.keyAuthorization.keyId,
-      account: accessKey.account,
-      token: transfer.token,
-    })
-    .catch(() => undefined)
-  return read !== undefined && read.remaining < transfer.amount
+  // A balance short of the amount reverts the transfer too, and a grant of a limit funds no
+  // payment, so only an account that holds the amount reads a spent limit.
+  const [read, balance] = await Promise.all([
+    Actions.accessKey
+      .getRemainingLimit(client, {
+        accessKey: accessKey.keyAuthorization.keyId,
+        account: accessKey.account,
+        token: transfer.token,
+      })
+      .catch(() => undefined),
+    // TIP-20 tokens hold 6 decimals, so the read sends no `decimals` call.
+    Actions.token
+      .getBalance(client, {
+        account: accessKey.account,
+        decimals: 6,
+        token: transfer.token,
+      })
+      .catch(() => undefined),
+  ])
+  return (
+    read !== undefined &&
+    balance !== undefined &&
+    read.remaining < transfer.amount &&
+    balance.amount >= transfer.amount
+  )
 }
 
 declare namespace reverted_limit {
@@ -5017,6 +5298,7 @@ export namespace machines {
       filled: {
         after: { signLimit: { target: 'free' } },
         on: {
+          'fill.refused': { guard: 'current', target: 'free' },
           registered: { target: 'free' },
           'transaction.signed': { guard: 'current', target: 'sending' },
         },
@@ -5044,6 +5326,7 @@ export namespace machines {
         // of a stopped process, and a failed wait sends `lock.taken` too.
         entry: 'lock',
         on: {
+          'fill.refused': { guard: 'current', target: 'free' },
           'lock.taken': { target: 'filling' },
           registered: { target: 'free' },
         },
@@ -5084,7 +5367,7 @@ export namespace machines {
       | {
           /** The hold that the fill took, as `holds` counted it. */
           hold: number
-          /** The node refused a fill that carries the authorization, so it sent no transaction. */
+          /** The fill was refused or canceled before signing, so it sent no transaction. */
           type: 'fill.refused'
         }
       | {
@@ -5144,7 +5427,12 @@ export namespace machines {
               take()
               await ended
             },
-            { signal: controller.signal },
+            {
+              // The owner can fill, wait for its signature, then send. A waiter retires a
+              // local hold only past all three windows, even if its Worker dropped the timers.
+              ...(store.local && { lease: turnLimit + signLimit + turnLimit }),
+              signal: controller.signal,
+            },
           ),
         )
         .catch(take)

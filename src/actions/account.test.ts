@@ -12,6 +12,40 @@ import * as Session from '../Session.js'
 import * as AccountActions from './account.js'
 import { machines } from './account.js'
 
+describe('Actions.account.claim', () => {
+  test('returns an undefined `transactionHash` for a recovered claim whose transaction the chain does not hold', async () => {
+    // Tempo ID answers `transaction_hash: null` for a claim that landed before an earlier
+    // submission's response, such as a sponsored one.
+    const auth = Accounts.from({
+      clientId: 'client_test',
+      fetch: () =>
+        Promise.resolve(
+          Response.json({
+            access_key: null,
+            account: '0x7a3f9c2b1e5d8a4f6c0b3e7d9a2f5c8b1e4d7a0f',
+            chain_id: 42431,
+            transaction_hash: null,
+          }),
+        ),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const receipt = await AccountActions.claim(auth, {
+      id: 'claim_test',
+      signature: '0x00',
+    })
+
+    expect(receipt).toMatchInlineSnapshot(`
+      {
+        "accessKey": undefined,
+        "account": "0x7a3f9c2b1e5d8a4f6c0b3e7d9a2f5c8b1e4d7a0f",
+        "chainId": 42431,
+        "transactionHash": undefined,
+      }
+    `)
+  })
+})
+
 describe('Actions.account.connection', () => {
   test('throws `server_error` with status 0 for a read without a response', async () => {
     // Nothing listens on port 9, so the request receives no response.
@@ -156,7 +190,65 @@ describe('Actions.account.get', () => {
   })
 })
 
+describe('Actions.account.PageRequiredError', () => {
+  test("names the access key's limits and expiry for a payment page that the access key's scopes allow", () => {
+    const error = new AccountActions.PageRequiredError({ payment: true })
+
+    expect(error.message).toMatchInlineSnapshot(
+      `"No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, within its limits and before its expiry, so a payment above them needs a sign-in for an access key that holds it."`,
+    )
+  })
+
+  test("names the access key's scopes, not its limits, for a payment page whose call the access key's scopes refuse", () => {
+    const error = new AccountActions.PageRequiredError({
+      payment: true,
+      scopes: false,
+    })
+
+    expect(error.message).toMatchInlineSnapshot(
+      `"No browser window: the payment page opens only from a page. Outside a page, the session's access key makes only the calls that its scopes allow, so this payment needs a sign-in for an access key whose scopes allow it."`,
+    )
+  })
+
+  test("names the payment's token, not an amount, for a payment page whose token the access key's limits leave out", () => {
+    const error = new AccountActions.PageRequiredError({
+      payment: true,
+      token: false,
+    })
+
+    expect(error.message).toMatchInlineSnapshot(
+      `"No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, and its limits leave out the payment's token, so this payment needs a sign-in for an access key whose limits name the token."`,
+    )
+  })
+})
+
 describe('Actions.account.updateAccessKey', () => {
+  test('refuses an update without limits or scopes instead of returning an approval URL', async () => {
+    const { auth, requests } = recording()
+
+    const result = await AccountActions.updateAccessKey(auth, {
+      accessKey: '0x9f10000000000000000000000000000000000f08',
+      account: '0xff5deded16eb46018387144ff8bf41f26afb41af',
+      chainId: 42431,
+      mode: 'redirect',
+      redirectUri: 'https://app.example/callback',
+    }).catch((error: unknown) => {
+      if (!(error instanceof Accounts.RequestError)) throw error
+      return { field: error.field, reason: error.reason, status: error.status }
+    })
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [],
+        "result": {
+          "field": "update",
+          "reason": "invalid_field",
+          "status": 0,
+        },
+      }
+    `)
+  })
+
   test('refuses a negative limit and a repeated token before any request', async () => {
     const { auth, requests } = recording()
     const token = '0x20c0000000000000000000000000000000000000'
@@ -164,6 +256,7 @@ describe('Actions.account.updateAccessKey', () => {
       accessKey: '0x9f1000000000000000000000000000000000f08',
       account: '0xff5deded16eb46018387144ff8bf41f26afb41af',
       chainId: 42431,
+      mode: 'redirect',
     } as const
 
     const errors = await Promise.all(

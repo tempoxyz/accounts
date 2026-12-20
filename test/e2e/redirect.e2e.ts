@@ -1,16 +1,18 @@
 /**
  * Tests the redirect page of the web test app: a sign-in that leaves the page for Tempo ID's sign-in
- * and returns to it, the renewal of its access key, the callbacks that the page refuses, and the
+ * and returns to it, a sign-in on Tempo ID's own sign-in page with `redirect.login`, the renewal of its access key, the callbacks that the page refuses, and the
  * state that the return needs. Also tests the open page, whose `open` shows the sign-in in a window
  * in place of a system browser.
  * @module
  */
+import { Json } from 'ox'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
 import * as Playwright from '../Playwright.js'
 import { expect, test } from '../Playwright.js'
 import * as TempoId from '../TempoId.js'
+import * as Web from '../Web.js'
 
 /** The URL of the redirect page, which is its redirect URI. */
 const url = `${Apps.web.url}${Apps.web.paths.redirect}`
@@ -67,10 +69,11 @@ test.describe('redirect', () => {
     })
   })
 
-  test('renews an access key that only the sign-in named for the lifetime that the sign-in requested', async ({
+  test('requests the renewal of an access key that only the sign-in named for the lifetime that the sign-in requested, and ends the session at its refusal', async ({
     capture,
     code,
     email,
+    errors,
     page,
   }) => {
     // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
@@ -99,7 +102,7 @@ test.describe('redirect', () => {
       await capture('expired')
     })
 
-    await test.step('renews the access key for 15 seconds at the next page load', async () => {
+    await test.step('requests the access key for 15 seconds at the next page load, and signs out at the refusal', async () => {
       const renewal = page.waitForRequest(
         (request) => request.url() === `${TempoId.url}/v1/authorize`,
       )
@@ -107,15 +110,17 @@ test.describe('redirect', () => {
       const request = await renewal
       await request.response()
 
+      // Only the passkey signs the access key, so Tempo ID refuses the renewal with no page.
       await expect(page.locator('#history')).toHaveText(
-        'pending reauthorizing signedIn',
+        'pending reauthorizing signedOut',
       )
+      expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
       const { expiry } = request.postDataJSON().key_authorization
       // The page reads its clock in whole seconds before the request starts.
       const lifetime = expiry - Math.floor(request.timing().startTime / 1000)
       expect(lifetime).toBeGreaterThanOrEqual(14)
       expect(lifetime).toBeLessThanOrEqual(15)
-      await capture('renewed')
+      await capture('refused')
     })
   })
 
@@ -328,6 +333,43 @@ test.describe('redirect', () => {
     })
   })
 
+  test('rejects a callback with the pending state but no code or error', async ({
+    capture,
+    page,
+  }) => {
+    const exchanges: string[] = []
+    page.on('request', (request) => {
+      if (request.url() === `${TempoId.url}/oauth2/token`)
+        exchanges.push(request.method())
+    })
+    await page.goto(url)
+
+    const state = await test.step('starts a redirect', async () => {
+      const authorize = page.waitForRequest(`${TempoId.url}/oauth2/authorize*`)
+      await Playwright.start(page, { name: 'Sign in' })
+      const value = new URL((await authorize).url()).searchParams.get('state')
+      await page.waitForURL(`${TempoId.url}/**`)
+      expect(value).toBeTruthy()
+      await capture('redirect started')
+      return value!
+    })
+
+    await test.step('returns without a code and shows the refusal', async () => {
+      await page.goto(`${url}?state=${encodeURIComponent(state)}`)
+
+      await expect(page.locator('#failure')).toBeVisible()
+      expect(await Playwright.failure(page)).toMatchObject({
+        code: 'invalid_request',
+        message: 'Missing `code` in the callback URL. Start sign-in again.',
+        name: 'Accounts.RequestError',
+        status: 400,
+      })
+      expect(page.url()).toBe(url)
+      expect(exchanges).toEqual([])
+      await capture('missing code')
+    })
+  })
+
   test('surfaces login_required at the return of an interactive redirect, even with another silent ticket in sessionStorage', async ({
     capture,
     page,
@@ -467,6 +509,91 @@ test.describe('redirect', () => {
     await Promise.all([anonymous.dispose(), context.close()])
   })
 
+  test('leaves for Tempo ID’s sign-in page with `redirect.login`, and returns signed in through the session with no code', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    const start = `${url}?reauthorize=1`
+    await page.goto(start)
+    await expect(page.locator('#status')).toHaveText('signedOut')
+
+    await test.step('leaves for Tempo ID’s sign-in page', async () => {
+      await Playwright.start(page, { name: 'Leave for the sign-in page' })
+
+      await page.waitForURL(`${TempoId.url}/login?**`)
+      expect(new URL(page.url()).searchParams.get('return_to')).toBe(start)
+      await capture('Tempo ID')
+    })
+
+    await test.step('returns to the page, which authorizes through the session', async () => {
+      const returned = page.waitForRequest(
+        (request) =>
+          request.isNavigationRequest() && request.url().startsWith(url),
+      )
+      await Playwright.signIn(page, { code, email })
+
+      expect((await returned).url()).toBe(start)
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      await capture('signed in')
+    })
+  })
+
+  test('returns signed in from `redirect.login` after a sign-out of the app alone', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    const start = `${url}?reauthorize=1`
+    await page.goto(start)
+    await Playwright.start(page, { name: 'Leave for the sign-in page' })
+    await page.waitForURL(`${TempoId.url}/login?**`)
+    await Playwright.signIn(page, { code, email })
+    await expect(page.locator('#status')).toHaveText('signedIn')
+    await Playwright.run(page, { name: 'Sign out' })
+    await expect(page.locator('#status')).toHaveText('signedOut')
+
+    await test.step('leaves again, and returns signed in through the browser’s Tempo ID session', async () => {
+      const returned = page.waitForRequest(
+        (request) =>
+          request.isNavigationRequest() && request.url().startsWith(url),
+      )
+      await Playwright.start(page, { name: 'Leave for the sign-in page' })
+
+      expect((await returned).url()).toBe(start)
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      await capture('signed in again')
+    })
+  })
+
+  test('loads no redirect actions for the app’s error and guest parameters', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() =>
+      sessionStorage.setItem('tempo-id-test:store', 'redis'),
+    )
+
+    await test.step('reads the store without a callback', async () => {
+      await page.goto(`${url}?error=app_notice&guest=1&reauthorize=0`)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+
+      const requests = await page.evaluate(
+        () =>
+          performance
+            .getEntriesByType('resource')
+            .filter((entry) => /\/redirect-[\w-]+\.js$/.test(entry.name))
+            .length,
+      )
+      expect(requests).toBe(0)
+      await capture('no callback')
+    })
+  })
+
   test('drops a code that the page did not request', async ({
     capture,
     page,
@@ -478,13 +605,188 @@ test.describe('redirect', () => {
     })
 
     await test.step('removes the code from the URL, and redeems nothing', async () => {
+      await page.addInitScript(() => {
+        history.replaceState({ route: 'checkout' }, '')
+      })
       await page.goto(`${url}?code=forged&state=forged`)
 
       await expect(page.locator('#status')).toHaveText('signedOut')
       expect(page.url()).toBe(url)
+      expect(await page.evaluate(() => history.state)).toEqual({
+        route: 'checkout',
+      })
       expect(exchanges).toEqual([])
       expect((await Playwright.run(page, { name: 'Session' })).value).toBeNull()
       await capture('signed out')
+    })
+  })
+
+  test('drops a code that the page did not request after an abandoned sign-in of another redirect URI', async ({
+    capture,
+    page,
+  }) => {
+    const exchanges: string[] = []
+    page.on('request', (request) => {
+      if (request.url() === `${TempoId.url}/oauth2/token`)
+        exchanges.push(request.method())
+    })
+    await page.goto(url)
+
+    await test.step('leaves for Tempo ID, and returns without a callback', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await page.waitForURL(`${TempoId.url}/**`)
+      await page.goto(url)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+
+      // The tab keeps the ticket of the abandoned sign-in. An earlier configuration of the app named
+      // another redirect URI.
+      const redirectUri = await page.evaluate((redirectUri) => {
+        const ticket = JSON.parse(
+          sessionStorage.getItem('tempo-id:redirect') ?? 'null',
+        ) as { redirectUri: string } | null
+        if (!ticket) return null
+        sessionStorage.setItem(
+          'tempo-id:redirect',
+          JSON.stringify({ ...ticket, redirectUri }),
+        )
+        return ticket.redirectUri
+      }, `${Apps.web.url}/old-callback/`)
+      expect(redirectUri).toBe(url)
+      await capture('abandoned sign-in')
+    })
+
+    await test.step('removes the code from the URL, and redeems nothing', async () => {
+      await page.goto(`${url}?tab=send&code=crafted`)
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(page).toHaveURL(`${url}?tab=send`)
+      expect(exchanges).toEqual([])
+      await capture('clean URL')
+    })
+  })
+
+  test('cleans the visible and internal Pages Router URLs before Back replays them', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      history.replaceState(
+        {
+          __N: true,
+          as: location.pathname + location.search + location.hash,
+          key: 'checkout',
+          url: '/[tab]?tab=send&guest=preview&guest=preview&code=forged&code=forged&iss=id&state=app&state=forged#amount',
+        },
+        '',
+      )
+    })
+    await page.goto(`${url}?code=forged&iss=id&state=forged#amount`)
+
+    await test.step('returns to the clean entry with its internal route intact', async () => {
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await page.evaluate(() => history.pushState(null, '', '?next'))
+      await page.goBack()
+      expect(page.url()).toBe(`${url}#amount`)
+      expect(await page.evaluate(() => history.state)).toEqual({
+        __N: true,
+        as: Apps.web.paths.redirect + '#amount',
+        key: 'checkout',
+        url: '/[tab]?tab=send&guest=preview&guest=preview&state=app#amount',
+      })
+      await capture('clean history entry')
+    })
+  })
+
+  test('falls back to the clean visible URL for an invalid Pages Router route', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() =>
+      history.replaceState({ __N: true, key: 'checkout', url: 'http://[' }, ''),
+    )
+    await page.goto(`${url}?tab=send&code=forged&state=forged#amount`)
+
+    await test.step('keeps the route key and finishes cleanup', async () => {
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      const path = Apps.web.paths.redirect + '?tab=send#amount'
+      expect(page.url()).toBe(`${url}?tab=send#amount`)
+      expect(await page.evaluate(() => history.state)).toEqual({
+        __N: true,
+        as: path,
+        key: 'checkout',
+        url: path,
+      })
+      await capture('clean history entry')
+    })
+  })
+
+  test('finishes sign-in when the App Router cannot restore custom history state', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      if (!new URL(location.href).searchParams.has('code')) return
+      history.replaceState({ __NA: true, route: 'checkout' }, '')
+      const replace = history.replaceState.bind(history)
+      history.replaceState = (data, title, url) => {
+        if (data?.route === 'checkout')
+          throw new DOMException('History write limit', 'SecurityError')
+        replace(data, title, url)
+      }
+    })
+    await page.goto(url)
+    await Playwright.start(page, { name: 'Sign in' })
+    await Playwright.signIn(page, { code, email })
+
+    await test.step('completes the exchange after the URL is clean', async () => {
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      expect(page.url()).toBe(url)
+      await capture('signed in')
+    })
+  })
+
+  test('cleans the callback URL when live history state is not cloneable', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      history.replaceState({ route: 'checkout' }, '')
+      history.state.callback = () => {}
+    })
+
+    await test.step('drops the code and the unusable state', async () => {
+      await page.goto(`${url}?code=forged&state=forged`)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(page.url()).toBe(url)
+      expect(await page.evaluate(() => history.state)).toBeNull()
+      await capture('clean URL')
+    })
+  })
+
+  test('drops an unsolicited code without adding absent redirect parameters', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      sessionStorage.setItem(
+        'tempo-id-test:redirect-query',
+        '?error=notice&iss=checkout&state=checkout&state=checkout',
+      )
+    })
+
+    await test.step('keeps only the app parameters on the page', async () => {
+      await page.goto(
+        `${url}?tab=send&code=unrequested&state=other&iss=checkout&state=checkout#amount`,
+      )
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(page.url()).toBe(
+        `${url}?tab=send&iss=checkout&state=checkout#amount`,
+      )
+      await capture('clean URL')
     })
   })
 
@@ -521,6 +823,40 @@ test.describe('redirect', () => {
       expect(page.url()).toBe(url)
       expect(exchanges).toEqual([])
       await capture('session stays')
+    })
+  })
+
+  test('refuses a malformed OUSD selector without a redirect', async ({
+    capture,
+    page,
+  }) => {
+    const query = new URLSearchParams({
+      accessKey: Json.stringify({
+        limits: [{ limit: '10', token: Chain.ousd }],
+        scopes: [{ address: Chain.ousd, selector: '0xa9059c' }],
+      }),
+      reauthorize: '0',
+    })
+    const target = `${url}?${query}`
+    await page.goto(target)
+
+    await test.step('keeps the app on its page and names the refusal', async () => {
+      const requests: string[] = []
+      page.on('request', (request) => {
+        if (
+          request.isNavigationRequest() &&
+          request.frame() === page.mainFrame()
+        )
+          requests.push(new URL(request.url()).pathname)
+      })
+
+      expect(await Playwright.run(page, { name: 'Sign in' })).toMatchObject({
+        state: 'rejected',
+        value: { reason: 'unsupported_call', status: 0 },
+      })
+      expect(page.url()).toBe(target)
+      expect(requests).toEqual([])
+      await capture('refused')
     })
   })
 
@@ -683,6 +1019,9 @@ test.describe('redirect', () => {
       sessionStorage.setItem('tempo-id-test:store', 'lossy'),
     )
     await page.reload()
+    // The store lost the sign-out, so the page's own restore signs in again through the Tempo ID
+    // session. It settles before the sign-in, so its request is not one of the return.
+    await expect(page.locator('#status')).toHaveText('signedIn')
 
     await test.step('throws access_denied at the return, removes the refusal from the URL, and authorizes no other way', async () => {
       await Playwright.start(page, { name: 'Sign in' })
@@ -1214,64 +1553,6 @@ test.describe('redirect', () => {
       await expect(page.locator('#status')).toHaveText('signedIn')
       const second = (await Playwright.run(page, { name: 'Session' })).value
       expect(second.email).toBe(email)
-      expect(second.key.id).not.toBe(first.key.id)
-      await capture('signed in again')
-    })
-  })
-
-  test('revokes its own access key with no page and no `tempo-id:sign`, then signs out, and signs in with a new access key', async ({
-    capture,
-    code,
-    email,
-    page,
-  }) => {
-    const requests: string[] = []
-    page.on('request', (request) => {
-      const { origin, pathname } = new URL(request.url())
-      if (origin === TempoId.url && pathname.includes('access-keys'))
-        requests.push(`${request.method()} ${pathname}`)
-    })
-    await page.goto(url)
-
-    const first = await test.step('signs in with a code', async () => {
-      await Playwright.start(page, { name: 'Sign in' })
-      await Playwright.signIn(page, { code, email })
-
-      await expect(page.locator('#status')).toHaveText('signedIn')
-      const session = (await Playwright.run(page, { name: 'Session' })).value
-      await Chain.fund({ address: session.key.account })
-      await capture('signed in')
-      return session
-    })
-
-    await test.step('revokes the access key with the session’s access token', async () => {
-      const revocation = await Playwright.run(page, {
-        name: 'Revoke the access key without a dialog',
-      })
-
-      expect(revocation).toMatchObject({
-        state: 'fulfilled',
-        value: { transactionHash: expect.stringMatching(/^0x/) },
-      })
-      expect(requests).toEqual(['POST /v1/access-keys/revoke'])
-      expect(
-        await Chain.accessKey({
-          accessKey: first.key.id,
-          address: first.key.account,
-        }),
-      ).toMatchObject({ isRevoked: true })
-      await capture('revoked')
-    })
-
-    await test.step('signs out, and signs in again with a new access key', async () => {
-      await Playwright.run(page, { name: 'Sign out' })
-      await expect(page.locator('#status')).toHaveText('signedOut')
-      await Playwright.start(page, { name: 'Sign in' })
-      await page.waitForURL(`${TempoId.url}/**`)
-      await Playwright.approve(page)
-
-      await expect(page.locator('#status')).toHaveText('signedIn')
-      const second = (await Playwright.run(page, { name: 'Session' })).value
       expect(second.key.id).not.toBe(first.key.id)
       await capture('signed in again')
     })

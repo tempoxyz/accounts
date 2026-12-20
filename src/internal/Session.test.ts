@@ -4,6 +4,7 @@
  * decisions of the runner. `Accounts.test.ts` runs the same machine through the instance, against the harness.
  * @module
  */
+import * as Accounts from '../Accounts.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as Esbuild from 'esbuild'
@@ -51,9 +52,10 @@ describe('machines.session', () => {
     /** The shortest paths of the machine's graph, which the graph tests share. */
     let shortest: ReturnType<typeof getShortestPaths<typeof machines.session>>
     const paths = () => shortest
+    // The traversal takes more than 30 seconds on a CI runner.
     beforeAll(() => {
       shortest = getShortestPaths(machines.session, traversal)
-    }, 30_000)
+    }, 120_000)
 
     test('reaches every status along its shortest paths', () => {
       const all = paths()
@@ -605,6 +607,8 @@ describe('machines.session', () => {
         .toMatchInlineSnapshot(`
           [
             {
+              "ended": 0,
+              "refused": 0,
               "remote": 0,
               "running": 1,
               "started": 1,
@@ -612,6 +616,8 @@ describe('machines.session', () => {
               "unknown": 0,
             },
             {
+              "ended": 0,
+              "refused": 0,
               "remote": 0,
               "running": 1,
               "started": 1,
@@ -619,6 +625,8 @@ describe('machines.session', () => {
               "unknown": 0,
             },
             {
+              "ended": 0,
+              "refused": 0,
               "remote": 0,
               "running": 0,
               "started": 1,
@@ -768,6 +776,8 @@ describe('machines.session', () => {
       expect([refused, succeeded, ended]).toMatchInlineSnapshot(`
         [
           {
+            "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 0,
             "started": 1,
@@ -775,6 +785,8 @@ describe('machines.session', () => {
             "unknown": 0,
           },
           {
+            "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 1,
             "started": 2,
@@ -782,6 +794,8 @@ describe('machines.session', () => {
             "unknown": 0,
           },
           {
+            "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 0,
             "started": 2,
@@ -805,6 +819,8 @@ describe('machines.session', () => {
       expect([unanswered, overtaken]).toMatchInlineSnapshot(`
         [
           {
+            "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 1,
             "started": 1,
@@ -812,6 +828,8 @@ describe('machines.session', () => {
             "unknown": 1,
           },
           {
+            "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 0,
             "started": 1,
@@ -828,6 +846,8 @@ describe('machines.session', () => {
       actor.send({ type: 'logout.remote' })
 
       expect(actor.getSnapshot().context.logouts).toEqual({
+        ended: 0,
+        refused: 0,
         remote: 1,
         running: 0,
         started: 1,
@@ -835,6 +855,40 @@ describe('machines.session', () => {
         unknown: 0,
       })
       expect(actor.getSnapshot().context.signingOut).toBeUndefined()
+    })
+
+    test("counts the end of another tab's logout apart from its start", () => {
+      const actor = createActor(machines.session).start()
+
+      actor.send({ type: 'logout.remote' })
+      actor.send({ type: 'logout.remote_end' })
+
+      expect(actor.getSnapshot().context.logouts).toEqual({
+        ended: 1,
+        refused: 0,
+        remote: 1,
+        running: 0,
+        started: 1,
+        succeeded: 0,
+        unknown: 0,
+      })
+    })
+
+    test("counts another tab's logout that revoked no token apart from its start", () => {
+      const actor = createActor(machines.session).start()
+
+      actor.send({ type: 'logout.remote' })
+      actor.send({ type: 'logout.remote_refuse' })
+
+      expect(actor.getSnapshot().context.logouts).toEqual({
+        ended: 0,
+        refused: 1,
+        remote: 1,
+        running: 0,
+        started: 1,
+        succeeded: 0,
+        unknown: 0,
+      })
     })
 
     test("holds reauthorizing when another tab empties the expired session during this tab's authorization, then signedIn with the new session", () => {
@@ -1302,6 +1356,89 @@ describe('machines.session', () => {
       })
   })
 
+  describe('visible', () => {
+    /** A saved session that time alone expired, without a refresh token to renew it. */
+    const lapsed = Session.from({
+      accessToken: 'lapsed',
+      expiresAt: 1,
+      user: expired.user,
+    })
+    const cases = [
+      ['without a session', [], false, undefined],
+      [
+        'before the first load of a saved session whose access key expired',
+        [{ expired: true, session: lapsed, type: 'hydrate' }],
+        false,
+        undefined,
+      ],
+      [
+        "after a status subscription's load found the access key expired",
+        [
+          { expired: true, session: lapsed, type: 'hydrate' },
+          { type: 'lapsed.loaded' },
+        ],
+        false,
+        undefined,
+      ],
+      [
+        'after a load found the lapsed session valid again, as after a corrected clock',
+        [
+          { expired: false, session: renewed, type: 'hydrate' },
+          { type: 'lapsed.loaded' },
+          { type: 'load', valid: true },
+        ],
+        false,
+        renewed,
+      ],
+      [
+        'while the session holds',
+        [{ session: renewed, type: 'set' }],
+        false,
+        renewed,
+      ],
+      [
+        'after the access key expired while the instance held the session',
+        [{ session: renewed, type: 'set' }],
+        true,
+        renewed,
+      ],
+    ] as const
+
+    for (const [name, events, expire, expected] of cases)
+      test(`returns ${expected?.accessToken} ${name}`, async () => {
+        const actor = createActor(
+          machines.session.provide({
+            delays: { expiry: expire ? 0 : 2 ** 31 - 1 },
+          }),
+        ).start()
+        for (const event of events) actor.send(event)
+        if (expire)
+          await expect
+            .poll(() => actor.getSnapshot().matches('signedOut'))
+            .toBe(true)
+
+        // The runner reads the clock: the hydrated session expired, or the timer expired it.
+        const result = machines.visible(actor.getSnapshot().context, {
+          expired:
+            expire ||
+            events.some((event) => 'expired' in event && event.expired),
+        })
+
+        expect(result).toBe(expected)
+      })
+
+    test('shows signedIn after a load found the lapsed session valid again', () => {
+      const actor = createActor(machines.session).start()
+      actor.send({ expired: false, session: renewed, type: 'hydrate' })
+      actor.send({ type: 'lapsed.loaded' })
+      actor.send({ type: 'load', valid: true })
+
+      const result = machines.status(actor.getSnapshot())
+
+      expect(result).toEqual({ session: renewed, status: 'signedIn' })
+    })
+  })
+
   describe('shares', () => {
     const rotation = { at: 1, from: '0xsent' }
     const cases = [
@@ -1611,6 +1748,24 @@ describe('machines.session', () => {
         false,
       ],
       ['a sign-in, after a sign-out', {}, { signOuts: 1 }, true],
+      [
+        "a sign-in, after the end of another tab's logout that started before it",
+        { excused: 1 },
+        { signOuts: 1 },
+        false,
+      ],
+      [
+        "a sign-in, after a sign-out and the end of another tab's logout that started before it",
+        { excused: 1 },
+        { signOuts: 2 },
+        true,
+      ],
+      [
+        "a restore, after the end of another tab's logout that started before it",
+        { excused: 1, restore: true },
+        { signOuts: 1 },
+        true,
+      ],
     ] as const
 
     for (const [name, change, current, expected] of cases)
@@ -1621,12 +1776,126 @@ describe('machines.session', () => {
 
         const result = machines.overtaken({
           current: context(current),
+          excused: 'excused' in change ? change.excused : 0,
           restore: 'restore' in change ? change.restore : undefined,
           started,
           update: 'update' in change ? change.update : undefined,
         })
 
         expect(result).toBe(expected)
+      })
+  })
+
+  describe('supersedes', () => {
+    const organization = {
+      id: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB',
+      role: 'member',
+    } as const
+    /** The renewal's session, which kept the expired session's organization. */
+    const kept = Session.from({
+      ...renewed,
+      user: { ...renewed.user!, organization },
+    })
+    /** A sign-in of the same user that named no organization, during the renewal. */
+    const switched = Session.from({ ...renewed, accessToken: 'switched' })
+    /** A refresh of the held session, which keeps its organization. */
+    const refreshed = Session.from({ ...kept, accessToken: 'refreshed' })
+    const base = {
+      held: kept,
+      implicit: true,
+      latest: kept,
+      renewed: undefined,
+      session: renewed,
+    } as const
+    const cases = [
+      ['the held session', {}, false],
+      ['an empty store', { latest: undefined }, false],
+      ["another user's sign-in", { latest: other }, true],
+      [
+        'a refresh of the held session, with no renewal',
+        { latest: refreshed },
+        false,
+      ],
+      [
+        'a sign-in that switched the organization during a renewal',
+        { held: undefined, latest: switched, renewed: expired, session: kept },
+        true,
+      ],
+      [
+        'the same switch, for a call that names its organization',
+        {
+          held: undefined,
+          implicit: false,
+          latest: switched,
+          renewed: expired,
+          session: kept,
+        },
+        false,
+      ],
+      [
+        'the renewed session itself',
+        { held: undefined, latest: expired, renewed: expired, session: kept },
+        false,
+      ],
+    ] as const
+
+    for (const [name, overrides, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        expect(machines.supersedes({ ...base, ...overrides })).toBe(expected)
+      })
+  })
+
+  describe('organization', () => {
+    const organization = {
+      id: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB',
+      role: 'member',
+    } as const
+    /** The expired account's address, as the session stores it. */
+    const address = '0x8C3b5d0e2A4f6B1c9D7e3F5a0B2c4D6e8F1a3B5c'
+    /** An expired session of the organization, whose account the renewal may name. */
+    const member = Session.from({
+      ...expired,
+      address,
+      user: { ...expired.user!, organization },
+    })
+    const base = {
+      account: undefined,
+      organization: undefined,
+      renewed: member,
+    } as const
+    const cases = [
+      ['a renewal that names no account', {}, organization.id],
+      [
+        'a renewal of the expired account, in another letter case',
+        { account: address.toLowerCase() as `0x${string}` },
+        organization.id,
+      ],
+      [
+        'a renewal of another account',
+        { account: '0x1111111111111111111111111111111111111111' },
+        undefined,
+      ],
+      [
+        'a renewal that names another organization',
+        { organization: 'org_7Hq2LmN9pR4sT6vW8xY0zA1b' },
+        'org_7Hq2LmN9pR4sT6vW8xY0zA1b',
+      ],
+      [
+        'a renewal that names none, as `null`',
+        { organization: null },
+        undefined,
+      ],
+      ['a call that renews no session', { renewed: undefined }, undefined],
+      [
+        'a renewal of a session of no organization',
+        { renewed: expired },
+        undefined,
+      ],
+    ] as const
+
+    for (const [name, overrides, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        expect(machines.organization({ ...base, ...overrides })).toBe(expected)
       })
   })
 
@@ -2004,6 +2273,45 @@ describe('machines.session', () => {
       })
   })
 
+  describe('outlived', () => {
+    const marked = new Map([
+      ['m1', { ended: 0, remote: 1 }],
+      ['m2', { ended: 1, remote: 1 }],
+    ])
+    const cases = [
+      [
+        'no logout since the tokens entered',
+        { current: { ended: 1 }, starts: [] },
+        ['m1'],
+      ],
+      [
+        "another tab's logout with an ID that started since",
+        { current: { ended: 1 }, starts: [{ refused: false, remote: 2 }] },
+        ['m1', 'm2'],
+      ],
+      [
+        "another tab's logout with an ID that Tempo ID refused",
+        { current: { ended: 1 }, starts: [{ refused: true, remote: 2 }] },
+        ['m1'],
+      ],
+      [
+        "another tab's logout with an ID that started before the tokens entered",
+        { current: { ended: 1 }, starts: [{ refused: false, remote: 1 }] },
+        ['m1'],
+      ],
+      [
+        "another tab's logout that ended since",
+        { current: { ended: 2 }, starts: [] },
+        ['m1', 'm2'],
+      ],
+    ] as const
+
+    for (const [name, options, expected] of cases)
+      test(`returns ${JSON.stringify(expected)} for ${name}`, () => {
+        expect(machines.outlived({ ...options, marked })).toEqual(expected)
+      })
+  })
+
   describe('retains', () => {
     const base = {
       live: ['u1'],
@@ -2186,13 +2494,133 @@ describe('machines.session', () => {
         { remote: 1, running: 1, started: 2, succeeded: 0, unknown: 0 },
         true,
       ],
+      [
+        "another tab's logout ended",
+        none,
+        {
+          ended: 1,
+          remote: 0,
+          running: 0,
+          started: 0,
+          succeeded: 0,
+          unknown: 0,
+        },
+        true,
+      ],
+      [
+        "another tab's logout that started before ended",
+        { remote: 1, running: 0, started: 1, succeeded: 0, unknown: 0 },
+        {
+          ended: 1,
+          remote: 1,
+          running: 0,
+          started: 1,
+          succeeded: 0,
+          unknown: 0,
+        },
+        true,
+      ],
     ] as const
 
     for (const [name, started, current, expected] of cases)
       test(`returns ${expected} when ${name}`, () => {
         const result = machines.restored({
-          current: context({ logouts: current }),
-          started: context({ logouts: started }),
+          current: context({ logouts: { ended: 0, refused: 0, ...current } }),
+          started: context({ logouts: { ended: 0, refused: 0, ...started } }),
+          starts: [],
+        })
+
+        expect(result).toBe(expected)
+      })
+
+    // Each start names the count of other tabs' logouts once it started, and whether its refusal
+    // counted. One logout of another tab started since the restore started, unless a case says two.
+    const refusals = [
+      [
+        "another tab's logout with an ID that Tempo ID refused",
+        1,
+        [{ refused: true, remote: 1 }],
+        false,
+      ],
+      [
+        "another tab's logout with an ID that reported no refusal",
+        1,
+        [{ refused: false, remote: 1 }],
+        true,
+      ],
+      [
+        "another tab's logout without an ID beside one that Tempo ID refused",
+        2,
+        [{ refused: true, remote: 1 }],
+        true,
+      ],
+    ] as const
+
+    for (const [name, remote, starts, expected] of refusals)
+      test(`returns ${expected} when ${name}`, () => {
+        const result = machines.restored({
+          current: context({
+            logouts: { ...none, ended: 0, refused: 1, remote, started: 0 },
+          }),
+          started: context({ logouts: { ...none, ended: 0, refused: 0 } }),
+          starts,
+        })
+
+        expect(result).toBe(expected)
+      })
+  })
+
+  describe('covered', () => {
+    // Each start names the count of other tabs' logouts once it started, and whether its refusal
+    // counted. The session's baseline holds 1 logout that started and none that ended.
+    const cases = [
+      ['no logout of another tab started', 0, [], false],
+      [
+        "another tab's logout started",
+        0,
+        [{ refused: false, remote: 2 }],
+        true,
+      ],
+      [
+        "another tab's logout started, and Tempo ID refused it",
+        0,
+        [{ refused: true, remote: 2 }],
+        false,
+      ],
+      [
+        "another tab's logout started before, and Tempo ID refused it after",
+        0,
+        [{ refused: true, remote: 1 }],
+        false,
+      ],
+      [
+        "another tab's logout started before, and Tempo ID refused it after one more started",
+        0,
+        [
+          { refused: true, remote: 1 },
+          { refused: false, remote: 2 },
+        ],
+        true,
+      ],
+      [
+        'two logouts of other tabs started, and Tempo ID refused one',
+        0,
+        [
+          { refused: true, remote: 2 },
+          { refused: false, remote: 3 },
+        ],
+        true,
+      ],
+      ["another tab's logout without an ID started", 0, [], false],
+      ["another tab's logout ended", 1, [], true],
+    ] as const
+
+    for (const [name, ended, starts, expected] of cases)
+      test(`returns ${expected} when ${name}`, () => {
+        const result = machines.covered({
+          current: { ended },
+          obtained: { ended: 0, remote: 1 },
+          starts,
         })
 
         expect(result).toBe(expected)
@@ -2230,9 +2658,49 @@ describe('machines.session', () => {
     for (const [name, started, current, expected] of cases)
       test(`returns ${expected} when ${name}`, () => {
         const result = machines.loggedOut({
-          current: context({ logouts: current }),
-          started: context({ logouts: started }),
+          current: context({ logouts: { ended: 0, refused: 0, ...current } }),
+          started: context({ logouts: { ended: 0, refused: 0, ...started } }),
         })
+
+        expect(result).toBe(expected)
+      })
+  })
+
+  describe('tallies', () => {
+    const cases = [
+      ['a start without an ID', { id: undefined, refused: false }, true],
+      ['a start of a new logout', { id: 'a', refused: false }, true],
+      [
+        'a start of a logout that counted',
+        { id: 'a', refused: false, seen: false },
+        false,
+      ],
+      [
+        'a start of a logout whose refusal counted',
+        { id: 'a', refused: false, seen: true },
+        false,
+      ],
+      [
+        'a refusal of a logout that counted',
+        { id: 'a', refused: true, seen: false },
+        true,
+      ],
+      [
+        'a refusal that counted already',
+        { id: 'a', refused: true, seen: true },
+        false,
+      ],
+      [
+        'a refusal of a logout that did not count',
+        { id: 'a', refused: true },
+        false,
+      ],
+      ['a refusal without an ID', { id: undefined, refused: true }, false],
+    ] as const
+
+    for (const [name, options, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.tallies({ seen: undefined, ...options })
 
         expect(result).toBe(expected)
       })
@@ -2984,6 +3452,27 @@ describe('machines.session', () => {
       })
   })
 
+  describe('signOutHooks', () => {
+    const cases = [
+      ['no session and no sign-in', {}, false],
+      ['a held session', { current: true }, true],
+      ['a shown session', { shown: true }, true],
+      ['a sign-in in progress', { signingIn: true }, true],
+    ] as const
+
+    for (const [name, options, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.signOutHooks({
+          current: false,
+          shown: false,
+          signingIn: false,
+          ...options,
+        })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   describe('signsOut', () => {
     const cases = [
       ['no sign-out', { signOut: false, stored: renewed }, false],
@@ -2994,12 +3483,7 @@ describe('machines.session', () => {
         false,
       ],
       [
-        'a sign-out with everywhere on a shared store',
-        { everywhere: true, signOut: true, stored: renewed },
-        false,
-      ],
-      [
-        'a sign-out with everywhere on a local store, after the sign-in and before a refresh',
+        'a sign-out with everywhere on a local store, before its logout ended',
         {
           at: 2,
           everywhere: true,
@@ -3008,40 +3492,62 @@ describe('machines.session', () => {
           signOut: true,
           stored: renewed,
         },
+        false,
+      ],
+      [
+        "the end of another tab's logout with an empty store",
+        { logout: true, signOut: false },
+        false,
+      ],
+      [
+        "the end of another tab's logout on a shared store",
+        { logout: true, signOut: false, stored: renewed },
+        false,
+      ],
+      [
+        "the end of another tab's logout on a local store, after the sign-in and before a refresh",
+        {
+          at: 2,
+          local: true,
+          logout: true,
+          signedIn: 1,
+          signOut: false,
+          stored: renewed,
+        },
         true,
       ],
       [
-        'a sign-out with everywhere on a local store, before a later sign-in',
+        "the end of another tab's logout on a local store, before a later sign-in",
         {
           at: 1,
-          everywhere: true,
           local: true,
+          logout: true,
           signedIn: 2,
-          signOut: true,
+          signOut: false,
           stored: renewed,
         },
         false,
       ],
       [
-        'a sign-out with everywhere on a local store, from a message without a time',
+        "the end of another tab's logout on a local store, from a message without a time",
         {
-          everywhere: true,
           local: true,
+          logout: true,
           signedIn: 2,
-          signOut: true,
+          signOut: false,
           stored: renewed,
         },
         true,
       ],
       [
-        "a sign-out with everywhere on a local store, through the store's connect, before a later sign-in of the sender",
+        "the end of another tab's logout on a local store, through the store's connect, before a later sign-in of the sender",
         {
           at: 2,
           connected: true,
-          everywhere: true,
           local: true,
+          logout: true,
           signedIn: 0,
-          signOut: true,
+          signOut: false,
           stored: renewed,
         },
         false,
@@ -3051,6 +3557,33 @@ describe('machines.session', () => {
         { at: 2, local: true, signedIn: 1, signOut: true, stored: renewed },
         false,
       ],
+      [
+        "a sign-out without everywhere on a local store that holds no session, such as during this tab's sign-in",
+        { at: 2, connects: true, local: true, signedIn: 1, signOut: true },
+        false,
+      ],
+      [
+        "a sign-out without everywhere on a local store that holds no session, through the store's connect",
+        {
+          at: 2,
+          connected: true,
+          connects: true,
+          local: true,
+          signedIn: 1,
+          signOut: true,
+        },
+        true,
+      ],
+      [
+        'a sign-out without everywhere on a local store without connect that holds no session, such as from an instance in the same page',
+        { at: 2, local: true, signedIn: 1, signOut: true },
+        true,
+      ],
+      [
+        'a sign-out with everywhere on a local store that holds no session',
+        { at: 2, everywhere: true, local: true, signedIn: 1, signOut: true },
+        true,
+      ],
     ] as const
 
     for (const [name, options, expected] of cases)
@@ -3058,14 +3591,82 @@ describe('machines.session', () => {
         const result = machines.signsOut({
           at: undefined,
           connected: undefined,
+          connects: undefined,
           everywhere: undefined,
           local: undefined,
+          logout: undefined,
           signedIn: 0,
           stored: undefined,
           ...options,
         })
 
         expect(result).toBe(expected)
+      })
+  })
+
+  describe('storedGrant', () => {
+    const cases = [
+      ['same identifier', 'a', 'a', false, false],
+      ['same identifier on another chain', 'a', 'a', true, false],
+      ['new identifier for the same account', 'a', 'b', false, true],
+      ['first identified grant', undefined, 'a', false, true],
+      ['legacy refresh', undefined, undefined, false, false],
+      ['legacy account switch', undefined, undefined, true, true],
+      ['refresh from an older writer', 'a', undefined, false, false],
+      ['account switch from an older writer', 'a', undefined, true, true],
+    ] as const
+
+    for (const [name, previous, id, switched, adopted] of cases)
+      test(name, () => {
+        const grant = machines.storedGrant(
+          { grant: { id: previous, source: 'local', version: 1 }, version: 1 },
+          id,
+          switched,
+        )
+
+        expect(grant.id === id).toMatchInlineSnapshot(`true`)
+        if (adopted) {
+          expect(grant.source).toMatchInlineSnapshot(`"adopted"`)
+          expect(grant.version).toMatchInlineSnapshot(`2`)
+        } else {
+          expect(grant.source).toMatchInlineSnapshot(`"local"`)
+          expect(grant.version).toMatchInlineSnapshot(`1`)
+        }
+      })
+  })
+
+  describe('localGrant and granted', () => {
+    const cases = [
+      ['unchanged local grant', 'local', 1],
+      ['new local grant', 'local', 2],
+      ['unchanged adopted grant', 'adopted', 1],
+      ['new adopted grant', 'adopted', 2],
+    ] as const
+
+    for (const [name, source, version] of cases)
+      test(name, () => {
+        const actor = createActor(machines.session).start()
+        actor.send({
+          grant: { id: 'first', source, version: 1 },
+          session: renewed,
+          type: 'set',
+        })
+        const started = actor.getSnapshot()
+        actor.send({
+          grant: { id: version === 1 ? 'first' : 'second', source, version },
+          session: renewed,
+          type: 'set',
+        })
+        const snapshot = actor.getSnapshot()
+        const local = machines.localGrant(snapshot)
+        const completion = machines.granted(snapshot, started)
+
+        if (source === 'local') expect(local).toMatchInlineSnapshot(`true`)
+        else expect(local).toMatchInlineSnapshot(`false`)
+        if (version === 1) expect(completion).toMatchInlineSnapshot(`undefined`)
+        else if (source === 'local')
+          expect(completion).toMatchInlineSnapshot(`"local"`)
+        else expect(completion).toMatchInlineSnapshot(`"adopted"`)
       })
   })
 
@@ -3147,8 +3748,15 @@ describe('machines.session', () => {
         ? [{ type: 'hydrate.defer' }]
         : [],
     'lapsed.checked': () => [{ type: 'lapsed.checked' }],
+    // A subscription's load marks only a session that it read before any other load.
+    'lapsed.loaded': (snapshot) =>
+      !snapshot.context.loaded && snapshot.context.session
+        ? [{ type: 'lapsed.loaded' }]
+        : [],
     load: () => [{ type: 'load' }],
     'logout.remote': () => [{ type: 'logout.remote' }],
+    'logout.remote_end': () => [{ type: 'logout.remote_end' }],
+    'logout.remote_refuse': () => [{ type: 'logout.remote_refuse' }],
     // A logout succeeds only while its run is in progress.
     'logout.succeed': (snapshot) =>
       snapshot.context.logouts.running > 0 ? [{ type: 'logout.succeed' }] : [],
@@ -3278,8 +3886,11 @@ describe('machines.session', () => {
             ...events.hydrate(snapshot),
             ...events['hydrate.defer'](snapshot),
             ...events['lapsed.checked'](snapshot),
+            ...events['lapsed.loaded'](snapshot),
             ...events.load(snapshot),
             ...events['logout.remote'](snapshot),
+            ...events['logout.remote_end'](snapshot),
+            ...events['logout.remote_refuse'](snapshot),
             ...events['logout.succeed'](snapshot),
             ...events['logout.unknown'](snapshot),
             ...events['preflight.end'](snapshot),
@@ -3352,6 +3963,58 @@ describe('machines.session', () => {
 })
 
 describe('create', () => {
+  test('recognizes only a later sign-in after a failed session handoff', async () => {
+    const name = 'tempo-id:session'
+    const backing = Store.memory()
+    const options = {
+      chainId: () => 42431,
+      enabled: true,
+      name,
+      signOut: () => Promise.resolve(),
+      store: backing,
+    }
+    const failure = Promise.withResolvers<void>()
+    const reader = create({
+      ...options,
+      store: Store.from({
+        getItem: (key) => backing.getItem(key),
+        removeItem: (key) => backing.removeItem(key),
+        async setItem(key, value) {
+          const record = value as {
+            state?: { session?: { accessToken?: string } }
+          }
+          if (key === name && record.state?.session?.accessToken === 'other')
+            await failure.promise
+          await backing.setItem(key, value)
+        },
+      }),
+    })
+    const writer = create(options)
+    const issued = Date.now()
+    const session = (token: string, index: number) =>
+      Session.from({
+        accessToken: token,
+        expiresAt: issued + 60000 + index,
+        receivedAt: issued + index,
+        refreshToken: token,
+        user: { email: 'user@example.org', id: 'user_1' },
+      })
+    await reader.load()
+    await writer.change().commit(session('other', 2))
+    await reader.change().commit(session('held', 1))
+    await expect.poll(() => reader.get()?.accessToken).toBe('other')
+    const started = reader.actor!.getSnapshot()
+
+    failure.reject(new Error('store unavailable'))
+    await expect.poll(() => reader.get()?.accessToken).toBe('held')
+    const rolledBack = machines.granted(reader.actor!.getSnapshot(), started)
+    await reader.change().commit(session('next', 3))
+    const completed = machines.granted(reader.actor!.getSnapshot(), started)
+
+    expect(completed).toMatchInlineSnapshot(`"local"`)
+    expect(rolledBack).toMatchInlineSnapshot(`undefined`)
+  })
+
   test('reads the store again at a load after a failed preload with `retry`', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
@@ -3449,11 +4112,15 @@ describe('create', () => {
   test("overtakes a restore at another instance's sign-in of the same user for another Tempo Account", async () => {
     const store = Store.memory()
     const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
-    const session = (address: `0x${string}`) =>
+    const expiresAt = Date.now() + 3_600_000
+    // Both sessions expire at once, so only the later `receivedAt` of the second sign-in makes it
+    // newer, also where both are created in the same millisecond.
+    const session = (address: `0x${string}`, options: { receivedAt: number }) =>
       Session.from({
         accessToken: `access-${address}`,
         address,
-        expiresAt: Date.now() + 3_600_000,
+        expiresAt,
+        receivedAt: options.receivedAt,
         refreshToken: `refresh-${address}`,
         user,
       })
@@ -3467,11 +4134,11 @@ describe('create', () => {
       })
     const a = instance()
     const b = instance()
-    await a.change().commit(session('0xa'))
+    await a.change().commit(session('0xa', { receivedAt: 1 }))
     await b.load()
 
     const restore = a.change({ restore: true })
-    await b.change().commit(session('0xb'))
+    await b.change().commit(session('0xb', { receivedAt: 2 }))
     await expect.poll(() => a.get()?.address).toBe('0xb')
 
     expect(restore.overtaken()).toMatchInlineSnapshot(`true`)
@@ -3586,6 +4253,75 @@ describe('create', () => {
         },
       }
     `)
+  })
+
+  test('resolves `reads` once the last read ends, also a read that starts before an earlier one ends', async () => {
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.memory(),
+    })
+    const deferred = () => {
+      let resolve = () => {}
+      const promise = new Promise<void>((resolve_) => {
+        resolve = resolve_
+      })
+      return { promise, resolve }
+    }
+    const events: string[] = []
+
+    expect(await instance.reads()).toMatchInlineSnapshot(`false`)
+
+    const first = deferred()
+    const second = deferred()
+    const reading = instance.read(() => first.promise)
+    const reads = instance.reads().then((read) => {
+      events.push('reads')
+      return read
+    })
+    const next = instance.read(() => second.promise)
+    first.resolve()
+    await reading
+    events.push('first')
+    second.resolve()
+    await next
+    events.push('second')
+
+    expect(await reads).toMatchInlineSnapshot(`true`)
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "first",
+        "second",
+        "reads",
+      ]
+    `)
+    expect(await instance.reads()).toMatchInlineSnapshot(`false`)
+  })
+
+  test('resolves `reads` with `false` once the actor stops during a read, also for a call after the stop', async () => {
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.memory(),
+    })
+    let resolve = () => {}
+    const reading = instance.read(
+      () =>
+        new Promise<void>((resolve_) => {
+          resolve = resolve_
+        }),
+    )
+    const reads = instance.reads()
+    instance.actor!.stop()
+
+    expect(await reads).toMatchInlineSnapshot(`false`)
+    expect(await instance.reads()).toMatchInlineSnapshot(`false`)
+    resolve()
+    await reading
   })
 
   test('empties an expired session on update commit without flashing signedIn and revokes the new refresh token', async () => {
@@ -4887,6 +5623,131 @@ describe('create', () => {
       )
       .toEqual({ afterExpiry: 'signedOut' })
   }, 30_000)
+
+  test("reads the rotations beside the session at another instance's refresh, and takes no lock to revoke the rotated refresh token", async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const shared = Store.memory()
+    const reads: string[] = []
+    // The other instance's store records its reads, by the suffix of each key.
+    const recorded = Store.from({
+      ...shared,
+      getItem(key) {
+        reads.push(key.slice(name.length) || 'session')
+        return shared.getItem(key)
+      },
+    })
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        fetch: () =>
+          Promise.resolve(
+            Response.json({
+              access_token: 'access-1',
+              expires_in: 3600,
+              refresh_token: 'refresh-1',
+              token_type: 'Bearer',
+            }),
+          ),
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await shared.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-0',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = create(shared)
+    const other = create(recorded)
+    await Promise.all([accounts.session.get(), other.session.get()])
+    reads.length = 0
+
+    await accounts.session.refresh()
+
+    await expect
+      .poll(async () => (await other.session.get())?.accessToken)
+      .toBe('access-1')
+    // One round reads both, in either order.
+    await expect.poll(() => reads.toSorted()).toEqual([':rotated', 'session'])
+  })
+
+  test("revokes the refresh token that an adoption of another instance's session without one drops, after a refresh withdraws its pending rotation of it", async () => {
+    const name = 'tempo-id:session'
+    const backing = Store.memory()
+    const revoked: string[] = []
+    let withdraws = false
+    const options = {
+      chainId: () => 1337,
+      enabled: true,
+      name,
+      signOut: async (
+        session: Session.Any | undefined,
+        options?: { onRevoked?: (() => Promise<void>) | undefined },
+      ) => {
+        if (!session?.refreshToken) return
+        revoked.push(session.refreshToken)
+        await options?.onRevoked?.()
+      },
+      store: backing,
+    }
+    // Another context's refresh withdraws its pending rotation, as it sent no request, right after
+    // the instance reads the rotations beside the session that it adopts.
+    const instance = create({
+      ...options,
+      store: Store.from({
+        ...backing,
+        async getItem(key) {
+          const value = await backing.getItem(key)
+          if (key === `${name}:rotated` && withdraws) {
+            withdraws = false
+            await backing.setItem(key, [])
+          }
+          return value
+        },
+      }),
+    })
+    await instance.change().commit(
+      Session.from({
+        accessToken: 'access-0',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-0',
+        user: { email: 'user_1@example.org', id: 'user_1' },
+      }),
+    )
+    await backing.setItem(`${name}:rotated`, [
+      {
+        at: Date.now(),
+        from: Hash.sha256(Bytes.fromString('refresh-0'), { as: 'Hex' }),
+        id: 'pending-1',
+        sentAt: Date.now(),
+      },
+    ])
+    // Another context saves another user's session, which holds no refresh token.
+    await backing.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-1',
+          expiresAt: Date.now() + 3_600_000,
+          user: { email: 'user_2@example.org', id: 'user_2' },
+        }),
+      },
+      version: 0,
+    })
+    const post = backing.connect!(name, () => {})
+    withdraws = true
+
+    post({ at: Date.now() })
+
+    await expect.poll(() => instance.get()?.user?.id).toBe('user_2')
+    await expect.poll(() => revoked).toEqual(['refresh-0'])
+  })
 })
 
 describe('toChain', () => {

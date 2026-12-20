@@ -13,7 +13,9 @@ import {
 import { Address, Base64, Bytes, Hash } from 'ox'
 import { type Config, RequestError } from './Accounts.js'
 import * as Dpop from './internal/Dpop.js'
+import * as Handler from './internal/Handler.js'
 import * as KeySet from './internal/KeySet.js'
+import * as User from './internal/User.js'
 
 /**
  * Thrown by `verifyHash`, `verifyMessage`, and `verifyTypedData` of the `viem` plugin, and by
@@ -99,11 +101,7 @@ const screeningStates = ['blocked', 'clear', 'exit_only', 'pending'] as const
  * @example
  * ```ts
  * const verifier = AccessToken.create(Accounts.from({ clientId: 'tempo-wallet' }))
- * const [scheme, accessToken] = request.headers.get('authorization')!.split(' ')
- * const token = await verifier.verify({
- *   accessToken: accessToken!,
- *   dpop: { method: request.method, proof: request.headers.get('dpop'), scheme, url: request.url },
- * })
+ * const token = await AccessToken.verifyRequest(verifier, { request })
  * // { accessKeys: [{ account: '0x…', address: '0x…', chainId: 4217 }], accounts: ['0x…'], apiAccessKeys: [], boundTo: undefined, clientId: 'tempo-wallet', compliance: { '0x…': 'clear' }, expiresAt: 1767225600000, issuedAt: 1767225300000, proof: { expiresAt: 1767225661000, id: 'Zm9v…' }, scope: ['openid', 'email'], userId: 'user_…' }
  * ```
  */
@@ -117,7 +115,7 @@ export function create(
     throw new Error(
       'Missing `clientIds`: the configuration names no `clientId`. Name the client IDs, or set `clientId`.',
     )
-  const issuer = new URL(options.issuer ?? auth.url).origin
+  const issuer = new URL(options.issuer ?? auth.issuer ?? auth.url).origin
   // Every app can request a token for the issuer's origin, so `'any'` needs a registered resource.
   if (clientIds === 'any' && !options.audience)
     throw new Error(
@@ -193,16 +191,24 @@ export function create(
               boundTo,
               dpop: verifyOptions.dpop,
             })
+      const { amr } = payload
+      const authenticationMethods =
+        Array.isArray(amr) && amr.every((entry) => typeof entry === 'string')
+          ? (amr as readonly string[])
+          : undefined
+      const organization = User.organization(payload)
       return {
         accessKeys: accessKeys(payload.access_keys),
         accounts: accounts(payload),
         apiAccessKeys: accessKeys(payload.api_access_keys),
+        ...(authenticationMethods ? { authenticationMethods } : {}),
         boundTo,
         clientId: payload.client_id,
         compliance: compliance(payload.compliance),
         expiresAt: payload.exp! * 1000,
         issuedAt:
           typeof payload.iat === 'number' ? payload.iat * 1000 : undefined,
+        ...(organization ? { organization } : {}),
         proof: accepted,
         scope:
           typeof payload.scope === 'string'
@@ -247,7 +253,7 @@ export declare namespace create {
    * The configuration of Tempo ID: an instance's `config`, `Accounts.from`'s result, or only its
    * `url`, such as for an API that is no OAuth app and names `clientIds`.
    */
-  type Auth = Pick<Config, 'url'> &
+  type Auth = Pick<Config, 'issuer' | 'url'> &
     Partial<Pick<Config, 'clientId' | 'fetch' | 'keySet'>>
 
   type Options = {
@@ -386,6 +392,12 @@ export declare namespace create {
      */
     apiAccessKeys: readonly AccessKey[]
     /**
+     * How the user signed in to Tempo ID, from `amr` (RFC 8176): `['otp']` for an emailed code,
+     * `['pop', 'user']` for a passkey, and `['fed']` for Google or an employee sign-in. Absent for a
+     * token without the claim, such as one of a Tempo ID session that started before Tempo ID issued it.
+     */
+    authenticationMethods?: readonly string[] | undefined
+    /**
      * The thumbprint of the DPoP key that the token is bound to, from `cnf.jkt`, whose proof
      * `verify` checked. Absent for a Bearer token.
      */
@@ -403,6 +415,12 @@ export declare namespace create {
     expiresAt: number
     /** When Tempo ID issued the token, in milliseconds. Absent for a token without `iat`. */
     issuedAt: number | undefined
+    /**
+     * The organization that the authorization request named as `organization`, and the user's role
+     * in it, from `org_id` and `org_role`. Absent for a token of a sign-in that named no
+     * organization.
+     */
+    organization?: User.Organization | undefined
     /**
      * The DPoP proof that `verify` checked, absent for a Bearer token. `verify` accepts a proof
      * again within its window, so an API refuses a repeated `id` once per request, in a store that
@@ -477,9 +495,7 @@ export async function verifyRequest(
   options: verifyRequest.Options,
 ): Promise<create.Token | undefined> {
   const { request } = options
-  const [scheme, accessToken] = (
-    request.headers.get('authorization') ?? ''
-  ).split(' ')
+  const [scheme, accessToken] = Handler.credentials(request)
   if (!scheme || !accessToken) return undefined
   if (!['bearer', 'dpop'].includes(scheme.toLowerCase())) return undefined
 
@@ -643,7 +659,7 @@ async function proof(options: {
   if (
     payload.ath !== ath ||
     payload.htm !== dpop.method ||
-    payload.htu !== `${url.origin}${url.pathname}` ||
+    !names(payload.htu, url) ||
     (await calculateJwkThumbprint(protectedHeader.jwk!)) !== boundTo
   )
     throw new InvalidError({
@@ -656,6 +672,28 @@ async function proof(options: {
     // jose accepts the proof until its age, in whole seconds, exceeds the window and the tolerance.
     expiresAt: ((payload.iat as number) + proofMaxAge + proofSkew + 1) * 1000,
     id: String(payload.jti),
+  }
+}
+
+/**
+ * Returns whether the `htu` claim of a proof names `url`. Another client can name the same URL in
+ * another form, such as with the default port or an upper-case host, so the check compares both URLs
+ * after normalization (RFC 9449 §4.3). A claim outside the syntax of RFC 3986, such as with a
+ * backslash, a userinfo, or a non-ASCII character, names no URL, since parsers read it differently.
+ * A claim longer than the URL by more than a port parses never, which bounds the work of the parse.
+ */
+function names(htu: unknown, url: URL): boolean {
+  const expected = `${url.origin}${url.pathname}`
+  if (htu === expected) return true
+  if (typeof htu !== 'string') return false
+  if (htu.length > expected.length + 6 || !/^[!-[\]-~]+$/.test(htu))
+    return false
+  try {
+    const parsed = new URL(htu)
+    if (parsed.username !== '' || parsed.password !== '') return false
+    return `${parsed.origin}${parsed.pathname}` === expected
+  } catch {
+    return false
   }
 }
 

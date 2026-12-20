@@ -1,6 +1,6 @@
 /**
- * Runs `Actions.passkey.register` with `accessKey` against a scripted Tempo ID, and checks the
- * tokens that the registration's own authorization returns.
+ * Runs `Actions.passkey.register` and `Actions.passkey.prepare` against a scripted Tempo ID, and
+ * checks the tokens and the ceremonies of their authorizations.
  * @module
  */
 import { Base64, Bytes } from 'ox'
@@ -8,7 +8,7 @@ import { KeyAuthorization } from 'ox/tempo'
 import { Authentication, Registration } from 'ox/webauthn'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
-import type { Config } from '../Accounts.js'
+import type { Config, RequestError } from '../Accounts.js'
 import * as Passkey from './passkey.js'
 
 const base64url = { pad: false, url: true } as const
@@ -34,7 +34,13 @@ async function setup() {
     ),
   )
   const idToken = `e30.${Base64.fromString(
-    JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+    JSON.stringify({
+      aud: 'example',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'https://id.example.com',
+      sub: 'user_1',
+    }),
     base64url,
   )}.signature`
 
@@ -141,7 +147,16 @@ async function setup() {
     scope: 'openid email offline_access',
     url: 'https://id.example.com',
   } as Config
-  return { accessKey, auth, createFn, getFn, verify }
+  return {
+    accessKey,
+    auth,
+    createFn,
+    getFn,
+    idToken,
+    keyAuthorization,
+    owner,
+    verify,
+  }
 }
 
 describe('register', () => {
@@ -163,6 +178,267 @@ describe('register', () => {
         "delayed": true,
         "expiresAtOrBeforeExpiry": true,
       }
+    `)
+  })
+
+  test("returns the refusal of the challenge's tokens without an access token or a lifetime as challengeError, and revokes their refresh token", async () => {
+    const { accessKey, auth, createFn, getFn, idToken, owner } = await setup()
+    const requests: string[] = []
+    const revoked: string[] = []
+    // Answers the challenge as a proxy could, with `tokens` that hold no lifetime and an empty access
+    // token. The registration's own verify response holds no challenge signature.
+    const respond = (input: RequestInfo | URL, init?: RequestInit) => {
+      const { pathname } = new URL(String(input))
+      if (pathname === '/v1/authorize')
+        return Response.json({
+          account: owner.address,
+          challenge_signature: `0x${'ab'.repeat(65)}`,
+          tokens: {
+            accessToken: '',
+            idToken,
+            refreshToken: 'challenge-refresh-token',
+          },
+          type: 'tokens',
+        })
+      if (pathname === '/oauth2/revoke') {
+        revoked.push(new URLSearchParams(String(init?.body)).get('token')!)
+        return new Response(null)
+      }
+      return auth.fetch!(input, init)
+    }
+
+    const result = await Passkey.register(
+      {
+        ...auth,
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+          const { pathname } = new URL(String(input))
+          requests.push(`${init?.method ?? 'GET'} ${pathname}`)
+          return Promise.resolve().then(() => respond(input, init))
+        }) as typeof globalThis.fetch,
+      },
+      {
+        accessKey: { account: accessKey, expiry: 0 },
+        challenge: 'hello',
+        createFn: createFn as never,
+        getFn: getFn as never,
+      },
+    )
+
+    expect({
+      code: result.challengeError?.code,
+      message: result.challengeError?.message,
+      status: result.challengeError?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "message": "Invalid response: the token response holds no access token or no lifetime. Check the instance's \`url\`, then retry the request.",
+        "status": 200,
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /v1/account/passkey/options",
+        "POST /v1/account/passkey/verify",
+        "POST /v1/authorize",
+        "POST /oauth2/revoke",
+      ]
+    `)
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "challenge-refresh-token",
+      ]
+    `)
+  })
+})
+
+describe('prepare', () => {
+  test('throws a refusal of its options at each sign-in within 4 minutes, and requests them once', async () => {
+    const requests: string[] = []
+    const auth = {
+      chainId: 42431,
+      clientId: 'example',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return Promise.resolve(
+          Response.json(
+            {
+              error: 'access_denied',
+              error_description:
+                "Passkey not permitted: the app's realms do not cover this page.",
+              reason: 'passkey_not_permitted',
+            },
+            { status: 403 },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      redirectUri: 'https://app.example.com/',
+      scope: 'openid email offline_access',
+      url: 'https://id.example.com',
+    } as Config
+
+    const prepared = Passkey.prepare(auth, { available: true })
+    await prepared.available
+    await expect.poll(() => requests.length).toBe(1)
+    const errors = [
+      await prepared.signIn().catch((error: unknown) => error),
+      await prepared.signIn().catch((error: unknown) => error),
+    ]
+
+    expect(errors.map((error) => (error as RequestError).reason))
+      .toMatchInlineSnapshot(`
+        [
+          "passkey_not_permitted",
+          "passkey_not_permitted",
+        ]
+      `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /v1/auth/passkey/options",
+      ]
+    `)
+  })
+
+  test("signs the passkey step that follows the sign-in with the ceremony of its signIn, as a configurable account's sign-in returns", async () => {
+    const { accessKey, getFn, idToken, keyAuthorization, owner } = await setup()
+    const ceremonies: string[] = []
+    const requests: string[] = []
+    const options = Authentication.serializeOptions(
+      Authentication.getOptions({ challenge: '0x03', rpId: 'example.com' }),
+    )
+    // Answers each request as Tempo ID does, for a configurable account's sign-in.
+    const respond = (pathname: string) => {
+      if (pathname === '/v1/auth/passkey/options')
+        return Response.json({ options })
+      // The sign-in's assertion binds no account, so the response holds the passkey step.
+      if (pathname === '/v1/auth/passkey/verify')
+        return Response.json({
+          result: {
+            authorization: { next: { options, type: 'webAuthn' } },
+            type: 'authorization',
+          },
+          user: { id: 'user_1' },
+        })
+      if (pathname === '/v1/authorize')
+        return Response.json({
+          account: owner.address,
+          key_authorization: keyAuthorization,
+          tokens: {
+            access_token: 'access-token',
+            expires_in: lifetime,
+            id_token: idToken,
+            refresh_token: 'refresh-token',
+          },
+          type: 'tokens',
+        })
+      throw new Error(`Unexpected request to ${pathname}.`)
+    }
+    const auth = {
+      chainId: 42431,
+      clientId: 'example',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const { pathname } = new URL(String(input))
+        requests.push(`${init?.method ?? 'GET'} ${pathname}`)
+        return Promise.resolve().then(() => respond(pathname))
+      }) as typeof globalThis.fetch,
+      redirectUri: 'https://app.example.com/',
+      scope: 'openid email offline_access',
+      url: 'https://id.example.com',
+    } as Config
+
+    const prepared = Passkey.prepare(auth, {
+      accessKey: { account: accessKey, expiry: 0 },
+    })
+    const result = await prepared.signIn({
+      getFn: (() => {
+        ceremonies.push('passkey')
+        return getFn()
+      }) as never,
+    })
+
+    expect('next' in result).toMatchInlineSnapshot(`false`)
+    expect(ceremonies).toMatchInlineSnapshot(`
+      [
+        "passkey",
+        "passkey",
+      ]
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "GET /v1/realms",
+        "POST /v1/auth/passkey/options",
+        "POST /v1/auth/passkey/verify",
+        "POST /v1/authorize",
+      ]
+    `)
+  })
+
+  test('refuses tokens without an access token or a lifetime in the verify response, and revokes their refresh token', async () => {
+    const { getFn, idToken } = await setup()
+    const requests: string[] = []
+    const options = Authentication.serializeOptions(
+      Authentication.getOptions({ challenge: '0x03', rpId: 'example.com' }),
+    )
+    // Answers as a proxy could, with `tokens` that hold no lifetime and an empty access token.
+    const respond = (pathname: string) => {
+      if (pathname === '/v1/auth/passkey/options')
+        return Response.json({ options })
+      if (pathname === '/v1/auth/passkey/verify')
+        return Response.json({
+          result: {
+            authorization: {
+              tokens: {
+                accessToken: '',
+                idToken,
+                refreshToken: 'refresh-token',
+              },
+              type: 'tokens',
+            },
+            type: 'authorization',
+          },
+          user: { id: 'user_1' },
+        })
+      if (pathname === '/oauth2/revoke') return new Response(null)
+      throw new Error(`Unexpected request to ${pathname}.`)
+    }
+    const auth = {
+      chainId: 42431,
+      clientId: 'example',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const { pathname } = new URL(String(input))
+        requests.push(`${init?.method ?? 'GET'} ${pathname}`)
+        return Promise.resolve().then(() => respond(pathname))
+      }) as typeof globalThis.fetch,
+      redirectUri: 'https://app.example.com/',
+      scope: 'openid email offline_access',
+      url: 'https://id.example.com',
+    } as Config
+
+    const result = await Passkey.signIn(auth, { getFn: getFn as never }).then(
+      (value) => ({ expiresAt: 'next' in value ? null : value.expiresAt }),
+      (error: RequestError) => ({
+        code: error.code,
+        message: error.message,
+        signedIn: error.signedIn,
+        status: error.status,
+      }),
+    )
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "message": "Invalid response: the token response holds no access token or no lifetime. Check the instance's \`url\`, then retry the request.",
+        "signedIn": true,
+        "status": 200,
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /v1/auth/passkey/options",
+        "POST /v1/auth/passkey/verify",
+        "POST /oauth2/revoke",
+      ]
     `)
   })
 })

@@ -3,6 +3,7 @@
  * chains.
  * @module
  */
+import { Address, Hex, P256, PublicKey } from 'ox'
 import { KeyAuthorization, SignatureEnvelope } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
@@ -80,7 +81,7 @@ describe('fromSession', () => {
       account: TempoAccount.deserialize({
         address: owner.address,
         keys: [],
-        owner: 'secp256k1',
+        owner: 'webAuthn',
         realm: { id: 'default', name: 'Tempo' },
       }),
     }
@@ -101,6 +102,36 @@ describe('fromSession', () => {
       [
         [Accounts.RequestError: The account read received no response. Check the connection, and read the account again.],
         [Accounts.RequestError: The account read received no response. Check the connection, and read the account again.],
+      ]
+    `)
+  })
+
+  test('signs no message with passkeys for a threshold that only nine passkey approvals reach', async () => {
+    const accounts = [1, 2].map((weight) =>
+      createPasskeyAccount({ weights: [weight, 1, 1, 1, 1, 1, 1, 1, 1] }),
+    )
+
+    // Nine passkeys of weight 1 reach the threshold of 9 only with nine approvals, more than one
+    // signature holds, so the message requires an access key. With one of weight 2, eight approvals
+    // reach it, and the passkeys sign. Node has no WebAuthn, so that ceremony rejects with WebAuthn's
+    // `SignFailedError`.
+    const errors = await Promise.all(
+      accounts.map(async (account) =>
+        Signer.fromSession(
+          config,
+          { account },
+          { chainId: 4217, signer: 'fallback' },
+        )
+          ?.signMessage({ message: 'hello' })
+          .catch((error: unknown) => error),
+      ),
+    )
+
+    expect(errors.map((error) => (error as Error).constructor.name))
+      .toMatchInlineSnapshot(`
+      [
+        "AccessKeyRequiredError",
+        "SignFailedError",
       ]
     `)
   })
@@ -126,5 +157,46 @@ async function createAccessKey(options: {
     chainId: options.chainId,
     keyAuthorization: KeyAuthorization.toRpc(authorization),
     privateKey,
+  })
+}
+
+/**
+ * Returns an account on chain 4217 with one of the user's passkeys per entry of `options.weights`,
+ * and a passkey owner of another device with weight 9, at threshold 9.
+ */
+function createPasskeyAccount(options: { weights: readonly number[] }) {
+  const passkeys = options.weights.map((weight, index) => {
+    const publicKey = PublicKey.toHex(
+      P256.getPublicKey({
+        privateKey: Hex.padLeft(Hex.fromNumber(index + 1), 32),
+      }),
+    )
+    const address = Address.fromPublicKey(PublicKey.fromHex(publicKey))
+    return { address, index, publicKey, weight }
+  })
+  const other = Address.fromPublicKey(
+    P256.getPublicKey({ privateKey: Hex.padLeft('0xff', 32) }),
+  )
+  const owners = [
+    ...passkeys.map(({ address, weight }) => ({ owner: address, weight })),
+    { owner: other, weight: 9 },
+  ]
+
+  return TempoAccount.deserialize({
+    ...Account.serialize(Account.fromConfig({ owners, threshold: 9 })),
+    keys: [
+      ...passkeys.map(({ address, index, publicKey }) => ({
+        address,
+        credential: {
+          id: `credential-${index}`,
+          publicKey,
+          rpId: 'example.com',
+        },
+        type: 'webAuthn',
+      })),
+      { address: other, type: 'webAuthn' },
+    ],
+    owner: 'webAuthn',
+    realm: { id: 'default', name: 'Tempo' },
   })
 }

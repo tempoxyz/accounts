@@ -85,14 +85,19 @@ export class NodeRequiredError extends Error {
  * write renames a temporary file beside the file, `<path>.<uuid>.tmp`, over it, and a failed write
  * removes that file. If a process ends before its rename, such as at a crash, the next write removes
  * its temporary file once it is older than 10 seconds, since it holds the tokens. Each value is
- * stored as ox's `Json`, so a `bigint` survives. A read skips an expired entry, and a
- * write deletes the expired entries. A removal of an absent entry, and a write of the value and
+ * stored as ox's `Json`, so a `bigint` survives. Every string can name an entry, including
+ * `constructor` and `__proto__`.
+ *
+ * Parallel calls to `getItem` in one turn share a file read. Each call returns an independent value.
+ * A read skips an expired entry, and a write deletes the expired entries.
+ * A removal of an absent entry, and a write of the value and
  * expiry that an entry holds, such as a second sign-out's, write nothing, and create no file or
  * folder. `takeItem` reads and deletes an entry under the lock, so of several processes on
  * the file, one takes each value. `lock` holds a lock file of its key beside the file,
  * `<path>.<SHA-256 of the key>.lock`, so the instances of several processes on the file send one
  * refresh. The hold renews the lock file for at most 30 seconds, so a slow refresh keeps it. The
  * lock of a crashed or stalled process goes to the next process 10 seconds after its last renewal.
+ * If the signal already aborted, `lock` rejects with its reason without accessing the file system.
  * `connect` delivers each saved change to the other instances of the process on the file, also
  * through another store of its path, so a sign-out empties their sessions at once. Another process
  * reads the sign-out only from the file.
@@ -143,17 +148,32 @@ export function create(path?: string): Store.Store {
   // Writes run in order, so a later write never lands before an earlier one.
   let pending: Promise<unknown> = Promise.resolve()
 
-  /** Reads the file's entries, or none for a file that does not exist. */
-  async function read(): Promise<Record<string, Expiry.Entry<unknown>>> {
+  let batch:
+    | {
+        entries: ReturnType<typeof read>
+        keys: Set<string>
+        source: ReturnType<typeof readFile>
+      }
+    | undefined
+
+  /** Reads the file once for each group of parallel callers. */
+  async function readFile() {
     const { Fs } = node()
     const target = resolve()
     const text = await Fs.readFile(target, 'utf8').catch((error: unknown) => {
       if ((error as { code?: unknown }).code === 'ENOENT') return undefined
       throw error
     })
-    if (text === undefined) return {}
+    return { target, text }
+  }
 
+  /** Decodes independent entries for each caller, even when reads share the file's text. */
+  async function read(
+    source = readFile(),
+  ): Promise<Record<string, Expiry.Entry<unknown>>> {
+    const { target, text } = await source
     const entries = (() => {
+      if (text === undefined) return {}
       try {
         return StoreValue.decode(text)
       } catch {
@@ -167,6 +187,8 @@ export function create(path?: string): Store.Store {
       Array.isArray(entries)
     )
       throw new InvalidFileError({ path: target })
+    // Only stored keys count as entries, and a write to `__proto__` must create an entry.
+    Object.setPrototypeOf(entries, null)
     return entries as Record<string, Expiry.Entry<unknown>>
   }
 
@@ -240,7 +262,19 @@ export function create(path?: string): Store.Store {
     },
     async getItem(key) {
       await pending.catch(() => undefined)
-      const entry = (await read())[key]
+      // A restore reads the chain and the session together. Close the batch before the I/O
+      // settles, so a later read sees a write of another process even while this read runs.
+      if (!batch) {
+        const source = readFile()
+        batch = { entries: read(source), keys: new Set(), source }
+        queueMicrotask(() => {
+          batch = undefined
+        })
+      }
+      // Decode the same bytes again only when two callers need independent copies of one value.
+      const entries = batch.keys.has(key) ? read(batch.source) : batch.entries
+      batch.keys.add(key)
+      const entry = (await entries)[key]
       if (!entry || Expiry.expired(entry)) return undefined
       return entry.value
     },
@@ -248,6 +282,7 @@ export function create(path?: string): Store.Store {
     // Each process holds its own Web Locks, so the processes on the file, such as two runs of a CLI,
     // order their refreshes through a lock file of the key, and rotate a refresh token once.
     async lock(key, fn, options) {
+      options?.signal?.throwIfAborted()
       const { Fs, Path } = node()
       // The hold awaits `fn`, which can change the working directory. The path is absolute, so its
       // release removes the same lock file.

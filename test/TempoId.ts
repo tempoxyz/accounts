@@ -20,7 +20,11 @@ export type App = {
   clientSecret?: string | undefined
   /** Whether each token request of the app must send a DPoP proof. */
   dpop?: boolean | undefined
-  /** The first Tempo Account of the app's new users. Absent, Tempo ID's cloud wallet owns it. */
+  /**
+   * The first Tempo Account of the app's new users. `passkey` creates a passkey account on Tempo ID's
+   * sign-in page, the only kind that Tempo ID creates. An `id-dev` image that still holds owner keys
+   * creates a server-held account for a registration without it.
+   */
   firstAccount?: 'passkey' | 'server' | undefined
   /** Whether the app holds `tempo-id:iframe`, so its dialog's frame trusts the page that frames it. */
   iframe?: boolean | undefined
@@ -56,9 +60,9 @@ export type Resource = {
 export type Policy = {
   /**
    * The URL that Tempo ID requests each access key's public key from, at an approval. Tempo ID
-   * posts from inside the container. Absent, the API redeems each allowance with its own public key.
+   * posts from inside the container.
    */
-  accessKeyEndpoint?: string | undefined
+  accessKeyEndpoint: string
   /** The chain of each access key. */
   chainId: number
   /** The app of the registrations that the API authenticates as. */
@@ -85,12 +89,12 @@ export type Policy = {
 export const external = process.env.TEMPO_ID_URL || undefined
 
 /**
- * The image: `TEMPO_ID_IMAGE`, or a commit of `tempoxyz/id` that serves the deferred siwe challenge,
- * and Continue as guest in the frame.
+ * The image: `TEMPO_ID_IMAGE`, or the id-dev image of the head of tempoxyz/id#1449, whose sign-in
+ * creates only passkey accounts.
  */
 export const image =
   process.env.TEMPO_ID_IMAGE ||
-  'ghcr.io/tempoxyz/id-dev:f39289357b2da16021088b137d5f271098c3d318'
+  'ghcr.io/tempoxyz/id-dev:f8346219df39df6dfb9450d47a9515929c5c32a3'
 
 /** The port that the container serves on, and publishes on the host. */
 export const port = 8787

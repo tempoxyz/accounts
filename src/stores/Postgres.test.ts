@@ -90,6 +90,56 @@ describe('Store.postgres', () => {
     `)
   })
 
+  test('behavior: an update with an expiry sweeps the expired rows beside its write', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    // Each query records the queries in flight when it starts, so sequential queries record 0.
+    const queries: string[] = []
+    let inFlight = 0
+    const store = Postgres.create({
+      async query(text, values) {
+        queries.push(`${text.split(' ')[0]} ${inFlight}`)
+        inFlight++
+        try {
+          return await database.query(text, [...values])
+        } finally {
+          inFlight--
+        }
+      },
+    })
+    await store.setItem('expired', 'stale', { expiresAt: Date.now() - 1 })
+    await store.setItem('session', 'old', { expiresAt: Date.now() + 60_000 })
+    queries.length = 0
+
+    await store.update!('session', () => ({
+      expiresAt: Date.now() + 60_000,
+      result: undefined,
+      value: 'new',
+    }))
+
+    expect(queries).toMatchInlineSnapshot(`
+      [
+        "select 0",
+        "delete 0",
+        "update 1",
+      ]
+    `)
+    expect(
+      (
+        await database.query(
+          'select key, value from tempo_id_store order by key',
+        )
+      ).rows,
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "key": "session",
+          "value": ""new"",
+        },
+      ]
+    `)
+  })
+
   test('behavior: a store on a table that exists sends no check before its first query, as the store of each request of a Worker', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())
@@ -115,6 +165,68 @@ describe('Store.postgres', () => {
         "value": "kept",
       }
     `)
+  })
+
+  test('behavior: a table named excluded accepts session writes and logout index updates', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create(
+      { query: (text, values) => database.query(text, [...values]) },
+      { table: 'excluded' },
+    )
+
+    await store.setItem('session', 'first')
+    await Promise.all([
+      store.setItem('session', 'second'),
+      store.update!('sid', () => ({ result: undefined, value: ['session'] })),
+    ])
+    const [session, sid] = await Promise.all([
+      store.getItem('session'),
+      store.getItem('sid'),
+    ])
+
+    expect(session).toMatchInlineSnapshot(`"second"`)
+    expect(sid).toMatchInlineSnapshot(`
+      [
+        "session",
+      ]
+    `)
+  })
+
+  test('behavior: a store on a table whose name fills the identifier limit creates the index on expires_at', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    // Postgres keeps 63 bytes of an identifier, so the table's name with a suffix names the table.
+    const table = 'a'.repeat(63)
+    const store = Postgres.create(
+      { query: (text, values) => database.query(text, [...values]) },
+      { table },
+    )
+
+    await store.setItem('pending', 'new', { expiresAt: Date.now() + 60_000 })
+    const { rows } = await database.query<{ tablename: string }>(
+      "select tablename from pg_indexes where indexdef like '%(expires_at)%'",
+    )
+
+    expect(rows.map((row) => row.tablename === table)).toMatchInlineSnapshot(`
+      [
+        true,
+      ]
+    `)
+  })
+
+  test('behavior: the same store creates its table again after a database reset', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    await store.setItem('session', 'first')
+    await database.exec('drop table tempo_id_store')
+
+    await store.setItem('session', 'second')
+
+    expect(await store.getItem('session')).toMatchInlineSnapshot(`"second"`)
   })
 
   test('behavior: the first operations of two replicas on a missing table each land, with one creation for each replica', async () => {
@@ -365,7 +477,8 @@ describe('Store.postgres', () => {
     expect(queries).toMatchInlineSnapshot(`
       [
         "select value from "tempo_id_store" where",
-        "insert into "tempo_id_store" (key, value",
+        "delete from "tempo_id_store" where expir",
+        "insert into "tempo_id_store" as target (",
         "select value from "tempo_id_store" where",
         "select value from "tempo_id_store" where",
       ]
@@ -1214,6 +1327,85 @@ describe('Store.postgres', () => {
     await navigator.locks.request(`${name}:exclusive`, async () => {})
 
     expect(holds).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('behavior: an instance that has not read its session adopts the sign-in and the sign-out of another instance on the table with one read of the session each', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const client = {
+      query: (text: string, values: readonly unknown[]) =>
+        database.query(text, [...values]),
+    }
+    // The store of the later instances records their reads of the session. Every store shares
+    // `client`, so each instance hears the saves of the others.
+    const reads: string[] = []
+    const postgres = Postgres.create(client)
+    const recorded = Store.from({
+      ...postgres,
+      getItem(key) {
+        if (key === name) reads.push('session')
+        return postgres.getItem(key)
+      },
+    })
+    // The plugin commits a session, as a sign-in does, with no request. The session holds no
+    // refresh token, so its sign-out sends no request.
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({
+              commit: () =>
+                context.session.change().commit(
+                  Session.from({
+                    accessToken: 'access-token',
+                    expiresAt: Date.now() + 3_600_000,
+                    user: { email: 'user@example.com', id: 'user_1' },
+                  }),
+                ),
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const first = create(Postgres.create(client))
+    // Each later instance reads no session before the message, as a tab that shows no session yet.
+    const second = create(recorded)
+    await first.session.get()
+
+    await first.test.commit()
+    await expect
+      .poll(() => second.session.status.get().session?.user.id, {
+        timeout: 1_000,
+      })
+      .toBe('user_1')
+    const signIn = [...reads]
+    reads.length = 0
+    const third = create(recorded)
+    await first.signOut()
+    await expect
+      .poll(() => third.session.status.get().status, { timeout: 1_000 })
+      .toBe('signedOut')
+    await expect
+      .poll(() => second.session.status.get().status, { timeout: 1_000 })
+      .toBe('signedOut')
+
+    expect({ signIn, signOut: reads }).toMatchInlineSnapshot(`
+      {
+        "signIn": [
+          "session",
+        ],
+        "signOut": [
+          "session",
+          "session",
+        ],
+      }
+    `)
   })
 
   test('behavior: instances that refresh one session at once each hold the lock of other processes once, and send one refresh', async () => {

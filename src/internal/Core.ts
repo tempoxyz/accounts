@@ -15,6 +15,7 @@ import * as Permissions from '../Permissions.js'
 import type * as Plugin from '../Plugin.js'
 import * as Request from './Request.js'
 import * as Session from '../Session.js'
+import * as InternalSession from './Session.js'
 import type * as TempoAccount from './TempoAccount.js'
 import * as SignIn from './SignIn.js'
 
@@ -63,16 +64,35 @@ export declare namespace authorize {
      * Whether the call reads `GET /v1/auth/session` before the authorization, so a visitor without
      * a Tempo ID session sends no refused request. With `false`, the authorization is the only
      * request. Use `false` where the user most likely holds the session, such as after an earlier
-     * sign-in in the browser. Defaults to `true` without a held or saved session, else `false`.
+     * sign-in in the browser. Defaults to `true` without a held or saved session, except on a page
+     * that reads Tempo ID's hint cookies (see `hint`), else `false`.
      */
     check?: boolean | undefined
     /** Runs the ceremony of a passkey that owns the account, in place of `navigator.credentials.get`. */
     getFn?: Actions.authorize.Options['getFn']
     /**
-     * Whether a passkey that owns the account signs the access key on the page, so a call with
-     * `true` runs from a click. Defaults to `false`.
+     * Whether a call without `check` and without a held or saved session reads Tempo ID's hint
+     * cookies in place of the check. On a page under Tempo ID's account hint domain, such as
+     * `wallet.tempo.xyz` for `id.tempo.xyz`, a browser without a hint cookie then sends no request.
+     * Defaults to `true` for Tempo's Tempo ID at `id.tempo.xyz`, and `false` for another.
      */
-    passkey?: boolean | undefined
+    hint?: boolean | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+     * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+     * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+     * Absent, a renewal of an expired session's account names that session's organization, and
+     * any other request names none. `null` names none, also on a renewal, so a user who left the
+     * organization signs in without it.
+     */
+    organization?: string | null | undefined
+    /**
+     * Whether a passkey that owns the account signs the access key on the page, so a call with
+     * `true` runs from a click. With `'skip'`, a call with an access key and without a challenge
+     * authorizes without the access key where only a passkey can sign it, in place of
+     * `webauthn_required`, in the same request. Defaults to `false`.
+     */
+    passkey?: boolean | 'skip' | undefined
   }
 
   type Options = Parameters & {
@@ -82,11 +102,23 @@ export declare namespace authorize {
      */
     change?: SessionChange | undefined
     /**
+     * Whether a refusal for a missing Tempo ID session keeps the held session, as for the restore
+     * over a saved session with a stale handoff state. Defaults to `false`.
+     */
+    keep?: boolean | undefined
+    /**
      * Whether the renewal of an expired access key that the sign-in named requests that access
      * key's permissions again, for the same lifetime, when the call names no `accessKey` and no other
      * `account`. `true` on an instance without `accessKey`. Defaults to `false`.
      */
     renew?: boolean | undefined
+    /**
+     * Whether the call restores the session in the background, as `session.get` does, such as with
+     * `reauthorizeOnMount: { accessKey: false }`. A restore keeps the same user's session that another
+     * context saved with an access key during the call also for `accessKey: false`. Defaults to
+     * `false`.
+     */
+    restore?: boolean | undefined
   }
 
   type ReturnType =
@@ -165,6 +197,15 @@ export async function runAuthorize(
         }
       : undefined
 
+  // A renewal keeps the organization of the expired session, unless the call names another
+  // organization, `null` for none, or another account.
+  const implicit = parameters.organization === undefined
+  const organization = InternalSession.machines.organization({
+    account: parameters.account,
+    organization: parameters.organization,
+    renewed,
+  })
+
   // The app's own access key, which the sign-in named by its public key or as a Viem account, leaves
   // no material in the session, which keeps neither its public key nor its signer. A revoked access
   // key keeps none either. Its renewal could only request a new access key in its place, which the
@@ -200,10 +241,22 @@ export async function runAuthorize(
             // A held or saved session shows that the user most likely holds the Tempo ID session. So
             // the call sends the authorization alone. Its `session_required` refusal returns no
             // session.
+            // Without a held or saved session, `Actions.authorize` decides, from Tempo ID's hint
+            // cookies where the page reads them.
             check:
-              parameters.check ?? (renewed === undefined && held === undefined),
+              parameters.check ??
+              (renewed === undefined && held === undefined ? undefined : false),
             getFn: parameters.getFn ?? config.getFn,
-            passkey: parameters.passkey,
+            hint: parameters.hint,
+            // A renewal keeps the organization of the expired session, unless the call names another
+            // organization or another account.
+            organization,
+            // A renewal never continues without the access key that the sign-in named, so it never
+            // drops a derived access key.
+            passkey:
+              derived && parameters.passkey === 'skip'
+                ? false
+                : parameters.passkey,
           })
     )
       .catch(change.fail)
@@ -225,6 +278,9 @@ export async function runAuthorize(
       })
   if (result instanceof RequestError) return result
   if (!result) {
+    // A restore that authorizes over a saved session for a handoff state alone found that state
+    // stale, which ends no session, so the held session stays.
+    if (parameters.keep && held) return undefined
     // Another tab's sign-in that the store holds stays, so the empty result clears only this
     // instance's earlier session. An overtaken change commits nothing, so it adopts nothing either,
     // which a sign-out in progress would then keep.
@@ -272,13 +328,58 @@ export async function runAuthorize(
   // user overtakes this authorization, as one in this instance does. Another tab's restore of the
   // same user does not.
   if (!change.overtaken()) {
-    const latest = await context.session.reload().catch(() => undefined)
+    // A restore whose result holds no access key, such as for `passkey: 'skip'`, can keep the
+    // session that the reload adopts in place of its result. A call with a challenge always commits
+    // its result, whose `challengeSignature` the app verifies, and a call with `accessKey: false` its
+    // result without an access key, except for a background restore, which never drops another
+    // context's sign-in with an access key.
+    const keeps =
+      !session.accessKey &&
+      parameters.challenge === undefined &&
+      (parameters.accessKey !== false || !!parameters.restore)
+    // The result keeps the same user's session that another context saved with an access key
+    // during the call, such as another tab's sign-in, only for the account that the call names, or
+    // that the result holds. A call that names an organization, or `null` for none, keeps only a
+    // session of that organization. A call that names none keeps any, such as a background restore.
+    const kept = (latest: Session.Any): latest is Session.TempoIdSession => {
+      if (!keeps || !Session.tempoId(latest) || !latest.accessKey) return false
+      if (
+        parameters.organization !== undefined &&
+        latest.user?.organization?.id !== session.user?.organization?.id
+      )
+        return false
+      const wanted = parameters.account ?? session.account?.address
+      const account = latest.accessKey.account ?? latest.account?.address
+      return (
+        wanted === undefined || (!!account && Address.isEqual(account, wanted))
+      )
+    }
+    // The adoption runs the plugins' `afterSignIn` hooks where no commit follows it, as the commit would:
+    // for another user's session, which overtakes the call, and for a session that the call keeps.
+    const latest = await context.session
+      .reload({
+        hooks: (latest) =>
+          InternalSession.machines.supersedes({
+            held,
+            implicit,
+            latest,
+            renewed,
+            session,
+          }) || kept(latest),
+      })
+      .catch(() => undefined)
     if (
-      latest &&
-      latest !== held &&
-      Session.subject(latest) !== Session.subject(session)
+      InternalSession.machines.supersedes({
+        held,
+        implicit,
+        latest,
+        renewed,
+        session,
+      })
     )
       throw new SupersededError()
+    if (latest && latest !== held && kept(latest))
+      return { ...latest, upgradeAvailable: result.upgradeAvailable }
   }
   await change.commit(session)
   return { ...session, upgradeAvailable: result.upgradeAvailable }
@@ -342,7 +443,15 @@ export declare namespace getAccount {
 function holds(session: Session.Session, parameters: authorize.Options) {
   if (parameters.challenge !== undefined) return false
   if (parameters.accessKey !== undefined) return false
-  if (parameters.passkey) return false
+  // `'skip'` runs no ceremony, so it holds the session as `false` does.
+  if (parameters.passkey === true) return false
+  // A session of another organization, or of none, holds no claims of the requested one, and a
+  // session of an organization holds claims that a call naming none (`null`) leaves out.
+  if (
+    parameters.organization !== undefined &&
+    session.user?.organization?.id !== (parameters.organization ?? undefined)
+  )
+    return false
   if (parameters.account === undefined) return true
   const { account } = parameters
   return [
@@ -441,7 +550,6 @@ export async function upgradeAccount(
       ? { signer: AccessKey.toAccount(AccessKey.from(accessKey)) }
       : {}),
     accessKey,
-    addOwner: parameters.addOwner,
     chain: chainId,
     getFn: parameters.getFn ?? context.config.getFn,
   })
@@ -469,8 +577,6 @@ export async function upgradeAccount(
 
 export declare namespace upgradeAccount {
   type Parameters = {
-    /** Adds the user's cloud wallet as a second owner in the same transaction. */
-    addOwner?: 'privy' | undefined
     /** Runs the passkey's ceremony in place of `navigator.credentials.get`. */
     getFn?: AccountActions.upgrade.Options['getFn']
   }

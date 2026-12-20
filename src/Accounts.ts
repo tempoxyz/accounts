@@ -4,12 +4,16 @@
  *
  * @example
  * ```ts
- * import { Accounts, Plugin } from 'accounts'
+ * import { Accounts } from 'accounts'
+ * import { email } from 'accounts/plugins'
+ *
  * const accounts = Accounts.create({
  *   accessKey: {
  *     expiry: '1d',
  *     limits: [{ limit: '10', token: 'ousd' }],
  *   },
+ *   // The ID of the app's first-party registration. Only a first-party app signs in with `email`.
+ *   clientId: 'example-app',
  *   plugins: [email()],
  * })
  *
@@ -17,6 +21,7 @@
  * ```
  * @module
  */
+import type * as Claim from './internal/Claim.js'
 import type * as ClientAssertion from './internal/ClientAssertion.js'
 import type * as BackendHandler from './internal/handlers/Backend.js'
 import type * as ServerHandler from './internal/handlers/Server.js'
@@ -30,6 +35,7 @@ import type * as Connections from './internal/Connections.js'
 import * as Handler from './internal/Handler.js'
 import type { Dpop } from './internal/Dpop.js'
 import * as Api from './internal/Api.js'
+import * as BackendCookie from './internal/BackendCookie.js'
 import * as Callback from './internal/Callback.js'
 import * as Chains from './internal/Chains.js'
 import * as ClientId from './internal/ClientId.js'
@@ -37,7 +43,10 @@ import * as CliStore from './internal/CliStore.js'
 import type * as Core from './internal/Core.js'
 import * as Refresh from './internal/Refresh.js'
 import * as DefaultStore from './internal/DefaultStore.js'
+// The request of `session.fetch` is small, so its first call loads no chunk.
+import * as Fetch from './internal/Fetch.js'
 import * as Hint from './internal/Hint.js'
+import * as Login from './internal/Login.js'
 import * as InstanceChain from './internal/InstanceChain.js'
 import * as InternalSession from './internal/Session.js'
 import type * as KeySet from './internal/KeySet.js'
@@ -52,6 +61,7 @@ import type { viem } from './plugins/viem.js'
 import type * as React from './react/index.js'
 import * as Session from './Session.js'
 import * as SignIn from './internal/SignIn.js'
+import * as SignOut from './internal/SignOut.js'
 import type { Store } from './Store.js'
 import type * as TempoAccount from './internal/TempoAccount.js'
 
@@ -133,27 +143,6 @@ export declare namespace ChainNameInvalidError {
 }
 
 /**
- * Tempo ID lists no chain with the access key's chain ID, so the account of a `viem` client signs
- * no message or typed data on it. Sign in with an access key on a listed chain.
- */
-export class ChainUnavailableError extends Error {
-  override readonly name = 'Accounts.ChainUnavailableError'
-
-  constructor(options: ChainUnavailableError.Options) {
-    super(
-      `Tempo ID lists no chain with ID ${options.chainId}, so the account cannot sign on it. Sign in with an access key on a listed chain.`,
-    )
-  }
-}
-
-export declare namespace ChainUnavailableError {
-  type Options = {
-    /** The access key's chain ID. */
-    chainId: number
-  }
-}
-
-/**
  * `Accounts.create` or `Accounts.from` received no `clientId` outside a browser, where no page's
  * origin can serve as one.
  */
@@ -229,14 +218,15 @@ export class LocalSessionError extends Error {
 
 /**
  * A backend's `complete` received a session ID without a redirect in progress, such as a callback
- * that arrived twice, or more than 10 minutes after `start`. Start the sign-in again.
+ * that arrived twice, or more than 10 minutes after `start`, or 20 with `funding`. Start the
+ * sign-in again.
  */
 export class PendingNotFoundError extends Error {
   override readonly name = 'Accounts.PendingNotFoundError'
 
   constructor() {
     super(
-      'No sign-in in progress for this session ID, or it started more than 10 minutes ago. Start the sign-in again.',
+      'No sign-in in progress for this session ID, or it started more than 10 minutes ago, or 20 with a funding hint. Start the sign-in again.',
     )
   }
 }
@@ -283,6 +273,11 @@ export class RedirectUriRequiredError extends Error {
 export class RequestError extends Error {
   override readonly name = 'Accounts.RequestError'
   /**
+   * The pending claim of a `claim_pending` refusal, or the fresh one of a `claim_expired` refusal
+   * whose transaction expired. `Actions.account.claim` submits its signature.
+   */
+  readonly claim: Claim.Pending | undefined
+  /**
    * The OAuth error code, such as `invalid_authorization_details`, or `server_error` for a refusal
    * without a JSON body, or for a success response without one. A redirect in place of a response
    * has `redirect_refused`, and a retry meets the same redirect.
@@ -317,6 +312,7 @@ export class RequestError extends Error {
 
   constructor(options: RequestError.Options) {
     super(options.message, { cause: options.cause })
+    this.claim = options.claim
     this.code = options.code
     this.field = options.field
     this.meta = options.meta
@@ -331,6 +327,8 @@ export declare namespace RequestError {
   type Options = {
     /** The error that caused this one. */
     cause?: unknown
+    /** The pending claim that the refusal carries. */
+    claim?: Claim.Pending | undefined
     /** The OAuth `error`. */
     code: string
     /** The request field at fault. */
@@ -355,7 +353,6 @@ export declare namespace RequestError {
     | 'access_key_endpoint_failed'
     | 'access_key_pending'
     | 'access_key_taken'
-    | 'allowance_redeemed'
     | 'already_decided'
     | 'app_exists'
     | 'authorization_expired'
@@ -363,8 +360,12 @@ export declare namespace RequestError {
     | 'body_too_large'
     | 'challenge_not_permitted'
     | 'checkout_cancelled'
+    | 'claim_conflict'
+    | 'claim_expired'
+    | 'claim_pending'
     | 'config_conflict'
     | 'configurable_accounts_disabled'
+    | 'configured_passkey'
     | 'connection_mismatch'
     | 'consent_required'
     | 'cross_site_request'
@@ -374,6 +375,7 @@ export declare namespace RequestError {
     | 'employee_required'
     | 'empty_limits'
     | 'empty_scopes'
+    | 'events_expired'
     | 'expiry_exceeds_maximum'
     | 'expiry_passed'
     | 'foreign_account'
@@ -384,6 +386,7 @@ export declare namespace RequestError {
     | 'invalid_access_key_endpoint'
     | 'invalid_app'
     | 'invalid_chain'
+    | 'invalid_claim'
     | 'invalid_client'
     | 'invalid_client_attestation'
     | 'invalid_client_metadata'
@@ -401,18 +404,26 @@ export declare namespace RequestError {
     | 'invalid_resource'
     | 'invalid_scope'
     | 'invalid_session_grant'
+    | 'invalid_signature'
+    | 'invalid_sso_provider'
     | 'invalid_target'
     | 'invalid_token'
+    | 'last_owner'
     | 'limit_exceeds_maximum'
     | 'localhost_not_permitted'
     | 'logout_not_permitted'
     | 'malformed_body'
+    | 'member_exists'
     | 'missing_key'
     | 'missing_permissions'
-    | 'not_configurable'
+    | 'name_unavailable'
+    | 'organization_exists'
+    | 'organization_has_providers'
+    | 'organization_membership_required'
+    | 'organization_retired'
+    | 'organization_role_required'
     | 'origin_required'
     | 'owner_exists'
-    | 'owner_unavailable'
     | 'passkey_limit'
     | 'passkey_link_expired'
     | 'passkey_not_permitted'
@@ -433,24 +444,33 @@ export declare namespace RequestError {
     | 'relying_party_taken'
     | 'resource_exists'
     | 'scope_without_limit'
+    | 'sentinel_unavailable'
     | 'session_changed'
     | 'session_required'
     | 'sign_not_permitted'
     | 'sign_out_link_expired'
     | 'signing_key_in_use'
+    | 'sso_domain_verification_failed'
+    | 'sso_provider_exists'
+    | 'sso_required'
     | 'too_many_signing_keys'
     | 'unexpected'
     | 'unknown_allowance'
     | 'unknown_app'
     | 'unknown_code'
     | 'unknown_endpoint'
+    | 'unknown_invitation'
     | 'unknown_key'
+    | 'unknown_member'
     | 'unknown_order'
+    | 'unknown_organization'
+    | 'unknown_passkey'
     | 'unknown_realm'
     | 'unknown_resource'
     | 'unknown_screening'
     | 'unknown_session'
     | 'unknown_signing_key'
+    | 'unknown_sso_provider'
     | 'unknown_user'
     | 'unsupported_call'
     | 'unsupported_token'
@@ -458,22 +478,6 @@ export declare namespace RequestError {
     | 'upstream_unavailable'
     | 'webauthn_rejected'
     | 'webauthn_required'
-}
-
-/** A revocation of an access key that the chain holds revoked already. */
-export class RevokedError extends Error {
-  override readonly name = 'Accounts.RevokedError'
-
-  constructor(options: RevokedError.Options) {
-    super(`The access key ${options.accessKey} is already revoked.`)
-  }
-}
-
-export declare namespace RevokedError {
-  type Options = {
-    /** The access key's address. */
-    accessKey: `0x${string}`
-  }
 }
 
 /**
@@ -587,6 +591,8 @@ export type Config = {
    * sets its own `createFn`.
    */
   createFn?: PasskeyActions.register.Options['createFn'] | undefined
+  /** Millisecond clock for the local expiry of device codes. Defaults to `Date.now`. */
+  deviceCodeNow?: (() => number) | undefined
   /**
    * The DPoP key that binds the app's tokens ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)).
    * Each token request sends a proof from it, and Tempo ID issues `DPoP` tokens. Absent, the tokens
@@ -615,6 +621,12 @@ export type Config = {
    * the store.
    */
   guest?: boolean | undefined
+  /**
+   * The public issuer of Tempo ID when `url` reaches it at a different address.
+   * Sign-in and the token verifiers expect this origin in `iss`. Each DPoP proof of a request to
+   * Tempo ID names it in `htu`. Defaults to the origin of `url`.
+   */
+  issuer?: string | undefined
   /**
    * The platform capabilities of the key set that the verifiers of Tempo ID's tokens fetch, such as
    * `AccessToken.create`: a cache that instances share, and a function that keeps background work
@@ -654,7 +666,7 @@ export type Config = {
    * Absent, the tokens are for Tempo ID's origin. A sign-in's own `resource` replaces it.
    *
    * Tempo ID's own routes that take an access token, such as `GET /v1/account` and
-   * `POST /v1/access-keys/revoke`, refuse a token for a registered resource with
+   * `GET /v1/connection`, refuse a token for a registered resource with
    * [`invalid_token`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_token), also
    * one whose `aud` names Tempo ID's origin beside it. With `resource`, `account.get` and
    * `connection.get` fail, since they send the session's access token. Use an instance without
@@ -789,9 +801,7 @@ export type Accounts<
        * [configurable account](https://github.com/tempoxyz/id/blob/main/docs/configurable-accounts.md),
        * when a sign-in returns `upgradeAvailable: true`. The session's access key registers first,
        * so it keeps working. The passkey signs once. The session's account then becomes the
-       * upgraded account. A cloud wallet's own account from another chain upgrades through
-       * `Actions.account.upgrade` with `account` and `chain`. Tempo ID signs that upgrade, so no
-       * passkey signs.
+       * upgraded account.
        *
        * @throws {RequestError} When Tempo ID refuses the upgrade, with one of these `reason`
        *   values, which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md)
@@ -801,10 +811,7 @@ export type Accounts<
        *   - `foreign_account`: The account is not the user's in the app's realms.
        *   - `origin_required`: The request carries no `Origin`, such as from outside a browser, so
        *     it does not prove the app of `clientId`. Call from a page at a redirect URI of the app.
-       *   - `owner_exists`: The account is configurable already. With `addOwner`, the account holds
-       *     a cloud wallet already.
-       *   - `owner_unavailable`: With `addOwner`, the user's cloud wallet holds at least 1 USD on
-       *     its own account, or owns another account, or the realm creates none.
+       *   - `owner_exists`: The account is configurable already.
        *   - `invalid_field`: The account's passkey did not sign `accessKey`, the access key
        *     expired, no scope of the access key allows a TIP-20 transfer of 0 that registers it, or
        *     the account upgraded before the chain registered the access key.
@@ -821,13 +828,13 @@ export type Accounts<
        * @example
        * ```ts
        * import { Accounts } from 'accounts'
-       * import { email } from 'accounts/plugins'
+       * import { passkey } from 'accounts/plugins'
        *
        * const accounts = Accounts.create({
        *   clientId: 'example-app',
-       *   plugins: [email()],
+       *   plugins: [passkey()],
        * })
-       * const session = await accounts.email.signIn({ code, email: address })
+       * const session = await accounts.passkey.signIn()
        * if (session.upgradeAvailable) await accounts.account.upgrade()
        * ```
        */
@@ -880,7 +887,9 @@ export type Accounts<
      *     or `redirect.signIn`, or from a `cli:` client ID with `device.signIn`.
      *   - `webauthn_required`: A passkey owns the Tempo Account, and the call has no `passkey`,
      *     the passkey's relying party does not cover the page, or the ceremony failed, with its
-     *     error as `cause`. Pass `passkey: true`, or authorize through `redirect.signIn`.
+     *     error as `cause`. Pass `passkey: true`, or authorize through `redirect.signIn`. With
+     *     `passkey: 'skip'`, a call with an access key and without a challenge authorizes such an
+     *     account without the access key in the same request, and the session holds no access key.
      *   - `webauthn_rejected`: The assertion of the passkey step did not verify, or was spent
      *     before.
      * @throws {RequestError} When Tempo ID refuses the access key, with one of these `reason`
@@ -894,7 +903,9 @@ export type Accounts<
      *     whole number of seconds or holds milliseconds, or an `accessKey.limits` `period` is fractional, negative,
      *     or above `Number.MAX_SAFE_INTEGER` seconds. The call throws before any request, also
      *     without a Tempo ID session.
-     *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative. The call throws
+     *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
+     *     33658.
+     *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits. The call throws
      *     before any request, also without a Tempo ID session.
      *   - `empty_limits` or `empty_scopes` with status 0: `accessKey.limits` or `accessKey.scopes`
      *     is empty. The call throws before any request, also without a Tempo ID session.
@@ -908,12 +919,19 @@ export type Accounts<
      *   - `duplicate_scope` or `invalid_recipients` with status 0: Two `accessKey.scopes` name
      *     one call on a target, or `spenders` or a scope's `recipients` hold the zero address or
      *     a repeated address. The call throws before any request, also without a Tempo ID session.
+     *   - `scope_without_limit` with status 0: An `accessKey.scopes` entry names a token that
+     *     Tempo ID lists, such as pathUSD, which `accessKey.limits` leaves out. The call throws
+     *     before any request, also without a Tempo ID session.
      *   - `expiry_exceeds_maximum`, `limit_exceeds_maximum`: The access key exceeds the headless
      *     [ceiling](https://github.com/tempoxyz/id/blob/main/docs/errors.md#headless-ceiling). An
      *     app with `tempo-id:sign` has no ceiling.
      *   - `access_key_pending`: The access key has a key authorization with other limits or
      *     scopes, which the chain has not registered. Send a new access key.
      *   - `challenge_not_permitted`: The app sent a `challenge` without the `tempo-id:sign` scope.
+     *   - `organization_membership_required`: The user is not a member of `organization`, which
+     *     `meta.organization` names.
+     *   - `sso_required`: The organization in `meta.organization` requires enterprise SSO, and
+     *     the session was not created through its SSO provider.
      * @throws {RequestError} With `invalid_field`, `rate_limited`, `upstream_unavailable`, or
      *   `unexpected`, when a field is missing or malformed, or a retry later may succeed.
      * @throws {RequestError} With `server_error` and status 0, when the check of the browser's
@@ -937,6 +955,9 @@ export type Accounts<
      * loads, which the first read of the session waits for. An email, device, or redirect sign-in
      * waits for it too, and a page starts it at creation. `subscribe` calls `listener` at each
      * change, and returns the function that unsubscribes.
+     *
+     * An error of a listener at the load of the stored selection rejects no call. It reports as an
+     * uncaught exception.
      *
      * @example
      * ```ts
@@ -974,10 +995,9 @@ export type Accounts<
     connection: {
       /**
        * Ends the connection at `POST /v1/connection/disconnect`, with the session's access token:
-       * Tempo ID removes the app's consent and tokens, then revokes each live
-       * access key of it with the account's cloud wallet, the app's own and those that APIs hold.
-       * `remaining` lists each live access key that Tempo ID could not revoke, such as one of an
-       * account that only a passkey owns, which the user revokes on Tempo ID's connections page.
+       * Tempo ID removes the app's consent and tokens. It revokes no access key on the chain, so
+       * `remaining` lists each live access key of the connection, the app's own and those that
+       * APIs hold, which the user revokes on Tempo ID's connections page.
        * The instance then signs out, unless a session of another user committed during the request,
        * and keeps the user's Tempo ID session. The sign-out sends no revocation of the refresh token
        * that the disconnection revoked. A revocation of a newer one without an answer rejects
@@ -1011,7 +1031,8 @@ export type Accounts<
       /**
        * Returns the connection at `GET /v1/connection`: the app, and its live access keys, newest
        * first, with each one's `holder`, `{ kind: 'app' }`, or `{ kind: 'api', identifier, name }`
-       * for an API that holds it for the connection.
+       * for an API that holds it for the connection, and the `device` name of the device grant that
+       * approved it, or `null`.
        *
        * If Tempo ID refuses the session's live access token with `invalid_token`, and the token
        * targets Tempo ID alone, the call refreshes the tokens once and reads again. If Tempo ID
@@ -1051,18 +1072,12 @@ export type Accounts<
        * [API access keys](https://github.com/tempoxyz/id/blob/main/docs/api-access-keys.md) that
        * the API holds for it. The token verifies by its RS256 signature, `typ: at+jwt`, `iss`, an
        * `aud` of `resource` and nothing else but the `userinfo` URL, `exp`, and a `client_id` of
-       * `clientIds`. It claims each access key that
-       * the access key endpoint prepared and the token names, and otherwise, without a live access key,
-       * redeems the connection's allowance for a new one.
+       * `clientIds`. It claims each access key that the access key endpoint prepared and the token
+       * names.
        *
-       * The redemption at `POST /v1/access-keys/connect` depends on the resource's access key
-       * policy:
-       *
-       * - With an access key endpoint, the access key endpoint of `handler` prepared the access key
-       *   at the approval. The first token of the connection names it in `api_access_keys`, and
-       *   the call redeems it with the access key request's `nonce`.
-       * - Without one, the call generates a secp256k1 access key, writes its private key to the
-       *   store, and redeems the allowance for it.
+       * The access key endpoint of `handler` prepares the access key at the approval. The first
+       * token of the connection names it in `api_access_keys`, and the call redeems it at
+       * `POST /v1/access-keys/connect` with the access key request's `nonce`.
        *
        * Later calls return the stored access keys without a request. Concurrent calls of one
        * connection redeem once, since the instance serializes them, so one process serves every
@@ -1072,12 +1087,9 @@ export type Accounts<
        * does not answer Tempo ID, that refusal is `upstream_unavailable`, and the call keeps the
        * private key for the next call. A token that Tempo ID issues more than a minute after the
        * last redemption names every live access key in `api_access_keys`, so the connection drops
-       * the others, as after a revocation. Without a
-       * live access key, the call redeems the connection's allowance again. If Tempo ID refuses it
-       * with `allowance_redeemed`, the access key that the allowance delivered is live, so the call
-       * keeps the stored access keys, whatever the local clock says. If Tempo ID refuses it with
-       * `unknown_allowance` or `connection_mismatch`, the call keeps no access key that the token
-       * omits, and throws the refusal when none remains.
+       * the others, as after a revocation. If Tempo ID refuses a prepared access key with
+       * `connection_mismatch`, the call discards it. If no live access key remains, the call throws
+       * `unknown_allowance` with status 0.
        *
        * @throws {AccessToken.InvalidError} When the token does not verify, has expired, names
        *   another audience, or belongs to an app outside `clientIds`. The API responds with 401.
@@ -1090,8 +1102,6 @@ export type Accounts<
        *     scopes, which the chain has not registered. The next call sends a new one.
        *   - `access_key_taken`: Another app or connection holds the access key. The next call
        *     sends a new one.
-       *   - `allowance_redeemed`: The allowance was redeemed for another access key, or another
-       *     request signs it. Retry after a minute.
        *   - `connection_mismatch`: The `nonce` or public key of a prepared access key does not
        *     match the allowance, such as after a new approval. The call discards that access key,
        *     and redeems the next one.
@@ -1101,11 +1111,12 @@ export type Accounts<
        *   - `invalid_token`: Tempo ID refuses the token, such as a DPoP token.
        *   - `rate_limited`: Too many requests from the API or for the user. Retry later.
        *   - `unknown_allowance`: The user approved no connection, the approval expired, or the
-       *     app's grant ended. The app authorizes again.
+       *     app's grant ended. The app authorizes again. With status 0, the connection holds no live
+       *     access key, and the token names no prepared one.
        *   - `upstream_unavailable`: A service that Tempo ID depends on failed, such as the chain.
        *     The call keeps the private key that it sent. Retry later.
-       *   - `webauthn_required`: Only a passkey owns the account, which cannot approve a
-       *     connection.
+       *   - `webauthn_required`: The account's passkey did not sign the access key at the
+       *     approval. The app authorizes again.
        * @throws {RequestError} With status 0, when the issuer's key set cannot be fetched, as
        *   during an outage.
        *
@@ -1147,55 +1158,6 @@ export type Accounts<
        * ```
        */
       get: Connections.attach.ReturnType['get']
-      /**
-       * Revokes every access key of the connection on its chain at `POST /v1/access-keys/revoke`,
-       * with the API's client authentication and no user token, then deletes the connection.
-       * Returns the receipts of the revoking transactions. An access key that Tempo ID holds no
-       * longer sends none. If a revocation fails, its access key stays, and the call throws.
-       *
-       * @throws {RequestError} When Tempo ID refuses a revocation, with a `reason` that
-       *   `connections.connect` lists, such as `invalid_client`. A refusal with `unknown_key`
-       *   throws nothing, since the call counts that access key as revoked.
-       *
-       * @example
-       * ```ts
-       * import { Accounts } from 'accounts'
-       *
-       * const accounts = Accounts.create({
-       *   clientId,
-       *   clientSecret,
-       *   connections: { resource: 'https://api.example/mcp', store },
-       * })
-       * await accounts.connections.revoke({
-       *   clientId: token.clientId,
-       *   userId: token.userId,
-       * })
-       * ```
-       */
-      revoke: Connections.attach.ReturnType['revoke']
-      /**
-       * Revokes one access key of the connection on its chain, and removes it from the connection.
-       * Returns the receipt, or `null` when the connection holds no such access key, or Tempo ID
-       * holds it no longer. Throws {@link RequestError} for a refusal, as `connections.revoke`
-       * does.
-       *
-       * @example
-       * ```ts
-       * import { Accounts } from 'accounts'
-       *
-       * const accounts = Accounts.create({
-       *   clientId,
-       *   clientSecret,
-       *   connections: { resource: 'https://api.example/mcp', store },
-       * })
-       * await accounts.connections.revokeAccessKey({
-       *   accessKey: connection.accessKey.keyAuthorization.keyId,
-       *   clientId,
-       *   userId,
-       * })
-       * ```
-       */
-      revokeAccessKey: Connections.attach.ReturnType['revokeAccessKey']
     }
     /**
      * The instance's guest account: a root Tempo Account whose owner is a P256 key pair in the
@@ -1282,7 +1244,8 @@ export type Accounts<
      * once the deposit arrives. A close of the deposit page rejects with
      * `Plugins.viem.RetryClosedError`. Outside a page, with the `device` plugin, a payment above the
      * access key's limit starts a device grant for an access key whose limit adds the amount, and the
-     * access key sends again after the approval. A refusal or a failure of the grant rejects with its
+     * access key sends again after the approval. So does a payment that the chain reverts since its fee
+     * spent the rest of the limit, such as a payment of the whole limit. A refusal or a failure of the grant rejects with its
      * {@link RequestError}, such as `expired_token` for a code that the user did not approve. On a page, the payment page shows after a transfer that the
      * chain refuses for the access key, such as for its scopes or a spent limit, or for a balance
      * that is still low after the deposit. Without `account`, the session's account on the chain pays. The
@@ -1326,8 +1289,11 @@ export type Accounts<
      * neither the store nor Tempo ID. Outside a page, a payment that the access key does not send,
      * such as one above its limits, throws `Actions.account.PageRequiredError` once the access key's
      * attempt ends. A payment above what is left of a limit, which only the node knows, throws it
-     * with the node's refusal as its `cause`. A payment of an access key that the chain holds
-     * revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
+     * with the node's refusal as its `cause`. So does a call outside the access key's scopes, with
+     * a message that names the scopes. A payment of a token that the access key's limits leave out
+     * throws it without a viem transaction attempt. Without `session`, resolving the payer can
+     * first read Tempo ID.
+     * A payment of an access key that the chain holds revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
      * the node's refusal. Examples are a revocation on Tempo ID's connections page, and a device
      * whose clock is behind the chain's. On an instance without a plugin that sends a payment,
      * such as `viem`, it throws at once outside a page, with a message that names the missing plugin.
@@ -1339,6 +1305,9 @@ export type Accounts<
      * field `account`. Outside a page, a payment of a `token` that the chain does not list, which no
      * plugin sent, throws {@link RequestError} with the reason `invalid_field` and the field `token`.
      * With `challenge`, the call ignores `session`.
+     *
+     * If the signal already aborted, the call rejects with its reason before it reads the session
+     * or starts a transfer.
      *
      * @example
      * ```ts
@@ -1507,18 +1476,21 @@ export type Accounts<
        * with a proof of the nonce, as `Actions.fetch` does. The instance keeps the last nonce of
        * each API origin, so later requests send it in their first proof.
        *
-       * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
+       * If a 401 challenge has `error="invalid_token"`, the call
        * refreshes the tokens once. If another refresh replaced the refused access token, such
        * as one that started beside the request, the call sends its tokens, and rotates the refresh
        * token no more. Tempo ID did not issue those tokens since the refusal, so if the API refuses
        * them too, the call refreshes once more, and sends the request again. Without a readable
        * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refreshes them
        * too. Examples are an access token that expired at the API first, or a Tempo ID session that
-       * ended elsewhere. If the API refuses the new access token too, such as an API of another
-       * audience, later calls to that URL's origin and path with that access token return the
-       * refusal with no refresh, until the API accepts the token.
+       * ended elsewhere. A JSON body can start with a UTF-8 byte order mark, also in React Native.
+       * If the API refuses the new access token too, such as an API of another audience, later
+       * calls to that URL's origin and path with that access token return the refusal with no
+       * refresh, until the API accepts the token.
        *
-       * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
+       * A readable challenge still applies if the response body fails to decode.
+       * New tokens send the request again if its body reads twice. Examples include a string,
+       * a `Blob`, and an `ArrayBuffer`. Both a `Blob` and an `ArrayBuffer` can come from an iframe.
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *
@@ -1562,10 +1534,12 @@ export type Accounts<
        * renewal, and a failed one rejects nothing. If that revocation receives no response, such
        * as offline, the store keeps the refresh token, or the instance when the store refuses it,
        * and the next `signOut` revokes it. A call that finds no session while an authorization
-       * runs, such as `authorize` beside a sign-in, waits for it and returns its session. Makes no
-       * other request unless a hook does. If a hook throws, such as for a refused redirect
-       * callback, the call reads the saved session before it rethrows, so `session.status` is
-       * `signedIn` or `signedOut`, not `pending`.
+       * runs, such as `authorize` beside a sign-in, waits for it and returns its session. So does a
+       * call that finds no session while another instance on the store authorizes, such as another
+       * tab that renews the expired session both tabs read. That wait keeps `session.status`, such
+       * as `signedOut`. Makes no other request unless a hook does. If a hook throws, such as for a
+       * refused redirect callback, the call reads the saved session before it rethrows, so
+       * `session.status` is `signedIn` or `signedOut`, not `pending`.
        *
        * With `reauthorize`, a call that finds no session, or an expired one, authorizes the
        * browser's Tempo ID session, as `authorize` does, unless a sign-out without `everywhere`
@@ -1575,14 +1549,19 @@ export type Accounts<
        * one call, so they send one authorization, and each returns its session. A call with an
        * object or a function runs its own authorization. `true` uses the instance's `accessKey`.
        * An object passes the parameters of `authorize`, and a function runs as the authorization.
+       * The instance's own authorization runs no passkey prompt: it passes `passkey: 'skip'` unless
+       * the object names `passkey`. A passkey-owned account then restores without an access key,
+       * and its passkey signs each later request. An instance with its own `accessKey` also restores
+       * an expired session without an access key. Only an expired access key that the sign-in alone
+       * named renews: the renewal needs the passkey, so Tempo ID refuses it, and the status becomes
+       * `signedOut`.
        * If an authorization runs, it spans the restore, so `session.status` is `pending`
        * throughout, or `reauthorizing` with the expired session. If no authorization can run, as
-       * the next paragraph describes, the status keeps its value, such as `signedOut`. If another
-       * instance on the store authorizes then, such as another tab, the call waits for its session.
-       * The result holds no `upgradeAvailable`. A function can call `authorize` itself to read it.
+       * the next paragraph describes, the status keeps its value, such as `signedOut`. The result
+       * holds no `upgradeAvailable`. A function can call `authorize` itself to read it.
        *
        * With `true` or an object, a refusal that only an interactive sign-in resolves
-       * (`upgrade_required` or `webauthn_required`) returns `undefined`, so the page shows its
+       * (`sso_required`, `upgrade_required`, or `webauthn_required`) returns `undefined`, so the page shows its
        * sign-in. A third-party client ID, such as an origin, also returns `undefined`, with no
        * authorization request, since it signs in only on an approval page. So does an instance
        * outside a browser without `redirectUri`, such as a CLI's. Tempo ID accepts no redirect URI
@@ -1604,7 +1583,10 @@ export type Accounts<
        * Tempo ID or SIWE session that its session cookie names, after a refresh if its access token
        * expires within 30 seconds. Without that session, and with the plugin's `accessToken`, it
        * returns the session of the access token in the `Authorization` header. Returns `undefined`
-       * without either. `method` names how the user signed in.
+       * without either. A refresh of the cookie's session that Tempo ID refuses at each read, such
+       * as with `invalid_dpop_proof`, also returns `undefined`, and a request timeout or a rate
+       * limit throws.
+       * `method` names how the user signed in.
        *
        * @throws {RequestError} On the callback's page of a redirect sign-in, when the callback
        *   carries no valid code, or the token endpoint refuses the code, with the codes that
@@ -1683,8 +1665,9 @@ export type Accounts<
        * subscribes, so the status leaves `pending` with no other call. A `session.get` in that code
        * reads first. The load runs no restore hook, so an instance with a plugin that restores, such
        * as `redirect` without `open`, loads nothing at a subscription, and its status leaves `pending` at the
-       * page's `session.get`. If the store rejects the read, or the saved session's access key
-       * expired, the status stays `pending`.
+       * page's `session.get`. If the store rejects the read, the status stays `pending`. If the
+       * saved session's access key expired, the status is `signedOut`, and the store keeps the
+       * session for a `session.get` with `reauthorize` to renew.
        *
        * @example
        * ```ts
@@ -1747,6 +1730,13 @@ export type Accounts<
      * their session at once, also a tab whose store is local, such as `Store.memory`, which then
      * empties its own copy, since the logout revoked its tokens too.
      *
+     * With `everywhere` and `returnTo`, the logout also starts the session handoff of the next
+     * sign-in, which returns to `returnTo`. The call resolves with its sign-in page as `signInUrl`.
+     * A page passes it to `redirect.login`, which then loads the sign-in page with no redirect
+     * through Tempo ID's origin. A call that joins a sign-out in progress, such as a second click of
+     * a sign-out button, resolves with the same sign-in page. Only one call of the browser at a time
+     * sends `returnTo`, since each start replaces the handoff cookie of a concurrent one.
+     *
      * Outside a page, the sign-out rejects when Tempo ID does not answer the revocation. It also
      * rejects when a refresh in progress had an attempt that received no answer, since that
      * refresh may have rotated the token, so the sign-out does not revoke it. A refresh waits at most 25 seconds
@@ -1781,12 +1771,49 @@ export type Accounts<
      *
      * // Signs out of every app on the user's Tempo ID session.
      * await accounts.signOut({ everywhere: true })
+     *
+     * // With the `redirect` plugin, signs out everywhere and loads the next sign-in at once.
+     * const { signInUrl } = await accounts.signOut({
+     *   everywhere: true,
+     *   returnTo: window.location.href,
+     * })
+     * accounts.redirect.login({ signInUrl })
      * ```
      */
-    signOut: (parameters?: {
-      /** Whether the user's Tempo ID session ends too, for a first-party app. Defaults to `false`. */
-      everywhere?: boolean | undefined
-    }) => Promise<void>
+    signOut: <
+      const parameters extends
+        | {
+            /** Whether the user's Tempo ID session ends too, for a first-party app. Defaults to `false`. */
+            everywhere?: boolean | undefined
+            /**
+             * The page that the next sign-in returns to, on an enabled first-party app's origin. With
+             * `everywhere`, the logout also starts that sign-in's session handoff, and the call
+             * resolves with its sign-in page. Absent, the logout starts none.
+             */
+            returnTo?: string | undefined
+          }
+        | undefined = undefined,
+    >(
+      parameters?: parameters,
+    ) => Promise<
+      // Each member of a union of parameters decides its own result.
+      parameters extends undefined
+        ? void
+        : 'returnTo' extends keyof parameters
+          ?
+              | {
+                  /**
+                   * The sign-in page that the logout started for `returnTo`, which
+                   * `redirect.login` loads at once. A call that joins a sign-out in progress
+                   * receives the page of that sign-out's logout. Absent for a Tempo ID without a
+                   * site proxy, or for a logout that started no handoff.
+                   */
+                  signInUrl?: string | undefined
+                }
+              // A `returnTo` that the type leaves optional or `undefined` can resolve `undefined`.
+              | (parameters extends { returnTo: string } ? never : undefined)
+          : void
+    >
     /**
      * Selects the instance's chain, which `config.chainId` then returns, and saves the selection to
      * `store`, so a later load starts on it. Every sign-in, client, and deposit then uses that
@@ -2018,9 +2045,11 @@ export declare namespace from {
  * @throws {Error} For a plugin whose `id` is a member of every instance: `account`, `authorize`,
  *   `chain`, `config`, `connection`, `connections`, `handler`, `session`, `signOut`, or
  *   `switchChain`.
+ * @throws {Error} For a `handler.basePath` that does not start with `/`, or changes when a URL
+ *   parses it.
  * @throws {Error} With `connections.metadata`, for `clientAssertion`, `clientId`, or
  *   `clientSecret`, for a `connections.resource` with a query or a fragment, and for a `basePath`
- *   that does not start with `/` or sits inside `/.well-known/oauth-protected-resource`.
+ *   that sits inside `/.well-known/oauth-protected-resource`.
  * @throws {Error} For `handler.relay` without the `relay` plugin in `plugins`.
  *
  * @example
@@ -2081,6 +2110,26 @@ export function create<
   if (store_option === false) delete merged.store
   else if (store_option) merged.store = store_option
   else merged.store ??= CliStore.get(merged.clientId)
+  // A `private` store, such as `Store.file` or the `expo` preset's, keeps the session across runs,
+  // and the tokens refresh only with the DPoP key that bound them. A DPoP key of the process, such as
+  // the `dpop` plugin's without a store outside a browser, would leave the next run a session that
+  // it cannot refresh.
+  if (merged.store?.private && merged.dpop?.lifetime === 'process')
+    throw new TypeError(
+      "Conflicting options: the `dpop` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a `cli:` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as `dpop({ store: Store.file() })` for a `cli:` client ID.",
+    )
+  // The router compares each request's parsed `pathname` with paths that join `basePath` as text.
+  // A `basePath` without a leading `/` would join the host. A `basePath` that parsing changes,
+  // such as one with a `..` segment, would match no request.
+  const base = (handlerOptions.basePath ?? Handler.basePath).replace(/\/+$/, '')
+  if (base && !base.startsWith('/'))
+    throw new Error(
+      `Invalid \`handler.basePath\`: ${base} does not start with /. Use a \`basePath\` that starts with /, such as /api.`,
+    )
+  if (new URL(`http://localhost${base}/`).pathname !== `${base}/`)
+    throw new Error(
+      `Invalid \`handler.basePath\`: ${base} changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.`,
+    )
   // An API that Tempo ID discovers authenticates as the app of the document that the handler
   // serves, with the document's key. The signer loads at its first call, so a page's bundle holds
   // no signing code.
@@ -2098,23 +2147,16 @@ export function create<
         `Invalid \`connections.resource\`: ${connectionsOptions.resource} holds a query or a fragment, which Tempo ID discovers no resource with. Remove them.`,
       )
     const resource = new URL(connectionsOptions.resource)
-    // The paths join the origin as text, so a `basePath` without a leading `/` would join the
-    // host. A `basePath` inside the metadata's path would share a path with the metadata.
-    const base = (handlerOptions.basePath ?? Handler.basePath).replace(
-      /\/+$/,
-      '',
-    )
-    if (
-      (base && !base.startsWith('/')) ||
-      `${base}/`.startsWith('/.well-known/oauth-protected-resource/')
-    )
+    // A `basePath` inside the metadata's path would share a path with the metadata.
+    if (`${base}/`.startsWith('/.well-known/oauth-protected-resource/'))
       throw new Error(
-        `Invalid \`handler.basePath\`: ${base} does not start with /, or sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.`,
+        `Invalid \`handler.basePath\`: ${base} sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.`,
       )
     merged.clientId = `${resource.origin}${base}/client.json`
     // Tempo ID accepts only its issuer as the audience, so an instance that reaches it at another
     // address signs for `connections.issuer`.
-    const issuer = connectionsOptions.issuer
+    const issuer = connectionsOptions.issuer ?? merged.issuer
+    if (issuer) merged.issuer = issuer
     merged.clientAssertion = async (context) =>
       (await import('./internal/ClientAssertion.js')).sign({
         ...context,
@@ -2254,8 +2296,10 @@ export function create<
         onLoggedOut,
         onLogoutUnknown,
         onRevoked,
+        onSignInUrl,
         pending = [],
         restored,
+        returnTo,
         unrevoked,
       } = options
       /** Revokes `refreshToken`, and returns the error when Tempo ID sent no answer. */
@@ -2341,15 +2385,21 @@ export function create<
           })
         try {
           const response = await Api.post(config, '/v1/auth/logout', {
-            json: {},
+            json: returnTo ? { return_to: returnTo } : {},
             signal: controller.signal,
           }).catch((error: unknown) => {
             throw unanswered(error)
           })
-          await Api.json(response).catch((error: unknown) => {
+          const body = await Api.json(response).catch((error: unknown) => {
             if (controller.signal.aborted) throw unanswered(error)
             throw error
           })
+          // A Tempo ID without a site proxy, or one that refuses the start as a loop, names no page.
+          const signInUrl =
+            body && typeof body === 'object' && 'sign_in_url' in body
+              ? body.sign_in_url
+              : undefined
+          if (typeof signInUrl === 'string') onSignInUrl?.(signInUrl)
         } catch (error) {
           // Only a refusal, which Tempo ID sends before it ends the session, or a refused redirect,
           // leaves the session and its tokens. A logout without an answer, or with a server error,
@@ -2397,7 +2447,9 @@ export function create<
     session.status.subscribe((status) => {
       if (status.status === 'signedIn')
         document.cookie = Hint.serialize({ cookie })
-      if (status.status === 'signedOut' && !session.get())
+      // A restore that finds the access key expired removes it too, as a read that empties the
+      // session does, though the store keeps the session for a renewal.
+      if (status.status === 'signedOut' && (!session.get() || session.lapsed()))
         document.cookie = Hint.expire({ cookie })
     })
     // A sign-out or a read after that expiry empties the held session, and the status stays
@@ -2417,16 +2469,19 @@ export function create<
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
   let exchanging: Promise<Session.Any | undefined> | undefined
 
+  const signOuts = SignOut.create()
+
   const context: Plugin.Context = {
     accessKey,
     defaultAccessKey: () =>
       accessKey_option === undefined && merged.account !== false
-        ? defaultAccessKey()
+        ? AccessKey_internal.defaultAccessKey()
         : undefined,
     chain: {
       configured: chain.configured,
       get: chain.get,
       load: chain.load,
+      stored: chain.stored,
       subscribe: chain.subscribe,
     },
     challenge() {
@@ -2441,6 +2496,7 @@ export function create<
       authorize: session.authorize,
       change: session.change,
       discard: session.discard,
+      emptied: session.emptied,
       ended: session.ended,
       exclusive: session.exclusive,
       get: session.get,
@@ -2453,6 +2509,8 @@ export function create<
         return loaded
       },
       name,
+      reads: session.reads,
+      recover: (options) => recover(options),
       // A refresh after a refusal joins a refresh in progress, and `session.accessToken` joins it,
       // so the tokens rotate once. If the joined refresh resolves with the refused refresh token,
       // such as a margin refresh that returned stored tokens or a refresh that committed them
@@ -2499,21 +2557,11 @@ export function create<
       rotations: session.rotations,
       settled: session.settled,
       signedOut: session.signedOut,
+      signOutVersion: signOuts.version,
       status: session.status,
+      stored: session.stored,
+      unmark: session.unmark,
     },
-  }
-
-  const namespaces: Record<string, unknown> = {}
-  for (const plugin of plugins) {
-    // An own property, so an ID such as `__proto__` names a namespace and sets no prototype.
-    if (plugin.actions)
-      Object.defineProperty(namespaces, plugin.id, {
-        configurable: true,
-        enumerable: true,
-        value: plugin.actions(context),
-        writable: true,
-      })
-    plugin.setup?.(context)
   }
 
   // The result of a refresh after a refusal: the session, and whether Tempo ID issued tokens to a
@@ -2744,8 +2792,7 @@ export function create<
         basePath: handlerOptions.basePath,
         metadata: metadata && {
           ...metadata,
-          authorizationServer:
-            connectionsOptions?.issuer ?? new URL(config.url).origin,
+          authorizationServer: Api.issuer(config),
           chainId: config.chainId,
           clientId: config.clientId,
           resource: connectionsOptions.resource,
@@ -2922,9 +2969,18 @@ export function create<
       return promise
     }
     // A refresh whose request read the access token no earlier adopts only tokens that this
-    // request's refresh would adopt too, so the refusal joins it.
+    // request's refresh would adopt too, so the refusal joins it. Each entry reads later than the
+    // entries before it, so a binary search finds the first one, and a burst of refusals costs
+    // no scan of every entry.
     const entries = recovering.get(refusedToken) ?? []
-    const joined = entries.find((entry) => requestedAt <= entry.requestedAt)
+    let low = 0
+    let high = entries.length
+    while (low < high) {
+      const middle = (low + high) >>> 1
+      if (entries[middle]!.requestedAt < requestedAt) low = middle + 1
+      else high = middle
+    }
+    const joined = entries[low]
     if (joined) return joined.promise
     // The pending refresh can adopt tokens that another context received before this request read
     // its access token. After it, this refresh keeps the tokens that Tempo ID issued after the
@@ -2965,16 +3021,14 @@ export function create<
             if (accessToken === undefined) return followed
             const entry = { promise: followed, requestedAt: Date.now() }
             const remove = () => {
-              const rest = (recovering.get(accessToken) ?? []).filter(
-                (other) => other !== entry,
-              )
-              if (rest.length > 0) recovering.set(accessToken, rest)
-              else recovering.delete(accessToken)
+              const rest = recovering.get(accessToken) ?? []
+              const index = rest.indexOf(entry)
+              if (index !== -1) rest.splice(index, 1)
+              if (rest.length === 0) recovering.delete(accessToken)
             }
-            recovering.set(accessToken, [
-              ...(recovering.get(accessToken) ?? []),
-              entry,
-            ])
+            const list = recovering.get(accessToken) ?? []
+            list.push(entry)
+            recovering.set(accessToken, list)
             followed.then(remove, remove)
             return followed
           })
@@ -2986,14 +3040,31 @@ export function create<
         return result
       })
       .finally(() => {
-        const rest = (recovering.get(refusedToken) ?? []).filter(
-          (entry) => entry.promise !== promise,
-        )
-        if (rest.length > 0) recovering.set(refusedToken, rest)
-        else recovering.delete(refusedToken)
+        // An entry that awaits the entry before it settles after it, so the search ends at the first
+        // entry.
+        const rest = recovering.get(refusedToken) ?? []
+        const index = rest.findIndex((entry) => entry.promise === promise)
+        if (index !== -1) rest.splice(index, 1)
+        if (rest.length === 0) recovering.delete(refusedToken)
       })
-    recovering.set(refusedToken, [...entries, { promise, requestedAt }])
+    entries.push({ promise, requestedAt })
+    recovering.set(refusedToken, entries)
     return promise
+  }
+
+  // The plugins start after every member of `context` holds its value, so an `actions` or a
+  // `setup` callback that calls one, such as `session.recover`, reads no member before it.
+  const namespaces: Record<string, unknown> = {}
+  for (const plugin of plugins) {
+    // An own property, so an ID such as `__proto__` names a namespace and sets no prototype.
+    if (plugin.actions)
+      Object.defineProperty(namespaces, plugin.id, {
+        configurable: true,
+        enumerable: true,
+        value: plugin.actions(context),
+        writable: true,
+      })
+    plugin.setup?.(context)
   }
 
   /**
@@ -3333,11 +3404,6 @@ export function create<
         (await connections()).connect(parameters),
       get: async (parameters: Connections.create.get.Options) =>
         (await connections()).get(parameters),
-      revoke: async (parameters: Connections.create.get.Options) =>
-        (await connections()).revoke(parameters),
-      revokeAccessKey: async (
-        parameters: Connections.create.revokeAccessKey.Options,
-      ) => (await connections()).revokeAccessKey(parameters),
     },
     handler: {
       async authenticate(
@@ -3368,6 +3434,8 @@ export function create<
     pay: async (
       options: AccountActions.pay.Parameters & Pick<Payment.Payment, 'session'>,
     ) => {
+      if (options.signal?.aborted) throw aborted(options.signal)
+
       const { session: fixed, ...parameters } = options
       // The payment shows the preloaded frame, or loads its own, so a preload that waits loads none.
       payPreloadGeneration += 1
@@ -3758,19 +3826,26 @@ export function create<
                 (error: unknown) => Api.unloaded(error, { noun: 'payment' }),
               )
               Payment.token(parameters.token, { chainId })
-              if (fixed || !current) return sent
-              const live = [
-                current.accessKey,
-                ...(current.accessKeys ?? []),
-              ].some(
-                (entry) =>
-                  entry &&
-                  Number(entry.chainId) === chainId &&
-                  AccessKey_internal.held(entry) &&
-                  !AccessKey_internal.expired(entry),
+              const session = fixed ?? current
+              if (!session) return sent
+              const key = [
+                session.accessKey,
+                ...(session.accessKeys ?? []),
+              ].find((entry) => entry && Number(entry.chainId) === chainId)
+              if (
+                !key ||
+                !AccessKey_internal.held(key) ||
+                AccessKey_internal.expired(key) ||
+                key.account.toLowerCase() !== account.toLowerCase()
               )
-              if (!live) throw new AccessKeyRequiredError()
-              return sent
+                throw new AccessKeyRequiredError()
+              if (Payment.limited(key, { chainId, token: parameters.token }))
+                return sent
+              const AccountActions = await loadActions()
+              throw new AccountActions.PageRequiredError({
+                payment: true,
+                token: false,
+              })
             })
           : attempt
       // Attach a rejection handler synchronously before awaiting the lazy chunk so a fast plugin
@@ -3853,17 +3928,10 @@ export function create<
               .finally(() => signal.removeEventListener('abort', abort))
           })
         }
-        // Capture the active or renewing session before loading the fetch action so a renewal or
-        // sign-in that commits during the chunk load cannot supply another user's or audience's
-        // token to this request.
+        // Capture the active or renewing session at the call, so a renewal or sign-in that commits
+        // during the read of the store cannot supply another user's or audience's token to this
+        // request.
         const captured = context.session.renewing() ?? context.session.get()
-        // Load the fetch action before selecting an access token so a slow first chunk load cannot
-        // age a near-expiry token before the request leaves.
-        const Actions = await until(
-          import('./internal/Actions.js').catch((error: unknown) =>
-            Api.unloaded(error, { noun: 'request' }),
-          ),
-        )
         // The refresh beside the request, for an access token that expires within 30 seconds.
         let beside: Promise<Session.Any | undefined> | undefined
         const initial = await until(
@@ -3990,16 +4058,15 @@ export function create<
             return response
           // When the resend read its token, for the refresh after a refusal of it.
           const renewedAt = Date.now()
-          await response.body?.cancel()
+          void response.body?.cancel().catch(() => undefined)
           // The check of this call's own refresh starts before the resend, so a success of the API
           // with the token while the resend waits ends it unrecorded. A token that another call
-          // replaced during the cancel starts no check, so it never replaces the record of the
-          // newer token.
+          // replaced starts no check, so it never replaces the record of the newer token.
           const finish =
             refreshed && context.session.get()?.accessToken === renewed
               ? refused.check(key, renewed)
               : undefined
-          const resent = await Actions.fetch(config, {
+          const resent = await Fetch.fetch(config, {
             ...request,
             accessToken: renewed,
             nonces,
@@ -4042,7 +4109,7 @@ export function create<
           return resent
         }
 
-        const response = await Actions.fetch(config, {
+        const response = await Fetch.fetch(config, {
           ...request,
           accessToken: token,
           nonces,
@@ -4121,12 +4188,12 @@ export function create<
               if (loaded) return loaded
               if (await context.session.settled())
                 return await context.session.load()
-              // If another instance on the store authorizes, such as another tab, the read waits for
-              // its session in the authorization's Web Lock, as a read that authorizes does. The
-              // check follows the read of the store, as the lock's request does there. A signed-out
-              // instance waits for no other authorization, so its status stays `signedOut`.
+              // If another instance on the store authorizes, such as another tab that renews the
+              // expired session both tabs restore, the read waits for its session in the
+              // authorization's Web Lock, as a read that authorizes does. The check follows the read
+              // of the store, as the lock's request does there. A signed-out instance waits for no
+              // other authorization, so its status stays `signedOut`.
               if (
-                !unauthorized ||
                 (session.actor !== undefined &&
                   InternalSession.machines.declined(
                     session.actor.getSnapshot(),
@@ -4134,16 +4201,21 @@ export function create<
                 !(await session.contended())
               )
                 return undefined
-              return await context.session.authorize(() =>
-                context.session.load(),
-              )
+              if (unauthorized)
+                return await context.session.authorize(() =>
+                  context.session.load(),
+                )
+              // A first-party read is no authorization, so its wait keeps the status, such as
+              // `signedOut` for a visitor who never signed in, and a React decline holds.
+              await session.waitAuthorization()
+              return await context.session.load()
             }
 
-            const fn = (() => {
-              if (typeof reauthorize === 'function')
-                return () => session.delegate(reauthorize)
+            // The instance's own authorization, with the parameters of `reauthorize`. With `keep`, a
+            // refusal for a missing Tempo ID session keeps the held session.
+            const authorizeWith = (keep: boolean) => {
               const authorizeParameters =
-                reauthorize === true ? {} : reauthorize
+                typeof reauthorize === 'object' ? reauthorize : {}
               return async () => {
                 const change = context.session.change({ restore: true })
                 const Core = await loadCore().catch((error: unknown) =>
@@ -4156,8 +4228,15 @@ export function create<
                   await change.check()
                 }
                 const authorized = await Core.runAuthorize(context, {
+                  // A restore runs no passkey prompt, so a passkey-owned account restores without
+                  // an access key, and its passkey signs each later request. Only the renewal of an
+                  // access key that the sign-in alone named runs no skip, so Tempo ID refuses it,
+                  // and the visitor signs in again.
+                  passkey: 'skip',
                   ...authorizeParameters,
                   change,
+                  keep,
+                  restore: true,
                   renew:
                     accessKey_option === undefined && merged.account !== false,
                 }).catch((error: unknown) => {
@@ -4172,7 +4251,11 @@ export function create<
                 const { upgradeAvailable: _, ...next } = authorized
                 return next
               }
-            })()
+            }
+            const fn =
+              typeof reauthorize === 'function'
+                ? () => session.delegate(reauthorize)
+                : authorizeWith(false)
 
             // A sign-out without `everywhere`, in this instance or in another tab, stops the
             // authorization, so a signed-out instance holds no authorization, and its status stays
@@ -4191,10 +4274,30 @@ export function create<
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {
               await restore(() => session.delegate(runRestore))
+              // A page that returns from Tempo ID's sign-in holds the state of its handoff, and only
+              // the authorization takes that sign-in's session. So it runs over a saved session and
+              // the sign-out mark, or each load of the page would start the sign-in again.
+              // Only a Tempo ID with a site receives the states, as `Core.runAuthorize` reads them.
+              const handoff =
+                Object.keys(Login.header(context.config.url)).length > 0
               const loaded = await context.session.load()
-              if (loaded) return loaded
+              if (loaded) {
+                if (!handoff) return loaded
+                // The instance's own authorization takes the handoff's session, also for a function
+                // `reauthorize`, whose refusal could not keep the saved session. A stale state, whose
+                // sign-in Tempo ID no longer holds, keeps the saved session. A sign-out or another
+                // sign-in that overtakes the authorization still wins, so the fallback reads the
+                // current session, not the one loaded before.
+                const next = await authorizeWith(true)().catch(
+                  (error: unknown) => {
+                    if (error instanceof SupersededError) throw error
+                    return undefined
+                  },
+                )
+                return next ?? (await context.session.load())
+              }
               // The mark is read after the restore, so a sign-out during a slow hook still applies.
-              if (await session.signedOut()) return undefined
+              if (!handoff && (await session.signedOut())) return undefined
               return await fn()
             })
           })
@@ -4227,8 +4330,9 @@ export function create<
           // subscribes, where a page's own `session.get` reads first. The load runs no restore hook,
           // such as a redirect's callback, which only `session.get` completes and reports, so an
           // instance with one loads nothing here. A failed read keeps `pending`, as `session.get`
-          // does. An expired access key keeps its session in the store and the status `pending`.
-          // The page's `session.get` then renews it inside an authorization, with no `signedOut`.
+          // does. An expired access key keeps its session in the store, and the status shows
+          // `signedOut`, as at an expiry in an open page. A `session.get` with `reauthorize` then
+          // renews it, and the status moves to `reauthorizing` with no `pending` between.
           if (!restores)
             queueMicrotask(() => {
               session.hydrate()
@@ -4238,8 +4342,15 @@ export function create<
       },
       subscribe: session.subscribe,
     },
-    signOut: (parameters?: NonNullable<Parameters<Accounts['signOut']>[0]>) =>
-      signOut({ everywhere: parameters?.everywhere }),
+    // The type returns `void` without `returnTo`, so the result is a superset of each case.
+    signOut: ((parameters?: {
+      everywhere?: boolean | undefined
+      returnTo?: string | undefined
+    }) =>
+      signOut({
+        everywhere: parameters?.everywhere,
+        returnTo: parameters?.returnTo,
+      })) as Accounts['signOut'],
     switchChain,
   }
 
@@ -4280,10 +4391,10 @@ export function create<
     if (!keeps(session.get())) return
     void session
       .exclusive(async (hold) => {
-        const [latest, stored] = await Promise.all([
-          session.reload(),
-          chain.stored(),
-        ])
+        const [, stored] = await Promise.all([session.reload(), chain.stored()])
+        // A sign-out can end the session after the reload, while the stored chain reads, so the
+        // checks read the session that the instance holds now, with no await before the change.
+        const latest = session.get()
         // A guest session holds its own account, which no read replaces.
         if (!latest || Session.guest(latest) || !keeps(latest)) return
         if (stored !== chainId) return
@@ -4551,29 +4662,47 @@ export function create<
   async function signOut(
     options: {
       everywhere?: boolean | undefined
+      returnTo?: string | undefined
       revoked?: string | undefined
     } = {},
-  ) {
+  ): Promise<{ signInUrl?: string | undefined } | undefined> {
     // Tempo ID refuses the logout from any other app's origin. The check runs first, so a refused
     // call ends no session.
     if (options.everywhere && ClientId.thirdParty(config.clientId))
       throw new EverywhereNotAllowedError()
     discardPay()
+    // A handoff state from before the sign-out belongs to no later sign-in, so no restore
+    // authorizes it over the signed-out mark.
+    // `Login.read` returns no cookie where the context has no cookie access, such as a sandboxed frame.
+    for (const { name } of BackendCookie.logins(Login.read()))
+      document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
-    const before = (async () => {
-      for (const plugin of plugins) await plugin.hooks?.beforeSignOut?.(context)
-    })()
-    before.catch(() => undefined)
-    // The hooks settle before `signOut` settles, also when the session's sign-out rejects.
+    signOuts.start()
     try {
-      await session.signOut(options)
-    } catch (error) {
-      await before.catch(() => undefined)
-      throw error
+      const before = (async () => {
+        for (const plugin of plugins)
+          await plugin.hooks?.beforeSignOut?.(context)
+      })()
+      before.catch(() => undefined)
+      // The hooks settle before `signOut` settles, also when the session's sign-out rejects. A call
+      // that joins a sign-out in progress receives the sign-in page of its logout.
+      // The function catches a synchronous throw too, so the hooks settle before it rejects.
+      const signInUrl = await (async () => session.signOut(options))().catch(
+        async (error: unknown) => {
+          await before.catch(() => undefined)
+          throw error
+        },
+      )
+      await before
+      for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
+      // Without `returnTo`, the call resolves `undefined`, as its type states. An empty one names no
+      // page, and resolves an object without `signInUrl`.
+      if (options.returnTo === undefined) return undefined
+      return signInUrl ? { signInUrl } : {}
+    } finally {
+      signOuts.finish()
     }
-    await before
-    for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
   }
 
   // `pay.preload` loads the frame that the next `pay` of the payment takes.
@@ -4948,17 +5077,6 @@ export type SessionGet<
     parameters?: Core.getSession.Parameters,
   ) => Promise<Session.Of<plugins, guest> | undefined>)
 
-/**
- * Returns the access key of each sign-in of an instance without `accessKey`. A function, since a
- * module that imports `AccessKey` first evaluates this module before `AccessKey`'s constants.
- */
-function defaultAccessKey(): Permissions {
-  return {
-    expiry: AccessKey_internal.defaultExpiry,
-    limits: [{ limit: '5', token: 'ousd' }],
-  }
-}
-
 /** Where Tempo ID runs unless `create` receives a `url`. */
 const defaultUrl = 'https://id.tempo.xyz'
 
@@ -5081,6 +5199,10 @@ function interactiveRefusal(error: unknown) {
 /** The reasons of a refusal that only an interactive sign-in resolves, which `session.get` returns as no session. */
 const interactive = new Set<RequestError.Reason>([
   // `rejected` also covers an app's registration or scope, which no sign-in resolves, so it throws.
+  // A renewal refused for an organization that the user left leaves them signed out, so the page
+  // shows its sign-in.
+  'organization_membership_required',
+  'sso_required',
   'upgrade_required',
   'webauthn_required',
 ])

@@ -12,6 +12,7 @@ import { TokenId } from 'ox/tempo'
 import { decodeFunctionData, formatUnits, type Hex, type Transport } from 'viem'
 import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
+import { RequestError } from '../../Accounts.js'
 import * as FeeAllowance from '../FeeAllowance.js'
 
 /** What a failure needs before its transaction can send again. */
@@ -172,6 +173,8 @@ export function create(): create.ReturnType {
   /** Returns the node's error of a refusal that the transport marked, or `undefined` without one. */
   function refusal(error: unknown) {
     if (!marked(error)) return undefined
+    const name = bare(error)
+    if (name) return { errorName: name }
     return ExecutionError.from(error as Error)
   }
 
@@ -569,6 +572,34 @@ export declare namespace attempt {
 }
 
 /**
+ * Returns the error name of the node's bare refusal in `error` or its causes, or `undefined` for
+ * another error, such as a refusal with revert data. The node's transaction pool refuses a raw
+ * transaction with the bare name of the error and no revert data, such as `SpendingLimitExceeded`
+ * for a fee that the limit of the fee token lacks.
+ *
+ * @example
+ * ```ts
+ * const name = Retry.bare(error) // 'SpendingLimitExceeded'
+ * ```
+ */
+export function bare(error: unknown): keyof typeof kinds | undefined {
+  if (ExecutionError.from(error as Error).errorName in kinds) return undefined
+  const seen = new Set<unknown>()
+  for (
+    let cause: unknown = error;
+    cause && typeof cause === 'object' && !seen.has(cause);
+    cause = (cause as { cause?: unknown }).cause
+  ) {
+    seen.add(cause)
+    const details = (cause as { details?: unknown }).details
+    if (typeof details !== 'string') continue
+    const name = details.trim()
+    if (Object.hasOwn(kinds, name)) return name as keyof typeof kinds
+  }
+  return undefined
+}
+
+/**
  * Returns the amount and token of the call that `error` refused for a spent limit, which Viem's
  * `AccessKeySpendingLimitExceededError` holds in the error or its causes. Returns `null` for that
  * error without both, such as a refusal of the fee payment.
@@ -742,7 +773,7 @@ export declare namespace counted {
 /**
  * Returns whether the call of `options.parameters` sends at most the whole limit of its token in
  * `limits`, with `options.fees` on top, which a new access key with the same limits can send.
- * Returns `undefined` for a call without a `bigint` `amount` and the address of a limited token.
+ * Returns `undefined` for a call without a `bigint` `amount` and the ID or address of a limited token.
  *
  * @example
  * ```ts
@@ -758,9 +789,20 @@ export function within(
   const { fees = 0n, parameters } = options
   if (!parameters || typeof parameters !== 'object') return undefined
   const { amount, token } = parameters as { amount?: unknown; token?: unknown }
-  if (typeof amount !== 'bigint' || typeof token !== 'string') return undefined
-  if (!Address.validate(token, { strict: false })) return undefined
-  const entry = limits?.find((limit) => Address.isEqual(limit.token, token))
+  if (typeof amount !== 'bigint') return undefined
+  const address = (() => {
+    if (typeof token === 'string' && Address.validate(token, { strict: false }))
+      return token
+    if (typeof token !== 'bigint') return undefined
+    try {
+      return TokenId.toAddress(token)
+    } catch {
+      // An action can name a value outside the range of token IDs.
+      return undefined
+    }
+  })()
+  if (!address) return undefined
+  const entry = limits?.find((limit) => Address.isEqual(limit.token, address))
   if (!entry) return undefined
   return amount + fees <= BigInt(entry.limit)
 }
@@ -780,10 +822,13 @@ export declare namespace within {
 /**
  * Returns the amount that a new access key's limit adds to the old limit of the token of `spend`,
  * which a spending limit refused. A new access key holds no spend, so only the whole limit decides.
+ * A spend above the whole limit leaves the old limit for the fee, so with `band` the raise adds the part
+ * of the fee allowance that the old limit lacks.
  *
  * | `within`    | `band`  | Returns                            |
  * | ----------- | ------- | ---------------------------------- |
- * | `false`     | any     | `spend`                            |
+ * | `false`     | `false` | `spend`                            |
+ * | `false`     | `true`  | `spend` and the allowance beyond `limits` |
  * | `true`      | `true`  | {@link fees} of the token of `spend` |
  * | `true`      | `false` | `undefined`                        |
  * | `undefined` | any     | `undefined`                        |
@@ -795,8 +840,16 @@ export declare namespace within {
  * ```
  */
 export function raise(spend: Spend, options: raise.Options): Spend | undefined {
-  const { band, within } = options
-  if (within === false) return spend
+  const { band, limits, within } = options
+  if (within === false) {
+    const entry = limits?.find((limit) =>
+      Address.isEqual(limit.token, spend.token),
+    )
+    const rest = entry && band ? fees - BigInt(entry.limit) : 0n
+    return rest > 0n
+      ? { amount: spend.amount + rest, token: spend.token }
+      : spend
+  }
   if (within === true && band) return { amount: fees, token: spend.token }
   return undefined
 }
@@ -808,6 +861,10 @@ export declare namespace raise {
      * sponsor or another token can pay the fee instead.
      */
     band: boolean
+    /** The whole limits of the access key that the spending limit refused. */
+    limits?:
+      | readonly { limit: bigint | `0x${string}`; token: `0x${string}` }[]
+      | undefined
     /** Whether the whole limit holds the spend, as {@link within} returns it. */
     within: boolean | undefined
   }
@@ -934,6 +991,114 @@ export declare namespace sponsored {
     account: `0x${string}`
     /** Whether the plugin's relay route sponsors the call's transactions. */
     relayed: boolean
+  }
+}
+
+/**
+ * Returns whether the headless renewal of an expired access key keeps that access key's holder: the
+ * same user, the same organization or none on both, and an access key on the same account. The retry
+ * commits only a renewal that keeps it, so a renewal for another context never signs the resend.
+ *
+ * @example
+ * ```ts
+ * const kept = Retry.keeps({
+ *   expired: { account: '0x…', organization: 'org_…', user: 'user_1' },
+ *   renewed: { account: '0x…', organization: 'org_…', user: 'user_1' },
+ * })
+ * // true
+ * ```
+ */
+export function keeps(options: keeps.Options): boolean {
+  const { expired, renewed } = options
+  if (!renewed?.account || !expired.account || !expired.user) return false
+  return (
+    renewed.user === expired.user &&
+    renewed.organization === expired.organization &&
+    Address.isEqual(renewed.account, expired.account)
+  )
+}
+
+export declare namespace keeps {
+  type Options = {
+    /** The holder of the expired access key: its account on chain, and the session's user and organization. */
+    expired: Holder
+    /** The holder of the renewal's access key. Absent for a renewal that returned nothing. */
+    renewed: Holder | undefined
+  }
+
+  /** The user, organization, and account that an access key belongs to. */
+  type Holder = {
+    /** The account of the access key. Absent for a session without one. */
+    account: Address.Address | undefined
+    /** The organization ID. Absent for a session of no organization. */
+    organization: string | undefined
+    /** The user's ID. Absent for a session without one. */
+    user: string | undefined
+  }
+}
+
+/**
+ * Returns whether a retry accepts the replacement session of a sign-in or a device grant: the same
+ * user, the same organization or none on both, an access key, and the expected account if the retry
+ * names one. The retry discards any other replacement and rejects with `RetryAccountError`.
+ *
+ * @example
+ * ```ts
+ * const accepted = Retry.accepts({
+ *   expected: '0x…',
+ *   original: { organization: 'org_…', user: 'user_1' },
+ *   replacement: { account: '0x…', organization: 'org_…', user: 'user_1' },
+ * })
+ * // true
+ * ```
+ */
+export function accepts(options: accepts.Options): boolean {
+  const { expected, original, replacement } = options
+  if (!replacement.account) return false
+  return (
+    replacement.user === original.user &&
+    replacement.organization === original.organization &&
+    (expected === undefined || Address.isEqual(replacement.account, expected))
+  )
+}
+
+export declare namespace accepts {
+  type Options = {
+    /** The account that the replacement's access key must hold. Absent, any account. */
+    expected: Address.Address | undefined
+    /** The user and organization of the session that the retry replaces. */
+    original: Omit<keeps.Holder, 'account'>
+    /** The holder of the replacement's access key. */
+    replacement: keeps.Holder
+  }
+}
+
+/**
+ * Returns whether the refusal of a retry's sign-in on a page is the user's denial, which closes the
+ * retry with `RetryClosedError`. Tempo ID refuses a user who is not a member of the sign-in's
+ * organization with the same `access_denied` and no `reason`, so a retry that names an
+ * organization keeps the refusal. A refusal with `signedIn` ends the session, so it keeps its error.
+ *
+ * @example
+ * ```ts
+ * const closes = Retry.denied(error, { organization: undefined })
+ * // true for the user's denial
+ * ```
+ */
+export function denied(error: unknown, options: denied.Options): boolean {
+  if (options.organization !== undefined) return false
+  return (
+    error instanceof RequestError &&
+    error.code === 'access_denied' &&
+    error.reason === undefined &&
+    !error.signedIn
+  )
+}
+
+export declare namespace denied {
+  type Options = {
+    /** The organization ID that the retry's sign-in names. Absent for a session of no organization. */
+    organization: string | undefined
   }
 }
 
@@ -1436,7 +1601,11 @@ export async function abortable<value>(
 ): Promise<value> {
   const { signal } = options
   if (!signal) return await value
-  if (signal.aborted) throw aborted(signal)
+  if (signal.aborted) {
+    // The caller stops waiting, so a later rejection of `value` would otherwise go unhandled.
+    value.catch(() => undefined)
+    throw aborted(signal)
+  }
   let abort: (() => void) | undefined
   try {
     return await Promise.race([

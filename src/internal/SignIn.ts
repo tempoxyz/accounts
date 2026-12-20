@@ -104,6 +104,16 @@ export declare namespace accessKey {
   }
 }
 
+/** Reads the current user when a passkey prompt closes, without emptying an expired session. */
+export async function cancellationUser(
+  session: Pick<Plugin.Context['session'], 'get' | 'load'>,
+) {
+  // Join the first store read, not the expiry cleanup under another tab's lock.
+  await session.load({ expired: 'keep' })
+  const current = session.get()
+  return current && Session.tempoId(current) ? current.user.id : null
+}
+
 /**
  * Returns whether a sign-in returns the user's Tempo Account: its own `account`, else `true` for a
  * sign-in that names an access key, else the instance's `account`.
@@ -249,10 +259,29 @@ export function interactive(error: unknown): boolean {
 /** Private property marking an interactive OIDC refusal of a `prompt=none` redirect. */
 const silentRefusalKey = Symbol('tempo-id:silent-refusal')
 
+/**
+ * Private property marking the authorization of a `prompt=none` redirect, with whether a sign-out
+ * followed it, or `undefined` when no read ran.
+ */
+const silentResultKey = Symbol('tempo-id:silent-result')
+
 /** Marks `error` as an interactive refusal of a `prompt=none` redirect. */
 export function markSilent(error: Error): void {
   if (Reflect.get(error, silentRefusalKey) === true) return
   Object.defineProperty(error, silentRefusalKey, { value: true })
+}
+
+/**
+ * Marks `result` as the authorization of a `prompt=none` redirect, with whether a sign-out
+ * followed it. `undefined` means that no read ran, so the reader of the result reads it.
+ */
+export function markSilentResult(
+  result: object,
+  options: { signedOut: boolean | undefined },
+): void {
+  Object.defineProperty(result, silentResultKey, {
+    value: { signedOut: options.signedOut },
+  })
 }
 
 /** Returns whether `error` is an interactive refusal of a `prompt=none` redirect. */
@@ -262,6 +291,19 @@ export function silentRefusal(error: unknown): boolean {
     Reflect.get(error, silentRefusalKey) === true &&
     interactive(error)
   )
+}
+
+/**
+ * Returns the mark of `result`, the authorization of a `prompt=none` redirect, with whether a
+ * sign-out followed it, or `undefined` for an interactive redirect's.
+ */
+export function silentResult(
+  result: unknown,
+): { signedOut: boolean | undefined } | undefined {
+  if (typeof result !== 'object' || result === null) return undefined
+  return Reflect.get(result, silentResultKey) as
+    | { signedOut: boolean | undefined }
+    | undefined
 }
 
 /**

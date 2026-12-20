@@ -20,6 +20,7 @@ import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import { authorizeUrl } from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as User from '../internal/User.js'
 import * as Verifier from '../internal/Verifier.js'
 import type * as Pending from '../internal/Pending.js'
 import type {
@@ -34,9 +35,15 @@ import type {
  * otherwise. It redeems the code once, however often the page calls it. With the default store,
  * it sends the code exchange at once, from the tab's copy of the verifier, before IndexedDB returns
  * the rest of the redirect's state. It removes the redirect's state beside the code exchange, and a
- * failed removal rejects. A callback that denies the
+ * failed removal rejects. It removes the callback parameters from the URL and keeps the app’s
+ * `history.state`. A callback that denies the
  * redirect, such as `error=access_denied`, throws a `RequestError` with that `code` and status 0.
- * The result carries an access key when `start` received `accessKey`.
+ * For an unsolicited code at a redirect URI, also with a trailing slash, or with Tempo ID's `iss`,
+ * cleanup keeps only the registered callback parameters present in the URL. Another page keeps its
+ * own `code`, such as the callback of another provider.
+ * A callback with stored state but no code, error, or guest selection throws a `RequestError` with
+ * `invalid_request` and the `field` `code`. The result carries an access key when `start`
+ * received `accessKey`.
  *
  * If the tab redeemed its code and `store` holds no state of the redirect, such as after another
  * tab completed it, it revokes the code's refresh token and throws a `RequestError` with
@@ -66,11 +73,41 @@ export function complete(
     Verifier.issuerOf(auth),
     Verifier.resourcesOf(auth),
   ])
+  // An instance with another redirect URI or public issuer shares the owner's completion, and removes
+  // an unsolicited code at its own redirect URI, or with its own issuer's `iss`.
+  const instance = JSON.stringify([
+    owner,
+    auth.redirectUri ?? null,
+    Api.issuer(auth),
+  ])
   const store = DefaultStore.get(auth.store)!
   let results = completed.get(store)
   if (!results) completed.set(store, (results = new Map()))
+  const own = results.get(instance)
+  if (own) return own
   const pending = results.get(owner)
-  if (pending) return pending
+  if (pending) {
+    const result = pending.then((authorization) => {
+      // The instance that completed first leaves a code at a redirect URI other than its own. A
+      // navigation since then is a page that it did not read. A change of the fragment alone is not.
+      const url = new URL(window.location.href)
+      const redirectUri = auth.redirectUri ?? url.origin
+      if (
+        outcomes.get(pending)?.skipped ===
+          url.origin + url.pathname + url.search &&
+        url.searchParams.has('code') &&
+        returned(auth, url, [redirectUri])
+      )
+        clear(url, {
+          mine: false,
+          registered: new URL(redirectUri).searchParams,
+        })
+      return authorization
+    })
+    results.set(instance, result)
+    return result
+  }
+  const outcome: Outcome = {}
   const result = (async () => {
     const url = new URL(window.location.href)
     // The tab's ticket starts the code exchange before the store's first read, which waits behind
@@ -91,6 +128,15 @@ export function complete(
     early?.catch(() => undefined)
     // The callback's last `state` is the authorization response's, and names its redirect's entry.
     const state = url.searchParams.getAll('state').at(-1)
+    // Only a silent redirect reads the sign-out mark, beside the code exchange. The tab's ticket or
+    // mark shows a silent redirect before the store's first read. A failed read counts as none.
+    // Without `signedOut`, the read resolves `undefined`, and the result's reader reads it.
+    const read = () =>
+      (async () => options.signedOut?.())().catch(() => false as const)
+    const signedOut_early =
+      (ticket?.state === state ? ticket : started)?.silent === true
+        ? read()
+        : undefined
     const entry = await (async () => {
       if (state === undefined) return undefined
       const key = storeKey(state)
@@ -158,31 +204,27 @@ export function complete(
     // Each await below surfaces a failed removal. A removal that fails after a refused exchange
     // rejects into this handler, not unhandled.
     removed?.catch(() => undefined)
-    // The app keeps its own query and fragment, without the callback's parameters, which include the
-    // issuer's `iss` (RFC 9207). A code this page did not request is dropped too, since it redeems for
-    // whoever crafted its request. A page that is no callback of this page keeps its own `state` and
-    // `error` parameters.
-    const callback = [
-      'code',
-      'error',
-      'error_description',
-      'error_uri',
-      'guest',
-      'iss',
-      'state',
-    ]
-    if (mine || url.searchParams.has('code')) {
-      const clean = new URL(url)
-      for (const name of callback) {
-        clean.searchParams.delete(name)
-        for (const value of registered.getAll(name))
-          clean.searchParams.append(name, value)
+    // Tempo ID returns only to a redirect URI, so a code on another page is the app's own, such as the
+    // callback of another provider. The ticket of an abandoned redirect can name another redirect URI
+    // than the instance's own, so both count.
+    if (
+      mine ||
+      (url.searchParams.has('code') &&
+        returned(auth, url, [
+          ticket?.redirectUri,
+          auth.redirectUri ?? url.origin,
+        ]))
+    ) {
+      try {
+        clear(url, { mine, registered })
+      } catch (error) {
+        await discard(auth, early)
+        throw error
       }
-      window.history.replaceState(
-        null,
-        '',
-        clean.pathname + clean.search + clean.hash,
-      )
+    } else {
+      // An instance that shares this completion, with another redirect URI, removes the code at its
+      // own redirect URI.
+      outcome.skipped = url.origin + url.pathname + url.search
     }
 
     // A denial of this page's redirect throws, so the app never mistakes it for a page load
@@ -200,7 +242,7 @@ export function complete(
       if (silent && SignIn.interactive(error)) SignIn.markSilent(error)
       throw error
     }
-    if (!url.searchParams.has('code') || !stored) {
+    if (!stored) {
       await removed
       // The code of a redirect of an earlier version stays unredeemed, so the app signs in again.
       if (legacy && url.searchParams.has('code')) {
@@ -216,11 +258,7 @@ export function complete(
       // A callback of a redirect that this tab started, whose state the store lost, such as a store
       // in memory that the page load emptied, is a sign-in that no session keeps. A crafted link
       // carries no such mark. The code stays unredeemed, so the session stays as it was.
-      if (
-        started !== undefined &&
-        stored == null &&
-        url.searchParams.has('code')
-      )
+      if (started !== undefined && url.searchParams.has('code'))
         throw new RequestError({
           code: 'invalid_request',
           field: 'state',
@@ -253,6 +291,9 @@ export function complete(
       ours && early ? early : redeem(auth, { pending: stored, url })
     // A failed removal surfaces first, below, so a refused exchange is not unhandled meanwhile.
     exchange.catch(() => undefined)
+    // A redirect of an earlier version, without `silent`, counts as interactive.
+    const signedOut =
+      stored.silent === true ? (signedOut_early ?? read()) : undefined
     // A failed removal fails the sign-in, so the exchange's tokens, which no session will hold, are
     // revoked.
     await removed?.catch(async (error: unknown) => {
@@ -261,13 +302,21 @@ export function complete(
     })
     const body = await exchange
     // `start` takes only the app's own access key, so the result holds `accessKey`.
-    return (await finish_revoke(auth, {
+    const authorization = (await finish_revoke(auth, {
       accessKey: options.accessKey,
       body,
       pending: stored,
     })) as handleCallback.WithoutAccessKey | Authorization
+    // The mark lets the `redirect` plugin restore no session of a silent redirect after a sign-out.
+    // A later caller receives this result, whatever its options, so a mark without a read lets the
+    // plugin read the sign-out itself.
+    if (signedOut)
+      SignIn.markSilentResult(authorization, { signedOut: await signedOut })
+    return authorization
   })()
+  outcomes.set(result, outcome)
   results.set(owner, result)
+  results.set(instance, result)
   return result
 }
 
@@ -278,6 +327,13 @@ export declare namespace complete {
      * to rebuild the app's own access key.
      */
     accessKey?: AccessKey.own.Options | undefined
+    /**
+     * Resolves whether a sign-out followed the sign-in, such as `session.signedOut` of a plugin's
+     * context. Only the callback of a `prompt=none` redirect calls it, beside the code exchange. A
+     * rejection counts as `false`. Absent, no read runs. A page completes each redirect once, so a
+     * later call receives the first call's result, read with the first call's `signedOut`.
+     */
+    signedOut?: (() => Promise<boolean>) | undefined
   }
 
   /**
@@ -360,6 +416,16 @@ export declare namespace createUrl {
      */
     loginHint?: string | undefined
     /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+     * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+     * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+     *
+     * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+     * `organization_membership_required`.
+     * Absent, the request names no organization.
+     */
+    organization?: string | undefined
+    /**
      * `login` requests a new sign-in of a user whom the browser holds signed in, with the email field
      * filled. `none` shows no Tempo ID page: a browser without a Tempo ID session returns
      * `login_required` to the callback. Absent, Tempo ID reuses the browser's session.
@@ -386,6 +452,8 @@ export declare namespace createUrl {
       : addressed extends true
         ? Pending.Addressed
         : Pending.Pending
+    /** @internal Rebuilds a request whose saved login hint expired before navigation. */
+    refresh?: (() => Promise<string> | undefined) | undefined
     /** Where to send the browser. */
     url: string
   }
@@ -396,7 +464,8 @@ export declare namespace createUrl {
  * `RequestError` for a URL that is not a valid absolute URL, a forged `state`, a callback without a `code`,
  * or a refused code. If it refuses the token response of a redeemed code, such as one without a key
  * authorization, it revokes the response's refresh token before it throws. An exchange without a
- * response, such as offline, throws `server_error` with status 0 and `signedIn`. A fault before the
+ * response, such as offline, or without its response and body within 25 seconds, throws
+ * `server_error` with status 0 and `signedIn`. A fault before the
  * request, such as in the client assertion or the DPoP proof, throws `server_error` with status 0,
  * `signedIn`, and the fault as its `cause`. Its message names the client assertion and the DPoP key.
  * A refused client authentication, such as for a rotated client secret, throws `invalid_client`.
@@ -431,10 +500,10 @@ export async function handleCallback<
 
 /**
  * Completes a sign-in in the web message mode with `authorization`, the token response of the code
- * that Tempo ID redeemed, which its page posted in place of the callback URL. Throws on a `state`
- * that is not the pending sign-in's, and on a posted object that holds no token response. Each
- * failure of the posted object after the `state` check has `signedIn`, since the user signed in on
- * Tempo ID's pages.
+ * that Tempo ID redeemed, which its page posted in place of the callback URL. Throws for a pending
+ * sign-in whose request asked for a code, on a `state` that is not the pending sign-in's, and on a
+ * posted object that holds no token response. Each failure of the posted object after the `state`
+ * check has `signedIn`, since the user signed in on Tempo ID's pages.
  *
  * @example
  * ```ts
@@ -456,6 +525,16 @@ export function handleResult<
 >(
   options: handleResult.Options<pending, accessKey>,
 ): handleCallback.ReturnType<pending, accessKey> {
+  // The code of any other request redeems only on the page, with the PKCE verifier and the DPoP
+  // proof, so a posted token response completes only a request in the web message mode.
+  if (options.pending.responseMode !== 'web_message')
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'response_mode',
+      message:
+        'Invalid posted authorization: the request asked for a code. Start sign-in again from this app.',
+      status: 400,
+    })
   if (options.state !== options.pending.state)
     throw new RequestError({
       code: 'invalid_request',
@@ -506,7 +585,7 @@ export declare namespace handleResult {
     accessKey?: accessKey | undefined
     /** The token response that Tempo ID's page posted. */
     authorization: Record<string, unknown>
-    /** What `createUrl` returned to keep. */
+    /** What the request in the web message mode returned to keep, with its `responseMode`. */
     pending: pending
     /** The `state` that Tempo ID's page posted. */
     state: string | undefined
@@ -583,7 +662,7 @@ function bounded(accessKey: WithAccount | WithAddress) {
   ]
   if (missing[0])
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: `accessKey.${missing[0]}`,
       message: `Missing ${missing.map((field) => `\`${field}\``).join(' and ')}: an access key that spends any amount or makes any call needs a headless sign-in. Name \`limits\`, and leave out \`scopes\` to fill them from \`limits\`.`,
       reason: 'missing_permissions',
@@ -591,7 +670,7 @@ function bounded(accessKey: WithAccount | WithAddress) {
     })
   if (accessKey.expiry === false || accessKey.expiry === 0)
     throw new RequestError({
-      code: 'invalid_request',
+      code: 'invalid_authorization_details',
       field: 'accessKey.expiry',
       message:
         "Invalid `expiry`: an access key that never expires needs a headless sign-in. Use a duration, such as `'1d'`, or a future Unix time in seconds.",
@@ -648,11 +727,28 @@ async function redeem(auth: Config, options: redeem.Options) {
   // browser holds that user's Tempo ID session. A failed exchange then ends the app's earlier session.
   // Only a fetch that rejects is an exchange without a response. A fault before it, such as in the
   // client assertion or the DPoP proof, is the `cause` of its own error.
-  const config = Api.answered(auth, {
-    message:
-      'The code exchange received no response. Check the connection, and sign in again.',
-  })
-  return await Api.token(config, {
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
+  // at the fetch, after the client assertion and the DPoP proof, and covers the response's body too.
+  // An aborted exchange has no response, as one that rejects.
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const config = Api.answered(
+    {
+      ...auth,
+      fetch: ((input, init) => {
+        timer = setTimeout(() => controller.abort(), Api.exchangeTimeout)
+        return (auth.fetch ?? fetch)(input, {
+          ...init,
+          signal: controller.signal,
+        })
+      }) satisfies typeof fetch,
+    },
+    {
+      message:
+        'The code exchange received no response. Check the connection, and sign in again.',
+    },
+  )
+  const exchange = Api.token(config, {
     code,
     code_verifier: verifier,
     grant_type: 'authorization_code',
@@ -668,10 +764,13 @@ async function redeem(auth: Config, options: redeem.Options) {
       throw new RequestError({
         cause: error,
         code: error.code,
+        field: error.field,
         message:
           'Invalid code: the code is wrong, expired, or already redeemed. Start sign-in again.',
+        meta: error.meta,
         signedIn: true,
         status: error.status,
+        uri: error.uri,
       })
     // The issuer refuses the client authentication of a confidential app, such as a rotated secret,
     // with `invalid_client` and a description that names no fix.
@@ -705,6 +804,11 @@ async function redeem(auth: Config, options: redeem.Options) {
       status: 0,
     })
   })
+  try {
+    return await exchange
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /** Returns `error`, marked as a refusal after the user signed in. */
@@ -740,7 +844,7 @@ declare namespace redeem {
  */
 async function finish_revoke(auth: Config, options: finish.Options) {
   try {
-    return finish(options)
+    return finish({ ...options, auth })
   } catch (error) {
     // A failed revocation leaves a refresh token that nothing holds, so the refusal stays the error.
     const { refresh_token } = options.body
@@ -756,9 +860,10 @@ async function finish_revoke(auth: Config, options: finish.Options) {
  * Returns the authorization of a redeemed code, with the access key of `pending`, or the tokens and
  * the user for a `Pending.WithoutAccessKey`. Throws a `RequestError` when a redirect with an access
  * key receives no key authorization, or when the token response does not parse, such as one without
- * an ID token. Each such failure has `signedIn`. A fault of the app's own access key throws as it
- * is, without `signedIn`: `AccessKey.SignerRequiredError` for a callback without `accessKey`, and
- * `AccessKey.KeyTypeError` for an authorization of a configurable account.
+ * an ID token. An ID token whose `exp` has passed, or whose `aud` names another app than the
+ * redirect's `clientId`, throws too. Each such failure has `signedIn`. A fault of the app's own
+ * access key throws as it is, without `signedIn`: `AccessKey.SignerRequiredError` for a callback
+ * without `accessKey`, and `AccessKey.KeyTypeError` for an authorization of a configurable account.
  */
 function finish(
   options: finish.Options,
@@ -774,15 +879,18 @@ function finish(
       accessKey: latest,
       chainId: _chainId,
       challenge: challenged,
-      clientId: _clientId,
+      clientId: pendingClient,
       configured: _configured,
-      issuer: _issuer,
+      issuer: pendingIssuer,
       key: earlier,
       lifetime,
+      organization,
       redirectUri: _redirectUri,
       resources: _resources,
+      responseMode: _responseMode,
       silent: _silent,
       state: _state,
+      tokenIssuer,
       verifier: _verifier,
       ...material
     } = options.pending as finish.Options['pending'] & {
@@ -790,62 +898,79 @@ function finish(
       key?: 'address' | false | undefined
       resources?: readonly string[] | undefined
     }
+    const clientId = options.auth?.clientId ?? pendingClient
+    const issuer = options.auth
+      ? Api.issuer(options.auth)
+      : (tokenIssuer ?? pendingIssuer)
     const kind = latest ?? earlier
-    // `pending.accessKey` decides both the type and the runtime value of the result.
-    if (kind === false) {
-      const tokens = Api.tokens(body)
-      return {
-        ...tokens,
-        ...Api.challengeSignature(body, { challenged }),
-        user: Api.user(tokens),
+    const authorization = ((): ReturnType<typeof finish> => {
+      // `pending.accessKey` decides both the type and the runtime value of the result.
+      if (kind === false) {
+        const tokens = Api.tokens(body)
+        return {
+          ...tokens,
+          ...Api.challengeSignature(body, { challenged }),
+          user: Api.user(tokens, { clientId, issuer }),
+        }
       }
-    }
-    if (!body.account || !body.key_authorization)
-      throw new RequestError({
-        code: 'invalid_grant',
-        message:
-          'Missing key authorization in the token response. The code was already redeemed, or did not request an access key. Start sign-in again.',
-        signedIn: true,
-        status: 400,
-      })
-    // Another party holds an access key named by its address, so nothing here signs with it. The
-    // pending state records it, so a callback without `accessKey` still finds it.
-    if (
-      kind === 'address' ||
-      (options.accessKey && 'address' in options.accessKey)
-    ) {
-      const tokens = Api.tokens(body)
-      return {
-        ...tokens,
-        ...Api.challengeSignature(body, { challenged }),
-        accessKey: AccessKey.from({
+      if (!body.account || !body.key_authorization)
+        throw new RequestError({
+          code: 'invalid_grant',
+          message:
+            'Missing key authorization in the token response. The code was already redeemed, or did not request an access key. Start sign-in again.',
+          signedIn: true,
+          status: 400,
+        })
+      // Another party holds an access key named by its address, so nothing here signs with it. The
+      // pending state records it, so a callback without `accessKey` still finds it.
+      if (
+        kind === 'address' ||
+        (options.accessKey && 'address' in options.accessKey)
+      ) {
+        const tokens = Api.tokens(body)
+        return {
+          ...tokens,
+          ...Api.challengeSignature(body, { challenged }),
+          accessKey: AccessKey.from({
+            account: body.account,
+            keyAuthorization: body.key_authorization,
+          }),
+          user: Api.user(tokens, { clientId, issuer }),
+        }
+      }
+      const authorization = ApiAccount.authorization(
+        {
           account: body.account,
-          keyAuthorization: body.key_authorization,
-        }),
-        user: Api.user(tokens),
+          ...(body.challenge_signature
+            ? { challenge_signature: body.challenge_signature }
+            : {}),
+          key_authorization: body.key_authorization,
+          tokens: body,
+        },
+        {
+          challenged,
+          clientId,
+          issuer,
+          material,
+          signer: AccessKey.own(options.accessKey),
+        },
+      )
+      // An earlier expiry means that Tempo ID shortened the request, so the lifetime counts from the
+      // granted expiry, as for a sign-in that recorded none.
+      const granted = KeyAuthorization.fromRpc(
+        authorization.accessKey.keyAuthorization,
+      ).expiry
+      if (!lifetime || !granted || granted < lifetime.expiry)
+        return authorization
+      return {
+        ...authorization,
+        accessKey: { ...authorization.accessKey, lifetime: lifetime.seconds },
       }
-    }
-    const authorization = ApiAccount.authorization(
-      {
-        account: body.account,
-        ...(body.challenge_signature
-          ? { challenge_signature: body.challenge_signature }
-          : {}),
-        key_authorization: body.key_authorization,
-        tokens: body,
-      },
-      { challenged, material, signer: AccessKey.own(options.accessKey) },
-    )
-    // An earlier expiry means that Tempo ID shortened the request, so the lifetime counts from the
-    // granted expiry, as for a sign-in that recorded none.
-    const granted = KeyAuthorization.fromRpc(
-      authorization.accessKey.keyAuthorization,
-    ).expiry
-    if (!lifetime || !granted || granted < lifetime.expiry) return authorization
-    return {
-      ...authorization,
-      accessKey: { ...authorization.accessKey, lifetime: lifetime.seconds },
-    }
+    })()
+    // A Tempo ID that ignores `organization`, such as an earlier deployment, issues tokens of no
+    // organization, so the sign-in fails, as Tempo ID refuses a user who is not a member.
+    User.assertOrganization(authorization.user, organization)
+    return authorization
   } catch (error) {
     // A fault of the app's own access key, such as a callback without its `accessKey`, is no fault of
     // the token response, and every such callback repeats it. Its error passes as it is, and names
@@ -866,6 +991,8 @@ declare namespace finish {
   type Options = {
     /** The access key that the app passed to `createUrl`, if any. */
     accessKey?: handleCallback.Supplied | undefined
+    /** The instance that exchanged the code. Posted results use the pending request. */
+    auth?: Config | undefined
     /** The token response of the redeemed code. */
     body: Api.TokenResponse
     /** The redirect's state, whose material the authorization's access key holds. */
@@ -955,7 +1082,7 @@ export async function start(
   // Each redirect has its own entry, so the index of pending redirects removes the expired ones that
   // no callback completed. The URL's request runs before the lock, so a stalled request in one tab
   // never holds the lock that every other tab's start waits for.
-  const { pending, url } = await createUrl(auth, options)
+  const { pending, refresh, url } = await createUrl(auth, options)
   // The default store never expires an entry, so an entry without its index row stays. Tabs that
   // start at once each rewrite the index, so the browser's lock runs the rewrites of the default
   // store one at a time. A custom store, which may expire entries, takes no lock, so a stalled
@@ -1003,8 +1130,10 @@ export async function start(
     const failed = results.find((result) => result.status === 'rejected')
     if (failed) throw failed.reason
   })
+  const refreshed = refresh?.()
+  const target = refreshed ? await refreshed : url
   Verifier.save(auth, pending)
-  window.location.assign(url)
+  window.location.assign(target)
 }
 
 export declare namespace start {
@@ -1029,6 +1158,8 @@ export declare namespace start {
     funding?: Funding.Funding | undefined
     /** The address that Tempo ID's sign-in page fills in its email field, as `login_hint`. */
     loginHint?: string | undefined
+    /** The organization ID whose member signs in, as `createUrl` takes it. Absent, none. */
+    organization?: string | undefined
     /** The registered resources that the tokens are for. Defaults to the instance's `resource`. */
     resource?: Config['resource']
   }
@@ -1051,6 +1182,152 @@ function exclusive<value>(
 }
 
 /**
+ * Removes the callback's parameters from the address bar, which include the issuer's `iss` (RFC 9207),
+ * and keeps the app's own query, fragment, and `history.state`. A code that this page did not request
+ * is removed too, since it redeems for whoever crafted its request. For such a code, `mine` is
+ * `false`, and only the `registered` parameters of the redirect URI that the URL holds stay.
+ */
+function clear(
+  url: URL,
+  options: { mine: boolean; registered: URLSearchParams },
+) {
+  const { mine, registered } = options
+  const callback = [
+    'code',
+    'error',
+    'error_description',
+    'error_uri',
+    'guest',
+    'iss',
+    'state',
+  ]
+  const clean = new URL(url)
+  // Count only registered values, in one pass over the incoming query.
+  const received = new Map<string, Map<string, number>>()
+  if (!mine) {
+    for (const [name, value] of registered) {
+      if (!callback.includes(name)) continue
+      const counts = received.get(name)
+      if (counts) counts.set(value, 0)
+      else received.set(name, new Map([[value, 0]]))
+    }
+    if (received.size > 0)
+      for (const [name, value] of url.searchParams) {
+        const counts = received.get(name)
+        if (!counts) continue
+        const count = counts.get(value)
+        if (count !== undefined) counts.set(value, count + 1)
+      }
+  }
+  for (const name of callback) {
+    clean.searchParams.delete(name)
+    const counts = received.get(name)
+    for (const value of registered.getAll(name)) {
+      // An issuer can replace a registered value. On an unsolicited return, restore
+      // at most the number of copies of each registered value the page received.
+      if (counts) {
+        const count = counts.get(value)
+        if (!count) continue
+        counts.set(value, count - 1)
+      }
+      clean.searchParams.append(name, value)
+    }
+  }
+  const path = clean.pathname + clean.search + clean.hash
+  let state: unknown = window.history.state
+  // The Pages Router replays both URLs on Back. Its internal route can differ from the visible path.
+  if (
+    state &&
+    typeof state === 'object' &&
+    '__N' in state &&
+    state.__N === true
+  ) {
+    let route = clean
+    if ('url' in state && typeof state.url === 'string') {
+      try {
+        route = new URL(state.url, url)
+      } catch {
+        // An unusable internal route falls back to the clean visible URL.
+      }
+    }
+    if (route !== clean) {
+      for (const name of callback) {
+        // Only remove values the visible URL lost. Rewrites can add their own route parameters.
+        const removed = new Map<string, number>()
+        for (const value of url.searchParams.getAll(name))
+          removed.set(value, (removed.get(value) ?? 0) + 1)
+        const kept = new Map<string, number>()
+        for (const value of clean.searchParams.getAll(name)) {
+          kept.set(value, (kept.get(value) ?? 0) + 1)
+          const n = removed.get(value)
+          if (n === 1) removed.delete(value)
+          else if (n) removed.set(value, n - 1)
+        }
+        if (!removed.size) continue
+        const values = route.searchParams.getAll(name)
+        route.searchParams.delete(name)
+        for (const value of values) {
+          // A rewrite can repeat a callback value. Keep only its registered copies.
+          if (removed.has(value)) {
+            const n = kept.get(value)
+            if (!n) continue
+            kept.set(value, n - 1)
+          }
+          route.searchParams.append(name, value)
+        }
+      }
+    }
+    state = {
+      ...state,
+      as: path,
+      url: route.pathname + route.search + route.hash,
+    }
+  }
+  // The App Router treats its own state as an internal update. Let it adopt the URL first.
+  const appRouter =
+    state && typeof state === 'object' && '__NA' in state && state.__NA === true
+  if (appRouter) window.history.replaceState(null, '', path)
+  try {
+    window.history.replaceState(state, '', path)
+  } catch (error) {
+    // Once the URL is clean, restoring custom fields is best effort.
+    if (!appRouter) {
+      // Same-origin code can mutate the in-memory state after the browser stored its copy.
+      if (!(error instanceof DOMException) || error.name !== 'DataCloneError')
+        throw error
+      window.history.replaceState(null, '', path)
+    }
+  }
+}
+
+/**
+ * Returns whether `url` is a page that Tempo ID returns to: one of `redirectUris`, also with one
+ * trailing slash, or a page whose `iss` names the instance's issuer, such as the per-request redirect
+ * URI of a popup.
+ */
+function returned(
+  auth: Config,
+  url: URL,
+  redirectUris: readonly (string | undefined)[],
+) {
+  const issuer = Api.issuer(auth)
+  if (
+    url.searchParams
+      .getAll('iss')
+      .some((iss) => URL.canParse(iss) && new URL(iss).origin === issuer)
+  )
+    return true
+  // One trailing slash, which a host adds, counts, in constant time for any path.
+  const trim = (path: string) => (path.endsWith('/') ? path.slice(0, -1) : path)
+  const path = trim(url.pathname)
+  return redirectUris.some((redirectUri) => {
+    if (redirectUri === undefined) return false
+    const target = new URL(redirectUri)
+    return target.origin === url.origin && trim(target.pathname) === path
+  })
+}
+
+/**
  * The redirect this page load returns from, for each store, app, configured chain, Tempo ID
  * deployment, and configured resources, so its code is redeemed once, and only by an instance that
  * started it, also after `switchChain`.
@@ -1059,6 +1336,19 @@ const completed = new WeakMap<
   object,
   Map<string, Promise<complete.ReturnType>>
 >()
+
+/** What a completion did, which an instance that shares it reads. */
+type Outcome = {
+  /**
+   * The URL, without its fragment, that the completion left as it was, since the page is none of its
+   * redirect URIs. Absent after a cleanup, and for the redirect of another app's instance, whose
+   * callback stays.
+   */
+  skipped?: string | undefined
+}
+
+/** The outcome of each completion. */
+const outcomes = new WeakMap<Promise<complete.ReturnType>, Outcome>()
 
 /**
  * The index rows that each store's `start` calls wrote in this page, so a write of the index keeps

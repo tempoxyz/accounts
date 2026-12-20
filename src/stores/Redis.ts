@@ -2,6 +2,7 @@
  * A store in Redis, as `Store.redis` returns it.
  * @module
  */
+import { Hex } from 'ox'
 import {
   type ActorRefFrom,
   assign,
@@ -73,10 +74,13 @@ export function create(client: create.Client): Store.Store {
     try {
       return await client.sendCommand(args)
     } catch (error) {
-      const code =
-        error instanceof Error
-          ? /^[A-Z][A-Z0-9_]*\b/.exec(error.message)?.[0]
-          : undefined
+      const code = (() => {
+        if (!(error instanceof Error)) return undefined
+        // An `ioredis` Cluster client with auto-pipelining refuses a command whose keys occupy two
+        // hash slots before it sends it, with a message of its own, where Redis answers `CROSSSLOT`.
+        if (error.message === crossSlot) return 'CROSSSLOT'
+        return /^[A-Z][A-Z0-9_]*\b/.exec(error.message)?.[0]
+      })()
       throw new Error(
         code ? `${args[0]} failed with ${code}.` : `${args[0]} failed.`,
       )
@@ -277,6 +281,36 @@ export function create(client: create.Client): Store.Store {
     json: true,
     lock,
     removeItem,
+    async removeItemIf(key, matches) {
+      // A replica may keep returning an old value after the primary receives a replacement.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const text = await send(['GET', key])
+        if (typeof text !== 'string') return undefined
+        const value = StoreValue.parse(text)
+        if (!matches(value)) return value
+        // Redis exposes sha1hex in Lua. A fresh prefix binds the comparison to this read.
+        // The command names only the session key and carries no part of the session.
+        const nonce = crypto.randomUUID()
+        const hash = await crypto.subtle.digest(
+          'SHA-1',
+          new TextEncoder().encode(nonce + text),
+        )
+        const reply = await send([
+          'EVAL',
+          remove,
+          '1',
+          key,
+          nonce,
+          Hex.fromBytes(new Uint8Array(hash)).slice(2),
+        ])
+        if (reply === 'OK') return undefined
+        if (reply !== 'CHANGED')
+          throw new Error('Unexpected conditional deletion reply.')
+      }
+      throw new Error(
+        'Refused deletion: the store found another value three times.',
+      )
+    },
     setItem,
     async takeItem(key) {
       const value = await send(['GETDEL', key])
@@ -285,6 +319,10 @@ export function create(client: create.Client): Store.Store {
     update,
   }
 }
+
+/** The refusal of an `ioredis` Cluster client for a command whose keys occupy two hash slots. */
+const crossSlot =
+  'All the keys in a pipeline command should belong to the same slot'
 
 /**
  * Milliseconds that a `lock` holds without a renewal, so the lock of a crashed holder expires. A
@@ -316,6 +354,14 @@ const swap = [
   "if ARGV[3] == '' then redis.call('DEL', KEYS[1])",
   "elseif ARGV[4] == '' then redis.call('SET', KEYS[1], ARGV[3])",
   "else redis.call('SET', KEYS[1], ARGV[3], 'PXAT', ARGV[4]) end",
+  "return redis.status_reply('OK')",
+].join(' ')
+
+/** Deletes the entry only if the digest still matches the bytes that the caller read. */
+const remove = [
+  "local value = redis.call('GET', KEYS[1])",
+  "if value and redis.sha1hex(ARGV[1] .. value) ~= ARGV[2] then return redis.status_reply('CHANGED') end",
+  "if value then redis.call('DEL', KEYS[1]) end",
   "return redis.status_reply('OK')",
 ].join(' ')
 

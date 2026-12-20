@@ -5,7 +5,6 @@
  */
 /* istanbul ignore file -- The class runs only in workerd, which the suite reaches through a test Worker. */
 import * as Workers from 'cloudflare:workers'
-import type { TransactionReceipt } from 'viem'
 import * as Accounts from '../Accounts.js'
 import * as InternalConnections from '../internal/Connections.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
@@ -29,8 +28,7 @@ import * as Store from './Store.js'
  * throws for an API that the Worker does not serve. The object passes `clientId` itself. Without a
  * `url` of `config`, the object uses the `url` of the Worker's instance.
  *
- * The Worker verifies each token before it calls an object. The object connects and revokes at
- * Tempo ID.
+ * The Worker verifies each token before it calls an object. The object connects at Tempo ID.
  *
  * The Worker's Wrangler configuration binds the class with a SQLite migration:
  *
@@ -117,16 +115,6 @@ export function connections<env>(
       return Rpc.wrap(() => this.#connections(options).connect(options))
     }
 
-    revoke(options: connections.Call<InternalConnections.create.get.Options>) {
-      return Rpc.wrap(() => this.#connections(options).revoke(options))
-    }
-
-    revokeAccessKey(
-      options: connections.Call<InternalConnections.create.revokeAccessKey.Options>,
-    ) {
-      return Rpc.wrap(() => this.#connections(options).revokeAccessKey(options))
-    }
-
     /**
      * Returns the connections of the API that the object's name holds. Without a `url` of
      * `config`, the connections use `tempoIdUrl`, the Tempo ID of the Worker's instance.
@@ -161,7 +149,7 @@ export function connections<env>(
 export declare namespace connections {
   /**
    * The Durable Object class, whose instances serve the RPC methods of {@link Instance}. The
-   * object of a connection serves `resolve`, `get`, `revoke`, and `revokeAccessKey`. The object of
+   * object of a connection serves `resolve` and `get`. The object of
    * an app serves `prepare`, `read`, and `remove`. The Worker's entry exports the class under the
    * name of its binding.
    */
@@ -199,14 +187,6 @@ export declare namespace connections {
         | InternalConnections.create.connect.Unclaimed
       >
     >
-    /** Revokes every access key of the connection, then deletes the connection. */
-    revoke: (
-      options: Call<InternalConnections.create.get.Options>,
-    ) => Promise<Rpc.Result<readonly TransactionReceipt[]>>
-    /** Revokes one access key of the connection. */
-    revokeAccessKey: (
-      options: Call<InternalConnections.create.revokeAccessKey.Options>,
-    ) => Promise<Rpc.Result<TransactionReceipt | null>>
   }
 
   /**
@@ -317,28 +297,44 @@ export function sessions<env>(
   return class Sessions extends Workers.DurableObject<env> {
     /** The object's storage, which holds its session and its redirect in progress. */
     #store = Store.durableObject(this.ctx.storage)
+    /** The configuration of `config`, which the first call reads and concurrent calls share. */
+    #configured: Promise<sessions.Config> | undefined
+    /** A session belongs to the transport origin, even when Workers differ on the public issuer. */
+    #operations = new Map<
+      string,
+      ReturnType<typeof BackendSessions.operations>
+    >()
     /**
-     * The sessions in the object's storage, which the first call creates and concurrent calls share.
-     * An alarm needs none.
+     * The sessions in the object's storage, for each transport and issuer of a Tempo ID, which the first call of
+     * the origin creates. Without a `url` of `config`, each Worker's `url` names the origin, so the
+     * object never reads a session of one Worker's Tempo ID for a Worker of another. An alarm needs
+     * none.
      */
-    #instance:
-      | Promise<{
-          /** The thumbprint of the DPoP key of `config`. Absent without one. */
-          jkt: string | undefined
-          sessions: BackendSessions.create.ReturnType
-          /** The scope of the sessions: the `scope` of `config`, or the Worker's. */
-          scope: string
-          /** The Tempo ID of the sessions: the `url` of `config`, or the Worker's. */
-          url: string
-        }>
-      | undefined
+    #instances = new Map<
+      string,
+      {
+        /** The thumbprint of the DPoP key of `config`. Absent without one. */
+        jkt: string | undefined
+        sessions: BackendSessions.create.ReturnType
+        /** The scope of the sessions: the `scope` of `config`, or the Worker's. */
+        scope: string
+        /** The Tempo ID of the sessions: the `url` of `config`, or the Worker's. */
+        url: string
+      }
+    >()
 
     /** Deletes the expired entries. An alarm can fire more than once, which changes nothing. */
     alarm() {
       return this.#store.alarm()
     }
 
-    complete(options: sessions.Call<{ id: string; url: string }>) {
+    complete(
+      options: sessions.Call<{
+        id: string
+        tag?: string | undefined
+        url: string
+      }>,
+    ) {
       return Rpc.wrap(async () =>
         Rpc.toWire(await (await this.#sessions(options)).complete(options)),
       )
@@ -347,22 +343,11 @@ export function sessions<env>(
     discard(
       options: sessions.Call<{ id: string; issuedAt?: number | undefined }>,
     ) {
-      return Rpc.wrap(async () =>
-        (await this.#unchecked(options)).end({
-          id: options.id,
-          issuedAt: options.issuedAt,
-          revoke: false,
-        }),
-      )
+      return Rpc.wrap(() => this.#end({ ...options, revoke: false }))
     }
 
     end(options: sessions.Call<{ id: string; issuedAt?: number | undefined }>) {
-      return Rpc.wrap(async () =>
-        (await this.#unchecked(options)).end({
-          id: options.id,
-          issuedAt: options.issuedAt,
-        }),
-      )
+      return Rpc.wrap(() => this.#end(options))
     }
 
     endSid(
@@ -411,6 +396,12 @@ export function sessions<env>(
       )
     }
 
+    // The holds of each key run one at a time, also of the instances of other isolates. A hold ends
+    // when `hold` settles, or when the call of its isolate ends, which rejects `hold`.
+    lock(options: { key: string }, hold: () => Promise<void>) {
+      return Rpc.wrap(() => this.#store.lock!(options.key, () => hold()))
+    }
+
     removeItem(options: { key: string }) {
       return Rpc.wrap(() => this.#store.removeItem(options.key))
     }
@@ -419,12 +410,14 @@ export function sessions<env>(
       options: sessions.Call<{
         id: string
         session: Rpc.Wire<BackendSessions.save.Options['session']>
+        tag?: string | undefined
       }>,
     ) {
       return Rpc.wrap(async () =>
         (await this.#sessions(options)).save({
           id: options.id,
           session: Rpc.fromWire(options.session),
+          tag: options.tag,
         }),
       )
     }
@@ -462,6 +455,7 @@ export function sessions<env>(
       options: sessions.Call<{
         id: string
         pending: Pending.WithoutAccessKey
+        tag?: string | undefined
         url: string
       }>,
     ) {
@@ -494,6 +488,18 @@ export function sessions<env>(
       )
     }
 
+    unlinkTag(
+      options: sessions.Call<{ id: string; sid: string; tag: string }>,
+    ) {
+      return Rpc.wrap(async () =>
+        (await this.#unchecked(options)).unlink({
+          ids: [options.id],
+          sid: options.sid,
+          tag: options.tag,
+        }),
+      )
+    }
+
     /**
      * Returns the sessions of the app that the object's name holds. Without a `url` of `config`,
      * the sessions use `tempoIdUrl`, the Tempo ID of the Worker's instance, and without a `scope`
@@ -517,6 +523,34 @@ export function sessions<env>(
     }
 
     /**
+     * Ends the session, and returns its `sid` with the tag of its entry in the index of the `sid`,
+     * which the stored session keeps, so the Worker removes only that entry. The tag is read with
+     * the session that the end deletes, after a save or a callback in progress, so a session that
+     * a sign-in saves under the ID later holds another tag, and its entry stays. Without a tag, as
+     * for a session that an earlier release saved, the object returns nothing, and the entry stays
+     * until a logout token of the `sid` drops it.
+     */
+    async #end(
+      options: sessions.Call<{
+        id: string
+        issuedAt?: number | undefined
+        revoke?: boolean | undefined
+      }>,
+    ): Promise<sessions.end.ReturnType> {
+      const { id, issuedAt, revoke } = options
+      const ended = await (
+        await this.#unchecked(options)
+      ).end_unlink({
+        id,
+        issuedAt,
+        ...(revoke === undefined ? {} : { revoke }),
+      })
+      return ended?.tag === undefined
+        ? undefined
+        : { sid: ended.sid, tag: ended.tag }
+    }
+
+    /**
      * Returns the sessions of the configuration without the check of `jkt`, for the calls that end
      * a session or write the index of a `sid`. They sign no DPoP proof, so a Worker of another
      * DPoP key still revokes and deletes the sessions that it holds.
@@ -525,37 +559,66 @@ export function sessions<env>(
       return (await this.#configure(call)).sessions
     }
 
-    /** Returns the sessions of the configuration, which the first call creates and concurrent calls share. */
-    #configure(call: sessions.Call<object>) {
-      if (this.#instance) return this.#instance
+    /**
+     * Returns the sessions of the configuration at the call's Tempo ID, which the first call of its
+     * origin creates. Later calls of the origin share them, so one instance refreshes each session.
+     */
+    async #configure(call: sessions.Call<object>) {
       const { scope, tempoIdUrl } = call
-      const instance = (async () => {
+      const configured = await this.#config()
+      const { clientId } = Rpc.parseName(this.ctx.id.name)
+      // A `config` can name `scope` or `url` as `undefined`, such as from an unset binding, so
+      // each falls back to the Worker's instance.
+      const url = configured.url ?? tempoIdUrl
+      const issuer = configured.issuer ?? call.issuer
+      const origin = new URL(Accounts.from({ clientId, url }).url).origin
+      const key = JSON.stringify([
+        origin,
+        issuer ? new URL(issuer).origin : origin,
+      ])
+      // No await follows the read, so concurrent calls of the origin share one instance.
+      const existing = this.#instances.get(key)
+      if (existing) return existing
+      const operations =
+        this.#operations.get(origin) ?? BackendSessions.operations()
+      this.#operations.set(origin, operations)
+      const auth = Accounts.create({
+        ...configured,
+        clientId,
+        issuer,
+        scope: configured.scope ?? scope,
+        url,
+      }).config
+      const instance = {
+        jkt: configured.dpop && Dpop.thumbprint(configured.dpop),
+        scope: auth.scope,
+        // Each index lives in its own object, so `end` in a session object has none to update.
+        sessions: BackendSessions.create(auth, {
+          indexes: false,
+          operations,
+          store: this.#store,
+        }),
+        url: auth.url,
+      }
+      this.#instances.set(key, instance)
+      return instance
+    }
+
+    /**
+     * Returns the configuration of `config`, which the first call reads and concurrent calls share.
+     * A rejected promise leaves no configuration, so the next call reads it again.
+     */
+    #config() {
+      if (this.#configured) return this.#configured
+      const configured = (async () => {
         const { clientId } = Rpc.parseName(this.ctx.id.name)
-        const configured = await config(this.env, { clientId })
-        // A `config` can name `scope` or `url` as `undefined`, such as from an unset binding, so
-        // each falls back to the Worker's instance.
-        const auth = Accounts.create({
-          ...configured,
-          clientId,
-          scope: configured.scope ?? scope,
-          url: configured.url ?? tempoIdUrl,
-        }).config
-        return {
-          jkt: configured.dpop && Dpop.thumbprint(configured.dpop),
-          scope: auth.scope,
-          // Each index lives in its own object, so `end` in a session object has none to update.
-          sessions: BackendSessions.create(auth, {
-            indexes: false,
-            store: this.#store,
-          }),
-          url: auth.url,
-        }
+        return await config(this.env, { clientId })
       })().catch((error: unknown) => {
-        this.#instance = undefined
+        this.#configured = undefined
         throw error
       })
-      this.#instance = instance
-      return instance
+      this.#configured = configured
+      return configured
     }
   }
 }
@@ -565,7 +628,7 @@ export declare namespace sessions {
    * The Durable Object class, whose instances serve the RPC methods of {@link Instance}. The
    * Worker's entry exports the class under the name of its binding. The Worker deploys the class
    * with the package, since an object of an earlier release lacks `discard`, `getItem`, `issue`,
-   * `removeItem`, `setItem`, and `take`.
+   * `lock`, `removeItem`, `setItem`, and `take`.
    */
   type Class<env> = new (
     ctx: never,
@@ -580,23 +643,28 @@ export declare namespace sessions {
     complete: (
       options: Call<{
         id: string
+        /** The tag of the session's entry in the index of its `sid`, which `end` returns. */
+        tag?: string | undefined
         url: string
       }>,
     ) => Promise<Rpc.Result<Rpc.Wire<BackendSessions.BackendSession>>>
     /**
      * Deletes the session without a revocation, for a session that Tempo ID ended. With `issuedAt`,
-     * in milliseconds, a session whose tokens Tempo ID issued later stays.
+     * in milliseconds, a session whose tokens Tempo ID issued later stays. Returns the `sid` of the
+     * deleted session, whose object holds the index that names it, and the tag of its entry there.
+     * An object of an earlier release returns nothing.
      */
     discard: (
       options: Call<{ id: string; issuedAt?: number | undefined }>,
-    ) => Promise<Rpc.Result<void>>
+    ) => Promise<Rpc.Result<end.ReturnType>>
     /**
      * Revokes the session's refresh token, then deletes the session. With `issuedAt`, in
-     * milliseconds, a session whose tokens Tempo ID issued later stays.
+     * milliseconds, a session whose tokens Tempo ID issued later stays. Returns the `sid` of the
+     * deleted session, as `discard` does.
      */
     end: (
       options: Call<{ id: string; issuedAt?: number | undefined }>,
-    ) => Promise<Rpc.Result<void>>
+    ) => Promise<Rpc.Result<end.ReturnType>>
     /**
      * Ends the session as `end`, or as `discard` with `revoke: false`, only while it names `sid`,
      * so a session of another `sid` stays. An object of an earlier release lacks it, and reads only
@@ -650,6 +718,15 @@ export declare namespace sessions {
     link: (
       options: Call<BackendSessions.link.Options>,
     ) => Promise<Rpc.Result<BackendSessions.link.ReturnType>>
+    /**
+     * Calls `hold` once each earlier hold of `key` in the object settles, and resolves when
+     * `hold` settles. A hold whose isolate ends releases the lock, since its call of `hold`
+     * rejects.
+     */
+    lock: (
+      options: { key: string },
+      hold: () => Promise<void>,
+    ) => Promise<Rpc.Result<void>>
     /** Deletes the object's entry at `key`. */
     removeItem: (options: { key: string }) => Promise<Rpc.Result<void>>
     /** Stores a session from a sign-in without a redirect, such as a SIWE session. */
@@ -657,6 +734,8 @@ export declare namespace sessions {
       options: Call<{
         id: string
         session: Rpc.Wire<BackendSessions.save.Options['session']>
+        /** The tag of the session's entry in the index of its `sid`, which `end` returns. */
+        tag?: string | undefined
       }>,
     ) => Promise<Rpc.Result<BackendSessions.save.ReturnType>>
     /**
@@ -680,6 +759,8 @@ export declare namespace sessions {
       options: Call<{
         id: string
         pending: Pending.WithoutAccessKey
+        /** The tag of the session's entry in the index of its `sid`, which `end` returns. */
+        tag?: string | undefined
         url: string
       }>,
     ) => Promise<Rpc.Result<Rpc.Wire<BackendSessions.BackendSession>>>
@@ -691,6 +772,14 @@ export declare namespace sessions {
     unlink: (
       options: Call<BackendSessions.unlink.Options>,
     ) => Promise<Rpc.Result<void>>
+    /**
+     * Removes the entry of a session ID that holds `tag` from the index of a `sid`, in the object
+     * of the `sid`. An object of an earlier release lacks it, and its `unlink` reads no `tag`, so
+     * `end` calls this method instead, and keeps the entry when the call throws.
+     */
+    unlinkTag: (
+      options: Call<{ id: string; sid: string; tag: string }>,
+    ) => Promise<Rpc.Result<void>>
   }
 
   /**
@@ -698,6 +787,8 @@ export declare namespace sessions {
    * instance, which `Sessions.durableObject` sends with each call.
    */
   type Call<options> = options & {
+    /** The Worker's public token issuer, unless the object configures its own. */
+    issuer?: string | undefined
     /**
      * The thumbprint of the DPoP key of the Worker's instance (RFC 7638). The object refuses a call
      * that issues or uses tokens if `config` holds another DPoP key, or none. A call that ends a
@@ -720,12 +811,33 @@ export declare namespace sessions {
 
   /**
    * The app's configuration: the client authentication that only a backend holds, and its URLs.
-   * Without `url` or `scope`, the object uses the `url` or the `scope` of the Worker's instance.
+   * Without `issuer`, `url` or `scope`, the object uses the Worker's corresponding setting.
    */
   type Config = Pick<
     Accounts.create.Options,
-    'clientAssertion' | 'clientSecret' | 'dpop' | 'fetch' | 'scope' | 'url'
+    | 'clientAssertion'
+    | 'clientSecret'
+    | 'dpop'
+    | 'fetch'
+    | 'issuer'
+    | 'scope'
+    | 'url'
   >
+
+  namespace end {
+    /**
+     * The `sid` of the session that `end` or `discard` deleted, and the tag of its entry in the
+     * index of the `sid`. Absent if the call deleted no session, or the object holds no tag.
+     */
+    type ReturnType =
+      | {
+          /** The Tempo ID session that the session named. */
+          sid: string
+          /** The tag that the Worker gave the session's entry at its save. */
+          tag: string
+        }
+      | undefined
+  }
 
   namespace start {
     /** The options of `start`, with the session ID. */

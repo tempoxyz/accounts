@@ -426,6 +426,95 @@ describe('relay guard', () => {
     `)
   })
 
+  test('answers a method outside those of `withRelay` with -32601, before `authorize` and the relay', async () => {
+    const keys = await issuer()
+    const users: string[] = []
+    const api = instance(keys, {
+      authorize: (options) => {
+        users.push(options.token.userId)
+      },
+    })
+    const policy = refusal()
+    const self = sponsor(keys, { plugins: [policy.plugin] })
+    const token = await keys.sign()
+
+    const responses: unknown[] = []
+    for (const accounts of [api, self])
+      for (const method of ['eth_getLogs', 'debug_traceBlockByNumber']) {
+        const response = await accounts.relay.fetch(rpc(token, method, {}))
+        responses.push({
+          ...(await failure(response)),
+          status: response.status,
+        })
+      }
+
+    expect(users).toMatchInlineSnapshot(`[]`)
+    expect(policy.methods).toMatchInlineSnapshot(`[]`)
+    expect(responses).toMatchInlineSnapshot(`
+      [
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          "status": 200,
+        },
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          "status": 200,
+        },
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          "status": 200,
+        },
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          "status": 200,
+        },
+      ]
+    `)
+  })
+
+  test('answers a notification of a method outside those of `withRelay` with 204, and a request without a method string with -32600, before `authorize` and the relay', async () => {
+    const keys = await issuer()
+    const users: string[] = []
+    const api = instance(keys, {
+      authorize: (options) => {
+        users.push(options.token.userId)
+      },
+    })
+    const token = await keys.sign()
+    const request = (body: unknown) =>
+      new Request('https://app.example/api/relay', {
+        body: JSON.stringify(body),
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        method: 'POST',
+      })
+
+    const responses: unknown[] = []
+    for (const body of [
+      { jsonrpc: '2.0', method: 'eth_getLogs', params: [] },
+      { id: 1, jsonrpc: '2.0', params: [] },
+      { id: 2, jsonrpc: '2.0', method: 1 },
+    ]) {
+      const response = await api.relay.fetch(request(body))
+      responses.push(`${response.status} ${await response.text()}`)
+    }
+
+    expect(users).toMatchInlineSnapshot(`[]`)
+    expect(responses).toMatchInlineSnapshot(`
+      [
+        "204 ",
+        "200 {"error":{"code":-32600,"message":"Invalid request: the request names no method. Send a JSON-RPC request with a \`method\` string."},"id":null,"jsonrpc":"2.0"}",
+        "200 {"error":{"code":-32600,"message":"Invalid request: the request names no method. Send a JSON-RPC request with a \`method\` string."},"id":null,"jsonrpc":"2.0"}",
+      ]
+    `)
+  })
+
   test('gives `authorize` the JSON object of the body, as the route relays it', async () => {
     const keys = await issuer()
     const bodies: string[] = []
@@ -448,6 +537,89 @@ describe('relay guard', () => {
       ]
     `)
     expect((await summary(response)).status).toMatchInlineSnapshot(`503`)
+  })
+
+  test('refuses a body that middleware read and unlocked', async () => {
+    const accounts = instance(await issuer(), { verify: false })
+    const base = request()
+    const reader = base.body!.getReader()
+    await reader.read()
+    reader.releaseLock()
+
+    const response = await accounts.relay.fetch(base)
+
+    expect(response.status).toMatchInlineSnapshot(`400`)
+  })
+
+  for (const verify of [false, true])
+    test(`refuses a body that middleware read in Tempo API mode with verify: ${verify}`, async () => {
+      const keys = await issuer()
+      const accounts = instance(keys, { verify })
+      const base = request({ token: await keys.sign() })
+      await base.json()
+
+      const response = await accounts.relay.fetch(base)
+
+      expect(await summary(response)).toMatchInlineSnapshot(`
+        {
+          "message": "Invalid request: the body could not be read. Send the complete request again.",
+          "reason": "invalid_request",
+          "status": 400,
+        }
+      `)
+    })
+
+  for (const verify of [false, true])
+    test(`refuses an interrupted body with 400 in Tempo API mode with verify: ${verify}`, async () => {
+      const keys = await issuer()
+      const accounts = instance(keys, { verify })
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.error(new TypeError('Connection reset'))
+        },
+      })
+      const base = request({ token: await keys.sign() })
+
+      const response = await accounts.relay.fetch(
+        new Request(base, { body, duplex: 'half' } as RequestInit),
+      )
+
+      expect(await summary(response)).toMatchInlineSnapshot(`
+        {
+          "message": "Invalid request: the body could not be read. Send the complete request again.",
+          "reason": "invalid_request",
+          "status": 400,
+        }
+      `)
+    })
+
+  test('returns a JSON-RPC parse error for an interrupted body in Viem mode without verification', async () => {
+    const accounts = Accounts.create({
+      chain: 'testnet',
+      clientId: 'https://app.example',
+      plugins: [relay({ plugins: [], verify: false })],
+      url,
+    })
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new TypeError('Connection reset'))
+      },
+    })
+
+    const response = await accounts.relay.fetch(
+      new Request(request(), { body, duplex: 'half' } as RequestInit),
+    )
+
+    expect({ error: await failure(response), status: response.status })
+      .toMatchInlineSnapshot(`
+      {
+        "error": {
+          "code": -32700,
+          "message": "Parse error",
+        },
+        "status": 200,
+      }
+    `)
   })
 
   test('refuses a body above 1 MiB with 413, before `authorize`, and reads no more of it', async () => {
@@ -603,6 +775,25 @@ describe('relay guard', () => {
       `)
     },
   )
+
+  test('accepts multiple spaces after the DPoP scheme', async () => {
+    const [keys, dpop] = await Promise.all([issuer(), Dpop.create()])
+    const accounts = instance(keys, {
+      authorize: () => new Response(null, { status: 204 }),
+    })
+    const token = await keys.sign({ jkt: Dpop.thumbprint(dpop) })
+    const proof = await Dpop.proof(dpop, {
+      accessToken: token,
+      method: 'POST',
+      url: 'https://app.example/api/relay',
+    })
+    const input = request({ dpop: proof })
+    input.headers.set('authorization', `DPoP  ${token}`)
+
+    const response = await accounts.relay.fetch(input)
+
+    expect(response.status).toMatchInlineSnapshot(`204`)
+  })
 
   test('verifies a DPoP proof of the public URL with `url`, behind a proxy that terminates TLS', async () => {
     const keys = await issuer()

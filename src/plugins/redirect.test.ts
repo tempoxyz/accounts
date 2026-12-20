@@ -7,18 +7,78 @@ import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { Base64 } from 'ox'
+import { Base64, PublicKey, Secp256k1 } from 'ox'
+import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
+import type * as Permissions from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { redirect } from './index.js'
 
 describe('redirect', () => {
+  test('login answers a signed-out page request with the sign-in of the instance’s Tempo ID, and refuses outside a page without a request', () => {
+    const accounts = Accounts.create({
+      clientId: 'tempo-wallet',
+      plugins: [redirect({ par: true })],
+      url: 'https://id.example.org',
+    })
+    // A later change of `url` reaches `login`, also with `par`, which copies the configuration.
+    accounts.config.url = 'https://id.tempo.xyz'
+    const request = (cookie?: string) =>
+      new Request('https://wallet.tempo.xyz/activity', {
+        headers: {
+          ...(cookie ? { cookie } : {}),
+          'sec-fetch-dest': 'document',
+          'sec-fetch-mode': 'navigate',
+        },
+      })
+
+    const response = accounts.redirect.login(request())
+    const location = new URL(response?.headers.get('location') ?? '')
+    const page = (() => {
+      try {
+        accounts.redirect.login()
+        return 'left'
+      } catch (error) {
+        return error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : error
+      }
+    })()
+
+    // A request of another Fetch implementation passes no `instanceof Request` check.
+    const foreign = request()
+    const shaped = accounts.redirect.login({
+      headers: foreign.headers,
+      method: foreign.method,
+      url: foreign.url,
+    } as Request)
+
+    expect({
+      foreign: shaped?.status,
+      hinted: accounts.redirect.login(request('tempo-id-signed-in=1')),
+      location: `${location.origin}${location.pathname}`,
+      page,
+      returnTo: location.searchParams.get('return_to'),
+      status: response?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "foreign": 302,
+        "hinted": undefined,
+        "location": "https://id.tempo.xyz/i/session/handoff",
+        "page": "TypeError: Missing page: the sign-in returns to a page. Pass the page request on a server, or sign in with \`redirect.signIn\` and \`open\`.",
+        "returnTo": "https://wallet.tempo.xyz/activity",
+        "status": 302,
+      }
+    `)
+  })
+
   test('refuses a sign-in without open outside a page before it writes the pending redirect to the store', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'session.json')
@@ -162,6 +222,1100 @@ describe('redirect', () => {
     `)
   })
 
+  test('reads the access key on the stored chain for a system browser sign-in', async () => {
+    const reads: number[] = []
+    const limits: string[] = []
+    const memory = Store.memory()
+    let markers = 0
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        if (key.startsWith('tempo-id:signed-out:')) markers++
+        return memory.getItem(key)
+      },
+    })
+    const options = {
+      chain: 4217,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            const encoded = new URL(url).searchParams.get('key_authorization')!
+            const authorization = JSON.parse(
+              Buffer.from(encoded, 'base64url').toString(),
+            ) as {
+              limits: { limit: string }[]
+            }
+            limits.push(authorization.limits[0]!.limit)
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } satisfies Accounts.create.Options
+    await Accounts.create(options).switchChain({ chainId: 42431 })
+    const accounts = Accounts.create({
+      ...options,
+      accessKey: (): Permissions.Permissions => {
+        const chain = accounts.chain.get()
+        reads.push(chain)
+        const limit = chain === 42431 ? '1' : '100'
+        return { expiry: '1d', limits: [{ limit, token: 'ousd' }] }
+      },
+    })
+
+    await Promise.all([accounts.redirect.signIn(), accounts.redirect.signIn()])
+
+    expect({ limits, markers, reads }).toMatchInlineSnapshot(`
+      {
+        "limits": [
+          "0xf4240",
+        ],
+        "markers": 1,
+        "reads": [
+          42431,
+          42431,
+        ],
+      }
+    `)
+  })
+
+  test('keeps default permissions on their selected chain beside an explicit request for equal permissions', async () => {
+    const flag = Promise.withResolvers<void>()
+    const memory = Store.memory()
+    const limit: Permissions.Limit = { limit: '1', token: 'ousd' }
+    const reads: number[] = []
+    const requests: { chainId: string; limit: string }[] = []
+    const accounts = Accounts.create({
+      accessKey: (): Permissions.Permissions => {
+        const chain = accounts.chain.get()
+        reads.push(chain)
+        return { expiry: '1d', limits: [limit] }
+      },
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            const encoded = new URL(url).searchParams.get('key_authorization')!
+            const { chainId, limits } = JSON.parse(
+              Buffer.from(encoded, 'base64url').toString(),
+            ) as { chainId: string; limits: { limit: string }[] }
+            requests.push({ chainId, limit: limits[0]!.limit })
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          if (key.startsWith('tempo-id:signed-out:')) await flag.promise
+          return memory.getItem(key)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const explicit = accounts.redirect.signIn({
+      accessKey: { expiry: '1d', limits: [{ limit: '1', token: 'ousd' }] },
+    })
+    const pending = accounts.redirect.signIn()
+    await expect.poll(() => reads.length).toBe(1)
+    limit.limit = '100'
+    await accounts.switchChain({ chainId: 4217 })
+    flag.resolve()
+    await Promise.all([explicit, pending])
+
+    expect({
+      reads,
+      requests: requests.sort((a, b) => a.chainId.localeCompare(b.chainId)),
+    }).toMatchInlineSnapshot(`
+      {
+        "reads": [
+          42431,
+        ],
+        "requests": [
+          {
+            "chainId": "0x1079",
+            "limit": "0xf4240",
+          },
+          {
+            "chainId": "0xa5bf",
+            "limit": "0xf4240",
+          },
+        ],
+      }
+    `)
+  })
+
+  test('reads a distinct sign-in’s login hint beside the pending chain selection', async () => {
+    const chain = Promise.withResolvers<void>()
+    const memory = Store.memory()
+    const hints: (string | null)[] = []
+    let reads = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            hints.push(new URL(url).searchParams.get('login_hint'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          if (key.endsWith(':chain')) await chain.promise
+          if (key.startsWith('tempo-id:login-hint:')) reads++
+          return memory.getItem(key)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({
+      challenge: 'first',
+      loginHint: 'alice@example.com',
+    })
+    const second = accounts.redirect.signIn({ challenge: 'second' })
+    const beforeSelection = reads
+    chain.resolve()
+    await Promise.all([first, second])
+
+    expect({
+      beforeSelection,
+      hints: hints.sort((a, b) => String(a).localeCompare(String(b))),
+      reads,
+    }).toMatchInlineSnapshot(`
+      {
+        "beforeSelection": 1,
+        "hints": [
+          "alice@example.com",
+          null,
+        ],
+        "reads": 1,
+      }
+    `)
+  })
+
+  test('reads a peer’s sign-out before a distinct silent sign-in while the first request is pending', async () => {
+    const chain = Promise.withResolvers<void>()
+    const firstRead = Promise.withResolvers<void>()
+    let cold = true
+    const memory = Store.memory()
+    const prompts: (string | null)[] = []
+    const reads: string[] = []
+    const store = Store.from({
+      async getItem(key) {
+        // Hold the first response, not the state of the store: a peer can still write to it.
+        const value = memory.getItem(key)
+        if (key.endsWith(':chain') && cold) {
+          cold = false
+          await chain.promise
+        }
+        const entry = key.split(':')[1]!
+        if (entry === 'signed-out' || entry === 'signed-out-answered') {
+          const first = !reads.includes(entry)
+          reads.push(entry)
+          if (first) await firstRead.promise
+        }
+        return value
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const options = {
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } satisfies Accounts.create.Options
+    const peer = Accounts.create(options)
+    const accounts = Accounts.create(options)
+
+    const first = accounts.redirect.signIn({ accessKey: false })
+    await peer.signOut()
+    const silent = accounts.redirect.signIn({ prompt: 'none' })
+    chain.resolve()
+    firstRead.resolve()
+    await Promise.all([first, silent])
+
+    expect({ prompts, reads }).toMatchInlineSnapshot(`
+      {
+        "prompts": [
+          null,
+        ],
+        "reads": [
+          "signed-out",
+          "signed-out-answered",
+          "signed-out",
+          "signed-out-answered",
+        ],
+      }
+    `)
+  })
+
+  test('joins the original cold sign-in when a retry starts outside its join interval', async () => {
+    const chain = Promise.withResolvers<void>()
+    const memory = Store.memory()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          if (key.endsWith(':chain')) await chain.promise
+          return memory.getItem(key)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn()
+    const second = accounts.redirect.signIn()
+    const at = Date.now()
+    await expect
+      .poll(() => Date.now() - at, { interval: 100, timeout: 3000 })
+      .toBeGreaterThanOrEqual(1000)
+    const retry = accounts.redirect.signIn()
+    chain.resolve()
+    await Promise.all([first, second, retry])
+
+    expect(opens).toMatchInlineSnapshot(`2`)
+  })
+
+  test('keeps each account named by the default addressed access key', async () => {
+    const accountsNamed = [
+      '0x1111111111111111111111111111111111111111',
+      '0x2222222222222222222222222222222222222222',
+    ] as const
+    const requests: { account: string; keyType: string; witness: string }[] = []
+    let reads = 0
+    const accounts = Accounts.create({
+      accessKey() {
+        const access = accountsNamed[reads++]!
+        const permissions = {
+          address: '0x3333333333333333333333333333333333333333',
+          expiry: '1d',
+          limits: [{ limit: '1', token: 'ousd' }],
+        } satisfies Permissions.WithAddress
+        Object.setPrototypeOf(permissions, {
+          get access() {
+            return access
+          },
+          type: 'p256',
+          witness: `0x${'44'.repeat(32)}`,
+        })
+        return permissions
+      },
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            const encoded = new URL(url).searchParams.get('key_authorization')!
+            const { account, keyType, witness } = JSON.parse(
+              Buffer.from(encoded, 'base64url').toString(),
+            ) as (typeof requests)[number]
+            requests.push({ account, keyType, witness })
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await Promise.all([accounts.redirect.signIn(), accounts.redirect.signIn()])
+
+    expect(requests.sort((a, b) => a.account.localeCompare(b.account)))
+      .toMatchInlineSnapshot(`
+        [
+          {
+            "account": "0x1111111111111111111111111111111111111111",
+            "keyType": "p256",
+            "witness": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          },
+          {
+            "account": "0x2222222222222222222222222222222222222222",
+            "keyType": "p256",
+            "witness": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          },
+        ]
+      `)
+  })
+
+  test('uses the default access key’s signer before its public key', async () => {
+    const account = Account.fromSecp256k1(Secp256k1.randomPrivateKey(), {
+      access: '0x1111111111111111111111111111111111111111',
+    })
+    const publicKey = PublicKey.toHex(
+      Secp256k1.getPublicKey({ privateKey: Secp256k1.randomPrivateKey() }),
+    )
+    const requests: { owner: string; signer: boolean }[] = []
+    const accounts = Accounts.create({
+      accessKey: () => ({
+        account,
+        expiry: '1d',
+        limits: [{ limit: '1', token: 'ousd' }],
+        publicKey,
+      }),
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            const encoded = new URL(url).searchParams.get('key_authorization')!
+            const authorization = JSON.parse(
+              Buffer.from(encoded, 'base64url').toString(),
+            ) as { account: string; address: string }
+            requests.push({
+              owner: authorization.account,
+              signer: authorization.address === account.accessKeyAddress,
+            })
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await accounts.redirect.signIn()
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        {
+          "owner": "0x1111111111111111111111111111111111111111",
+          "signer": true,
+        },
+      ]
+    `)
+  })
+
+  test('reads the access key once for a system browser sign-in', async () => {
+    let reads = 0
+    let opens = 0
+    const accounts = Accounts.create({
+      accessKey: () => {
+        reads++
+        return { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] }
+      },
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await accounts.redirect.signIn()
+
+    expect({ opens, reads }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "reads": 1,
+      }
+    `)
+  })
+
+  test('joins a second sign-in that starts while open shows the first, such as a double tap, so the system browser opens once', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            // The system browser shows one sign-in at a time: `expo-web-browser` rejects a second
+            // one while the first shows.
+            if (opens > 1)
+              return Promise.reject(
+                new Error('Another web browser is already open'),
+              )
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const settled = Promise.allSettled([
+      accounts.redirect.signIn(),
+      accounts.redirect.signIn(),
+    ])
+    await expect.poll(() => opens).toBe(1)
+    dismissed.resolve(undefined)
+    const results = await settled
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own for a second sign-in with a function as accessKey, whose result may change at each call', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const accessKey = (): Permissions.Permissions => ({
+      expiry: '1d',
+      limits: [{ limit: '100', token: 'ousd' }],
+    })
+
+    const first = accounts.redirect.signIn({ accessKey })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({ accessKey })
+    await expect.poll(() => opens).toBe(2)
+    dismissed.resolve(undefined)
+
+    expect(await Promise.allSettled([first, second])).toMatchInlineSnapshot(`
+      [
+        {
+          "status": "fulfilled",
+          "value": undefined,
+        },
+        {
+          "status": "fulfilled",
+          "value": undefined,
+        },
+      ]
+    `)
+  })
+
+  test("opens a sign-in of its own for a second sign-in after the instance's accessKey function returns other permissions", async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let limit: `${number}` = '100'
+    let opens = 0
+    const accounts = Accounts.create({
+      accessKey: (): Permissions.Permissions => ({
+        expiry: '1d',
+        limits: [{ limit, token: 'ousd' }],
+      }),
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    limit = '200'
+    const second = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(2)
+    dismissed.resolve(undefined)
+
+    expect({
+      opens,
+      results: await Promise.allSettled([first, second]),
+    }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own for a second sign-in whose limit is a string with the text of the first one’s bigint', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({
+      accessKey: { expiry: '1d', limits: [{ limit: 5000000n, token: 'ousd' }] },
+    })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({
+      accessKey: {
+        expiry: '1d',
+        // An app that passes an unchecked string, such as from a form.
+        limits: [{ limit: '5000000#__bigint' as `${number}`, token: 'ousd' }],
+      },
+    })
+    const settled = await Promise.allSettled([second])
+    dismissed.resolve(undefined)
+    await first
+
+    expect({ opens, settled }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "settled": [
+          {
+            "reason": [Permissions.InvalidLimitError: Invalid limit "5000000#__bigint": a decimal limit holds only digits and one ".", such as "10" or "0.5". Pass the limit without an exponent, or in base units as a bigint.],
+            "status": "rejected",
+          },
+        ],
+      }
+    `)
+  })
+
+  test("joins a second sign-in with accessKey false, and reads no default of the instance's accessKey function", async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    let reads = 0
+    const accounts = Accounts.create({
+      accessKey: (): Permissions.Permissions => {
+        reads++
+        throw new Error('No default access key.')
+      },
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({ accessKey: false })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({ accessKey: false })
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, reads, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "reads": 0,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('joins a second sign-in whose accessKey holds the same permissions with its keys in another order', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({
+      accessKey: { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] },
+    })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({
+      accessKey: { limits: [{ token: 'ousd', limit: '100' }], expiry: '1d' },
+    })
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own after a second, for an open that never settles when the user closes the browser', async () => {
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            // An `open` that cannot tell when the user closes the browser.
+            if (opens === 1) return new Promise<undefined>(() => {})
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    void accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    const at = Date.now()
+    await expect
+      .poll(() => Date.now() - at, { interval: 100, timeout: 3000 })
+      .toBeGreaterThanOrEqual(1000)
+    const result = await accounts.redirect.signIn()
+
+    expect({ opens, result }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "result": undefined,
+      }
+    `)
+  })
+
+  test('joins the latest sign-in for a repeat of its parameters, while an earlier sign-in of other parameters is pending', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens === 1) return new Promise<undefined>(() => {})
+            if (opens === 2) return dismissed.promise
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    void accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    const latest = accounts.redirect.signIn({ accessKey: false })
+    await expect.poll(() => opens).toBe(2)
+    const repeat = accounts.redirect.signIn({ accessKey: false })
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([latest, repeat])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own for a second sign-in whose accessKey holds its permissions only on its prototype', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    // Each object holds no own property, so its permissions come only from its prototype.
+    const grant = (expiry: '1h' | '7d'): Permissions.Permissions =>
+      Object.create({ expiry, limits: [{ limit: '100', token: 'ousd' }] })
+
+    const first = accounts.redirect.signIn({ accessKey: grant('1h') })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({ accessKey: grant('7d') })
+    await expect.poll(() => opens).toBe(2)
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('joins a second sign-in whose accessKey is undefined, as one without accessKey', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({ accessKey: undefined })
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own for a second sign-in after the app changes its redirectUri', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    accounts.config.redirectUri = 'com.example.app:/other'
+    const second = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(2)
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('reads each value of the parameters once for a sign-in that joins another', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    let reads = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const parameters = (): redirect.signIn.Parameters => ({
+      get accessKey() {
+        reads++
+        return false as const
+      },
+    })
+
+    const first = accounts.redirect.signIn(parameters())
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn(parameters())
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, reads, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "reads": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('joins a second sign-in while open shows the first on the stored chain selection, which differs from the configured chain', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const store = Store.memory()
+    const options = {
+      chain: 4217,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1)
+              return Promise.reject(
+                new Error('Another web browser is already open'),
+              )
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } satisfies Accounts.create.Options
+    await Accounts.create(options).switchChain({ chainId: 42431 })
+    const accounts = Accounts.create(options)
+
+    // The second sign-in starts once the first loads the stored selection and opens.
+    const first = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn()
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({
+      chainId: accounts.chain.get(),
+      opens,
+      results,
+    }).toMatchInlineSnapshot(`
+      {
+        "chainId": 42431,
+        "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own, with prompt=login, for a sign-in after a sign-out while open shows an earlier one', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    const prompts: (string | null)[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            if (prompts.length > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({ accessKey: false })
+    await expect.poll(() => prompts.length).toBe(1)
+    await accounts.signOut()
+    const second = accounts.redirect.signIn({ accessKey: false })
+    await expect.poll(() => prompts.length).toBe(2)
+    dismissed.resolve(undefined)
+
+    expect({
+      prompts,
+      results: await Promise.allSettled([first, second]),
+    }).toMatchInlineSnapshot(`
+      {
+        "prompts": [
+          null,
+          "login",
+        ],
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
   test("passes open the redirect URI of the sign-in URL, which an option of Accounts.create sets over a preset's", async () => {
     const opened: Opened[] = []
     const accounts = Accounts.create({
@@ -236,7 +1390,7 @@ describe('redirect', () => {
     `)
   })
 
-  test('reads the stored chain selection, the saved session, the login hint, and the sign-out flag in one store round before open', async () => {
+  test("reads the stored chain selection, the saved session, the login hint, the sign-out flag, its answer on a store without update, and the session's sign-out marks in one store round before open", async () => {
     const memory = Store.memory()
     // Each read records the reads in flight when it starts, so sequential reads record 0.
     const reads: string[] = []
@@ -244,7 +1398,7 @@ describe('redirect', () => {
     const store = Store.from({
       async getItem(key) {
         reads.push(
-          `${key.split(':')[1]}${key.endsWith(':chain') ? ':chain' : ''} ${inFlight}`,
+          `${key.split(':')[1]}${key.slice(key.lastIndexOf(']') + 1)} ${inFlight}`,
         )
         inFlight++
         try {
@@ -273,9 +1427,226 @@ describe('redirect', () => {
         "session 1",
         "login-hint 2",
         "signed-out 3",
+        "signed-out-answered 4",
+        "session:signed-out 5",
+        "session:signed-out:logout 6",
       ]
     `)
   })
+
+  test.each([undefined, 'next@example.com'])(
+    'uses only the explicit login hint (%s) when a sign-in starts in the same tick as a sign-out',
+    async (loginHint) => {
+      const store = Store.memory()
+      await store.setItem(
+        'tempo-id:login-hint:["http://127.0.0.1:9","example-mobile"]',
+        'user@example.com',
+      )
+      const hints: (string | null)[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: [
+          Plugin.from({
+            config: () => ({ redirectUri: 'com.example.app:/callback' }),
+            id: 'preset',
+          }),
+          redirect({
+            open(url) {
+              hints.push(new URL(url).searchParams.get('login_hint'))
+              return Promise.resolve(undefined)
+            },
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+
+      await Promise.all([
+        accounts.signOut(),
+        accounts.redirect.signIn({ accessKey: false, loginHint }),
+      ])
+
+      if (loginHint)
+        expect(hints).toMatchInlineSnapshot(`
+      [
+        "next@example.com",
+      ]
+    `)
+      else
+        expect(hints).toMatchInlineSnapshot(`
+      [
+        null,
+      ]
+    `)
+    },
+  )
+
+  test.each(['before', 'during'] as const)(
+    'drops the saved hint when sign-out starts %s the sign-in reads',
+    async (when) => {
+      const memory = Store.memory()
+      const key = 'tempo-id:login-hint:["http://127.0.0.1:9","example-mobile"]'
+      await memory.setItem(key, 'previous@example.com')
+      const read = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const hook = Promise.withResolvers<void>()
+      const hints: (string | null)[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({ ended: context.session.ended }),
+            hooks: { beforeSignOut: () => hook.promise },
+            id: 'preset',
+          }),
+          redirect({
+            open(url) {
+              hints.push(new URL(url).searchParams.get('login_hint'))
+              return Promise.resolve(undefined)
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store: Store.from({
+          ...memory,
+          async getItem(name) {
+            const value = await memory.getItem(name)
+            if (name === key) {
+              read.resolve()
+              await resume.promise
+            }
+            return value
+          },
+        }),
+        url: 'http://127.0.0.1:9',
+      })
+
+      const before = when === 'before' ? accounts.signOut() : undefined
+      if (before) await accounts.preset.ended()
+      const signIn = accounts.redirect.signIn({ accessKey: false })
+      await read.promise
+      const signOut = before ?? accounts.signOut()
+      resume.resolve()
+      try {
+        await signIn
+      } finally {
+        hook.resolve()
+        await signOut
+      }
+
+      expect(hints).toMatchInlineSnapshot(`
+        [
+          null,
+        ]
+      `)
+    },
+  )
+
+  test.each(['client assertion', 'push'] as const)(
+    'opens only the current request when sign-out starts during the %s',
+    async (phase) => {
+      const held = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const hints: (string | null)[] = []
+      const opened: (string | null)[] = []
+      const server = Http.createServer((request, response) => {
+        const chunks: string[] = []
+        request
+          .setEncoding('utf8')
+          .on('data', (chunk: string) => chunks.push(chunk))
+        request.on('end', () => {
+          hints.push(new URLSearchParams(chunks.join('')).get('login_hint'))
+          const send = () => {
+            response.setHeader('content-type', 'application/json')
+            response.end(
+              JSON.stringify({
+                expires_in: 60,
+                request_uri: `urn:request:${hints.length}`,
+              }),
+            )
+          }
+          if (phase === 'push' && hints.length === 1) {
+            held.resolve()
+            // The test releases the first response after sign-out starts.
+            void resume.promise.then(send)
+          } else send()
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+
+      try {
+        const address = server.address()
+        if (!address || typeof address === 'string')
+          throw new Error('Missing port')
+        const url = `http://127.0.0.1:${address.port}`
+        const store = Store.memory()
+        await store.setItem(
+          `tempo-id:login-hint:${JSON.stringify([url, 'example-mobile'])}`,
+          'previous@example.com',
+        )
+        const accounts = Accounts.create({
+          chain: 42431,
+          clientAssertion: async () => {
+            if (phase === 'client assertion') {
+              held.resolve()
+              await resume.promise
+            }
+            return 'assertion'
+          },
+          clientId: 'example-mobile',
+          plugins: [
+            redirect({
+              open(url) {
+                opened.push(new URL(url).searchParams.get('request_uri'))
+                return Promise.resolve(undefined)
+              },
+              par: true,
+            }),
+          ],
+          redirectUri: 'com.example.app:/callback',
+          store,
+          url,
+        })
+        const signingIn = accounts.redirect.signIn({ accessKey: false })
+        await held.promise
+        const signingOut = accounts.signOut()
+        resume.resolve()
+        await Promise.all([signingIn, signingOut])
+
+        if (phase === 'client assertion')
+          expect({ hints, opened }).toMatchInlineSnapshot(`
+            {
+              "hints": [
+                null,
+              ],
+              "opened": [
+                "urn:request:1",
+              ],
+            }
+          `)
+        else
+          expect({ hints, opened }).toMatchInlineSnapshot(`
+            {
+              "hints": [
+                "previous@example.com",
+                null,
+              ],
+              "opened": [
+                "urn:request:2",
+              ],
+            }
+          `)
+      } finally {
+        resume.resolve()
+        server.closeAllConnections()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      }
+    },
+  )
 
   test('requests prompt=login for a sign-in that starts in the same tick as a sign-out, after a preset', async () => {
     const prompts: (string | null)[] = []
@@ -490,6 +1861,40 @@ describe('redirect', () => {
       `)
   })
 
+  test('joins silent sign-ins without reading the default access key, also after sign-out', async () => {
+    let opens = 0
+    let reads = 0
+    const accounts = Accounts.create({
+      accessKey: () => ({
+        expiry: '1d',
+        limits: [{ limit: `${++reads}`, token: 'ousd' }],
+      }),
+      chain: 42431,
+      clientId: 'example-web',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'https://app.example/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await Promise.all([
+      accounts.redirect.signIn({ prompt: 'none' }),
+      accounts.redirect.signIn({ prompt: 'none' }),
+    ])
+    await accounts.signOut()
+    await accounts.redirect.signIn({ prompt: 'none' })
+
+    expect(opens).toMatchInlineSnapshot(`1`)
+    expect(reads).toMatchInlineSnapshot(`0`)
+  })
+
   test('prompt none: opens with prompt=none and no access key, returns no session at login_required, and opens nothing after a sign-out', async () => {
     const urls: URL[] = []
     const accounts = Accounts.create({
@@ -607,7 +2012,13 @@ describe('redirect', () => {
       setItemAsync: (key: string, value: string) =>
         Promise.resolve(void values.set(key, value)),
     }
-    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
     const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
     const prompts: (string | null)[] = []
     const create = () =>
@@ -662,8 +2073,277 @@ describe('redirect', () => {
     `)
   })
 
+  test('writes no login hint at the refresh of a session that a relaunch restores, whose email the secure store holds', async () => {
+    const values = new Map<string, string>()
+    // The entries that the secure store reads or writes, and the entries that it writes.
+    const touched: string[] = []
+    const writes: string[] = []
+    // The entry before the tuple of the deployment and the app, and any suffix, such as `:rotated`.
+    const entry = (key: string) =>
+      key
+        .replace(/_([0-9a-f]{4})/g, (_, code: string) =>
+          String.fromCharCode(Number.parseInt(code, 16)),
+        )
+        .replace(/\[.*\]/, '…')
+    // The device's secure store, which keeps its values across launches of the app.
+    const secureStore = {
+      deleteItemAsync: (key: string) =>
+        Promise.resolve(void values.delete(key)),
+      getItemAsync(key: string) {
+        touched.push(entry(key))
+        return Promise.resolve(values.get(key) ?? null)
+      },
+      setItemAsync(key: string, value: string) {
+        touched.push(entry(key))
+        writes.push(entry(key))
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    }
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    // Each call is a launch of the app, with a new instance on the same secure store.
+    const launch = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            // The user signs in on Tempo ID's page, which returns a code.
+            open(url, options) {
+              const params = new URL(url).searchParams
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store: DeviceStore.create(secureStore),
+        url: 'http://127.0.0.1:9',
+      })
+    const first = launch()
+    await first.session.get()
+    await first.redirect.signIn({ accessKey: false })
+    await expect.poll(() => writes.includes('tempo-id:login-hint:…')).toBe(true)
+    const second = launch()
+    await second.session.get()
+    touched.length = 0
+    writes.length = 0
+
+    await second.session.refresh()
+    // The refresh runs the plugin's `afterSignIn` hook, which accesses the email after the refresh
+    // resolves. A later call on the entry waits for the hook's write of it.
+    await expect
+      .poll(() => touched.includes('tempo-id:login-hint:…'))
+      .toBe(true)
+    await DeviceStore.create(secureStore).update!(
+      'tempo-id:login-hint:["http://127.0.0.1:9","example-mobile"]',
+      (value) => ({ result: undefined, value }),
+    )
+
+    expect(writes).toMatchInlineSnapshot(`
+      [
+        "tempo-id:session:…:rotated",
+        "tempo-id:session:…:rotated",
+        "tempo-id:session:…",
+      ]
+    `)
+  })
+
+  test('replaces a login hint that the secure store holds as no JSON at the refresh of a session that a relaunch restores', async () => {
+    const values = new Map<string, string>()
+    // The device's secure store, which keeps its values across launches of the app.
+    const secureStore = {
+      deleteItemAsync: (key: string) =>
+        Promise.resolve(void values.delete(key)),
+      getItemAsync: (key: string) => Promise.resolve(values.get(key) ?? null),
+      setItemAsync(key: string, value: string) {
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    }
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    const hintKey =
+      'tempo-id:login-hint:["http://127.0.0.1:9","example-mobile"]'
+    const reader = DeviceStore.create(secureStore)
+    // Each call is a launch of the app, with a new instance on the same secure store.
+    const launch = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            // The user signs in on Tempo ID's page, which returns a code.
+            open(url, options) {
+              const params = new URL(url).searchParams
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store: DeviceStore.create(secureStore),
+        url: 'http://127.0.0.1:9',
+      })
+    const first = launch()
+    await first.session.get()
+    await first.redirect.signIn({ accessKey: false })
+    await expect.poll(() => reader.getItem(hintKey)).toBe('user@example.com')
+    // The entry of the login hint holds text that is no JSON, such as after a failed write.
+    const [key] = [...values.keys()].filter((key) => key.includes('login-hint'))
+    values.set(key!, '{')
+    const second = launch()
+    await second.session.get()
+
+    await second.session.refresh()
+
+    await expect
+      .poll(() => reader.getItem(hintKey).catch((error: Error) => error.name))
+      .toBe('user@example.com')
+  })
+
+  test('writes no login hint after a sign-out that starts while the update of a hint that the secure store holds as no JSON reads it', async () => {
+    const values = new Map<string, string>()
+    // The calls on the entry of the login hint, and a read of it that waits until the test releases it.
+    const calls: string[] = []
+    let held: PromiseWithResolvers<void> | undefined
+    // The device's secure store, which keeps its values across launches of the app.
+    const secureStore = {
+      deleteItemAsync(key: string) {
+        if (key.includes('login-hint')) calls.push('delete')
+        return Promise.resolve(void values.delete(key))
+      },
+      async getItemAsync(key: string) {
+        if (key.includes('login-hint')) {
+          calls.push('get')
+          await held?.promise
+        }
+        return values.get(key) ?? null
+      },
+      setItemAsync(key: string, value: string) {
+        if (key.includes('login-hint')) calls.push('set')
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    }
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    // Each call is a launch of the app, with a new instance on the same secure store.
+    const launch = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            // The user signs in on Tempo ID's page, which returns a code.
+            open(url, options) {
+              const params = new URL(url).searchParams
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store: DeviceStore.create(secureStore),
+        url: 'http://127.0.0.1:9',
+      })
+    const first = launch()
+    await first.session.get()
+    await first.redirect.signIn({ accessKey: false })
+    await expect.poll(() => calls.includes('set')).toBe(true)
+    // The entry of the login hint holds text that is no JSON, such as after a failed write.
+    const [key] = [...values.keys()].filter((key) => key.includes('login-hint'))
+    values.set(key!, '{')
+    const second = launch()
+    await second.session.get()
+    held = Promise.withResolvers()
+    calls.length = 0
+
+    await second.session.refresh()
+    await expect.poll(() => calls).toEqual(['get'])
+    const signedOut = second.signOut().catch(() => undefined)
+    held.resolve()
+    await signedOut
+
+    // The removals of the sign-out, of the hook, and of the first instance, which the sign-out reaches.
+    await expect
+      .poll(() => calls)
+      .toEqual(['get', 'delete', 'delete', 'delete'])
+    expect(values.has(key!)).toBe(false)
+  })
+
   test("sends no prompt=login from an instance whose sign-out another instance's sign-in on the same `Store.memory` already answered", async () => {
-    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const claims = {
+      aud: 'https://app.example.com',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
     const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
     const prompts: (string | null)[] = []
     // Two instances of one page share the store, such as two of its components.
@@ -716,6 +2396,123 @@ describe('redirect', () => {
       [
         "login",
         null,
+      ]
+    `)
+  })
+
+  test('opens no silent sign-in, and requests prompt=login, after a sign-out of an instance without the plugin on the same store', async () => {
+    // Two instances of one page share the store, which holds the user's session. Only one holds
+    // the plugin.
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const prompts: (string | null)[] = []
+    const options = {
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      redirectUri: 'https://app.example.com/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } as const
+    const accounts = Accounts.create({
+      ...options,
+      plugins: [
+        redirect({
+          // The user closes the system browser, so no code reaches the app.
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+    })
+    const other = Accounts.create({ ...options, plugins: [] })
+    await Promise.all([accounts.session.get(), other.session.get()])
+
+    // No Tempo ID listens at the URL, so the revocation fails, and the sign-out still ends the session.
+    await other.signOut().catch(() => undefined)
+    const silent = await accounts.redirect.signIn({ prompt: 'none' })
+    await accounts.redirect.signIn({ accessKey: false })
+
+    expect({ prompts, silent }).toMatchInlineSnapshot(`
+      {
+        "prompts": [
+          "login",
+        ],
+        "silent": undefined,
+      }
+    `)
+  })
+
+  test('sends no stored email as login_hint after a sign-out of an instance without the plugin, which an instance created after it reads', async () => {
+    // The store holds the user's session and the email that an earlier sign-in of the plugin wrote.
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    await store.setItem(
+      'tempo-id:login-hint:["http://127.0.0.1:9","https://app.example.com"]',
+      'user@example.com',
+    )
+    const requests: { loginHint: string | null; prompt: string | null }[] = []
+    const options = {
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      redirectUri: 'https://app.example.com/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } as const
+    const other = Accounts.create({ ...options, plugins: [] })
+    await other.session.get()
+
+    // No Tempo ID listens at the URL, so the revocation fails, and the sign-out still ends the
+    // session. The instance with the plugin starts after it, such as after a restart of the app.
+    await other.signOut().catch(() => undefined)
+    const accounts = Accounts.create({
+      ...options,
+      plugins: [
+        redirect({
+          // The user closes the system browser, so no code reaches the app.
+          open(url) {
+            const params = new URL(url).searchParams
+            requests.push({
+              loginHint: params.get('login_hint'),
+              prompt: params.get('prompt'),
+            })
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+    })
+    await accounts.redirect.signIn({ accessKey: false })
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        {
+          "loginHint": null,
+          "prompt": "login",
+        },
       ]
     `)
   })
@@ -797,6 +2594,171 @@ describe('redirect', () => {
     expect(prompts).toMatchInlineSnapshot(`
       [
         "login",
+      ]
+    `)
+  })
+
+  test("keeps another instance's flag that its sign-out writes while a sign-in on a store without update answers an earlier one", async () => {
+    const key = 'tempo-id:signed-out:["http://127.0.0.1:9","example-mobile"]'
+    const memory = Store.memory()
+    // The sign-out of the other instance runs at the next read of the flag once the sign-in opened
+    // the browser, before any removal of it, as a peer's write between a read and a removal does.
+    let peer: (() => Promise<void>) | undefined
+    let interleaved: Promise<void> | undefined
+    const store = Store.from({
+      async getItem(item) {
+        const value = await memory.getItem(item)
+        if (item === key && peer) await (interleaved ??= peer())
+        return value
+      },
+      removeItem: (item) => memory.removeItem(item),
+      setItem: (item, value) => memory.setItem(item, value),
+    })
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    const prompts: (string | null)[] = []
+    // Instances of one app share the store, such as those of two tabs.
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            // The browser keeps the previous user's Tempo ID session, so Tempo ID returns a code
+            // without its sign-in page unless the request asks for `prompt=login`.
+            open(url, options) {
+              const params = new URL(url).searchParams
+              prompts.push(params.get('prompt'))
+              if (prompts.length === 1) peer = () => other.signOut()
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create()
+    const other = create()
+    await Promise.all([accounts.session.get(), other.session.get()])
+
+    await accounts.signOut()
+    await accounts.redirect.signIn({ accessKey: false })
+    // Without a read of the flag after the sign-in, the sign-out runs after it.
+    await (interleaved ??= other.signOut())
+    peer = undefined
+    const flag = await memory.getItem(key)
+    // The next user opens the app in a new instance.
+    const next = create()
+    await next.session.get()
+    await next.redirect.signIn({ accessKey: false })
+
+    expect({ flag }).toMatchInlineSnapshot(
+      { flag: expect.any(String) },
+      `
+      {
+        "flag": Any<String>,
+      }
+    `,
+    )
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+        "login",
+      ]
+    `)
+  })
+
+  test('signs in silently after a sign-in answers the sign-out flag on a store without update, also in a new instance', async () => {
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    const prompts: (string | null)[] = []
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            open(url, options) {
+              const params = new URL(url).searchParams
+              prompts.push(params.get('prompt'))
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create()
+    await accounts.session.get()
+
+    await accounts.signOut()
+    await accounts.redirect.signIn({ accessKey: false })
+    // The app restarts, and its next sign-in is silent.
+    const next = create()
+    await next.session.get()
+    await next.signOut()
+    await next.redirect.signIn({ accessKey: false })
+    const restarted = create()
+    await restarted.session.get()
+    await restarted.redirect.signIn({ prompt: 'none' })
+
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+        "login",
+        "none",
       ]
     `)
   })
@@ -1308,6 +3270,401 @@ describe('redirect', () => {
             "error": "Error: EISDIR: illegal operation on a directory, read",
             "parRequests": 1,
             "window": "hour",
+          },
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  }, 20_000)
+
+  test('session.get on the callback page of a redirect without open restores no session of a silent sign-in that a sign-out followed, and revokes its refresh token only outside a logout in another tab, also after the app completed the redirect first', async () => {
+    const directory = Fs.mkdtempSync(
+      Path.join(Os.tmpdir(), 'accounts-redirect-'),
+    )
+    // The program runs in a process of its own, with the globals of a page that Node lacks. Each
+    // page load is a new instance on the same file store, at the URL that the page loads.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Http from 'node:http'",
+          "import * as Path from 'node:path'",
+          "import { Base64 } from 'ox'",
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Actions from '../actions/index.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { redirect } from './index.ts'",
+          'const storage = new Map()',
+          'let assigned',
+          "globalThis.document = { cookie: '' }",
+          'globalThis.window = globalThis',
+          'globalThis.history = { replaceState() {} }',
+          'globalThis.sessionStorage = {',
+          '  getItem: (key) => storage.get(key) ?? null,',
+          '  removeItem: (key) => { storage.delete(key) },',
+          '  setItem: (key, value) => { storage.set(key, String(value)) },',
+          '}',
+          'function load(href) {',
+          '  const url = new URL(href)',
+          '  globalThis.location = {',
+          '    assign: (target) => { assigned = String(target) },',
+          '    href: url.href,',
+          '    origin: url.origin,',
+          '    pathname: url.pathname,',
+          '    search: url.search,',
+          '  }',
+          '}',
+          'const requests = []',
+          'let revoked',
+          'const server = Http.createServer((request, response) => {',
+          '  requests.push(request.url)',
+          "  if (request.url === '/oauth2/revoke') revoked?.()",
+          "  response.writeHead(200, { connection: 'close', 'content-type': 'application/json' })",
+          "  if (request.url !== '/oauth2/token') return response.end('{}')",
+          "  const claims = Base64.fromString(JSON.stringify({ aud: 'example-web', email: 'user@example.com', exp: Math.floor(Date.now()/1000) + 600, iss: url, sub: 'user_1' }), { pad: false, url: true })",
+          '  response.end(JSON.stringify({',
+          "    access_token: 'access-token',",
+          '    expires_in: 3600,',
+          '    id_token: `header.${claims}.signature`,',
+          "    refresh_token: 'refresh-token',",
+          "    token_type: 'Bearer',",
+          '  }))',
+          '})',
+          "await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))",
+          'const url = `http://127.0.0.1:${server.address().port}`',
+          `const directory = ${JSON.stringify(directory)}`,
+          'async function run(name, options) {',
+          '  storage.clear()',
+          '  requests.length = 0',
+          '  const create = () => Accounts.create({',
+          '    chain: 42431,',
+          "    clientId: 'example-web',",
+          '    plugins: [redirect()],',
+          "    redirectUri: 'https://app.example/callback',",
+          '    store: Store.file(Path.join(directory, `${name}.json`)),',
+          '    url,',
+          '  })',
+          "  load('https://app.example/')",
+          '  const accounts = create()',
+          "  await accounts.redirect.signIn(options.silent ? { prompt: 'none' } : { accessKey: false })",
+          '  if (options.signOut) await accounts.signOut()',
+          "  const state = new URL(assigned).searchParams.get('state')",
+          '  // The mark of a logout with everywhere in another tab, which still runs.',
+          '  if (options.logout)',
+          "    await Store.file(Path.join(directory, `${name}.json`)).setItem(`tempo-id:session:${JSON.stringify([url, 'example-web', 42431])}:signed-out:logout`, 'logout_1')",
+          '  load(`https://app.example/callback?code=code&state=${state}`)',
+          '  // The revocation runs beside session.get, so the program waits a bounded time for it.',
+          '  const revocation = new Promise((resolve) => { revoked = resolve; setTimeout(resolve, 1_000) })',
+          '  const callback = create()',
+          '  // The app completes the redirect itself before the plugin, which then receives its result.',
+          '  if (options.app) Actions.redirect.complete(callback.config).catch(() => undefined)',
+          '  const session = await callback.session.get()',
+          '  await revocation',
+          '  return { requests: [...requests], session: session?.user?.email ?? null }',
+          '}',
+          'const results = {',
+          "  interactiveAfterSignOut: await run('interactive', { signOut: true, silent: false }),",
+          "  silent: await run('silent', { signOut: false, silent: true }),",
+          "  silentAfterSignOut: await run('signed-out', { signOut: true, silent: true }),",
+          "  silentAfterSignOutCompletedByApp: await run('app', { app: true, signOut: true, silent: true }),",
+          "  silentCompletedByApp: await run('app-signed-in', { app: true, signOut: false, silent: true }),",
+          "  silentDuringLogout: await run('logout', { logout: true, signOut: true, silent: true }),",
+          '}',
+          'server.closeAllConnections()',
+          'server.close()',
+          'console.log(JSON.stringify(results))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    try {
+      const result = ChildProcess.spawnSync(
+        process.execPath,
+        ['--input-type=module'],
+        { encoding: 'utf8', input: output.outputFiles[0]!.text },
+      )
+
+      expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+        {
+          "interactiveAfterSignOut": {
+            "requests": [
+              "/oauth2/token",
+            ],
+            "session": "user@example.com",
+          },
+          "silent": {
+            "requests": [
+              "/oauth2/token",
+            ],
+            "session": "user@example.com",
+          },
+          "silentAfterSignOut": {
+            "requests": [
+              "/oauth2/token",
+              "/oauth2/revoke",
+            ],
+            "session": null,
+          },
+          "silentAfterSignOutCompletedByApp": {
+            "requests": [
+              "/oauth2/token",
+              "/oauth2/revoke",
+            ],
+            "session": null,
+          },
+          "silentCompletedByApp": {
+            "requests": [
+              "/oauth2/token",
+            ],
+            "session": "user@example.com",
+          },
+          "silentDuringLogout": {
+            "requests": [
+              "/oauth2/token",
+            ],
+            "session": null,
+          },
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  }, 20_000)
+
+  test("session.get keeps another page's own code and state, such as another provider's callback, and drops an unsolicited code at the redirect URI of each instance, also with a trailing slash, or with Tempo ID's iss, and keeps the callback of another app's redirect", async () => {
+    const directory = Fs.mkdtempSync(
+      Path.join(Os.tmpdir(), 'accounts-redirect-'),
+    )
+    // The program runs in a process of its own, with the globals of a page that Node lacks. Each
+    // page load is a new instance on the same file store, at the URL that the page loads.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Http from 'node:http'",
+          "import * as Path from 'node:path'",
+          "import { Base64 } from 'ox'",
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Actions from '../actions/index.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { redirect } from './index.ts'",
+          'const storage = new Map()',
+          'const replaced = []',
+          'let assigned',
+          "globalThis.document = { cookie: '' }",
+          'globalThis.window = globalThis',
+          '// A replacement changes the URL that a later instance of the page reads.',
+          'globalThis.history = { replaceState: (_state, _title, path) => { replaced.push(path); load(new URL(path, location.href).href) }, state: null }',
+          'globalThis.sessionStorage = {',
+          '  getItem: (key) => storage.get(key) ?? null,',
+          '  removeItem: (key) => { storage.delete(key) },',
+          '  setItem: (key, value) => { storage.set(key, String(value)) },',
+          '}',
+          'function load(href) {',
+          '  const url = new URL(href)',
+          '  globalThis.location = {',
+          '    assign: (target) => { assigned = String(target) },',
+          '    href: url.href,',
+          '    origin: url.origin,',
+          '    pathname: url.pathname,',
+          '    search: url.search,',
+          '  }',
+          '}',
+          'const requests = []',
+          'const server = Http.createServer((request, response) => {',
+          '  requests.push(request.url)',
+          "  response.writeHead(200, { connection: 'close', 'content-type': 'application/json' })",
+          "  if (request.url !== '/oauth2/token') return response.end('{}')",
+          "  const claims = Base64.fromString(JSON.stringify({ aud: 'example-web', email: 'user@example.com', exp: Math.floor(Date.now()/1000) + 600, iss: url, sub: 'user_1' }), { pad: false, url: true })",
+          '  response.end(JSON.stringify({',
+          "    access_token: 'access-token',",
+          '    expires_in: 3600,',
+          '    id_token: `header.${claims}.signature`,',
+          "    refresh_token: 'refresh-token',",
+          "    token_type: 'Bearer',",
+          '  }))',
+          '})',
+          "await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))",
+          'const url = `http://127.0.0.1:${server.address().port}`',
+          `const path = ${JSON.stringify(Path.join(directory, 'session.json'))}`,
+          "const create = ({ clientId = 'example-web', issuer, redirectUri = 'https://app.example/callback' } = {}, store = Store.file(path)) => Accounts.create({",
+          '  chain: 42431,',
+          '  clientId,',
+          '  ...(issuer ? { issuer } : {}),',
+          '  plugins: [redirect()],',
+          '  redirectUri,',
+          '  store,',
+          '  url,',
+          '})',
+          '// The user signs in once, and returns later to pages of the app.',
+          "load('https://app.example/')",
+          'await create().redirect.signIn({ accessKey: false })',
+          "load(`https://app.example/callback?code=code&state=${new URL(assigned).searchParams.get('state')}`)",
+          'await create().session.get()',
+          '// The instances of a page load share one store, in the order of their options.',
+          'async function visit(href, instances = [{}]) {',
+          '  load(href)',
+          '  replaced.length = 0',
+          '  requests.length = 0',
+          '  const store = Store.file(path)',
+          '  let session',
+          '  for (const options of instances)',
+          '    session = await create(options, store).session.get()',
+          '  return { replaced: [...replaced], requests: [...requests], session: session?.user?.email ?? null }',
+          '}',
+          '// Two instances of another app share the store of the instance whose redirect returns, and complete first.',
+          'async function foreign() {',
+          "  load('https://app.example/')",
+          '  await create().redirect.signIn({ accessKey: false })',
+          "  load(`https://app.example/callback?code=code&state=${new URL(assigned).searchParams.get('state')}`)",
+          '  replaced.length = 0',
+          '  requests.length = 0',
+          '  const store = Store.file(path)',
+          "  await create({ clientId: 'other-web', redirectUri: 'https://app.example/other' }, store).session.get()",
+          "  await create({ clientId: 'other-web' }, store).session.get()",
+          '  const session = await create({}, store).session.get()',
+          '  return { replaced: [...replaced], requests: [...requests], session: session?.user?.email ?? null }',
+          '}',
+          '// The app navigates in the page while the first instance reads the store.',
+          'async function navigated() {',
+          "  load('https://app.example/shop?state=app')",
+          '  replaced.length = 0',
+          '  requests.length = 0',
+          '  const store = Store.file(path)',
+          '  const first = Actions.redirect.complete(create({}, store).config)',
+          "  load('https://app.example/offer?code=PROMO&state=offer&iss=https%3A%2F%2Fid.example')",
+          '  await first',
+          "  await Actions.redirect.complete(create({ issuer: 'https://id.example' }, store).config)",
+          '  return { href: location.href, replaced: [...replaced], requests: [...requests] }',
+          '}',
+          '// The app changes the fragment while the first instance reads the store.',
+          'async function fragment() {',
+          "  load('https://app.example/callback?code=crafted#intro')",
+          '  replaced.length = 0',
+          '  requests.length = 0',
+          '  const store = Store.file(path)',
+          "  const first = Actions.redirect.complete(create({ redirectUri: 'https://app.example/other' }, store).config)",
+          "  load('https://app.example/callback?code=crafted#details')",
+          '  await first',
+          '  await Actions.redirect.complete(create({}, store).config)',
+          '  return { href: location.href, replaced: [...replaced], requests: [...requests] }',
+          '}',
+          'const results = {',
+          '  foreign: await foreign(),',
+          '  fragment: await fragment(),',
+          "  issuer: await visit(`https://app.example/popup?code=late&state=popup&iss=${encodeURIComponent(url)}`, [{ redirectUri: 'https://app.example/other' }]),",
+          '  navigated: await navigated(),',
+          "  otherIssuer: await visit('https://app.example/integrations/github/callback?code=gh_code&state=gh_state&iss=https%3A%2F%2Fgithub.com'),",
+          "  otherPage: await visit('https://app.example/integrations/github/callback?code=gh_code&state=gh_state'),",
+          "  publicIssuer: await visit('https://app.example/other?code=crafted&iss=https%3A%2F%2Fid.example', [{}, { issuer: 'https://id.example' }]),",
+          "  redirectUri: await visit('https://app.example/callback?code=crafted&tab=1'),",
+          "  registeredCode: await visit('https://app.example/callback?code=PROMO&code=crafted&tab=1', [{ redirectUri: 'https://app.example/callback?code=PROMO' }, {}]),",
+          "  sharedStore: await visit('https://app.example/callback?code=crafted&state=unknown&tab=1', [{ redirectUri: 'https://app.example/other' }, {}]),",
+          "  trailingSlash: await visit('https://app.example/callback/?code=crafted&tab=1'),",
+          '}',
+          'server.closeAllConnections()',
+          'server.close()',
+          'console.log(JSON.stringify(results))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    try {
+      const result = ChildProcess.spawnSync(
+        process.execPath,
+        ['--input-type=module'],
+        { encoding: 'utf8', input: output.outputFiles[0]!.text },
+      )
+
+      expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+        {
+          "foreign": {
+            "replaced": [
+              "/callback",
+            ],
+            "requests": [
+              "/oauth2/token",
+            ],
+            "session": "user@example.com",
+          },
+          "fragment": {
+            "href": "https://app.example/callback#details",
+            "replaced": [
+              "/callback#details",
+            ],
+            "requests": [],
+          },
+          "issuer": {
+            "replaced": [
+              "/popup",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "navigated": {
+            "href": "https://app.example/offer?code=PROMO&state=offer&iss=https%3A%2F%2Fid.example",
+            "replaced": [],
+            "requests": [],
+          },
+          "otherIssuer": {
+            "replaced": [],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "otherPage": {
+            "replaced": [],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "publicIssuer": {
+            "replaced": [
+              "/other",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "redirectUri": {
+            "replaced": [
+              "/callback?tab=1",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "registeredCode": {
+            "replaced": [
+              "/callback?tab=1&code=PROMO",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "sharedStore": {
+            "replaced": [
+              "/callback?tab=1",
+            ],
+            "requests": [],
+            "session": "user@example.com",
+          },
+          "trailingSlash": {
+            "replaced": [
+              "/callback/?tab=1",
+            ],
+            "requests": [],
+            "session": "user@example.com",
           },
         }
       `)
