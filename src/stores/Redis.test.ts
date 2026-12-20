@@ -6,6 +6,8 @@ import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Path from 'node:path'
 import * as Util from 'node:util'
+import * as V8 from 'node:v8'
+import * as Vm from 'node:vm'
 import { Cluster, Redis as IORedis } from 'ioredis'
 import { GenericContainer, Wait } from 'testcontainers'
 import { describe, expect, test } from 'vite-plus/test'
@@ -985,6 +987,188 @@ describe('Store.redis', () => {
       }
     `)
   }, 120_000)
+
+  test('behavior: a sign-out of one instance empties the session of an instance on another store of the same client at once', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const connection = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    const client = {
+      sendCommand: (args: string[]) =>
+        connection.call(...(args as [string, ...string[]])),
+    }
+    await Redis.create(client).setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // Each instance creates its own store on the app's one client, as two modules of an app do. The
+    // session holds no refresh token, so its sign-out sends no request.
+    const create = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        store: Redis.create(client),
+        url: 'http://127.0.0.1:9',
+      })
+    const first = create()
+    const second = create()
+    await Promise.all([first.session.get(), second.session.get()])
+
+    // The second instance reads no store before its next refresh, so only a message tells it of the
+    // sign-out.
+    const status = await (async () => {
+      try {
+        await first.signOut()
+        await expect
+          .poll(() => second.session.status.get().status, { timeout: 1_000 })
+          .toBe('signedOut')
+        return second.session.status.get().status
+      } finally {
+        connection.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect(status).toMatchInlineSnapshot(`"signedOut"`)
+  }, 120_000)
+
+  test('behavior: connect delivers a message to the stores of the same client, and to no store of another client', async () => {
+    // The client connects at its first command, and `connect` sends none, so the test needs no server.
+    const connection = new IORedis({ lazyConnect: true })
+    const client = {
+      sendCommand: (args: string[]) =>
+        connection.call(...(args as [string, ...string[]])),
+    }
+    const other = {
+      sendCommand: (args: string[]) =>
+        connection.call(...(args as [string, ...string[]])),
+    }
+    const received: string[] = []
+    const post = Redis.create(client).connect!('session', () => {})
+    Redis.create(client).connect!('session', () => received.push('same'))
+    Redis.create(other).connect!('session', () => received.push('other'))
+
+    post('signed out')
+    // Each listener receives the message in a later microtask, which runs before this one.
+    await Promise.resolve()
+    connection.disconnect()
+
+    expect(received).toMatchInlineSnapshot(`
+      [
+        "same",
+      ]
+    `)
+  })
+
+  test('behavior: connect delivers a message between the stores of one client object only, and runs no trap of a Proxy client', async () => {
+    // The client connects at its first command, and `connect` sends none, so the test needs no server.
+    const connection = new IORedis({ lazyConnect: true })
+    const sendCommand = (args: string[]) =>
+      connection.call(...(args as [string, ...string[]]))
+    const base = { sendCommand }
+    // A client from `Object.create` with its own `sendCommand`, such as one for another database.
+    const derived = Object.assign(Object.create(base) as typeof base, {
+      sendCommand,
+    })
+    // Two Proxies of one target, each with its own `sendCommand`, such as one for each database.
+    const target = { sendCommand }
+    const routed = [
+      new Proxy(target, { get: () => sendCommand }),
+      new Proxy(target, { get: () => sendCommand }),
+    ] as const
+    const lying = new Proxy(Object.preventExtensions({ sendCommand }), {
+      defineProperty: () => true,
+    })
+    const refusing = new Proxy(
+      { sendCommand },
+      {
+        defineProperty() {
+          throw new TypeError('The client is read-only.')
+        },
+      },
+    )
+    // A remote object, such as one of Comlink, answers each property that it lacks with a function.
+    const remote = new Proxy(
+      { sendCommand },
+      {
+        get: (target, key) =>
+          Reflect.get(target, key) ?? (() => () => undefined),
+      },
+    )
+    const received: string[] = []
+    const pairs = {
+      derived: [base, derived],
+      lying: [lying, lying],
+      refusing: [refusing, refusing],
+      remote: [remote, remote],
+      routed,
+      same: [base, base],
+    } as const
+
+    for (const [name, [from, to]] of Object.entries(pairs)) {
+      Redis.create(to).connect!('session', () => received.push(name))
+      Redis.create(from).connect!('session', () => {})('signed out')
+    }
+    // Each listener receives the message in a later microtask, which runs before this one.
+    await Promise.resolve()
+    connection.disconnect()
+
+    expect(received).toMatchInlineSnapshot(`
+      [
+        "lying",
+        "refusing",
+        "remote",
+        "same",
+      ]
+    `)
+  })
+
+  test('behavior: connect of a client holds no session name of an instance that the app dropped', async () => {
+    // A script reads Node's collector after this flag.
+    V8.setFlagsFromString('--expose-gc')
+    const gc = Vm.runInNewContext('gc') as () => void
+    // The client connects at its first command, and `connect` sends none, so the test needs no server.
+    const connection = new IORedis({ lazyConnect: true })
+    const client = {
+      sendCommand: (args: string[]) =>
+        connection.call(...(args as [string, ...string[]])),
+    }
+    const connect = Redis.create(client).connect!
+    gc()
+    const before = process.memoryUsage().heapUsed
+
+    // Each name holds 1 kB, as a name of an instance that the app creates for one configuration.
+    for (let index = 0; index < 20_000; index++)
+      connect(`${'x'.repeat(1_000)}${index}`, () => {})
+    // The collector frees the listeners after this job, and their names in a later task.
+    await expect
+      .poll(
+        () => {
+          gc()
+          return process.memoryUsage().heapUsed - before
+        },
+        { timeout: 5_000 },
+      )
+      .toBeLessThan(5_000_000)
+    // The client keeps its `connect`, which another store of the client shares.
+    const shared = Redis.create(client).connect === connect
+    connection.disconnect()
+
+    expect(shared).toMatchInlineSnapshot(`true`)
+  })
 
   test('behavior: a refresh that waits for the refresh of another instance on the store writes no session', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
