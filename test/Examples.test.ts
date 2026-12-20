@@ -2,7 +2,7 @@
  * Tests the examples as a copy of each installs: the workspace installs the versions that the mobile
  * example's `package.json` names, so CI type-checks what an app installs, and Metro loads its
  * configuration. Each Worker example bundles only the plugins that it names. The CLI example keeps a
- * returning user's session. The MCP example starts in workerd.
+ * returning user's session, and signs out offline. The MCP example starts in workerd.
  * @module
  */
 import * as ChildProcess from 'node:child_process'
@@ -41,8 +41,21 @@ type Manifest = {
 }
 
 describe('examples/cli', () => {
-  test('login shows no code and sends no request for a returning user with a saved session', async () => {
+  /**
+   * Runs a command of the CLI example for a returning user, whose session an earlier `login` saved
+   * to the file that every CLI of the user shares. Each request goes to a proxy that refuses it, so
+   * no request leaves the machine, as offline. `options.preload` is the source of a module that runs
+   * before the program, such as one that answers its requests. Returns the result, and whether the
+   * file still holds the session.
+   */
+  async function run(
+    command: string,
+    options: { preload?: string | undefined } = {},
+  ) {
     const home = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(home, 'id', 'store.json')
+    const key =
+      'tempo-id:session:["https://id.tempo.xyz","cli:acme-example",42431]'
     const owner = Secp256k1.randomPrivateKey()
     const privateKey = Secp256k1.randomPrivateKey()
     const authorization = KeyAuthorization.from({
@@ -55,31 +68,27 @@ describe('examples/cli', () => {
       payload: KeyAuthorization.getSignPayload(authorization),
       privateKey: owner,
     })
-    // The session that an earlier `login` saved to the file that every CLI of the user shares.
-    await Store.file(Path.join(home, 'id', 'store.json')).setItem(
-      'tempo-id:session:["https://id.tempo.xyz","cli:acme-example",42431]',
-      {
-        state: {
-          session: Session.from({
-            accessKey: {
-              account: Address.fromPublicKey(
-                Secp256k1.getPublicKey({ privateKey: owner }),
-              ),
-              chainId: 42431,
-              keyAuthorization: KeyAuthorization.toRpc(
-                KeyAuthorization.from(authorization, { signature }),
-              ),
-              privateKey,
-            },
-            accessToken: 'access-token',
-            expiresAt: Date.now() + 3_600_000,
-            refreshToken: 'refresh-token',
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
+    await Store.file(file).setItem(key, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: Address.fromPublicKey(
+              Secp256k1.getPublicKey({ privateKey: owner }),
+            ),
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(
+              KeyAuthorization.from(authorization, { signature }),
+            ),
+            privateKey,
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
       },
-    )
+      version: 0,
+    })
     const output = await Esbuild.build({
       bundle: true,
       conditions: ['src'],
@@ -90,12 +99,20 @@ describe('examples/cli', () => {
       write: false,
     })
 
-    // Each request goes to a proxy that refuses it, so no request leaves the machine, and a device
-    // grant fails before its code.
     const proxy = 'http://127.0.0.1:9'
     const result = ChildProcess.spawnSync(
       process.execPath,
-      ['--input-type=module', '-', 'login'],
+      [
+        ...(options.preload
+          ? [
+              '--import',
+              `data:text/javascript,${encodeURIComponent(options.preload)}`,
+            ]
+          : []),
+        '--input-type=module',
+        '-',
+        command,
+      ],
       {
         encoding: 'utf8',
         env: {
@@ -104,6 +121,9 @@ describe('examples/cli', () => {
           HTTPS_PROXY: proxy,
           http_proxy: proxy,
           https_proxy: proxy,
+          // An inherited rule that matches Tempo ID would send its requests past the proxy.
+          NO_PROXY: '',
+          no_proxy: '',
           NODE_USE_ENV_PROXY: '1',
           TEMPO_HOME: home,
         },
@@ -111,8 +131,16 @@ describe('examples/cli', () => {
         timeout: 10_000,
       },
     )
+    const saved = (await Store.file(file).getItem(key)) as
+      | { state: { session?: unknown } }
+      | undefined
     Fs.rmSync(home, { force: true, recursive: true })
     if (result.error) throw result.error
+    return { result, signedIn: saved?.state.session !== undefined }
+  }
+
+  test('login shows no code and sends no request for a returning user with a saved session', async () => {
+    const { result } = await run('login')
 
     expect({
       status: result.status,
@@ -122,6 +150,47 @@ describe('examples/cli', () => {
         "status": 0,
         "stdout": "Already signed in as user@example.com. Run \`logout\` to sign in as another user.
       ",
+      }
+    `)
+  }, 20_000)
+
+  test('logout empties the saved session offline, and prints that the next logout revokes it, with no stack trace', async () => {
+    const { result, signedIn } = await run('logout')
+
+    expect({
+      signedIn,
+      status: result.status,
+      stderr: result.stderr,
+      stdout: result.stdout,
+    }).toMatchInlineSnapshot(`
+      {
+        "signedIn": false,
+        "status": 1,
+        "stderr": "",
+        "stdout": "Signed out on this device. Tempo ID did not answer the revocation. Run \`logout\` again to revoke the session.
+      ",
+      }
+    `)
+  }, 20_000)
+
+  test('logout shows the refused redirect of the revocation, which a retry meets again, in place of the offline message', async () => {
+    const { result, signedIn } = await run('logout', {
+      preload: `globalThis.fetch = async () => new Response(null, { headers: { location: 'https://example.com/oauth2/revoke' }, status: 307 })`,
+    })
+
+    expect({
+      refused: result.stderr.includes(
+        "Refused redirect: the request goes only to the issuer's origin.",
+      ),
+      signedIn,
+      status: result.status,
+      stdout: result.stdout,
+    }).toMatchInlineSnapshot(`
+      {
+        "refused": true,
+        "signedIn": false,
+        "status": 1,
+        "stdout": "",
       }
     `)
   }, 20_000)
