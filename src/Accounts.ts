@@ -417,6 +417,8 @@ export declare namespace RequestError {
     | 'missing_key'
     | 'missing_permissions'
     | 'name_unavailable'
+    | 'open_app'
+    | 'organization_app_access_required'
     | 'organization_exists'
     | 'organization_has_providers'
     | 'organization_membership_required'

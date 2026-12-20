@@ -1391,7 +1391,8 @@ export declare namespace dialog {
       /**
        * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
        * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
-       * `openid` scope. A user who is not a member fails with `access_denied` and no `reason`.
+       * `openid` scope. A user who is not a member fails with `access_denied` and the reason
+       * `organization_membership_required`.
        *
        * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
        * `organization_membership_required`.

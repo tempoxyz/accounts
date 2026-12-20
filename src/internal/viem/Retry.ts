@@ -1078,9 +1078,10 @@ export declare namespace accepts {
 
 /**
  * Returns whether the refusal of a retry's sign-in on a page is the user's denial, which closes the
- * retry with `RetryClosedError`. Tempo ID refuses a user who is not a member of the sign-in's
- * organization with the same `access_denied` and no `reason`, so a retry that names an
- * organization keeps the refusal. A refusal with `signedIn` ends the session, so it keeps its error.
+ * retry with `RetryClosedError`. A callback names a refusal of Tempo ID for the sign-in's
+ * organization only in its description, which another release of Tempo ID can word otherwise. So a
+ * retry that names an organization keeps each refusal. A refusal with `signedIn` ends the session,
+ * so it keeps its error.
  *
  * @example
  * ```ts
