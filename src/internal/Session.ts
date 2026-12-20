@@ -455,8 +455,14 @@ export function create(options: create.Options): create.ReturnType {
     : undefined
   /** Posts `message` to the instance's other tabs, and to the other instances on the store. */
   const broadcast = (message: Message) => {
+    // A page outside a secure context, such as one on `http:`, has no `randomUUID`.
     const sent =
-      connection && post ? { ...message, nonce: crypto.randomUUID() } : message
+      connection && post
+        ? {
+            ...message,
+            nonce: crypto.randomUUID?.() ?? Bytes.toHex(Bytes.random(16)),
+          }
+        : message
     connection?.channel.postMessage(sent)
     post?.(sent)
   }
