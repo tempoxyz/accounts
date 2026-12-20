@@ -2169,6 +2169,80 @@ describe('redirect', () => {
     `)
   })
 
+  test('replaces a login hint that the secure store holds as no JSON at the refresh of a session that a relaunch restores', async () => {
+    const values = new Map<string, string>()
+    // The device's secure store, which keeps its values across launches of the app.
+    const secureStore = {
+      deleteItemAsync: (key: string) =>
+        Promise.resolve(void values.delete(key)),
+      getItemAsync: (key: string) => Promise.resolve(values.get(key) ?? null),
+      setItemAsync(key: string, value: string) {
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    }
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    const hintKey =
+      'tempo-id:login-hint:["http://127.0.0.1:9","example-mobile"]'
+    const reader = DeviceStore.create(secureStore)
+    // Each call is a launch of the app, with a new instance on the same secure store.
+    const launch = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            // The user signs in on Tempo ID's page, which returns a code.
+            open(url, options) {
+              const params = new URL(url).searchParams
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store: DeviceStore.create(secureStore),
+        url: 'http://127.0.0.1:9',
+      })
+    const first = launch()
+    await first.session.get()
+    await first.redirect.signIn({ accessKey: false })
+    await expect.poll(() => reader.getItem(hintKey)).toBe('user@example.com')
+    // The entry of the login hint holds text that is no JSON, such as after a failed write.
+    const [key] = [...values.keys()].filter((key) => key.includes('login-hint'))
+    values.set(key!, '{')
+    const second = launch()
+    await second.session.get()
+
+    await second.session.refresh()
+
+    await expect
+      .poll(() => reader.getItem(hintKey).catch((error: Error) => error.name))
+      .toBe('user@example.com')
+  })
+
   test("sends no prompt=login from an instance whose sign-out another instance's sign-in on the same `Store.memory` already answered", async () => {
     const claims = {
       aud: 'https://app.example.com',
