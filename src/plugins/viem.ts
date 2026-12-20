@@ -562,10 +562,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // fill whose mark kept the authorization off, such as after a reset of a local chain,
               // drops the mark, so the fill runs again with the authorization, once.
               if (args.phase === 'afterFillTransactionError') {
-                // The transport refused the fill of an expired access key before the request. Viem would
-                // read the nonce and the fees, then refuse its estimate, so the refusal ends the
-                // preparation.
-                if (refused(args.error, { refusals })) throw args.error
+                // The transport refused the fill of an expired access key before the request, or the
+                // node refused an access key that it holds revoked, which never registers again.
+                // Viem would read the nonce and the fees, then refuse its estimate, so the refusal
+                // ends the preparation.
+                if (
+                  refused(args.error, { refusals }) ||
+                  refusedWith(args.error, { name: 'KeyAlreadyRevoked' })
+                )
+                  throw args.error
                 return (await fn(request, args)) ?? reattach(request, args)
               }
               const { nonce, nonceKey, parameters } = request

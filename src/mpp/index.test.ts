@@ -229,6 +229,69 @@ describe('mpp', () => {
     },
   )
 
+  test('sends one fill for a charge of an access key that the chain holds revoked, and no fallback reads of the nonce, the fees, or the gas', async () => {
+    const sent: string[] = []
+    // The node refuses each call of the access key, as Tempo's node refuses a revoked one.
+    const transport = custom(
+      {
+        request(request: { method: string }) {
+          if (request.method === 'eth_chainId') return Promise.resolve('0xa5bf')
+          sent.push(request.method)
+          return Promise.reject(
+            Object.assign(
+              new Error(
+                'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+              ),
+              { code: -32003 },
+            ),
+          )
+        },
+      },
+      { retryCount: 0 },
+    )
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'revoked',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: { session: session({ expiry: 86_400 }) },
+      version: 0,
+    })
+    const accounts = instance({
+      fetch: () =>
+        Promise.resolve(
+          new Response(null, {
+            headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+            status: 402,
+          }),
+        ),
+      store,
+      transport,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .fetch('https://mpp.test/paid')
+      .catch((error: unknown) => (error as Error).name)
+
+    expect({ error, sent }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.AccessKeyRequiredError",
+        "sent": [
+          "eth_fillTransaction",
+        ],
+      }
+    `)
+  })
+
   test.each(['fixed', 'instance'] as const)(
     'refuses a request of a session manager of the %s session with Accounts.AccessKeyRequiredError once the chain holds its access key revoked',
     async (kind) => {
