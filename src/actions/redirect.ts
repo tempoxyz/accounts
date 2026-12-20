@@ -73,9 +73,13 @@ export function complete(
     Verifier.issuerOf(auth),
     Verifier.resourcesOf(auth),
   ])
-  // An instance with another redirect URI shares the owner's completion, and removes an unsolicited
-  // code at its own redirect URI.
-  const instance = JSON.stringify([owner, auth.redirectUri ?? null])
+  // An instance with another redirect URI or public issuer shares the owner's completion, and removes
+  // an unsolicited code at its own redirect URI, or with its own issuer's `iss`.
+  const instance = JSON.stringify([
+    owner,
+    auth.redirectUri ?? null,
+    Api.issuer(auth),
+  ])
   const store = DefaultStore.get(auth.store)!
   let results = completed.get(store)
   if (!results) completed.set(store, (results = new Map()))
