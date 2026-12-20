@@ -1477,6 +1477,7 @@ export async function unlink(
       headers: await Api.tokenHeaders(auth, {
         accessToken: options.accessToken,
         method: 'POST',
+        tempoId: true,
         url: new URL(path, auth.url),
       }),
       json: { address: options.address, client_id: auth.clientId },
