@@ -115,7 +115,7 @@ export async function refresh(
       })
     ) {
       await context.session
-        .change({ hold, stored: adopted, update: true })
+        .change({ hold, locked: true, stored: adopted, update: true })
         .commit(current)
       committed = true
       return context.session.get()
