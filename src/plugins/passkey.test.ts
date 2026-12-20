@@ -12,6 +12,7 @@ import { P256, PublicKey, Secp256k1 } from 'ox'
 import { Authentication } from 'ox/webauthn'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as Dpop from '../internal/Dpop.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -2660,6 +2661,257 @@ describe('passkey', () => {
         ],
         "held": "user_1",
       }
+    `)
+  })
+
+  /**
+   * Signs in with an access key of a passkey-owned account, through `passkey.signIn` or a handle
+   * of `passkey.prepare`, and signs out at `when`. Tempo ID answers the verification with
+   * `result`: the passkey step that signs the access key, or a sign-in without an authorization,
+   * whose `POST /v1/authorize` returns the step. With `proof: 'fails'`, each DPoP proof fails once
+   * the sign-out completes. Returns the sign-in's error, the session after it, and the prompts and
+   * requests in their order.
+   */
+  async function overtaken(options: {
+    prepared: boolean
+    proof?: 'fails' | undefined
+    result: 'signed_in' | 'step'
+    when: 'during the passkey step' | 'during the verification'
+  }) {
+    const { prepared, proof, result, when } = options
+    const log: string[] = []
+    let signedOut = false
+    // A public key signs nothing, so each proof with it rejects.
+    const dpop =
+      proof === 'fails'
+        ? await (async () => {
+            const key = await Dpop.create()
+            const { publicKey } = await crypto.subtle.generateKey(
+              { name: 'ECDSA', namedCurve: 'P-256' },
+              false,
+              ['sign', 'verify'],
+            )
+            return Dpop.from({
+              ...key,
+              get privateKey() {
+                return signedOut ? publicKey : key.privateKey
+              },
+            })
+          })()
+        : undefined
+    const gate = Promise.withResolvers<void>()
+    const reached = Promise.withResolvers<void>()
+    const serialized = Authentication.serializeOptions(
+      Authentication.getOptions({ challenge: '0x01', rpId: 'example.com' }),
+    )
+    const step = { next: { options: serialized, type: 'webAuthn' } }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      ...(dpop ? { dpop } : {}),
+      fetch: async (input, init) => {
+        const { pathname } = new URL(
+          input instanceof Request ? input.url : input,
+        )
+        log.push(`${init?.method ?? 'GET'} ${pathname}`)
+        if (pathname === '/v1/auth/passkey/options')
+          return Response.json({ options: serialized })
+        if (pathname === '/v1/auth/passkey/verify') {
+          // The sign-out completes before the response of the verification arrives.
+          if (when === 'during the verification') {
+            reached.resolve()
+            await gate.promise
+          }
+          return Response.json({
+            result:
+              result === 'step'
+                ? { authorization: step, type: 'authorization' }
+                : { type: 'signed_in' },
+            user: { id: 'user_1' },
+          })
+        }
+        if (pathname === '/v1/authorize') return Response.json(step)
+        // The revocation of the sign-out succeeds.
+        return new Response(null, { status: 200 })
+      },
+      plugins: [
+        passkey({
+          getFn: async () => {
+            log.push('prompt')
+            // The second prompt is the passkey step, which signs the access key.
+            if (
+              when === 'during the passkey step' &&
+              log.filter((entry) => entry === 'prompt').length === 2
+            ) {
+              reached.resolve()
+              await gate.promise
+            }
+            return {
+              authenticatorAttachment: 'platform',
+              id: 'Y3JlZGVudGlhbC0x',
+              rawId: new TextEncoder().encode('credential-1').buffer,
+              response: {
+                authenticatorData: new TextEncoder().encode('data').buffer,
+                clientDataJSON: new TextEncoder().encode(
+                  '{"type":"webauthn.get","challenge":"AQ"}',
+                ).buffer,
+                signature: new Uint8Array([
+                  0x30,
+                  0x44,
+                  0x02,
+                  0x20,
+                  ...new Uint8Array(32).fill(0x11),
+                  0x02,
+                  0x20,
+                  ...new Uint8Array(32).fill(0x22),
+                ]).buffer,
+              },
+              type: 'public-key',
+            } as never
+          },
+        }),
+        committer(),
+      ],
+      store: Store.memory(),
+      url: 'https://id.example.com',
+    })
+    await accounts.test.commit()
+    const accessKey = { expiry: '1h' } as const
+    const handle = prepared
+      ? accounts.passkey.prepare({ accessKey, available: true })
+      : undefined
+
+    const signingIn = (
+      handle ? handle.signIn() : accounts.passkey.signIn({ accessKey })
+    ).catch((error: Error) => error.name)
+    await reached.promise
+    await accounts.signOut()
+    log.push('signedOut')
+    signedOut = true
+    gate.resolve()
+    const error = await signingIn
+
+    return { error, log, session: await accounts.session.get() }
+  }
+
+  test("signIn throws SupersededError, and sends no POST /v1/authorize, for a passkey-owned account's sign-in that a signOut overtakes before or during the passkey step, also for a verification that returns no authorization", async () => {
+    const results = []
+    for (const [result, when] of [
+      ['step', 'during the verification'],
+      ['step', 'during the passkey step'],
+      ['signed_in', 'during the verification'],
+    ] as const)
+      results.push(await overtaken({ prepared: false, result, when }))
+
+    // Nothing follows the sign-out: no prompt of the passkey step, no authorization request.
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "prompt",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+      ]
+    `)
+  })
+
+  test("prepare's signIn throws SupersededError, and sends no POST /v1/authorize and no options request, for a passkey-owned account's sign-in that a signOut overtakes before or during the passkey step, also for a verification that returns no authorization", async () => {
+    const results = []
+    for (const [result, when] of [
+      ['step', 'during the verification'],
+      ['step', 'during the passkey step'],
+      ['signed_in', 'during the verification'],
+    ] as const)
+      results.push(await overtaken({ prepared: true, result, when }))
+    // The proof of the authorization request fails after the sign-out.
+    results.push(
+      await overtaken({
+        prepared: true,
+        proof: 'fails',
+        result: 'signed_in',
+        when: 'during the verification',
+      }),
+    )
+
+    // Nothing follows the sign-out: no prompt of the passkey step, no authorization request, and
+    // no options request for the handle's next sign-in.
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "prompt",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+      ]
     `)
   })
 })

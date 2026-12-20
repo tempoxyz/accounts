@@ -4,7 +4,7 @@
  * @module
  */
 import type { Authentication, Types } from 'ox/webauthn'
-import { type Config, RequestError } from '../Accounts.js'
+import { type Config, RequestError, SupersededError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
 import type { WithAccount } from '../Permissions.js'
 import * as AccessKey from './AccessKey.js'
@@ -52,6 +52,7 @@ async function authorize(
     getFn,
     json,
     signStep: options.signStep,
+    superseded: options.superseded,
   })
   const body = await Api.json<Api.Headless>(response)
   const authorization = await revoking(auth, {
@@ -86,6 +87,8 @@ declare namespace authorize {
   type Options = prepare.Options & {
     /** Signs the step of this sign-in, checking the current user if its prompt closes. */
     signStep: typeof sign
+    /** Returns whether a later change superseded the sign-in, as {@link complete} reads it. */
+    superseded?: complete.Options['superseded']
     /** The user that the sign-in verified. */
     userId: string
   }
@@ -95,7 +98,8 @@ declare namespace authorize {
  * Returns the authorization that a sign-in returned in its own response. For a response whose
  * `result` holds none, such as a sign-in that creates the account's passkey first, it calls
  * {@link authorize}. Each refusal is marked `signedIn`. A closed prompt of the passkey step for
- * `options.credential` throws an `AbortError` instead, if `options.user` permits it.
+ * `options.credential` throws an `AbortError` instead, if `options.user` permits it. A sign-in that
+ * `options.superseded` reports throws `SupersededError`, and sends no later `POST /v1/authorize`.
  */
 export async function complete(
   auth: Config,
@@ -124,6 +128,7 @@ export async function complete(
       return await authorize(auth, {
         ...options.request,
         signStep,
+        superseded: options.superseded,
         userId: body.user.id,
       })
     const pending = body.result.authorization
@@ -135,6 +140,7 @@ export async function complete(
         getFn: options.request.getFn,
         json: options.authorize,
         step: pending,
+        superseded: options.superseded,
       })
       return { sentAt, signed: await Api.json<Api.Headless>(response) }
     })()
@@ -168,6 +174,10 @@ export async function complete(
       upgradeAvailable: signed.upgrade_available === true,
     }
   } catch (error) {
+    // The change that superseded the sign-in decides its outcome, whatever failed after it, such as
+    // the proof of a redemption, or a prompt that closed while the user was read.
+    if (error instanceof SupersededError) throw error
+    if (options.superseded?.()) throw new SupersededError()
     if (aborted !== undefined && error === aborted) throw error
     return Api.signedIn(error)
   }
@@ -198,6 +208,13 @@ export declare namespace complete {
     lifetime?: lifetime.ReturnType
     /** The sign-in's options, for a response whose `result` holds no authorization. */
     request: prepare.Options
+    /**
+     * Returns whether a later change, such as a sign-out, superseded the sign-in. If it returns
+     * `true` before a passkey step's prompt or before a `POST /v1/authorize`, or after a failure,
+     * the call throws `SupersededError` and sends no more requests. Absent, no change supersedes
+     * the sign-in.
+     */
+    superseded?: (() => boolean) | undefined
     /**
      * When the sign-in's request started, in milliseconds. The lifetime of the tokens in its
      * response counts from then.
@@ -385,11 +402,14 @@ export async function post(
   auth: Config,
   options: post.Options,
 ): Promise<post.ReturnType> {
-  const { getFn, json, passkey = true, signStep = sign } = options
+  const { getFn, json, passkey = true, signStep = sign, superseded } = options
   const sentAt = Date.now()
+  // The states of the page's handoffs take the session that a handoff's finish kept pending.
+  const headers = { ...(await redemption(auth)), ...Login.header(auth.url) }
+  // A change during the proof of the redemption also sends no request.
+  if (superseded?.()) throw new SupersededError()
   const response = await Api.post(auth, '/v1/authorize', {
-    // The states of the page's handoffs take the session that a handoff's finish kept pending.
-    headers: { ...(await redemption(auth)), ...Login.header(auth.url) },
+    headers,
     json: {
       ...json,
       ...(passkey && steps(json, { getFn }) ? { passkey: true } : {}),
@@ -400,7 +420,7 @@ export async function post(
   // body that does not arrive throws `server_error` with status 0, as an unanswered request does.
   const body = await Api.json<Api.Headless | Step>(response.clone())
   if (!('next' in body)) return { response, sentAt }
-  const signed = await signStep(auth, { getFn, json, step: body })
+  const signed = await signStep(auth, { getFn, json, step: body, superseded })
   if (signed.response.ok) return signed
   // A session that ended during the ceremony reads as a missing session, as on the first request.
   // Any other refusal, such as `webauthn_rejected`, which also has status 401, throws its reason.
@@ -422,6 +442,11 @@ export declare namespace post {
     passkey?: boolean | undefined
     /** Signs the returned step; a sign-in checks its own credential on cancellation. */
     signStep?: typeof sign | undefined
+    /**
+     * Returns whether a later change superseded the request's sign-in. If it does, the call throws
+     * `SupersededError` before each request and prompt. Absent, nothing supersedes it.
+     */
+    superseded?: (() => boolean) | undefined
   }
 
   type ReturnType = sign.ReturnType
@@ -512,13 +537,17 @@ export async function sign(
   auth: Config,
   options: sign.Options,
 ): Promise<sign.ReturnType> {
-  const { getFn, json, step } = options
+  const { getFn, json, step, superseded } = options
   const { Authentication } = await import('./WebAuthn.js')
+  // The check follows the load of the module, so a change during it shows no prompt.
+  if (superseded?.()) throw new SupersededError()
   const deserialized = Authentication.deserializeOptions(step.next.options)
   const signed = await Authentication.sign(
     // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.
     getFn ? ({ ...deserialized, getFn } as never) : deserialized,
   ).catch((error: unknown) => {
+    // A ceremony that ends after the change, such as one that the change refused, sent nothing.
+    if (superseded?.()) throw new SupersededError()
     throw new RequestError({
       cause: error,
       code: 'interaction_required',
@@ -531,10 +560,13 @@ export async function sign(
   const assertion = Authentication.serializeResponse(signed)
   // Tempo ID issues the tokens during this request, so their lifetime counts from after the ceremony.
   const sentAt = Date.now()
+  // A change during the proof of the redemption also sends no request.
+  const headers = await redemption(auth)
+  if (superseded?.()) throw new SupersededError()
   // The step's expiry keeps the digest that the passkey signed, in place of a new default. A step
   // without one signs an access key that never expires, which an expiry of 0 requests.
   const response = await Api.post(auth, '/v1/authorize', {
-    headers: await redemption(auth),
+    headers,
     json: {
       ...json,
       ...(json.key_authorization
@@ -559,6 +591,12 @@ export declare namespace sign {
     json: globalThis.ReturnType<typeof request>
     /** The passkey step. */
     step: Step
+    /**
+     * Returns whether a later change superseded the step's sign-in. If it does, the call throws
+     * `SupersededError` before the prompt, after the prompt, and before the request. Absent,
+     * nothing supersedes it.
+     */
+    superseded?: (() => boolean) | undefined
   }
 
   type ReturnType = {

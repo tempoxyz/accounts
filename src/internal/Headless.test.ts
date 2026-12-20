@@ -6,11 +6,14 @@
  */
 import { Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
+import { Authentication } from 'ox/webauthn'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
-import { RequestError } from '../Accounts.js'
+import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
+import * as Dpop from './Dpop.js'
 import * as Headless from './Headless.js'
+import { request } from './Request.js'
 
 const ownerKey =
   '0x0123456789012345678901234567890123456789012345678901234567890123'
@@ -171,6 +174,69 @@ describe('closedStep', () => {
   })
 })
 
+describe('complete', () => {
+  test('throws SupersededError for a closed prompt of the passkey step that a change supersedes while the user is read', async () => {
+    const credential = 'Y3JlZGVudGlhbC0x'
+    const requests: string[] = []
+    let signedOut = false
+    const auth = {
+      clientId: 'example',
+      fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return Promise.resolve(Response.json({}))
+      },
+      redirectUri: 'https://app.example.com/',
+      url: 'https://id.example.com',
+    } as Config
+    const options = Authentication.serializeOptions(
+      Authentication.getOptions({
+        challenge: '0x01',
+        credentialId: credential,
+        rpId: 'example.com',
+      }),
+    )
+
+    const error = await Headless.complete(auth, {
+      accessKey: undefined,
+      authorize: request(auth, {}),
+      body: {
+        result: {
+          authorization: { next: { options, type: 'webAuthn' } },
+          type: 'authorization',
+        },
+        user: { id: 'user_1' },
+      },
+      credential,
+      request: {
+        // The user closes the prompt of the passkey step.
+        getFn: () =>
+          Promise.reject(
+            new DOMException(
+              'The operation was not allowed.',
+              'NotAllowedError',
+            ),
+          ),
+      },
+      sentAt: Date.now(),
+      superseded: () => signedOut,
+      // The sign-out completes while the user is read.
+      user: () => {
+        signedOut = true
+        return Promise.resolve(null)
+      },
+    }).catch((error: Error) => error.name)
+
+    expect({ error, requests }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.SupersededError",
+        "requests": [],
+      }
+    `)
+  })
+})
+
 describe('lifetime', () => {
   test('returns none without an access key', () => {
     expect(Headless.lifetime({})).toMatchInlineSnapshot(`undefined`)
@@ -196,6 +262,88 @@ describe('lifetime', () => {
       {
         "expiry": 3600,
         "seconds": true,
+      }
+    `)
+  })
+})
+
+describe('post', () => {
+  test('throws SupersededError, and sends no request, for a sign-in that a change supersedes while the proof of the redemption is signed', async () => {
+    const key = await Dpop.create()
+    const requests: string[] = []
+    let signedOut = false
+    const auth = {
+      clientId: 'example',
+      // The sign-out completes once the proof of the redemption starts.
+      dpop: {
+        ...key,
+        get jwk() {
+          signedOut = true
+          return key.jwk
+        },
+      },
+      fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return Promise.resolve(Response.json({}))
+      },
+      redirectUri: 'https://app.example.com/',
+      url: 'https://id.example.com',
+    } as Config
+
+    const error = await Headless.post(auth, {
+      json: request(auth, {}),
+      superseded: () => signedOut,
+    }).catch((error: Error) => error.name)
+
+    expect({ error, requests }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.SupersededError",
+        "requests": [],
+      }
+    `)
+  })
+})
+
+describe('sign', () => {
+  test('throws SupersededError, and shows no prompt, for a sign-in that a change supersedes while the ceremony loads', async () => {
+    const prompts: string[] = []
+    const requests: string[] = []
+    let signedOut = false
+    const auth = {
+      clientId: 'example',
+      fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return Promise.resolve(Response.json({}))
+      },
+      redirectUri: 'https://app.example.com/',
+      url: 'https://id.example.com',
+    } as Config
+    const options = Authentication.serializeOptions(
+      Authentication.getOptions({ challenge: '0x01', rpId: 'example.com' }),
+    )
+
+    const signing = Headless.sign(auth, {
+      getFn: () => {
+        prompts.push('prompt')
+        return Promise.reject(new Error('The prompt closed.'))
+      },
+      json: request(auth, {}),
+      step: { next: { options, type: 'webAuthn' } },
+      superseded: () => signedOut,
+    })
+    // The sign-out completes once the call waits for the module of the ceremony.
+    signedOut = true
+    const error = await signing.catch((error: Error) => error.name)
+
+    expect({ error, prompts, requests }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.SupersededError",
+        "prompts": [],
+        "requests": [],
       }
     `)
   })
