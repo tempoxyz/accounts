@@ -27,6 +27,13 @@ export type Store = {
         listener: (message: unknown) => void,
       ) => (message: unknown) => void)
     | undefined
+  /**
+   * Whether a `local` store keeps its values after its process ends, as `Store.durableObject` of
+   * `accounts/cloudflare` does in the object's storage. `Store.memory` loses them. Outside a
+   * browser, the `dpop` plugin then keeps its private key there as a JWK, as in a `private` store,
+   * so the next start refreshes the session. Defaults to `false`.
+   */
+  durable?: boolean | undefined
   /** Reads the value at `key`, or `undefined`. */
   getItem: (key: string) => Promise<unknown>
   /**
