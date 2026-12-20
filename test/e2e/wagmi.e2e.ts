@@ -322,6 +322,9 @@ test.describe('wagmi', () => {
           await tab.goto(Web.url({ path: Apps.web.paths.wagmi }))
           // The failed disconnection ended the stored session, which only the example's wagmi holds.
           await expect(status(tab)).toHaveText('disconnected')
+          // Tempo ID shows its sign-in form only to a browser without its session, and the app holds no
+          // cookie.
+          await context.clearCookies()
 
           await Playwright.start(tab, { name: 'Connect' })
           await Playwright.signIn(await Playwright.dialog(tab), {
