@@ -10,8 +10,10 @@ import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { rolldown } from 'vite/rolldown'
+import { parseAst } from 'vite/rolldown/parseAst'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as ClientId from '../internal/ClientId.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { email } from './index.js'
@@ -641,6 +643,65 @@ describe('email', () => {
     )
   })
 
+  // A node of the ESTree of an example, with the fields that `unnamed` reads.
+  type Node = {
+    arguments?: unknown
+    callee?: unknown
+    computed?: unknown
+    end: number
+    key?: unknown
+    properties?: unknown
+    start: number
+    type: string
+    value?: unknown
+  }
+
+  // Each node of `value`, depth first, `value` itself first.
+  function nodes(value: unknown): Node[] {
+    if (Array.isArray(value)) return value.flatMap(nodes)
+    if (typeof value !== 'object' || value === null) return []
+    const children = Object.values(value).flatMap(nodes)
+    if (!('type' in value) || typeof value.type !== 'string') return children
+    return [value as Node, ...children]
+  }
+
+  // Returns whether `code` adds the plugin to an `Accounts.create` call without a first-party client
+  // ID: the call's options have no `clientId` property, or a literal third-party one, such as an
+  // origin. A mention of `clientId` outside the options, such as in a comment, names none.
+  function unnamed(code: string) {
+    const text = (value: unknown) => {
+      const [node] = nodes(value)
+      return node && code.slice(node.start, node.end)
+    }
+
+    return nodes(parseAst(code, { lang: 'ts' })).some((call) => {
+      if (call.type !== 'CallExpression') return false
+      if (text(call.callee) !== 'Accounts.create') return false
+
+      const [options] = nodes(call.arguments)
+      if (options?.type !== 'ObjectExpression') return false
+      const plugin = nodes(options).some(
+        (node) =>
+          node.type === 'CallExpression' && text(node.callee) === 'email',
+      )
+      if (!plugin) return false
+
+      const property = nodes(options.properties).find(
+        (node) =>
+          node.type === 'Property' &&
+          node.computed === false &&
+          text(node.key) === 'clientId',
+      )
+      if (!property) return true
+      const [value] = nodes(property.value)
+      // A value that the example reads at runtime, such as from the environment, names the app's own
+      // registration.
+      if (value?.type !== 'Literal' || typeof value.value !== 'string')
+        return false
+      return ClientId.thirdParty(value.value)
+    })
+  }
+
   test('each TSDoc example that adds the plugin names a client ID, since sendCode refuses the page origin that an instance without one names', () => {
     const root = Path.join(import.meta.dirname, '..')
     const files = Fs.readdirSync(root, { recursive: true, encoding: 'utf8' })
@@ -657,17 +718,72 @@ describe('email', () => {
       }))
     })
 
+    // Some examples are a function's body, which parses as no module, so only those that call the
+    // plugin are parsed.
     expect(
       examples
         .filter(
-          (example) =>
-            /\bemail\(\)/.test(example.code) &&
-            /Accounts\.create\(/.test(example.code) &&
-            !/\bclientId\b/.test(example.code),
+          (example) => /\bemail\(/.test(example.code) && unnamed(example.code),
         )
         .map((example) => example.file),
     ).toMatchInlineSnapshot(`[]`)
   })
+
+  test.each([
+    {
+      code: "Accounts.create({ clientId: 'example-app', plugins: [email()] })",
+      unnamed: false,
+    },
+    {
+      code: "Accounts.create({ clientId: 'example-app', plugins: [email({ fetch })] })",
+      unnamed: false,
+    },
+    {
+      code: 'Accounts.create({ clientId: process.env.CLIENT_ID, plugins: [email()] })',
+      unnamed: false,
+    },
+    {
+      code: "Accounts.create({ clientId: 'example-app' })\nAccounts.create({ plugins: [passkey()] })",
+      unnamed: false,
+    },
+    { code: 'Accounts.create({ plugins: [email()] })', unnamed: true },
+    { code: 'Accounts.create({ plugins: [email({ fetch })] })', unnamed: true },
+    {
+      code: 'Accounts.create({ plugins: [enabled && email()] })',
+      unnamed: true,
+    },
+    {
+      code: '// Pass `clientId`.\nAccounts.create({ plugins: [email()] })',
+      unnamed: true,
+    },
+    {
+      code: "const clientId = 'example-app'\nAccounts.create({ plugins: [email()] })",
+      unnamed: true,
+    },
+    {
+      code: "Accounts.create({ clientId: 'example-app' })\nAccounts.create({ plugins: [email()] })",
+      unnamed: true,
+    },
+    {
+      code: "Accounts.create({ clientId: 'https://app.example.com', plugins: [email()] })",
+      unnamed: true,
+    },
+    {
+      code: "Accounts.create({ clientId: 'app_123', plugins: [email()] })",
+      unnamed: true,
+    },
+    {
+      code: "Accounts.create({ clientId: 'cli:example', plugins: [email()] })",
+      unnamed: true,
+    },
+  ])(
+    'the check of TSDoc examples reads $code as unnamed: $unnamed',
+    ({ code, unnamed: expected }) => {
+      const result = unnamed(code)
+
+      expect(result).toBe(expected)
+    },
+  )
 
   test.each([
     { code: null },
