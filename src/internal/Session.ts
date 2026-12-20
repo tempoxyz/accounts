@@ -3564,7 +3564,7 @@ export function create(options: create.Options): create.ReturnType {
     // After a failed write, the store can hold an earlier copy of the session, or none, such as after
     // a sign-in whose save the store refused. The instance then holds the latest tokens.
     // Only the session that the failed write held counts, not one that the instance adopted since.
-    const unsaved = !!local && writes?.unsaved() === local
+    const unsaved = machines.unsaved(local, { failed: writes?.unsaved() })
     const logouts = obtainedLogouts
     const endedLogouts = obtainedEnded
     // The sign-out changes the session, so the time that the instance obtained its tokens is read first.
@@ -4869,8 +4869,10 @@ export namespace machines {
           stored: { ...context.session, unlinks: event.unlinks },
         })!
         return {
-          // The expired session's copy stays the expired session, which `select` compares by identity.
+          // The expired session's copy stays the expired session, which `select` compares by identity,
+          // and the lapsed session's copy stays hidden, which `visible` compares by identity.
           ...(context.expired === context.session ? { expired: session } : {}),
+          ...(context.lapsed === context.session ? { lapsed: session } : {}),
           session,
         }
       }),
@@ -7371,6 +7373,26 @@ export namespace machines {
     type Options = {
       /** The session that the instance held before the reload. */
       held: Session.Any | undefined
+    }
+  }
+
+  /**
+   * Returns whether `session` holds the tokens of the session that a failed write held, which no
+   * store holds: that session itself, or its copy that a reload gave a higher count of unlinks.
+   */
+  export function unsaved(
+    session: Session.Any | undefined,
+    options: unsaved.Options,
+  ): boolean {
+    const { failed } = options
+    if (!session || !failed) return false
+    return session === failed || recounts(session, { held: failed })
+  }
+
+  export declare namespace unsaved {
+    type Options = {
+      /** The session that the last failed write held. Absent after a write that succeeded. */
+      failed: Session.Any | undefined
     }
   }
 

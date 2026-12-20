@@ -48,7 +48,8 @@ import type { User } from '../internal/User.js'
  * @throws {Accounts.RequestError} With `unexpected` and status 0, before the wallet or the passkey
  *   signs, when a step of the response names another account than `account`, or an unknown step,
  *   or when an upgrade's transaction does more than a sponsored upgrade of the wallet's own
- *   account, or for an upgrade after `skipUpgrade`.
+ *   account, or for an upgrade after `skipUpgrade`. Also for tokens that name another account
+ *   than `account`, whose refresh token the action revokes.
  * @throws {Accounts.RequestError} When Tempo ID refuses the exchange, with one of these `reason`
  *   values, which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
  *   - `subject_token_invalid`: The identity token does not verify for the app, such as an expired
@@ -93,6 +94,9 @@ export async function signIn(
       'The token exchange received no response. Check the connection, and exchange the token again.',
   })
   const { accessKey, wallet } = options
+  // The exchange runs on one chain, which its request and the check of an upgrade both name, also
+  // when the instance switches chains during the exchange.
+  const chainId = options.chainId ?? auth.chainId
   // The exchange names no `resource`, so its tokens are for Tempo ID's origin, which the resource's
   // API refuses.
   if (resources(auth).length > 0)
@@ -116,6 +120,7 @@ export async function signIn(
           accessKey: {
             ...accessKey,
             account: resolved.signer,
+            chainId: accessKey.chainId ?? chainId,
             expiry: accessKey.expiry ?? AccessKeyMeta.defaultExpiry,
           },
           account: options.account ?? wallet.address,
@@ -159,7 +164,7 @@ export async function signIn(
     (options.account ||
       auth.account !== false ||
       (sign && !options.skipUpgrade))
-      ? { chain_id: String(auth.chainId) }
+      ? { chain_id: String(chainId) }
       : {}),
     grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
     ...(request
@@ -217,7 +222,7 @@ export async function signIn(
               wallet && sign && !options.skipUpgrade
                 ? WalletUpgrade.digest(next, {
                     // The upgrade's chain is the one that the request named.
-                    chainId: request ? Number(request.chainId) : auth.chainId,
+                    chainId: request ? Number(request.chainId) : chainId,
                     wallet: wallet.address,
                   })
                 : undefined
@@ -244,27 +249,28 @@ export async function signIn(
       ...upgrade,
     })
   })()
-  // An account that the client cannot rebuild stays out, so the sign-in still sets its session, as
-  // every other sign-in does. A passkey account that the wallet joined signs through `getFn`.
-  const account = (() => {
-    const linked =
-      body.tempo?.find(
-        (entry) => entry.address.toLowerCase() === body.account?.toLowerCase(),
-      ) ?? body.tempo?.[0]
-    if (!linked) return undefined
-    try {
-      const getFn = options.getFn ?? auth.getFn
-      return ApiAccount.tempoAccount(linked, getFn ? { getFn } : {})
-    } catch {
-      return undefined
-    }
-  })()
   // A refused response's refresh token is revoked, since no session holds it. The raw response
   // names it, also when the tokens do not parse.
   return await Headless.revoking(auth, {
     body: { tokens: body as Api.Headless['tokens'] },
     fn: (): signIn.ReturnType => {
+      // A response for another account than the request's names no account that the caller chose.
+      if (
+        options.account &&
+        typeof body.account === 'string' &&
+        body.account.toLowerCase() !== options.account.toLowerCase()
+      )
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            'Token exchange refused: the response names another account than the request. Exchange the token again.',
+          reason: 'unexpected',
+          status: 0,
+        })
       const tokens = Api.tokens(body)
+      const account = toAccount(body, {
+        getFn: options.getFn ?? auth.getFn,
+      })
       if (resolved)
         return {
           ...ApiAccount.authorization(
@@ -298,6 +304,11 @@ export declare namespace signIn {
      * defaults to one day. Absent, the exchange authorizes no access key.
      */
     accessKey?: WithAccount | undefined
+    /**
+     * The chain of the exchange, which lists the user's accounts and upgrades the wallet's account.
+     * Defaults to the instance's chain at the call.
+     */
+    chainId?: number | undefined
     /**
      * Runs the ceremony of the passkey that approves the wallet as an owner of the user's passkey
      * account. Defaults to the instance's `getFn`, else `navigator.credentials.get`.
@@ -408,5 +419,41 @@ declare namespace approve {
     getFn?: Config['getFn'] | undefined
     /** The `owner_approval` step. */
     step: Extract<Step, { type: 'owner_approval' }>
+  }
+}
+
+/**
+ * Returns the Tempo Account of the exchange's response: the account that it names, else its first
+ * account. A response that names an account it does not list returns none, since its first account
+ * is another one. An account that the client cannot rebuild, or a malformed list, returns none, so
+ * the sign-in still sets its session, as every other sign-in does. A passkey account that the
+ * wallet joined signs through `getFn`.
+ */
+function toAccount(
+  body: Api.TokenResponse,
+  options: toAccount.Options,
+): TempoAccount | undefined {
+  const { getFn } = options
+  if (!Array.isArray(body.tempo)) return undefined
+  const named = typeof body.account === 'string' ? body.account : undefined
+  const listed = named
+    ? body.tempo.find(
+        (entry) =>
+          typeof entry?.address === 'string' &&
+          entry.address.toLowerCase() === named.toLowerCase(),
+      )
+    : body.tempo[0]
+  if (!listed) return undefined
+  try {
+    return ApiAccount.tempoAccount(listed, getFn ? { getFn } : {})
+  } catch {
+    return undefined
+  }
+}
+
+declare namespace toAccount {
+  type Options = {
+    /** Runs the ceremony of a passkey owner of the account. */
+    getFn?: Config['getFn'] | undefined
   }
 }

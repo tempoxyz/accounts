@@ -1381,6 +1381,16 @@ describe('machines.session', () => {
         undefined,
       ],
       [
+        "after a reload raised the lapsed session's count of unlinks",
+        [
+          { expired: true, session: lapsed, type: 'hydrate' },
+          { type: 'lapsed.loaded' },
+          { type: 'unlinks.read', unlinks: 1 },
+        ],
+        false,
+        undefined,
+      ],
+      [
         'after a load found the lapsed session valid again, as after a corrected clock',
         [
           { expired: false, session: renewed, type: 'hydrate' },
@@ -3222,6 +3232,36 @@ describe('machines.session', () => {
       })
   })
 
+  describe('unsaved', () => {
+    const failed = { accessToken: 'A0', expiresAt: 1, user: { id: 'a' } }
+    const cases = [
+      ['the session of the failed write', failed, failed, true],
+      [
+        "the failed write's session with a count that a reload raised",
+        { ...failed, unlinks: 1 },
+        failed,
+        true,
+      ],
+      [
+        'a session with later tokens',
+        { ...failed, accessToken: 'A1' },
+        failed,
+        false,
+      ],
+      ['a session after a write that succeeded', failed, undefined, false],
+      ['no session', undefined, failed, false],
+    ] as const
+
+    for (const [name, session, written, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.unsaved(session as Session.Any | undefined, {
+          failed: written as Session.Any | undefined,
+        })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   describe('carried', () => {
     const account = { address: '0x00000000000000000000000000000000000000Aa' }
     const accessKey = { account: account.address, chainId: 1 }
@@ -3311,6 +3351,12 @@ describe('machines.session', () => {
 
   describe('authorized', () => {
     const account = { address: '0x00000000000000000000000000000000000000Aa' }
+    // The user's passkey, which holds an owner key.
+    const credential = {
+      id: 'credential-1',
+      publicKey: '0x04',
+      rpId: 'tempo.xyz',
+    }
     const base = { accessToken: 'A0', user: { id: 'a' } }
     const session = { ...base, account }
     const accessKey = { account: account.address, chainId: 1 }
@@ -3324,7 +3370,10 @@ describe('machines.session', () => {
       ...base,
       account: {
         ...account,
-        keys: [wallet, { address: account.address, type: 'webAuthn' }],
+        keys: [
+          wallet,
+          { address: account.address, credential, type: 'webAuthn' },
+        ],
         owner: 'linked',
       },
     }
@@ -3332,7 +3381,7 @@ describe('machines.session', () => {
       ...base,
       account: {
         ...account,
-        keys: [{ address: account.address, type: 'webAuthn' }],
+        keys: [{ address: account.address, credential, type: 'webAuthn' }],
         owner: 'webAuthn',
       },
     }

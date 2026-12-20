@@ -3,6 +3,7 @@
  * embedded wallets.
  * @module
  */
+import * as Accounts from '../Accounts.js'
 import type * as PrivyActions from '../actions/privy.js'
 import * as InternalSession from '../internal/Session.js'
 import * as SignIn from '../internal/SignIn.js'
@@ -46,6 +47,8 @@ export function privy() {
          *
          * @throws {TypeError} Before any request, for `accessKey` without `wallet`.
          * @throws {Accounts.RequestError} The refusals of `Actions.privy.signIn`. The session stays.
+         * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
+         *   this sign-in was pending. A sign-out before the exchange's request sends no request.
          *
          * @example
          * ```ts
@@ -75,15 +78,24 @@ export function privy() {
           // The change starts at the call, so a sign-out after it overtakes it.
           const loading = context.chain.load().catch(() => undefined)
           const change = context.session.change({ loading })
+          // The exchange runs on the chain that the change starts on, which the commit compares with
+          // the instance's. Both handlers of `loading` run with no other job between them.
+          const chain = loading.then(() => config.chainId)
           // The actions' chunk loads beside the store reads, since it needs neither.
-          const [held, , PrivyActions] = await Promise.all([
+          const [held, chainId, PrivyActions] = await Promise.all([
             context.session.load().catch(() => undefined),
-            loading,
+            chain,
             import('../actions/privy.js'),
           ])
+          // A sign-out during the loads overtakes the sign-in, so the identity token goes nowhere.
+          if (change.overtaken()) {
+            change.release()
+            throw new Accounts.SupersededError()
+          }
           const result = await PrivyActions.signIn(config, {
             ...(accessKey ? { accessKey } : {}),
             ...(parameters.account ? { account: parameters.account } : {}),
+            chainId,
             ...(parameters.getFn ? { getFn: parameters.getFn } : {}),
             identityToken: parameters.identityToken,
             ...(parameters.skipUpgrade ? { skipUpgrade: true } : {}),
@@ -103,11 +115,21 @@ export function privy() {
                 (latest) => ({ latest }),
                 () => undefined,
               )
-          const session = InternalSession.machines.authorized(signedIn, {
+          const authorized = InternalSession.machines.authorized(signedIn, {
             failed: !reloaded,
             held,
             latest: reloaded?.latest,
           })
+          // An account without an access key is the exchange's chain's. After a switch to another
+          // chain, the commit drops it, so the result drops it too.
+          const session = (() => {
+            if (!authorized.account || config.chainId === chainId)
+              return authorized
+            if (authorized.accessKey || authorized.accessKeys?.length)
+              return authorized
+            const { account: _, ...rest } = authorized
+            return rest
+          })()
           await change.commit(session)
           return session
         },
