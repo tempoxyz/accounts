@@ -248,6 +248,75 @@ describe('dpop', () => {
     }
   })
 
+  test('takes the lock of a private store with the store as its receiver, and returns one DPoP key for concurrent first calls', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-dpop-'))
+    // An adapter as a class, whose methods read the instance through `this`.
+    class Adapter {
+      readonly inner = Store.file(Path.join(directory, 'store.json'))
+      readonly locks: string[] = []
+      readonly private = true
+      getItem(key: string) {
+        return this.inner.getItem(key)
+      }
+      lock<value>(key: string, fn: () => Promise<value>) {
+        this.locks.push(key)
+        return this.inner.lock!(key, fn)
+      }
+      removeItem(key: string) {
+        return this.inner.removeItem(key)
+      }
+      setItem(key: string, value: unknown) {
+        return this.inner.setItem(key, value)
+      }
+    }
+    const store = new Adapter()
+
+    try {
+      const plugins = await Promise.all([dpop({ store }), dpop({ store })])
+
+      const [first, second] = plugins.map((plugin) =>
+        Dpop.thumbprint(keyOf(plugin)),
+      )
+      expect({
+        locks: store.locks,
+        same: second === first,
+      }).toMatchInlineSnapshot(`
+        {
+          "locks": [
+            "tempo-id:dpop:exclusive",
+            "tempo-id:dpop:exclusive",
+          ],
+          "same": true,
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test('creates and stores a DPoP key when the lock of a private store throws before it returns a promise', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-dpop-'))
+    const store = Store.file(Path.join(directory, 'store.json'))
+    // The lock throws synchronously, such as an adapter whose client is not ready yet.
+    const unready = Store.from({
+      ...store,
+      lock() {
+        throw new Error('The client is not ready.')
+      },
+    })
+
+    try {
+      const created = keyOf(await dpop({ store: unready }))
+      const restored = keyOf(await dpop({ store }))
+
+      expect(
+        Dpop.thumbprint(restored) === Dpop.thumbprint(created),
+      ).toMatchInlineSnapshot(`true`)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
   test('returns the stored DPoP key when the first read under Web Locks throws before it returns a promise', async () => {
     const store = Store.memory()
     // The first read throws synchronously, such as an adapter whose client is not ready yet.
@@ -273,6 +342,39 @@ describe('dpop', () => {
         "same": true,
       }
     `)
+  })
+
+  test('returns the stored DPoP key while another context holds the Web Lock, which only a call that finds no DPoP key takes', async () => {
+    const store = Store.memory()
+    const first = keyOf(await dpop({ store }))
+    // Another context, such as a tab at its first load, holds the lock until the test releases it.
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await new Promise<void>((acquired) => {
+      void navigator.locks.request('tempo-id:dpop:exclusive', () => {
+        acquired()
+        return held
+      })
+    })
+
+    let second: Dpop.Dpop | undefined
+    const call = dpop({ store }).then((plugin) => {
+      second = keyOf(plugin)
+    })
+    try {
+      await expect
+        .poll(() => second !== undefined, { timeout: 1_000 })
+        .toBe(true)
+    } finally {
+      release()
+      await call
+    }
+
+    expect(
+      Dpop.thumbprint(second!) === Dpop.thumbprint(first),
+    ).toMatchInlineSnapshot(`true`)
   })
 
   test('returns one DPoP key for concurrent first calls on one store', async () => {
