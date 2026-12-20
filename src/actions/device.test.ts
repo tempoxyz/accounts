@@ -398,6 +398,61 @@ describe('Actions.device.authorize.wait', () => {
     10_000,
   )
 
+  test('polls one interval after an answer that resets the backoff, for a wait that sleeps on the doubled interval', async () => {
+    // The first wait's poll stays in flight while the second wait polls and fails with a server
+    // error. Then the first wait aborts, and Tempo ID answers its poll.
+    const controller = new AbortController()
+    const polls: number[] = []
+    let release: (() => void) | undefined
+    const instance = Accounts.from({
+      clientId: 'cli:acme-example',
+      fetch: (input) => {
+        if (new URL(String(input)).pathname === '/device/code')
+          return Promise.resolve(Response.json({ ...code, interval: 0.5 }))
+        polls.push(performance.now())
+        if (polls.length === 1)
+          return new Promise<Response>((resolve) => {
+            release = () =>
+              resolve(
+                Response.json(
+                  { error: 'authorization_pending' },
+                  { status: 400 },
+                ),
+              )
+          })
+        if (polls.length > 2)
+          return Promise.resolve(
+            Response.json({ error: 'access_denied' }, { status: 400 }),
+          )
+        setTimeout(() => {
+          controller.abort()
+          release!()
+        }, 50)
+        return Promise.resolve(
+          Response.json({ error: 'server_error' }, { status: 503 }),
+        )
+      },
+      url: 'https://id.tempo.xyz',
+    })
+    const device = await DeviceActions.authorize(instance, {
+      accessKey: undefined,
+    })
+    const first = device
+      .wait({ signal: controller.signal })
+      .catch((error: unknown) => error)
+    await expect.poll(() => polls.length).toBe(1)
+
+    const second = (await device
+      .wait()
+      .catch((error: unknown) => error)) as Accounts.RequestError
+
+    expect(((await first) as Error).name).toMatchInlineSnapshot(`"AbortError"`)
+    expect(second.code).toMatchInlineSnapshot(`"access_denied"`)
+    // The answer resets the backoff 50 milliseconds after the failure, so the poll follows the
+    // failure by one interval and 50 milliseconds, not by the doubled interval of 1 second.
+    expect(polls[2]! - polls[1]! < 900).toMatchInlineSnapshot(`true`)
+  })
+
   test('reads the due time again after its sleep, for a wait whose sleep overlaps the failed poll of another wait', async () => {
     // Tempo ID holds the first poll open until the second wait sleeps, then answers it with a server
     // error, which doubles the interval.

@@ -261,9 +261,12 @@ export async function authorize<
     while (remaining() > 0) {
       if (signal?.aborted) throw aborted()
       // A wait never outlasts the code, so a doubled interval ends at its expiry. An abort ends the
-      // wait at once, so no poll follows it. Another wait of the grant may poll, or raise the
-      // interval, during the sleep, so the wait reads the due time again after it.
-      for (let delay = due(); delay > 0; delay = due()) await sleep(delay)
+      // wait at once, so no poll follows it. Another wait of the grant may poll, or change the
+      // interval or the backoff, during the sleep, so the wait reads the due time again after it.
+      // Each sleep lasts at most one interval. An answer that resets the backoff moves `polled`, so
+      // its due time comes after the end of a sleep that began before it.
+      for (let delay = due(); delay > 0; delay = due())
+        await sleep(Math.min(delay, interval * 1000))
       // No poll follows the expiry, since none redeems the code. So `cause` keeps the failure of the
       // last poll.
       if (remaining() <= 0) break
