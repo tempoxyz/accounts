@@ -73,7 +73,7 @@ export declare namespace sendCode {
  * @throws {Accounts.RequestError} With `invalid_client` and status 0, before any request, when the
  *   instance holds no `clientSecret` or `clientAssertion`.
  * @throws {Accounts.RequestError} With `invalid_field`, the field `code`, and status 0, before any
- *   request, when `code` holds other than 6 digits.
+ *   request, unless `code` is a string with 6 digits.
  *
  * @example
  * ```ts

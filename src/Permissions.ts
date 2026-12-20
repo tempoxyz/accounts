@@ -31,13 +31,13 @@ export type Limit = {
   /**
    * The total that the access key may spend: a decimal string in the token's units, such as `'10'`,
    * or a bigint in base units, such as `10_000_000n`. A decimal string needs a listed token. A
-   * sign-in with a negative limit throws `Accounts.RequestError` with `invalid_field` before the
+   * sign-in with a limit outside the uint256 range throws `Accounts.RequestError` with `invalid_field` before the
    * request that carries the access key.
    */
   limit: bigint | `${number}`
   /**
    * The period after which the limit resets: a {@link Duration}, such as `'1d'`, or whole seconds.
-   * Absent for a one-time total. A sign-in with a fractional or negative number, or with a period
+   * Absent for a one-time total. A sign-in with a negative duration, fractional or negative seconds, or a period
    * above `Number.MAX_SAFE_INTEGER` seconds, throws `Accounts.RequestError` with
    * [`invalid_period`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_period)
    * and status 0, before the request that carries the access key.
@@ -105,9 +105,11 @@ export type Permissions<chainId extends number = number> = {
    * `spenders`, and `open` and `topUp` on the TIP-1034 channel reserve, which MPP sessions pay
    * through. Absent without `limits`, the request sends no scopes, and the access key makes any
    * call. Named scopes replace the filled ones. An empty list throws `Accounts.RequestError` with
-   * `empty_scopes` and status 0, two scopes of one call on a target throw `duplicate_scope`, and
-   * a repeated or zero address in a scope's `recipients` throws `invalid_recipients`, each with
-   * status 0, before the request that carries the access key. Only a headless
+   * `empty_scopes` and status 0. A malformed selector throws `unsupported_call`,
+   * two scopes of one call on a target throw `duplicate_scope`,
+   * a repeated or zero address in a scope's `recipients` throws `invalid_recipients`, and a scope
+   * on a token that Tempo ID lists, which `limits` leaves out, throws `scope_without_limit`, each
+   * with status 0, before the request that carries the access key. Only a headless
    * access key of an app with `tempo-id:sign` may make any call. Tempo ID refuses it elsewhere with
    * [`missing_permissions`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#missing_permissions).
    */

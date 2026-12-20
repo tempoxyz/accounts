@@ -288,7 +288,7 @@ describe('accounts.handler', () => {
     `)
   })
 
-  test("serves only a scope's address, recipients, and selector, and keeps an empty selector", async () => {
+  test("serves only a scope's address, recipients, and selector, and keeps each selector as written", async () => {
     const scope = {
       address: '0x20c0000000000000000000000000000000000000',
       note: 'internal',
@@ -300,12 +300,22 @@ describe('accounts.handler', () => {
       connections: {
         metadata: {
           accessKey: {
-            limits: [{ limit: '25', token: 'ousd' }],
+            // Tempo ID refuses a scope on a listed token without its limit.
+            limits: [
+              {
+                limit: '25',
+                token: '0x20c0000000000000000000000000000000000000',
+              },
+              {
+                limit: '25',
+                token: '0x20c0000000000000000000000000000000000001',
+              },
+            ],
             scopes: [
               scope,
               {
                 address: '0x20c0000000000000000000000000000000000001',
-                selector: '',
+                selector: '0xA9059CBB',
               },
             ],
           },
@@ -336,8 +346,67 @@ describe('accounts.handler', () => {
         },
         {
           "address": "0x20c0000000000000000000000000000000000001",
-          "selector": "",
+          "selector": "0xA9059CBB",
         },
+      ]
+    `)
+  })
+
+  test('refuses a malformed selector with unsupported_call at the first request', async () => {
+    const results = await Promise.all(
+      [['0xa9059c'], ['0xa9059c', '0xA9059C'], ['']].map((selectors) =>
+        Accounts.create({
+          chain: 'testnet',
+          connections: {
+            metadata: {
+              accessKey: {
+                limits: [{ limit: '25', token: 'ousd' }],
+                scopes: selectors.map((selector) => ({
+                  address: '0x20c0000000000000000000006a37da5c996874be',
+                  selector,
+                })),
+              },
+              privateKey: {
+                crv: 'P-256',
+                kid: 'api',
+                kty: 'EC',
+                x: 'x',
+                y: 'y',
+              },
+            },
+            resource: 'https://api.example/mcp',
+            store: Memory.create(),
+          },
+        })
+          .handler.fetch(
+            new Request(
+              'https://api.example/.well-known/oauth-protected-resource/mcp',
+            ),
+          )
+          .then(
+            (response) => response.status,
+            (error: unknown) =>
+              error instanceof Accounts.RequestError
+                ? [error.field, error.reason]
+                : error,
+          ),
+      ),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        [
+          "accessKey.scopes.0.selector",
+          "unsupported_call",
+        ],
+        [
+          "accessKey.scopes.0.selector",
+          "unsupported_call",
+        ],
+        [
+          "accessKey.scopes.0.selector",
+          "unsupported_call",
+        ],
       ]
     `)
   })
@@ -446,8 +515,44 @@ describe('accounts.handler', () => {
         "Conflicting credentials: \`connections.metadata\` names the app and signs its client assertions with its \`privateKey\`. Remove \`clientAssertion\`, \`clientId\`, and \`clientSecret\`.",
         "Invalid \`connections.resource\`: https://api.example/mcp?tenant=a holds a query or a fragment, which Tempo ID discovers no resource with. Remove them.",
         "Invalid \`connections.resource\`: https://api.example/mcp# holds a query or a fragment, which Tempo ID discovers no resource with. Remove them.",
-        "Invalid \`handler.basePath\`: /.well-known/oauth-protected-resource does not start with /, or sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.",
-        "Invalid \`handler.basePath\`: .other.example does not start with /, or sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.",
+        "Invalid \`handler.basePath\`: /.well-known/oauth-protected-resource sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.",
+        "Invalid \`handler.basePath\`: .other.example does not start with /. Use a \`basePath\` that starts with /, such as /api.",
+      ]
+    `)
+  })
+
+  test('refuses a basePath that URL parsing resolves to another path, at creation', () => {
+    const connections = {
+      metadata: {
+        accessKey: { limits: [{ limit: '25', token: 'ousd' }] },
+        privateKey: { crv: 'P-256', kid: 'api', kty: 'EC', x: 'x', y: 'y' },
+      } as const,
+      resource: 'https://api.example/client.json',
+      store: Memory.create(),
+    }
+
+    const refused = [
+      '/api/../.well-known/oauth-protected-resource',
+      '/api/%2e%2e/.well-known/oauth-protected-resource',
+      '/./.well-known/oauth-protected-resource',
+      '/x\\..\\.well-known/oauth-protected-resource',
+      '/api/../accounts',
+    ].map((basePath) => {
+      try {
+        Accounts.create({ connections, handler: { basePath } })
+        return 'created'
+      } catch (error) {
+        return (error as Error).message
+      }
+    })
+
+    expect(refused).toMatchInlineSnapshot(`
+      [
+        "Invalid \`handler.basePath\`: /api/../.well-known/oauth-protected-resource changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /api/%2e%2e/.well-known/oauth-protected-resource changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /./.well-known/oauth-protected-resource changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /x\\..\\.well-known/oauth-protected-resource changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /api/../accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
       ]
     `)
   })

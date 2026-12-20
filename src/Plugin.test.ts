@@ -22,7 +22,7 @@ const modules = {
   ],
   device: ['actions/device.ts', 'plugins/device.ts'],
   dialog: ['actions/dialog.ts', 'internal/Sheet.ts', 'plugins/dialog.ts'],
-  email: ['actions/email.ts', 'plugins/email.ts'],
+  email: ['actions/email.ts', 'internal/EmailCode.ts', 'plugins/email.ts'],
   passkey: ['actions/passkey.ts', 'plugins/passkey.ts'],
   redirect: ['plugins/redirect.ts'],
   viem: ['internal/viem/AccessKey.ts', 'internal/Signer.ts', 'plugins/viem.ts'],

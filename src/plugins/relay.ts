@@ -9,8 +9,9 @@ import type * as Accounts from '../Accounts.js'
 import * as AccessToken from '../AccessToken.js'
 import type * as Handler from '../internal/Handler.js'
 import * as RelayHandler from '../internal/handlers/Relay.js'
+import { settings } from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
-import { settings, viem } from './viem.js'
+import { viem } from './viem.js'
 
 /**
  * Returns the plugin of the app's relay route, which adds `accounts.relay`: a handler of the Fetch
@@ -324,20 +325,28 @@ export declare namespace relay {
     /**
      * The handler of the app's relay route. Its `fetch` serves a request to the route, and returns
      * its JSON-RPC response. A method other than `POST` returns 405. A `POST` without a valid
-     * access token returns 401 with the reason `invalid_token`. A `POST` with the DPoP scheme
+     * access token returns 401 with the reason `invalid_token`. Without `verify: false`,
+     * one or more spaces separate `Bearer` or `DPoP` from the token in `Authorization`.
+     * A `POST` with the DPoP scheme
      * whose proof is missing or does not verify returns 401 with the reason `invalid_dpop_proof`,
      * so the caller sends a new proof and no refresh. A `POST` with a DPoP proof that the
      * route accepted before returns 401 with the reason `invalid_dpop_proof`, since a proof signs
      * no body, as does a proof whose `jti` exceeds 256 characters. The route keeps each proof until
      * it expires, also of a request that `authorize` refuses. While one DPoP key holds 1,000 unexpired proofs, its new one returns 429 with the
      * reason `rate_limited`. While the process holds 100,000, a new one returns 503 with the reason
-     * `temporarily_unavailable`. A body above 1 MiB returns 413,
-     * with the reason `body_too_large`. Only Viem's relay with `verify: false` reads the body
-     * itself, and returns its own 413 for a body above 16 MiB. A body that is not one JSON object,
+     * `temporarily_unavailable`.
+     * In Tempo API mode, or in Viem mode with verification, a body above 1 MiB returns 413 with
+     * the reason `body_too_large`. If the stream fails or middleware already read or locked the
+     * body, the route returns 400 with the reason `invalid_request`. It calls neither `authorize` nor
+     * the sponsor. To inspect the body in middleware, read a clone of the request.
+     * In Viem mode with `verify: false`, Viem reads the body itself. An interrupted body returns
+     * HTTP 200 with JSON-RPC error -32700, and a body above 16 MiB returns 413. A body that is not one JSON object,
      * such as a JSON-RPC batch, returns 400 with the reason `invalid_request`, since `authorize`
      * decides once for each request. `authorize` and the relay then receive that object in the
      * route's own encoding, not the bytes of the body. An object that the runtime cannot encode
      * returns 400, and an encoding above 1 MiB returns 413.
+     * Without `verify: false`, the route relays only the methods that Viem's `withRelay` sends. Any
+     * other method returns the JSON-RPC error -32601, before `authorize` runs.
      * If the issuer's key set cannot be fetched, it returns 503 with the reason
      * `temporarily_unavailable`.
      * In the Tempo API mode, an unreachable Tempo API also returns 503 with the reason

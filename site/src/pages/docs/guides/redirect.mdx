@@ -58,28 +58,72 @@ The page's origin is the client ID, and its root is the default redirect URI.
 
 <SourceLink name="signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink> leaves the page. On the return, the first render of <SourceLink name="useSession" path="src/react/index.ts">`accounts.useSession`</SourceLink> redeems the code, saves the [session](/docs/guides/user-session), and removes the callback's parameters from the address bar. Read the session before any routing that reads the URL.
 
+If the app did not request the code, the plugin removes it from the redirect URI without a token exchange. It does not add missing query parameters from the redirect URI. A page at another path keeps its own `code`, such as the callback of another provider, unless its `iss` names Tempo ID.
+
+If Tempo ID refuses the return, such as at the user's denial, <SourceLink name="useSession" path="src/react/index.ts">`accounts.useSession`</SourceLink> throws the <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> to the nearest error boundary. Without one, React removes the page. The boundary shows the refusal and the sign-in again.
+
 :::code-group
 
 ```tsx [App.tsx]
+import * as React from 'react'
 import { accounts } from './tempo.config.js'
 
 export function App() {
+  // [!code hl:start]
+  return (
+    <Refusal>
+      <Account />
+    </Refusal>
+  )
+  // [!code hl:end]
+}
+
+function Account() {
   const { isPending, session } = accounts.useSession() // [!code hl]
 
   // The sign-in completes, or the saved session loads.
   if (isPending) return <p>Loading…</p>
 
-  // [!code hl:start]
-  if (!session)
-    return (
-      <button onClick={() => accounts.redirect.signIn()} type="button">
-        Sign in with Tempo
-      </button>
-    )
-  // [!code hl:end]
+  if (!session) return <SignIn /> // [!code hl]
 
   return <p>Signed in as {session.user.email}</p>
 }
+
+function SignIn() {
+  return (
+    <button onClick={() => accounts.redirect.signIn()} type="button">
+      Sign in with Tempo
+    </button>
+  )
+}
+
+// React catches an error of a render only in a class.
+// A restore that fails without a reason throws `undefined`, so `failed` records the catch.
+// [!code hl:start]
+class Refusal extends React.Component<
+  { children: React.ReactNode },
+  { error: unknown; failed: boolean }
+> {
+  static getDerivedStateFromError(error: unknown) {
+    return { error, failed: true }
+  }
+
+  override state = { error: undefined as unknown, failed: false }
+
+  override render() {
+    if (!this.state.failed) return this.props.children
+    const { error } = this.state
+    return (
+      <>
+        <p role="alert">
+          {error instanceof Error ? error.message : 'The sign-in failed.'}
+        </p>
+        <SignIn />
+      </>
+    )
+  }
+}
+// [!code hl:end]
 ```
 
 ```ts [tempo.config.ts]
@@ -289,6 +333,44 @@ export const accounts = Accounts.create({
 
 :::
 
+### Sign in to an organization
+
+<SourceLink name="signIn.organization" path="src/plugins/redirect.ts">`organization`</SourceLink> names an organization, by its ID. Tempo ID signs in only a member of it, and refuses any other user with `access_denied`. After the sign-in, the session's <SourceLink name="User.organization" path="src/internal/User.ts">`user.organization`</SourceLink> holds the organization's ID and the user's role, such as `{ id: 'org_4Fq2…', role: 'admin' }`.
+
+:::code-group
+
+```tsx [SignIn.tsx]
+import { accounts } from './tempo.config.js'
+
+export function SignIn() {
+  return (
+    <button
+      onClick={() =>
+        accounts.redirect.signIn({
+          organization: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB', // [!code hl]
+        })
+      }
+      type="button"
+    >
+      Sign in with Tempo
+    </button>
+  )
+}
+```
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { redirect } from 'accounts/plugins'
+import { react } from 'accounts/react'
+
+export const accounts = Accounts.create({
+  chain: 'testnet',
+  plugins: [react(), redirect()],
+})
+```
+
+:::
+
 ### Sign in for an API
 
 <SourceLink name="signIn.resource" path="src/plugins/redirect.ts">`resource`</SourceLink> names a [registered resource](https://github.com/tempoxyz/id/blob/main/docs/resources.md), such as an MCP server. Each access token then names it as its audience, so only that API accepts the token.
@@ -356,7 +438,7 @@ const session = await accounts.session.get()
 if (!session) await accounts.redirect.signIn({ prompt: 'none' })
 ```
 
-A silent sign-in requests no access key, and takes no `accessKey`, `challenge`, or `funding`. With `open`, a sign-out before it returns `undefined` without a request, since the system browser keeps its Tempo ID session.
+A silent sign-in requests no access key. It skips the app's default access key and takes no `accessKey`, `challenge`, or `funding`. With `open`, a sign-out before it returns `undefined` without a request, since the system browser keeps its Tempo ID session.
 
 ### Return to another page
 

@@ -4,6 +4,7 @@
  * popup blocker, and a page whose `Cross-Origin-Opener-Policy` severs the popup's handle to it.
  * @module
  */
+import { Json } from 'ox'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -166,6 +167,37 @@ test.describe('popup', () => {
 
       expect([claims.aud].flat()).toContain(Apps.mcp.resource)
       expect([claims.aud].flat()).not.toContain(TempoId.url)
+    })
+  })
+
+  test('rejects when the user closes the blank popup during a pending challenge', async ({
+    capture,
+    page,
+  }) => {
+    const name = 'Sign in with a pending challenge'
+    await page.goto(`${urls.popup}?default=1`)
+
+    await test.step('closes the popup while the app prepares the message', async () => {
+      const window = await Playwright.popup(page, {
+        open: () => Playwright.start(page, { name }),
+      })
+      await expect(page.locator('body')).toHaveAttribute(
+        'data-challenge',
+        'pending',
+      )
+      await window.close()
+
+      expect(await Playwright.outcome(page, { name })).toEqual({
+        state: 'rejected',
+        value: expect.objectContaining(closed),
+      })
+      await expect(page.locator('body')).toHaveAttribute(
+        'data-challenge',
+        'aborted',
+      )
+      await expect(Playwright.prompt(page)).toHaveCount(0)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await capture('challenge aborted')
     })
   })
 
@@ -510,6 +542,9 @@ test.describe('popup', () => {
       await test.step('offers the popup in a dialog without throwing BlockedError', async () => {
         await Playwright.call(page, { name: 'Sign in' })
         release()
+        // Each of Playwright's own reads of the page holds a gesture. The loaded sign-in would open
+        // its popup within it, so the spec waits for the offer with no gesture.
+        await Playwright.offered(page)
 
         await expect(Playwright.prompt(page)).toContainText(
           'Continue in a Tempo ID window to finish signing in.',
@@ -536,6 +571,61 @@ test.describe('popup', () => {
       release()
     }
   })
+
+  for (const [form, limit] of [
+    ['base units', 2n ** 256n],
+    [
+      'decimal',
+      '115792089237316195423570985008687907853269984665640564039457584007913129.639936',
+    ],
+  ] as const)
+    test(`refuses a ${form} limit above 256 bits without a second popup while the default dialog loads`, async ({
+      capture,
+      page,
+    }) => {
+      const query = new URLSearchParams({
+        accessKey: Json.stringify({
+          limits: [{ limit, token: Chain.ousd }],
+        }),
+        default: '1',
+        reauthorize: '0',
+      })
+      const popups: string[] = []
+      page.on('popup', (popup) => popups.push(popup.url()))
+      const { promise, resolve } = Promise.withResolvers<void>()
+      await page.route('**/assets/DefaultDialogLoader-*.js', async (route) => {
+        await promise
+        await route.continue()
+      })
+
+      try {
+        await page.goto(`${urls.dialog}?${query}`)
+
+        await test.step('keeps the first popup and opens no second popup', async () => {
+          await Playwright.popup(page, {
+            open: () =>
+              Playwright.start(page, {
+                name: 'Sign in in a popup without an access key',
+              }),
+          })
+          await Playwright.start(page, { name: 'Sign in in a popup' })
+          await Playwright.start(page, { name: 'Sign out' })
+
+          expect(popups).toEqual(['about:blank'])
+          expect(
+            await Playwright.outcome(page, {
+              name: 'Sign in in a popup without an access key',
+            }),
+          ).toMatchObject({
+            state: 'rejected',
+            value: { name: 'Accounts.SupersededError' },
+          })
+          await capture('invalid limit')
+        })
+      } finally {
+        resolve()
+      }
+    })
 
   test('honors signal abort, popup close, replacement, and sign-out while the default dialog chunk loads', async ({
     capture,
@@ -590,9 +680,14 @@ test.describe('popup', () => {
           open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
         })
         expect(window.url()).toBe('about:blank')
+        // The page's default access key names a token by its alias. Such a sign-in replaces an
+        // earlier one only once the chunk validates it. So each replacing sign-in from here on
+        // requests no access key.
         await Promise.all([
           window.waitForEvent('close'),
-          Playwright.start(page, { name: 'Sign in with a signal' }),
+          Playwright.start(page, {
+            name: 'Sign in with a signal and no access key',
+          }),
         ])
 
         expect(
@@ -605,7 +700,9 @@ test.describe('popup', () => {
           }),
         })
         await Playwright.abort(page)
-        await Playwright.outcome(page, { name: 'Sign in with a signal' })
+        await Playwright.outcome(page, {
+          name: 'Sign in with a signal and no access key',
+        })
         await capture('replaced before chunk load')
       })
 
@@ -651,7 +748,10 @@ test.describe('popup', () => {
 
       await test.step('closes the reserved popup and rejects on sign-out while the chunk is held', async () => {
         const window = await Playwright.popup(page, {
-          open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
+          open: () =>
+            Playwright.start(page, {
+              name: 'Sign in in a popup without an access key',
+            }),
         })
         expect(window.url()).toBe('about:blank')
         expect(
@@ -671,7 +771,9 @@ test.describe('popup', () => {
         ])
 
         expect(
-          await Playwright.outcome(page, { name: 'Sign in in a popup' }),
+          await Playwright.outcome(page, {
+            name: 'Sign in in a popup without an access key',
+          }),
         ).toEqual({
           state: 'rejected',
           value: expect.objectContaining({ name: 'Accounts.SupersededError' }),
@@ -695,7 +797,10 @@ test.describe('popup', () => {
         expect(messageWindow.url()).toBe('about:blank')
         const [signInWindow] = await Promise.all([
           Playwright.popup(page, {
-            open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
+            open: () =>
+              Playwright.start(page, {
+                name: 'Sign in in a popup without an access key',
+              }),
           }),
           messageWindow.waitForEvent('close'),
         ])
@@ -714,6 +819,17 @@ test.describe('popup', () => {
         await Playwright.start(page, { name: 'Sign in with an invalid expiry' })
         await Playwright.start(page, {
           name: 'Sign in with duplicate token alias limits',
+        })
+        await Playwright.start(page, {
+          name: 'Sign in with a malformed selector',
+        })
+        // Only the loaded chunk knows that pathUSD is a listed token, so this sign-in reserves its
+        // popup but replaces no earlier sign-in until the chunk refuses it.
+        const scopeWindow = await Playwright.popup(page, {
+          open: () =>
+            Playwright.start(page, {
+              name: 'Sign in with a scope on pathUSD without its limit',
+            }),
         })
         await Playwright.start(page, {
           name: 'Sign in aborting during funding read',
@@ -753,6 +869,29 @@ test.describe('popup', () => {
             reason: 'duplicate_limit',
           }),
         })
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Sign in with a malformed selector',
+          }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            name: 'Accounts.RequestError',
+            reason: 'unsupported_call',
+          }),
+        })
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Sign in with a scope on pathUSD without its limit',
+          }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            name: 'Accounts.RequestError',
+            reason: 'scope_without_limit',
+          }),
+        })
+        await expect.poll(() => scopeWindow.isClosed()).toBe(true)
         expect(signInWindow.isClosed()).toBe(false)
         await signInWindow.waitForURL(`${TempoId.url}/**`)
         const closing = signInWindow.waitForEvent('close')
@@ -760,7 +899,9 @@ test.describe('popup', () => {
         await closing
 
         expect(
-          await Playwright.outcome(page, { name: 'Sign in in a popup' }),
+          await Playwright.outcome(page, {
+            name: 'Sign in in a popup without an access key',
+          }),
         ).toMatchObject({
           state: 'fulfilled',
           value: { email },

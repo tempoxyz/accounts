@@ -18,6 +18,25 @@ import * as Handler from '../Handler.js'
  */
 const maxBodySize = 1_024 * 1_024
 
+/**
+ * The methods that Viem's `withRelay` sends to a relay route, and the only ones that a route with
+ * `verifier` relays.
+ */
+const methods = new Set([
+  'account_approveKeyAuthorization',
+  'account_approveRawTransaction',
+  'account_approveRawTransactionSync',
+  'account_getConfig',
+  'account_getOperation',
+  'eth_fillTransaction',
+  'eth_getTransactionByHash',
+  'eth_getTransactionReceipt',
+  'eth_sendRawTransaction',
+  'eth_sendRawTransactionSync',
+  'eth_signRawTransaction',
+  'relay_saveKeyAuthorization',
+])
+
 /** The longest `jti` of a DPoP proof that the route accepts, in characters. */
 const maxProofIdSize = 256
 
@@ -53,6 +72,11 @@ const maxProofsPerKey = 1_000
  * `verifier`, the body is one JSON object, or the route answers 400. `authorize` and the relay then
  * receive that object in the route's own encoding, so each reads the request that the route checked.
  * An object that the runtime cannot encode answers 400, and an encoding above `maxBodySize` 413.
+ *
+ * With `verifier`, the route relays only the methods that Viem's `withRelay` sends. Before
+ * `authorize` runs, it answers any other method with the JSON-RPC error -32601, and a request
+ * without a `method` string with -32600. A notification of any other method, which has no `id`,
+ * receives 204 with no body.
  */
 export function create(options: create.Options): Handler.Handler {
   const { authorize, url, verifier, ...rest } = options
@@ -132,9 +156,7 @@ export function create(options: create.Options): Handler.Handler {
       // Only a `POST` relays, so the route answers every other method, such as a CORS preflight.
       if (request.method !== 'POST') return route.fetch(request)
 
-      const [scheme, accessToken] = (
-        request.headers.get('authorization') ?? ''
-      ).split(' ')
+      const [scheme, accessToken] = Handler.credentials(request)
       if (
         !scheme ||
         !accessToken ||
@@ -208,7 +230,7 @@ export function create(options: create.Options): Handler.Handler {
 
       // The route reads the body once, within the limit, before any parse and before `authorize`.
       const bytes = await read(request)
-      if (!bytes) return tooLarge()
+      if (bytes instanceof Response) return bytes
 
       // `TextDecoder` removes one byte order mark, where a runtime's body readers remove one or
       // more. A body with more marks thus fails the parse, as does a body that is not UTF-8.
@@ -262,6 +284,33 @@ export function create(options: create.Options): Handler.Handler {
       if (text.length > maxBodySize) return tooLarge()
       const encoded = new TextEncoder().encode(text)
       if (encoded.byteLength > maxBodySize) return tooLarge()
+
+      // The page's transport sends no other method to the route, so neither the relay's transport
+      // nor the Tempo API with the app's key receives one.
+      const { id, method } = body as { id?: unknown; method?: unknown }
+      if (typeof method !== 'string')
+        return Response.json({
+          error: {
+            code: -32600,
+            message:
+              'Invalid request: the request names no method. Send a JSON-RPC request with a `method` string.',
+          },
+          id: null,
+          jsonrpc: '2.0',
+        })
+      if (!methods.has(method)) {
+        // A request without `id` is a notification, which receives no answer (JSON-RPC 2.0 §4.1).
+        if (!('id' in body)) return new Response(null, { status: 204 })
+        return Response.json({
+          error: {
+            code: -32601,
+            message:
+              "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          },
+          id: typeof id === 'number' || typeof id === 'string' ? id : null,
+          jsonrpc: '2.0',
+        })
+      }
 
       const headers = new Headers(request.headers)
       headers.delete('content-length')
@@ -408,30 +457,33 @@ function failure(options: {
 }
 
 /**
- * Reads the body of `request` once, and returns its bytes. Returns `undefined` once the declared or
- * the streamed size exceeds `maxBodySize`, and cancels the rest of the body, so the route reads at
- * most the limit.
+ * Reads the body of `request` once, and returns its bytes. Returns 400 if the stream fails.
+ * If the declared or streamed size exceeds `maxBodySize`, cancels the rest and returns 413.
  */
 async function read(request: Request) {
   if (Number(request.headers.get('content-length')) > maxBodySize) {
     // The cancel of a cloned request's body settles only once its other copy ends, so the refusal
     // does not wait for it.
     void request.body?.cancel().catch(() => undefined)
-    return undefined
+    return tooLarge()
   }
   if (!request.body) return new Uint8Array()
+
+  if (request.bodyUsed || request.body.locked) return unreadable()
 
   const chunks: Uint8Array[] = []
   const reader = request.body.getReader()
   let size = 0
   for (;;) {
-    const { done, value } = await reader.read()
+    const chunk = await reader.read().catch(() => undefined)
+    if (!chunk) return unreadable()
+    const { done, value } = chunk
     if (done) break
     size += value.byteLength
     if (size > maxBodySize) {
       // As above, the refusal does not wait for the cancel.
       void reader.cancel().catch(() => undefined)
-      return undefined
+      return tooLarge()
     }
     chunks.push(value)
   }
@@ -443,6 +495,16 @@ async function read(request: Request) {
     offset += chunk.byteLength
   }
   return bytes
+}
+
+/** Refuses a body that the route cannot read in full. */
+function unreadable() {
+  return failure({
+    message:
+      'Invalid request: the body could not be read. Send the complete request again.',
+    reason: 'invalid_request',
+    status: 400,
+  })
 }
 
 /** Refuses a request whose body exceeds `maxBodySize`. */
@@ -468,7 +530,7 @@ function tempoApi(options: create.Options.TempoApi): Handler.Handler {
         return new Response(null, { headers: { allow: 'POST' }, status: 405 })
 
       const body = await read(request)
-      if (!body) return tooLarge()
+      if (body instanceof Response) return body
 
       const response = await fetch(
         new URL(`/rpc/sponsor/${chainId()}`, apiUrl),

@@ -7,7 +7,7 @@
 import { custom, http, type Transport } from 'viem'
 import { Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
-import { AccessKeyRequiredError } from '../../Accounts.js'
+import { AccessKeyRequiredError, RequestError } from '../../Accounts.js'
 import { AccessKeyExpiredError } from '../../plugins/viem.js'
 import * as Retry from './Retry.js'
 
@@ -258,6 +258,29 @@ describe('attempt', () => {
   })
 })
 
+describe('abortable', () => {
+  test('rejects with the reason of an aborted signal, and handles a later rejection of the value', async () => {
+    const unhandled: unknown[] = []
+    const record = (reason: unknown) => unhandled.push(reason)
+    process.on('unhandledRejection', record)
+
+    const error = await Retry.abortable(
+      Promise.reject(new Error('The store is offline.')),
+      { signal: AbortSignal.abort(new Error('The request timed out.')) },
+    ).catch((error: unknown) => error)
+    // Node reports an unhandled rejection after the microtasks of the current turn.
+    await new Promise((resolve) => setImmediate(resolve))
+    process.off('unhandledRejection', record)
+
+    expect({ error, unhandled }).toMatchInlineSnapshot(`
+      {
+        "error": [Error: The request timed out.],
+        "unhandled": [],
+      }
+    `)
+  })
+})
+
 describe('create', () => {
   test('names no error of a failure that its transport did not mark, since the node may have taken the transaction', () => {
     const retry = Retry.create()
@@ -310,6 +333,38 @@ describe('create', () => {
     expect(retry.classify(error)).toMatchInlineSnapshot(`
       {
         "kind": "accessKey",
+      }
+    `)
+  })
+
+  test("reads the node's refusal of a raw transaction that names only the error, such as a fee above the limit of the fee token, as a spent limit", async () => {
+    const retry = Retry.create()
+    // The node's transaction pool refuses the send with the bare error name and no revert data.
+    const transport = retry.transport(
+      custom(
+        {
+          request() {
+            return Promise.reject(
+              Object.assign(new Error('SpendingLimitExceeded'), {
+                code: -32000,
+              }),
+            )
+          },
+        },
+        { retryCount: 0 },
+      ),
+    )
+
+    const error = await transport({})
+      .request({ method: 'eth_sendRawTransactionSync', params: ['0x76'] })
+      .catch((error: unknown) => error)
+
+    expect(retry.errorName(error)).toMatchInlineSnapshot(
+      `"SpendingLimitExceeded"`,
+    )
+    expect(retry.classify(error)).toMatchInlineSnapshot(`
+      {
+        "kind": "limit",
       }
     `)
   })
@@ -616,6 +671,25 @@ describe('within', () => {
     ).toMatchInlineSnapshot(`false`)
   })
 
+  test('checks a transfer against the whole limit by token ID', () => {
+    const results = [100_000_000n, 101_000_000n].map((amount) =>
+      Retry.within(limits, { parameters: { amount, token: 0n } }),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        true,
+        false,
+      ]
+    `)
+  })
+
+  test('returns undefined for a token ID outside the range of TIP-20 addresses', () => {
+    expect(
+      Retry.within(limits, { parameters: { amount: 1n, token: -1n } }),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
   test('returns false for an amount whose fees take it above the whole limit', () => {
     expect(
       Retry.within(limits, {
@@ -667,6 +741,36 @@ describe('raise', () => {
   test('raises the limit by a spend above the whole limit', () => {
     expect(Retry.raise(spend, { band: false, within: false }))
       .toMatchInlineSnapshot(`
+      {
+        "amount": 2000000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test('raises the limit by a spend above a whole limit below the fee allowance and the allowance that the whole limit lacks, whose token pays the fee', () => {
+    expect(
+      Retry.raise(spend, {
+        band: true,
+        limits: [{ limit: 40_000n, token: pathUsd }],
+        within: false,
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "amount": 2060000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test('raises the limit by a spend above a whole limit that holds the fee allowance', () => {
+    expect(
+      Retry.raise(spend, {
+        band: true,
+        limits: [{ limit: 1_000_000n, token: pathUsd }],
+        within: false,
+      }),
+    ).toMatchInlineSnapshot(`
       {
         "amount": 2000000n,
         "token": "0x20c0000000000000000000000000000000000000",
@@ -762,6 +866,155 @@ describe('rest', () => {
         },
       ]
     `)
+  })
+})
+
+describe('accepts', () => {
+  const account = '0x14791697260E4c9A71f18484C9f997B308e59325'
+  const original = { organization: 'org_A', user: 'user_1' } as const
+  const replacement = { ...original, account } as const
+
+  test.each([
+    [
+      'the same holder on the expected account',
+      account,
+      { ...replacement },
+      true,
+    ],
+    [
+      'the same holder on any account',
+      undefined,
+      {
+        ...replacement,
+        account: '0x0000000000000000000000000000000000000001' as const,
+      },
+      true,
+    ],
+    [
+      'another account than the expected one',
+      account,
+      {
+        ...replacement,
+        account: '0x0000000000000000000000000000000000000001' as const,
+      },
+      false,
+    ],
+    ['another user', account, { ...replacement, user: 'user_2' }, false],
+    [
+      'another organization',
+      account,
+      { ...replacement, organization: 'org_B' },
+      false,
+    ],
+    [
+      'no organization',
+      account,
+      { ...replacement, organization: undefined },
+      false,
+    ],
+    ['no access key', undefined, { ...replacement, account: undefined }, false],
+  ] as const)('%s returns %o', (_, expected, entry, accepted) => {
+    expect(
+      Retry.accepts({ expected, original, replacement: entry }) === accepted,
+    ).toMatchInlineSnapshot(`true`)
+  })
+})
+
+describe('denied', () => {
+  const denial = {
+    code: 'access_denied',
+    message: 'User denied access',
+    status: 0,
+  } as const
+
+  test.each([
+    ["the user's denial", true, new RequestError(denial), undefined],
+    [
+      'a denial of a sign-in that names an organization, which a non-member refusal resembles',
+      false,
+      new RequestError(denial),
+      'org_A',
+    ],
+    [
+      'a refusal after the sign-in verified, which ends the session',
+      false,
+      new RequestError({ ...denial, signedIn: true }),
+      undefined,
+    ],
+    [
+      'a refusal with a reason',
+      false,
+      new RequestError({
+        ...denial,
+        reason: 'organization_membership_required',
+      }),
+      undefined,
+    ],
+    [
+      'another code',
+      false,
+      new RequestError({ ...denial, code: 'invalid_request' }),
+      undefined,
+    ],
+    [
+      'an error of another class',
+      false,
+      new Error('User denied access'),
+      undefined,
+    ],
+  ] as const)('%s returns %s', (_, closes, error, organization) => {
+    expect(
+      Retry.denied(error, { organization }) === closes,
+    ).toMatchInlineSnapshot(`true`)
+  })
+})
+
+describe('keeps', () => {
+  const account = '0x14791697260E4c9A71f18484C9f997B308e59325'
+  const expired = { account, organization: 'org_A', user: 'user_1' } as const
+
+  test.each([
+    ['the same holder', { ...expired }, true],
+    [
+      'the same account in lowercase',
+      { ...expired, account: account.toLowerCase() as typeof account },
+      true,
+    ],
+    ['another user', { ...expired, user: 'user_2' }, false],
+    ['another organization', { ...expired, organization: 'org_B' }, false],
+    ['no organization', { ...expired, organization: undefined }, false],
+    [
+      'another account',
+      {
+        ...expired,
+        account: '0x0000000000000000000000000000000000000001' as const,
+      },
+      false,
+    ],
+    ['no access key', { ...expired, account: undefined }, false],
+    ['no renewal', undefined, false],
+  ] as const)('%s returns %o', (_, renewed, kept) => {
+    expect(Retry.keeps({ expired, renewed }) === kept).toMatchInlineSnapshot(
+      `true`,
+    )
+  })
+
+  test('keeps no renewal of an expired access key without an account on chain', () => {
+    expect(
+      Retry.keeps({
+        expired: { ...expired, account: undefined },
+        renewed: expired,
+      }),
+    ).toMatchInlineSnapshot(`false`)
+  })
+
+  test('keeps a renewal of no organization for an expired access key of no organization', () => {
+    expect(
+      Retry.keeps({
+        expired: { ...expired, organization: undefined },
+        renewed: { ...expired, organization: undefined },
+      }),
+    ).toMatchInlineSnapshot(`true`)
   })
 })
 

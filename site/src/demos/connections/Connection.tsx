@@ -129,14 +129,6 @@ export function pay() {
   return request<Payment>('/pay', 'POST')
 }
 
-/** Asks the API to revoke each access key of the session's connection. */
-export function revoke() {
-  return request<{ transactionHashes: readonly `0x${string}`[] }>(
-    '/revoke',
-    'POST',
-  )
-}
-
 /** Returns `address` with its middle left out, such as `0x1234…cdef`. */
 export function short(address: string) {
   return `${address.slice(0, 6)}…${address.slice(-4)}`

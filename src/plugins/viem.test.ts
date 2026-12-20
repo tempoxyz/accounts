@@ -10,12 +10,16 @@ import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Esbuild from 'esbuild'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { Address, Base64, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
   type BaseError,
   custom,
+  decodeFunctionData,
   encodeErrorResult,
+  encodeEventTopics,
   encodeFunctionResult,
   http,
   multicall3Abi,
@@ -48,6 +52,16 @@ import { device } from './device.js'
 import { machines, viem } from './viem.js'
 
 describe('viem', () => {
+  test('exports no key of its settings, which `accounts/plugins/viem` would publish with each export of the module', async () => {
+    const module = await import('./viem.js')
+
+    const keys = Object.entries(module)
+      .filter(([, value]) => typeof value === 'symbol')
+      .map(([key]) => key)
+
+    expect(keys).toMatchInlineSnapshot(`[]`)
+  })
+
   test('rejects a transaction with AccountChangedError when the session changes to another account during its fill', async () => {
     const store = Store.memory()
     const owners = {
@@ -326,9 +340,7 @@ describe('viem', () => {
           "a:fill:authorization",
           "a:send",
           "a:receipt",
-          "a:lock",
-          "a:locked",
-          "a:fill:authorization",
+          "a:fill:none",
           "a:send",
           "a:receipt",
         ],
@@ -338,6 +350,54 @@ describe('viem', () => {
       }
     `)
   }, 30_000)
+
+  test('fills a second transaction of one instance, which waited for the hold of the first, without the authorization that the first registered', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const log: string[] = []
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const accounts = sharedInstance({
+      landed,
+      log,
+      name: 'a',
+      owner: Secp256k1.randomPrivateKey(),
+      path: Path.join(directory, 'store.json'),
+    })
+    await accounts.dialog.signIn()
+
+    const first = accounts.viem.sendTransactionSync(transaction)
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    const second = accounts.viem.sendTransactionSync(transaction)
+    land()
+    const results = await Promise.allSettled([first, second])
+
+    expect({
+      log,
+      statuses: results.map((result) => result.status),
+    }).toMatchInlineSnapshot(`
+      {
+        "log": [
+          "a:lock",
+          "a:locked",
+          "a:fill:authorization",
+          "a:send",
+          "a:receipt",
+          "a:fill:none",
+          "a:send",
+          "a:receipt",
+        ],
+        "statuses": [
+          "fulfilled",
+          "fulfilled",
+        ],
+      }
+    `)
+  })
 
   test('sends the first transaction of an access key once the store ends the lock of its registration that a stopped process left', async () => {
     const { accounts, abandon } = await stalled()
@@ -672,6 +732,277 @@ describe('viem', () => {
     }).toMatchInlineSnapshot(`
       {
         "name": "ContractFunctionExecutionError",
+        "requests": 0,
+      }
+    `)
+  })
+
+  test("rejects the node's bare refusal of a spent limit with no device grant for a fee token outside the access key's limits, and signs in for a refusal with revert data", async () => {
+    const ousd = Tokens.ousd(42431).address
+    const path = '0x20c0000000000000000000000000000000000000' as const
+    let deviceRequests = 0
+    const tempoId = Http.createServer((request, response) => {
+      if (request.url === '/device/code') deviceRequests++
+      response.writeHead(404)
+      response.end()
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url =
+      'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+    // The node's transaction pool refuses the fee in a token without a limit with the bare error
+    // name and no revert data. A refusal with revert data names a spent limit, which a sponsor relay
+    // as the plugin's `transport` can send for a fee token outside the limits.
+    const refusals = {
+      bare: () =>
+        Object.assign(new Error('SpendingLimitExceeded'), { code: -32000 }),
+      reverted: () =>
+        Object.assign(
+          new Error(
+            'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+          ),
+          { code: 3, data: '0x8a9e71ea' },
+        ),
+    }
+    const results: Record<string, unknown> = {}
+
+    for (const [name, refusal] of Object.entries(refusals)) {
+      deviceRequests = 0
+      const store = Store.memory()
+      const owner = Secp256k1.randomPrivateKey()
+      await store.setItem(
+        'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
+        {
+          state: {
+            session: Session.from({
+              accessKey: createAccessKey({
+                chainId: 42431,
+                limits: [{ limit: 5_000_000n, token: ousd }],
+                owner,
+              }),
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: () => {} }),
+          viem({
+            transport: custom(
+              {
+                async request(args: { method: string; params?: unknown }) {
+                  const [first] = (args.params ?? []) as readonly unknown[]
+                  if (args.method === 'eth_chainId') return '0xa5bf'
+                  if (args.method === 'eth_fillTransaction') {
+                    const request = first as Record<string, unknown>
+                    return {
+                      raw: '0x',
+                      tx: {
+                        ...request,
+                        chainId: '0xa5bf',
+                        gas: '0x186a0',
+                        maxFeePerGas: '0x3b9aca00',
+                        maxPriorityFeePerGas: '0x1',
+                        nonce: request.nonce ?? '0x7',
+                        nonceKey: request.nonceKey ?? '0x0',
+                        type: '0x76',
+                      },
+                    }
+                  }
+                  if (args.method === 'eth_sendRawTransactionSync')
+                    return Promise.reject(refusal())
+                  // The read of the spent limit fails, which counts as a spent limit.
+                  if (args.method === 'eth_call')
+                    return Promise.reject(new Error('rpc unavailable'))
+                  return Promise.reject(
+                    new Error('Unexpected request: ' + args.method),
+                  )
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      const error = await accounts.viem
+        .sendTransactionSync({
+          data: '0x12345678',
+          feeToken: path,
+          to: '0x00000000000000000000000000000000000000b0',
+        })
+        .catch((error: unknown) => error)
+      results[name] = {
+        name: (error as Error | undefined)?.name,
+        requests: deviceRequests,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "bare": {
+          "name": "TransactionExecutionError",
+          "requests": 0,
+        },
+        "reverted": {
+          "name": "Accounts.RequestError",
+          "requests": 1,
+        },
+      }
+    `)
+  })
+
+  test("rejects the node's bare refusal of a spent limit with no device grant while the limit of the fee token is unspent, also with another limit spent", async () => {
+    const ousd = Tokens.ousd(42431).address
+    const path = '0x20c0000000000000000000000000000000000000' as const
+    let deviceRequests = 0
+    const tempoId = Http.createServer((request, response) => {
+      if (request.url === '/device/code') deviceRequests++
+      response.writeHead(404)
+      response.end()
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url =
+      'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    // The access key spent part of its limit of `ousd`, and none of its limit of the fee token.
+    const remaining: Record<string, bigint> = {
+      [ousd.toLowerCase()]: 1_000_000n,
+      [path]: 1_000_000n,
+    }
+    await store.setItem(
+      'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 42431,
+              limits: [
+                { limit: 5_000_000n, token: ousd },
+                { limit: 1_000_000n, token: path },
+              ],
+              owner,
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          transport: custom(
+            {
+              async request(args: { method: string; params?: unknown }) {
+                const [first] = (args.params ?? []) as readonly unknown[]
+                if (args.method === 'eth_chainId') return '0xa5bf'
+                if (args.method === 'eth_fillTransaction') {
+                  const request = first as Record<string, unknown>
+                  return {
+                    raw: '0x',
+                    tx: {
+                      ...request,
+                      chainId: '0xa5bf',
+                      gas: '0x186a0',
+                      maxFeePerGas: '0x3b9aca00',
+                      maxPriorityFeePerGas: '0x1',
+                      nonce: request.nonce ?? '0x7',
+                      nonceKey: request.nonceKey ?? '0x0',
+                      type: '0x76',
+                    },
+                  }
+                }
+                // The node's transaction pool refuses the fee with the bare error name and no revert
+                // data.
+                if (args.method === 'eth_sendRawTransactionSync')
+                  return Promise.reject(
+                    Object.assign(new Error('SpendingLimitExceeded'), {
+                      code: -32000,
+                    }),
+                  )
+                if (args.method === 'eth_call') {
+                  const call = decodeFunctionData({
+                    abi: Abis.accountKeychain,
+                    data: (first as { data: `0x${string}` }).data,
+                  })
+                  if (call.functionName === 'getKey')
+                    return encodeFunctionResult({
+                      abi: Abis.accountKeychain,
+                      functionName: 'getKey',
+                      result: {
+                        enforceLimits: true,
+                        expiry: 2n ** 40n,
+                        isRevoked: false,
+                        keyId: call.args[1],
+                        signatureType: 0,
+                      },
+                    })
+                  if (call.functionName === 'getRemainingLimit')
+                    return encodeFunctionResult({
+                      abi: Abis.accountKeychain,
+                      functionName: 'getRemainingLimit',
+                      result: remaining[call.args[2].toLowerCase()]!,
+                    })
+                  if (call.functionName === 'getRemainingLimitWithPeriod')
+                    return encodeFunctionResult({
+                      abi: Abis.accountKeychain,
+                      functionName: 'getRemainingLimitWithPeriod',
+                      result: [remaining[call.args[2].toLowerCase()]!, 0n],
+                    })
+                }
+                return Promise.reject(
+                  new Error('Unexpected request: ' + args.method),
+                )
+              },
+            },
+            { retryCount: 0 },
+          ),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.viem
+      .sendTransactionSync({
+        data: '0x12345678',
+        feeToken: path,
+        to: '0x00000000000000000000000000000000000000b0',
+      })
+      .catch((error: unknown) => error)
+
+    expect({
+      details: (error as BaseError | undefined)?.details,
+      requests: deviceRequests,
+    }).toMatchInlineSnapshot(`
+      {
+        "details": "SpendingLimitExceeded",
         "requests": 0,
       }
     `)
@@ -1427,153 +1758,6 @@ describe('viem', () => {
       {
         "emptied": undefined,
         "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
-      }
-    `)
-  })
-
-  test("drops the material of the session's own access key that revoke revoked, and keeps the access key as data", async () => {
-    const store = Store.memory()
-    const owner = Secp256k1.randomPrivateKey()
-    const accessKey = createAccessKey({ chainId: 4217, owner })
-    await store.setItem(
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]',
-      {
-        state: {
-          session: Session.from({
-            accessKey,
-            accessToken: 'access-token',
-            expiresAt: Date.now() + 60 * 60 * 1000,
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
-      },
-    )
-    const requests: string[] = []
-    const accounts = Accounts.create({
-      chain: 4217,
-      clientId: 'https://app.example.com',
-      // Tempo ID revokes the access key, and returns the receipt of its transaction.
-      fetch(input, init) {
-        const request = new Request(input, init)
-        requests.push(`${request.method} ${new URL(request.url).pathname}`)
-        return Promise.resolve(
-          Response.json({
-            receipt: {
-              blockHash: `0x${'11'.repeat(32)}`,
-              blockNumber: '0x1',
-              contractAddress: null,
-              cumulativeGasUsed: '0x1',
-              effectiveGasPrice: '0x1',
-              from: accessKey.account,
-              gasUsed: '0x1',
-              logs: [],
-              logsBloom: `0x${'00'.repeat(256)}`,
-              status: '0x1',
-              to: '0xaaaaaaa000000000000000000000000000000000',
-              transactionHash: `0x${'22'.repeat(32)}`,
-              transactionIndex: '0x0',
-              type: '0x76',
-            },
-          }),
-        )
-      },
-      plugins: [
-        viem({
-          transport: http('http://127.0.0.1:9', { retryCount: 0 }),
-        }),
-      ],
-      store,
-      url: 'http://127.0.0.1:9',
-    })
-    await accounts.session.get()
-
-    await accounts.accessKey.revoke({
-      accessKey: accessKey.keyAuthorization.keyId,
-    })
-    const session = await accounts.session.get()
-
-    expect({
-      material: Boolean(session?.accessKey?.privateKey),
-      requests,
-      session: {
-        account: session?.accessKey?.account === accessKey.account,
-        user: session?.user,
-      },
-    }).toMatchInlineSnapshot(`
-      {
-        "material": false,
-        "requests": [
-          "POST /v1/access-keys/revoke",
-        ],
-        "session": {
-          "account": true,
-          "user": {
-            "email": "user@example.com",
-            "id": "user_1",
-          },
-        },
-      }
-    `)
-  })
-
-  test("drops the material of the session's own access key that the chain holds revoked already, and throws Accounts.RevokedError", async () => {
-    const store = Store.memory()
-    const owner = Secp256k1.randomPrivateKey()
-    const accessKey = createAccessKey({ chainId: 4217, owner })
-    await store.setItem(
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]',
-      {
-        state: {
-          session: Session.from({
-            accessKey,
-            accessToken: 'access-token',
-            expiresAt: Date.now() + 60 * 60 * 1000,
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
-      },
-    )
-    const requests: string[] = []
-    const accounts = Accounts.create({
-      chain: 4217,
-      clientId: 'https://app.example.com',
-      // The user revoked the access key on Tempo ID's connections page, so Tempo ID sends no
-      // transaction, and returns no receipt.
-      fetch(input, init) {
-        const request = new Request(input, init)
-        requests.push(`${request.method} ${new URL(request.url).pathname}`)
-        return Promise.resolve(Response.json({}))
-      },
-      plugins: [
-        viem({
-          transport: http('http://127.0.0.1:9', { retryCount: 0 }),
-        }),
-      ],
-      store,
-      url: 'http://127.0.0.1:9',
-    })
-    await accounts.session.get()
-
-    const error = await accounts.accessKey
-      .revoke({ accessKey: accessKey.keyAuthorization.keyId })
-      .catch((error: unknown) => (error as Error).name)
-    const session = await accounts.session.get()
-
-    expect({
-      error,
-      material: Boolean(session?.accessKey?.privateKey),
-      requests,
-      session: session?.accessKey?.account === accessKey.account,
-    }).toMatchInlineSnapshot(`
-      {
-        "error": "Accounts.RevokedError",
-        "material": false,
-        "requests": [
-          "POST /v1/access-keys/revoke",
-        ],
-        "session": true,
       }
     `)
   })
@@ -3066,6 +3250,257 @@ describe('viem', () => {
     `)
   })
 
+  test("throws PageRequiredError for a payment of a fixed session's whole limit through a `transport` whose fill no fee payer signs, and sends no transaction", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [viem({ transport: payTransport({ sent, sponsored: false }) })],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x0000000000000000000000000000000000000001',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      )
+
+    // The chain's own RPC fills the transaction, so the fee would spend the same limit, and the
+    // chain would revert the transfer and charge its fee.
+    expect({ name: error?.name, sent }).toMatchInlineSnapshot(`
+      {
+        "name": "Actions.account.PageRequiredError",
+        "sent": [
+          "eth_fillTransaction",
+        ],
+      }
+    `)
+  })
+
+  test("sends a payment of a fixed session's whole limit through a `transport` whose fill charges the fee in another token", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          transport: payTransport({
+            feeToken: '0x20c0000000000000000000000000000000000001',
+            sent,
+            sponsored: false,
+          }),
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const result = await accounts.pay({
+      amount: '1',
+      session,
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    })
+
+    // The fee spends none of the transfer's limit, so the payment sends after one fill.
+    expect({ sent, transaction: result.transaction }).toMatchInlineSnapshot(`
+      {
+        "sent": [
+          "eth_fillTransaction",
+          "eth_sendRawTransactionSync",
+        ],
+        "transaction": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      }
+    `)
+  })
+
+  test("sends a payment of a fixed session's whole limit through a `transport` whose fill a fee payer signs", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [viem({ transport: payTransport({ sent, sponsored: true }) })],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const result = await accounts.pay({
+      amount: '1',
+      session,
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    })
+
+    // One fill shows the fee payer, whose signature the sent transaction keeps, and the send fills
+    // no more.
+    expect({ transaction: result.transaction, sent }).toMatchInlineSnapshot(`
+      {
+        "sent": [
+          "eth_fillTransaction",
+          "eth_sendRawTransactionSync",
+          "feePayerSignature",
+        ],
+        "transaction": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      }
+    `)
+  })
+
+  test("appends the client's `dataSuffix` to the calldata of a sponsored payment of a fixed session's whole limit", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const data: string[] = []
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          dataSuffix: '0xdeadbeef',
+          transport: payTransport({ data, sent, sponsored: true }),
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    await accounts.pay({
+      amount: '1',
+      session,
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    })
+
+    expect(data.map((value) => value.slice(-8))).toMatchInlineSnapshot(`
+      [
+        "deadbeef",
+      ]
+    `)
+  })
+
+  test("returns the receipt of a sponsored payment of a fixed session's whole limit that the node took but answered before its receipt, and sends it once", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          transport: payTransport({ accepted: true, sent, sponsored: true }),
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const result = await accounts.pay({
+      amount: '1',
+      session,
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    })
+
+    // The node's code 4 holds the hash, whose receipt settles the payment with no second fill
+    // or send.
+    expect({
+      sent,
+      transaction: result.transaction,
+    }).toMatchInlineSnapshot(`
+      {
+        "sent": [
+          "eth_fillTransaction",
+          "eth_sendRawTransactionSync",
+          "feePayerSignature",
+          "eth_getTransactionReceipt",
+        ],
+        "transaction": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      }
+    `)
+  })
+
   test("opens the payment page for a payment above the access key's limit, and sends nothing to the node", async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()
@@ -3306,6 +3741,172 @@ describe('viem', () => {
     `)
   })
 
+  test("drops the material of a revoked access key after `accessKey.revokeSync` returns, also for a caller that holds the session's lock, such as a refresh's `before`", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const root = TempoViem.Account.fromSecp256k1(owner)
+    let held: Plugin.Context | undefined
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        dialog({ privateKey: owner }),
+        viem({
+          retry: false,
+          transport: revokeTransport({ account: root.address }),
+        }),
+        Plugin.from({ id: 'probe', setup: (context) => void (held = context) }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = await accounts.dialog.signIn()
+    const accessKey = session.accessKey!.keyAuthorization
+      .keyId as Address.Address
+    const material = async () => {
+      const entry = (await accounts.session.get())?.accessKey
+      return !!entry && ('keyPair' in entry || 'privateKey' in entry)
+    }
+
+    const before = await material()
+    const status = await held!.session.exclusive(async () => {
+      const result = await accounts.viem.accessKey.revokeSync({
+        accessKey,
+        account: root,
+        feeToken: '0x20c0000000000000000000000000000000000001',
+      })
+      return result.receipt.status
+    })
+
+    expect({ before, status }).toMatchInlineSnapshot(`
+      {
+        "before": true,
+        "status": "success",
+      }
+    `)
+    await expect.poll(material).toBe(false)
+  })
+
+  test("drops the material of a revoked access key on the chain of the send of `accessKey.revokeSync`, also if the caller's chain object changes during the wait", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const root = TempoViem.Account.fromSecp256k1(owner)
+    // What the node runs while it holds the receipt.
+    let during: (() => void) | undefined
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        dialog({ privateKey: owner }),
+        viem({
+          retry: false,
+          transport: revokeTransport({
+            account: root.address,
+            during: () => during?.(),
+          }),
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = await accounts.dialog.signIn()
+    const accessKey = session.accessKey!.keyAuthorization
+      .keyId as Address.Address
+    const chain = { ...accounts.viem.chain }
+    // The app moves its chain object to another chain after the send.
+    during = () => {
+      chain.id = 4217
+    }
+
+    const result = await accounts.viem.accessKey.revokeSync({
+      accessKey,
+      account: root,
+      chain,
+      feeToken: '0x20c0000000000000000000000000000000000001',
+    })
+
+    expect(result.receipt.status).toMatchInlineSnapshot(`"success"`)
+    await expect
+      .poll(async () => {
+        const entry = (await accounts.session.get())?.accessKey
+        return !!entry && ('keyPair' in entry || 'privateKey' in entry)
+      })
+      .toBe(false)
+  })
+
+  test("runs the plugins' `afterSignIn` hooks when the cleanup of `accessKey.revokeSync` reads another user's session from a store that tells the instance of no change", async () => {
+    const owners = {
+      x: Secp256k1.randomPrivateKey(),
+      y: Secp256k1.randomPrivateKey(),
+    }
+    const root = TempoViem.Account.fromSecp256k1(owners.x)
+    const names = new Map(
+      Object.entries(owners).map(([name, owner]) => [
+        TempoViem.Account.fromSecp256k1(owner).address.toLowerCase(),
+        name,
+      ]),
+    )
+    // A store of other processes, such as `Store.redis`, tells an instance of no saved change.
+    const { connect: _connect, ...store } = Store.memory()
+    const signIns: string[] = []
+    // What the node runs while it holds the receipt.
+    let during: (() => Promise<void>) | undefined
+    const transport = revokeTransport({
+      account: root.address,
+      during: () => during?.(),
+    })
+    const create = (owner: `0x${string}`) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          dialog({ privateKey: owner }),
+          viem({ retry: false, transport }),
+          Plugin.from({
+            hooks: {
+              afterSignIn: (_context, session) =>
+                void signIns.push(
+                  names.get(session.account!.address.toLowerCase()) ?? '',
+                ),
+            },
+            id: 'probe',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create(owners.x)
+    const other = create(owners.y)
+    const session = await accounts.dialog.signIn()
+    const accessKey = session.accessKey!.keyAuthorization
+      .keyId as Address.Address
+    // Another process signs in another user while the node holds the receipt.
+    during = async () => {
+      during = undefined
+      await other.dialog.signIn()
+    }
+
+    await accounts.viem.accessKey.revokeSync({
+      accessKey,
+      account: root,
+      feeToken: '0x20c0000000000000000000000000000000000001',
+    })
+
+    await expect.poll(() => signIns).toHaveLength(3)
+    const current = await accounts.session.get()
+    expect({
+      account: names.get(current!.account!.address.toLowerCase()),
+      signIns,
+    }).toMatchInlineSnapshot(`
+      {
+        "account": "y",
+        "signIns": [
+          "x",
+          "y",
+          "y",
+        ],
+      }
+    `)
+  })
+
   /**
    * Returns an instance on Tempo signed in to a Tempo Account whose one owner is a passkey that
    * counts its ceremonies, over a transport that records each method and returns `null`.
@@ -3383,6 +3984,138 @@ describe('viem', () => {
       Secp256k1.getPublicKey({ privateKey: Secp256k1.randomPrivateKey() }),
     )
   }
+})
+
+describe('viem on a Worker', () => {
+  test('recovers a local registration hold after its owner and queued Worker requests end', async () => {
+    const bundle = await Esbuild.build({
+      bundle: true,
+      conditions: ['workerd', 'worker', 'browser'],
+      external: ['cloudflare:workers'],
+      format: 'esm',
+      platform: 'browser',
+      stdin: {
+        contents: `
+          import { createActor, waitFor } from 'xstate'
+          import * as Lock from '../internal/Lock.ts'
+          import { memory } from '../Store.ts'
+          import { machines } from './viem.ts'
+          const queues = new Map()
+          const idleLock = Lock.create(queues)
+          const store = memory()
+          let first
+          let fresh = 0
+          const names = ['unused', 'revisit', 'queued', 'live']
+          const abandon = (name, lease) => {
+            void idleLock(name, () => new Promise(() => {}), { lease })
+          }
+          const arrivals = () => {
+            for (let i = 0; i < 64; i++) abandon(String(++fresh), 10)
+          }
+          export default {
+            async fetch(request) {
+              const path = new URL(request.url).pathname
+              if (path === '/idle') {
+                abandon('unused', 10)
+                abandon('revisit', 2000)
+                abandon('queued', 10)
+                abandon('queued', 10)
+                abandon('live', 60_000)
+                arrivals()
+                return Response.json(names.filter((name) => queues.has(name)))
+              }
+              if (path === '/sweep') {
+                await idleLock('unrelated', async () => {})
+                // Add a batch after each sweep, even if the previous pass never wrapped.
+                if (!queues.has('unused')) arrivals()
+                return Response.json(names.filter((name) => queues.has(name)))
+              }
+              const entered = Promise.withResolvers()
+              const lock = (...args) => {
+                const result = store.lock(...args)
+                entered.resolve()
+                return result
+              }
+              const machine = machines.hold.provide({ actors: { lock: machines.locked({ ...store, lock }, 'key:hold') } })
+              const start = () => {
+                const actor = createActor(machine, { input: { shared: true } }).start()
+                actor.send({ type: 'fill.start' })
+                return actor
+              }
+              const held = (actor) => waitFor(actor, (state) => state.matches('filling'), { timeout: 15_000 })
+              const actor = start()
+              if (!first) {
+                await held(actor)
+                first = actor
+                return Response.json(first.getSnapshot().value)
+              }
+              if (new URL(request.url).pathname === '/queue') {
+                // End the request after the lock invocation has joined the shared queue.
+                await entered.promise
+                return Response.json(actor.getSnapshot().value)
+              }
+              // The first request ended before its timer ran. The waiter acquired on its own.
+              const later = start()
+              await held(actor)
+              const states = [first.getSnapshot().value, actor.getSnapshot().value, later.getSnapshot().value]
+              actor.stop()
+              await held(later)
+              states.push(later.getSnapshot().value)
+              later.stop()
+              return Response.json(states)
+            },
+          }
+        `,
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const worker = new Miniflare(
+      convertV4MiniflareOptions({
+        compatibilityDate: '2026-10-01',
+        compatibilityFlags: ['nodejs_compat'],
+        modules: true,
+        script: bundle.outputFiles[0]!.text,
+      }),
+    )
+    onTestFinished(() => worker.dispose())
+
+    const idle = await worker.dispatchFetch('http://localhost/idle')
+    expect(await idle.json()).toMatchInlineSnapshot(`
+      [
+        "unused",
+        "revisit",
+        "queued",
+        "live",
+      ]
+    `)
+    // Each new request resumes the sweep on an unrelated name. Arrivals outpace each batch.
+    await expect
+      .poll(
+        async () => {
+          const swept = await worker.dispatchFetch('http://localhost/sweep')
+          return swept.json()
+        },
+        { interval: 100, timeout: 10_000 },
+      )
+      .toEqual(['live'])
+
+    const first = await worker.dispatchFetch('http://localhost/first')
+    expect(await first.json()).toMatchInlineSnapshot(`"filling"`)
+    for (let i = 0; i < 3; i++) {
+      const queued = await worker.dispatchFetch('http://localhost/queue')
+      expect(await queued.json()).toMatchInlineSnapshot(`"locking"`)
+    }
+    const next = await worker.dispatchFetch('http://localhost/next')
+    expect(await next.json()).toMatchInlineSnapshot(`
+      [
+        "filling",
+        "filling",
+        "locking",
+        "filling",
+      ]
+    `)
+  }, 30_000)
 })
 
 describe('members', () => {
@@ -3641,7 +4374,9 @@ describe('machines.hold', () => {
           ]
         : [],
     'fill.refused': (snapshot) =>
-      snapshot.matches('filling')
+      snapshot.matches('locking') ||
+      snapshot.matches('filling') ||
+      snapshot.matches('filled')
         ? [
             { hold: snapshot.context.holds, type: 'fill.refused' },
             { hold: snapshot.context.holds - 1, type: 'fill.refused' },
@@ -4124,4 +4859,197 @@ async function stalled() {
     await Fs.utimes(lock, past, past)
   }
   return { abandon, accounts, hold }
+}
+
+/**
+ * Returns a transport of chain 4217 that records each method in `sent`, and `feePayerSignature`
+ * for a sent transaction that holds one. Its fill carries a fee payer's signature when
+ * `sponsored`, as a sponsor relay's does. Its send returns a receipt, or if `accepted`, the
+ * node's code 4, after which the receipt's read returns it.
+ */
+function payTransport(options: {
+  /** Whether the node takes the transaction but answers before its receipt (EIP-7966). */
+  accepted?: boolean | undefined
+  /** Receives the calldata of each call that the node receives. */
+  data?: string[] | undefined
+  /** The fee token that the fill names. */
+  feeToken?: string | undefined
+  sent: string[]
+  sponsored: boolean
+}) {
+  const { accepted, data, feeToken, sent, sponsored } = options
+  // The transfer succeeds if its fee spends none of its limit.
+  const succeeds = sponsored || feeToken !== undefined
+  const respond = (args: { method: string; params?: unknown }) => {
+    const [first] = (args.params ?? []) as readonly unknown[]
+    sent.push(args.method)
+    if (args.method === 'eth_chainId') return '0x1079'
+    if (args.method === 'eth_blockNumber') return '0x1'
+    if (args.method === 'eth_getTransactionReceipt') {
+      if (first !== `0x${'11'.repeat(32)}`) return null
+      return receipt(undefined)
+    }
+    if (args.method === 'eth_fillTransaction') {
+      const request = first as Record<string, unknown>
+      return {
+        raw: '0x',
+        tx: {
+          ...request,
+          chainId: '0x1079',
+          ...(feeToken ? { feeToken } : {}),
+          ...(sponsored
+            ? {
+                feePayerSignature: {
+                  r: `0x${'33'.repeat(32)}`,
+                  s: `0x${'44'.repeat(32)}`,
+                  yParity: '0x0',
+                },
+              }
+            : {}),
+          gas: '0x186a0',
+          maxFeePerGas: '0x3b9aca00',
+          maxPriorityFeePerGas: '0x1',
+          nonce: '0x7',
+          nonceKey: '0x0',
+          type: '0x76',
+        },
+      }
+    }
+    if (args.method === 'eth_sendRawTransactionSync') {
+      const envelope = TxEnvelopeTempo.deserialize(
+        first as TxEnvelopeTempo.Serialized,
+      )
+      if (envelope.feePayerSignature) sent.push('feePayerSignature')
+      for (const call of envelope.calls) if (call.data) data?.push(call.data)
+      if (accepted)
+        throw Object.assign(new Error('The node stopped its wait.'), {
+          code: 4,
+          data: `0x${'11'.repeat(32)}`,
+        })
+      return receipt(envelope.from)
+    }
+    throw new Error(`Unexpected request: ${args.method}`)
+  }
+  function receipt(from: string | undefined) {
+    return {
+      blockHash: `0x${'22'.repeat(32)}`,
+      blockNumber: '0x1',
+      contractAddress: null,
+      cumulativeGasUsed: '0x5208',
+      effectiveGasPrice: '0x1',
+      from: '0x0000000000000000000000000000000000000002',
+      gasUsed: '0x5208',
+      // The chain reverts a transfer whose fee the limit pays, since the fee spends the rest.
+      logs: succeeds
+        ? [
+            {
+              address: '0x20c0000000000000000000000000000000000000',
+              blockHash: `0x${'22'.repeat(32)}`,
+              blockNumber: '0x1',
+              data: '0x00000000000000000000000000000000000000000000000000000000000f4240',
+              logIndex: '0x0',
+              removed: false,
+              topics: [
+                '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
+                `0x${'00'.repeat(12)}${from?.slice(2) ?? '00'.repeat(20)}`,
+                `0x${'00'.repeat(31)}01`,
+              ],
+              transactionHash: `0x${'11'.repeat(32)}`,
+              transactionIndex: '0x0',
+            },
+          ]
+        : [],
+      logsBloom: `0x${'00'.repeat(256)}`,
+      status: succeeds ? '0x1' : '0x0',
+      to: '0x20c0000000000000000000000000000000000000',
+      transactionHash: `0x${'11'.repeat(32)}`,
+      transactionIndex: '0x0',
+      type: '0x76',
+    }
+  }
+  return custom({
+    request: (args: { method: string; params?: unknown }) =>
+      Promise.resolve().then(() => respond(args)),
+  })
+}
+
+/**
+ * Returns a transport of chain 42431 whose node answers each transaction with a successful receipt
+ * of a `KeyRevoked` event of `account`, for the access key of the call's `revokeKey`. It runs
+ * `during` while it holds the receipt.
+ */
+function revokeTransport(options: {
+  /** The account whose access key the receipt revokes. */
+  account: Address.Address
+  /** Runs while the node holds the receipt. */
+  during?: (() => Promise<void> | void) | undefined
+}) {
+  const { account, during } = options
+  const pad = (address: string) => `0x${'00'.repeat(12)}${address.slice(2)}`
+  return custom({
+    async request(args: { method: string; params?: unknown }) {
+      const [first] = (args.params ?? []) as readonly unknown[]
+      if (args.method === 'eth_chainId') return '0xa5bf'
+      if (args.method === 'eth_fillTransaction') {
+        const request = first as Record<string, unknown>
+        return {
+          raw: '0x',
+          tx: {
+            ...request,
+            chainId: '0xa5bf',
+            gas: '0x186a0',
+            maxFeePerGas: '0x3b9aca00',
+            maxPriorityFeePerGas: '0x1',
+            nonce: '0x7',
+            nonceKey: '0x0',
+            type: '0x76',
+          },
+        }
+      }
+      if (args.method === 'eth_sendRawTransactionSync') {
+        const envelope = TxEnvelopeTempo.deserialize(
+          first as TxEnvelopeTempo.Serialized,
+        )
+        // The argument of `revokeKey(address)` is the last word of its calldata.
+        const accessKey = `0x${envelope.calls[0]!.data!.slice(-40)}`
+        await during?.()
+        return {
+          blockHash: `0x${'22'.repeat(32)}`,
+          blockNumber: '0x1',
+          contractAddress: null,
+          cumulativeGasUsed: '0x5208',
+          effectiveGasPrice: '0x1',
+          from: account,
+          gasUsed: '0x5208',
+          logs: [
+            {
+              address: Addresses.accountKeychain,
+              blockHash: `0x${'22'.repeat(32)}`,
+              blockNumber: '0x1',
+              data: '0x',
+              logIndex: '0x0',
+              removed: false,
+              topics: [
+                encodeEventTopics({
+                  abi: Abis.accountKeychain,
+                  eventName: 'KeyRevoked',
+                })[0],
+                pad(account),
+                pad(accessKey),
+              ],
+              transactionHash: `0x${'11'.repeat(32)}`,
+              transactionIndex: '0x0',
+            },
+          ],
+          logsBloom: `0x${'00'.repeat(256)}`,
+          status: '0x1',
+          to: Addresses.accountKeychain,
+          transactionHash: `0x${'11'.repeat(32)}`,
+          transactionIndex: '0x0',
+          type: '0x76',
+        }
+      }
+      throw new Error(`Unexpected request: ${args.method}`)
+    },
+  })
 }

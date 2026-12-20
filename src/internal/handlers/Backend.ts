@@ -16,6 +16,7 @@ import * as BackendSessions from '../BackendSessions.js'
 import * as Handler from '../Handler.js'
 import * as LogoutToken from '../../LogoutToken.js'
 import * as SignIn from '../SignIn.js'
+import * as StoreValue from '../StoreValue.js'
 import type { User } from '../User.js'
 
 /** The session that the page reads, without tokens: a Tempo ID session, or a SIWE session. */
@@ -66,6 +67,11 @@ type Pending = {
   dialog: boolean
   /** The session ID of the sign-in. */
   id: string
+  /**
+   * The organization that a silent sign-in names, so its refusal marks only that organization's
+   * pages. Absent otherwise.
+   */
+  organization?: string | undefined
   /**
    * The app's path to return to after a refused silent sign-in, when it differs from `returnTo`,
    * such as the login page of a sign-in whose `returnTo` names the page after it. Absent otherwise.
@@ -152,12 +158,12 @@ const relayScript = `(() => {
  * | Route | Serves |
  * | --- | --- |
  * | `POST /backchannel-logout` | Verifies the logout token that Tempo ID posts at the end of a Tempo ID session, ends each session of its `sid` that Tempo ID issued no later than the token, without a revocation, and answers 200. Answers 413 to a body above 64 KiB |
- * | `GET /login` | Starts a sign-in, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and redirects to Tempo ID. Passes the `loginHint` query parameter, and `prompt=login`, to `backend.start` |
+ * | `GET /login` | Starts a sign-in, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and redirects to Tempo ID. Passes the `loginHint` and `organization` query parameters, and `prompt=login`, to `backend.start` |
  * | `POST /login` | Starts a sign-in in the dialog, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and returns `{ url }` |
- * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo`. A silent sign-in of the user of the cookie's session keeps that session, and ends the new one |
- * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB |
- * | `POST /logout` | Ends the session, deletes its cookie, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
- * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended |
+ * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo`. A silent sign-in of the user of the cookie's session keeps that session, and ends the new one. Answers 503 `temporarily_unavailable`, and keeps the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
+ * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB, and 503 `temporarily_unavailable`, keeping the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
+ * | `POST /logout` | Ends the session and each sign-in in progress, deletes their cookies, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
+ * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended. If the session store fails, answers 503 `temporarily_unavailable` and keeps the cookie |
  * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` for 10 minutes, and returns `{ message }` |
  * | `POST /siwe`, `POST /siwe/verify` | With `siwe`, verifies `{ address, message, signature }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method } }` |
  *
@@ -234,10 +240,11 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Starts a sign-in under a new session ID, and redirects to Tempo ID's pages. The `returnTo`
    * query parameter, as in `GET /login?returnTo=/notes`, names the app's path to return to after
-   * the callback. `loginHint` fills the email field of Tempo ID's sign-in page, and `prompt=login`
+   * the callback. `loginHint` fills the email field of Tempo ID's sign-in page, `organization` names
+   * the organization whose member signs in, and `prompt=login`
    * requests a new sign-in, as `GET /login?prompt=login` does for a switch to another account. The
    * route drops any other `prompt`. A refusal of Tempo ID answers with its error body and status, or 503
-   * `temporarily_unavailable` for a push without a response, a 429, a 5xx, or a response below 400
+   * `temporarily_unavailable` for a push without a response, a 408, a 429, a 5xx, or a response below 400
    * without a valid body. It sets no cookie and redirects nowhere, so a page that sends a
    * signed-out user to this route does not loop. A fault of the instance, such as an expired
    * `accessKey.expiry`, throws, since its message states the fix.
@@ -246,6 +253,7 @@ export function create(options: create.Options): create.ReturnType {
     const url = new URL(request.url)
     return redirect(request, {
       loginHint: url.searchParams.get('loginHint') || undefined,
+      organization: url.searchParams.get('organization') || undefined,
       prompt: url.searchParams.get('prompt') === 'login' ? 'login' : undefined,
       returnTo: url.searchParams.get('returnTo'),
     })
@@ -260,6 +268,7 @@ export function create(options: create.Options): create.ReturnType {
     options: {
       accessKey?: backend.start.Parameters['accessKey']
       loginHint?: string | undefined
+      organization?: string | undefined
       par?: boolean | undefined
       prompt?: 'login' | 'none' | undefined
       /**
@@ -279,6 +288,7 @@ export function create(options: create.Options): create.ReturnType {
           ? {}
           : { accessKey: options.accessKey }),
         loginHint: options.loginHint,
+        organization: options.organization,
         par: options.par,
         prompt: options.prompt,
         redirectUri: redirectUri(request),
@@ -311,6 +321,9 @@ export function create(options: create.Options): create.ReturnType {
           ...(options.check ? { check: true } : {}),
           dialog: false,
           id,
+          ...(options.silent && options.organization
+            ? { organization: options.organization }
+            : {}),
           ...(options.refusedTo === undefined
             ? {}
             : { refusedTo: options.refusedTo }),
@@ -351,6 +364,7 @@ export function create(options: create.Options): create.ReturnType {
       accessKey = false,
       hint = true,
       mode = 'required',
+      organization,
       par = accessKey ? undefined : false,
     } = options
 
@@ -370,7 +384,15 @@ export function create(options: create.Options): create.ReturnType {
         })
       : undefined
     const page = `${url.pathname}${url.search}`
-    if (read && !(read instanceof RequestError)) {
+    // A session of another organization, or of none, is no member's session, so the request signs in
+    // for `organization` as a browser without a session does, and the new session replaces it.
+    const member =
+      organization === undefined ||
+      (read !== undefined &&
+        !(read instanceof RequestError) &&
+        read.method === 'tempo-id' &&
+        read.user.organization?.id === organization)
+    if (read && !(read instanceof RequestError) && member) {
       // A presence mark that differs from the one that the app saw shows that the browser switched
       // to another Tempo ID session, such as another user's. A silent sign-in then follows that
       // session. The start saves the mark, so a check runs once for each mark. A start that fails
@@ -387,6 +409,8 @@ export function create(options: create.Options): create.ReturnType {
           })
       )
         return { session: read, type: 'session' }
+      // The check names no organization, so a switch to a user who is no member replaces the
+      // session, as any switch does. The next request then signs that user in for `organization`.
       const response = await redirect(request, {
         accessKey: false,
         check: { keyed: mode === 'required' && Boolean(accessKey) },
@@ -429,7 +453,7 @@ export function create(options: create.Options): create.ReturnType {
     if (
       read instanceof RequestError &&
       BackendSessions.keeps(read) &&
-      transient(read)
+      BackendSessions.transient(read)
     )
       return mode === 'silent'
         ? { type: 'signedOut' }
@@ -456,9 +480,17 @@ export function create(options: create.Options): create.ReturnType {
     // such as a grant of an ended session, falls back to the redirect.
     // A refused sign-in's callback keeps its refusal, so the grant overrides no denial.
     // A silent page that a refused check marked waits for the mark's end, as its own check does.
-    const throttled =
-      mode === 'silent' &&
-      BackendCookie.get(request, { name: BackendCookie.names.checked, scope })
+    // A mark that lists organizations, which refused silent sign-ins for them write, checks only
+    // their pages.
+    const mark = BackendCookie.get(request, {
+      name: BackendCookie.names.checked,
+      scope,
+    })
+    const checked =
+      mark !== undefined &&
+      (!mark.startsWith('org_') ||
+        (organization !== undefined && mark.split('.').includes(organization)))
+    const throttled = mode === 'silent' && checked
     const grant =
       options.sessionGrant &&
       navigation(request) &&
@@ -472,6 +504,7 @@ export function create(options: create.Options): create.ReturnType {
         .exchange({
           accessKey: mode === 'required' ? accessKey : false,
           grant,
+          organization,
           userIp: options.userIp,
         })
         .catch((error: unknown) => {
@@ -506,6 +539,29 @@ export function create(options: create.Options): create.ReturnType {
       }
     }
 
+    // A request that the handler leaves signed out reaches the route, where `session.get(request)`
+    // reads the cookie's session. A session of another organization ends first, and the request
+    // repeats at its own path without its cookie, so the route never reads a refused session.
+    const leaveSignedOut = async (): Promise<authenticate.ReturnType> => {
+      if (!id || read === undefined || read instanceof RequestError || member)
+        return { type: 'signedOut' }
+      await backend.end({ id }).catch(() => undefined)
+      // A 307 repeats the request with its method and body, such as a bearer POST. A relative path
+      // stays on the origin that the browser sees, also behind a proxy. `/.` keeps a `//` path on it.
+      const response = new Response(null, {
+        headers: {
+          'cache-control': 'no-store',
+          location: `${url.pathname.startsWith('//') ? '/.' : ''}${page}`,
+        },
+        status: 307,
+      })
+      response.headers.append(
+        'set-cookie',
+        BackendCookie.serialize({ name: BackendCookie.names.session, scope }),
+      )
+      return { response, type: 'response' }
+    }
+
     const returnPath =
       options.returnTo === undefined
         ? page
@@ -515,18 +571,16 @@ export function create(options: create.Options): create.ReturnType {
         !navigation(request) ||
         failed ||
         signedOut(request, { scope }) ||
-        BackendCookie.get(request, {
-          name: BackendCookie.names.checked,
-          scope,
-        }) ||
+        checked ||
         (hint &&
           !BackendCookie.hints.some((name) =>
             BackendCookie.get(request, { name, scope }),
           ))
       )
-        return { type: 'signedOut' }
+        return leaveSignedOut()
       const response = await redirect(request, {
         accessKey: false,
+        organization,
         par: false,
         prompt: 'none',
         // A refused silent sign-in renders the page signed out, also with a `returnTo` elsewhere.
@@ -535,7 +589,7 @@ export function create(options: create.Options): create.ReturnType {
         silent: true,
       })
       // A refused start shows no error on a page that requires no sign-in.
-      if (response.status !== 302) return { type: 'signedOut' }
+      if (response.status !== 302) return leaveSignedOut()
       // The sign-in reads the current Tempo ID session, as a check does, so it saves the mark too.
       const presence = presenceOf(request)
       if (presence)
@@ -549,7 +603,7 @@ export function create(options: create.Options): create.ReturnType {
     // A request with its own credentials, such as a bearer access token, reaches the route, which
     // reads it with `session.get(request)`.
     if (!navigation(request) && request.headers.has('authorization'))
-      return { type: 'signedOut' }
+      return leaveSignedOut()
     if (!navigation(request))
       return {
         response: Response.json(
@@ -568,6 +622,7 @@ export function create(options: create.Options): create.ReturnType {
     return {
       response: await redirect(request, {
         accessKey,
+        organization,
         par,
         prompt: signedOut(request, { scope }) ? 'login' : undefined,
         returnTo: returnPath,
@@ -631,19 +686,28 @@ export function create(options: create.Options): create.ReturnType {
       name: BackendCookie.names.session,
       scope,
     })
-    const [held, { match, stale }] = await Promise.all([
+    const [held, redemption] = await Promise.all([
       previous && redirects.some((entry) => entry.silent)
         ? backend
             .get({ id: previous })
             .catch((error: unknown) =>
               error instanceof RequestError &&
-              !(BackendSessions.keeps(error) && transient(error))
+              !(
+                BackendSessions.keeps(error) && BackendSessions.transient(error)
+              )
                 ? undefined
                 : ('unknown' as const),
             )
         : undefined,
-      redeem(request, { entries: redirects, url }),
+      redeem(request, { entries: redirects, url }).catch((error: unknown) => {
+        if (BackendSessions.unspent(error)) return undefined
+        throw error
+      }),
     ])
+    // A store or Durable Object call that failed before the sign-in was spent answers 503, and keeps
+    // the pending cookies, so a reload of the callback redeems it once the store answers again.
+    if (!redemption) return unavailable()
+    const { match, stale } = redemption
     // The newest check after a switch of Tempo ID session, and whether its page requires an access key.
     const check = (() => {
       const value = BackendCookie.get(request, {
@@ -701,7 +765,11 @@ export function create(options: create.Options): create.ReturnType {
             maxAge,
             name: BackendCookie.names.checked,
             scope,
-            value: '1',
+            // A refusal for an organization marks only its pages, so other pages still sign in.
+            value: refusedMark(request, {
+              organization: entry.organization,
+              scope,
+            }),
           }),
         )
       else if (check.id === entry.id && saved)
@@ -766,10 +834,14 @@ export function create(options: create.Options): create.ReturnType {
         if (entry.check && held === 'unknown') return 'unknown'
         // A sign-out in another tab, or a check of a page with an access key, ended the held session.
         if (entry.check && (held === undefined || !previous)) return 'ended'
+        // A sign-in for another organization replaces the user's session. The switch check names no
+        // organization, so the user's session of any organization stays.
         if (
           held !== 'unknown' &&
           held?.method === 'tempo-id' &&
-          held.user.id === result.session.user.id
+          held.user.id === result.session.user.id &&
+          (entry.check ||
+            held.user.organization?.id === result.session.user.organization?.id)
         )
           return 'same'
         if (check.id === entry.id && check.keyed) return 'keyed'
@@ -870,14 +942,17 @@ export function create(options: create.Options): create.ReturnType {
 
     const entries = pendings(request, { scope })
     const dialogs = entries.filter((entry) => entry.dialog !== false)
-    const {
-      match,
-      refusal: mismatch,
-      stale,
-    } = await redeem(request, {
+    const redemption = await redeem(request, {
       entries: dialogs,
       url,
+    }).catch((error: unknown) => {
+      if (BackendSessions.unspent(error)) return undefined
+      throw error
     })
+    // A store or Durable Object call that failed before the sign-in was spent answers 503, and keeps
+    // the pending cookies, so the page can post the callback again.
+    if (!redemption) return unavailable()
+    const { match, refusal: mismatch, stale } = redemption
     // A forged callback ends the dialog's sign-ins, and keeps the redirect sign-ins of other tabs.
     if (!match)
       return refused(mismatch ?? missing(), {
@@ -986,6 +1061,8 @@ export function create(options: create.Options): create.ReturnType {
       } catch (error) {
         if (error instanceof PendingNotFoundError)
           return { stale: true } as const
+        // A failed store call is no refusal of the sign-in, so it never counts as the match.
+        if (BackendSessions.unspent(error)) throw error
         if (error instanceof RequestError) return { refusal: error }
         throw error
       }
@@ -1208,25 +1285,33 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
-   * Ends the cookie's session, deletes the cookie, and answers 204. Only a request from the app's
-   * own origin may sign out, since the browser sends the cookie with a cross-site form post. In the
-   * token mode, ends the session of the bearer token without a cookie, also for a request from the
-   * plugin's `origin`. If the revocation or the store fails, the route answers 503
-   * `temporarily_unavailable`, and deletes the cookie anyway.
+   * Ends the cookie's session, deletes the cookie, and answers 204. Only a request from the app's own
+   * origin may sign out, since the browser sends the cookie with a cross-site form post.
+   *
+   * In the token mode, ends the session of the bearer token without a cookie, also for a request from
+   * the plugin's `origin`. A request with both the cookie and a bearer token ends the cookie's
+   * session, and needs the app's own origin.
+   *
+   * The route also ends each sign-in in progress, and deletes its cookie. Thus no callback of a
+   * sign-in that started before the sign-out signs the browser in again.
+   *
+   * If a revocation or the store fails for any session that the route ends, the route answers 503
+   * `temporarily_unavailable`. It deletes the cookies anyway.
    */
   async function logout(request: Request) {
-    const held = bearer(request)
+    const cookie = BackendCookie.get(request, {
+      name: BackendCookie.names.session,
+      scope,
+    })
     // The browser never adds a bearer token to a cross-site request, so the page's origin may send it.
+    // A request with the cookie ends the cookie's session, so it needs the app's own origin.
+    const held = cookie ? undefined : bearer(request)
     const refusal = foreign(request, {
       origins: held ? pageOrigins : undefined,
     })
     if (refusal) return refusal
 
-    const id =
-      BackendCookie.get(request, {
-        name: BackendCookie.names.session,
-        scope,
-      }) ?? held
+    const id = cookie ?? held
     const headers = new Headers({
       'set-cookie': BackendCookie.serialize({
         name: BackendCookie.names.session,
@@ -1253,15 +1338,29 @@ export function create(options: create.Options): create.ReturnType {
           value: '1',
         }),
       )
-    // The cookie goes either way. A failed revocation, store, or Durable Object call keeps the
-    // session in the store until it expires, but the browser no longer names it.
-    const ended = id
-      ? await backend.end({ id }).then(
-          () => true,
-          () => false,
-        )
-      : true
-    if (!ended)
+    // A sign-in that started before the sign-out completes no session after it. A callback that the
+    // sign-out overtook can already have stored its session, so the session of each sign-in ends too.
+    const entries = pendings(request, { scope })
+    if (entries.length > 0)
+      for (const cookie of pendingCookies(request, { entries: [], scope }))
+        headers.append('set-cookie', cookie)
+    // The cookies go either way. A failed revocation, store, or Durable Object call keeps a session
+    // in the store until it expires, and the 503 reports it, also for the session of a sign-in that
+    // a callback the sign-out overtook stored.
+    // A concurrent callback can leave the legacy pending cookie with the session's own ID.
+    const ids = new Set(entries.map((entry) => entry.id))
+    if (id) ids.add(id)
+    const ended = await Promise.all(
+      Array.from(ids, async (session) => {
+        try {
+          await backend.end({ id: session })
+          return true
+        } catch {
+          return false
+        }
+      }),
+    )
+    if (ended.includes(false))
       return Response.json(
         { error: 'temporarily_unavailable' },
         { headers, status: 503 },
@@ -1323,7 +1422,7 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Returns the cookie's user and Tempo Account, or `null`, and deletes a cookie whose session
    * ended. In the token mode, a request without the cookie reads the SIWE session of its bearer
-   * token. A refresh with a 429 status, or a refused redirect, keeps the session, so the route
+   * token. A refresh with a 408 or 429 status, or a refused redirect, keeps the session, so the route
    * answers 503 `temporarily_unavailable` and keeps the cookie for the next request. A refresh
    * without a response, or with a 5xx status, ends the session, so the route returns `null` and
    * deletes the cookie. Any other refusal, such as `invalid_dpop_proof`, repeats at each read, so
@@ -1339,9 +1438,13 @@ export function create(options: create.Options): create.ReturnType {
     const read = id
       ? await backend.get({ id }).catch((error: unknown) => {
           if (error instanceof RequestError) return error
-          throw error
+          // A stored value that holds no valid JSON fails at each read, so it reaches the host.
+          if (error instanceof StoreValue.InvalidValueError) throw error
+          return unavailable()
         })
       : undefined
+    if (read instanceof Response) return read
+
     // A bearer token names only a SIWE session, as `session.get(request)` reads it.
     const current =
       held && (read instanceof RequestError || read?.method !== 'siwe')
@@ -1352,11 +1455,7 @@ export function create(options: create.Options): create.ReturnType {
     // request to read, so only a refusal that keeps the session answers 503.
     const kept =
       current instanceof RequestError && BackendSessions.keeps(current)
-    if (kept && transient(current))
-      return Response.json(
-        { error: 'temporarily_unavailable' },
-        { headers, status: 503 },
-      )
+    if (kept && BackendSessions.transient(current)) return unavailable()
     // The store keeps a session that Tempo ID refused, so the route ends it, which revokes its refresh
     // token. The cookie goes either way, so the page signs in again. A failed end leaves a session
     // that no cookie names, as `/logout` does.
@@ -1498,6 +1597,24 @@ export declare namespace authenticate {
      * a Tempo ID session, and shows no Tempo ID page. Defaults to `required`.
      */
     mode?: 'required' | 'silent' | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The session grant
+     * exchange, the redirect, and each `prompt=none` sign-in name it, as `backend.start` describes.
+     * A refused exchange, such as with `sso_required`, falls back to the redirect. Absent, the
+     * sign-in names no organization.
+     *
+     * A session that the cookie names returns only if it names `organization`. Otherwise it signs
+     * in again, and the new session replaces it. The check after a switch of the Tempo ID session
+     * names no organization.
+     *
+     * A bearer request or a fetch on a silent page would otherwise reach the route signed out. For
+     * these, the session ends, and a 307 repeats the request without its cookie. `session.get`
+     * then never reads the refused session.
+     *
+     * A store of an earlier release, such as a Durable Object not yet deployed, drops
+     * `organization` from the redirect. Deploy the store before a page passes it.
+     */
+    organization?: string | undefined
     /**
      * Whether a `required` sign-in goes to `POST /oauth2/par` first. An app that requires pushed
      * requests sets `true`. Defaults to `false` without `accessKey`, which saves a round, and to
@@ -1731,6 +1848,9 @@ function entry(options: { id: string; value: string }): Pending[] {
   const silent = path !== undefined && head.endsWith('~')
   const check = silent && head.endsWith('~~')
   const started = head.replace(/(?:!|~~?)$/, '')
+  // A silent sign-in's organization comes fifth, which an earlier release ignores.
+  const organization =
+    silent && organizationId.test(parts[4] ?? '') ? parts[4] : undefined
   if (!sessionId.test(id) || !started) return []
 
   const startedAt = parseInt(started, 36)
@@ -1742,6 +1862,7 @@ function entry(options: { id: string; value: string }): Pending[] {
       ...(check ? { check } : {}),
       dialog,
       id,
+      ...(organization ? { organization } : {}),
       ...(silent && refused ? { refusedTo: decode(refused) } : {}),
       returnTo: decode(path),
       ...(sealed ? { sealed } : {}),
@@ -1777,6 +1898,35 @@ function sessionCookie(
     value: session.id,
   })
 }
+
+/**
+ * Returns the `checked` mark after a refused silent sign-in for `organization`. A mark of every page,
+ * such as `1`, stays. A list of organizations gains `organization`, and keeps its newest
+ * {@link markedOrganizations}. Without `organization`, the mark covers every page.
+ */
+function refusedMark(
+  request: Request,
+  options: { organization?: string | undefined; scope: BackendCookie.Scope },
+) {
+  const { organization, scope } = options
+  const mark = BackendCookie.get(request, {
+    name: BackendCookie.names.checked,
+    scope,
+  })
+  if (!organization || (mark !== undefined && !mark.startsWith('org_')))
+    return '1'
+  const listed = (mark?.split('.') ?? []).filter(
+    (item) => organizationId.test(item) && item !== organization,
+  )
+  // A cookie value holds no comma (RFC 6265 §4.1.1), so `.` separates the organizations.
+  return [...listed, organization].slice(-markedOrganizations).join('.')
+}
+
+/** The most organizations that the `checked` mark lists. */
+const markedOrganizations = 10
+
+/** An organization ID in a sign-in's cookie: `org_` and 24 base62 characters. */
+const organizationId = /^org_[A-Za-z\d]{24}$/
 
 /** A session ID in a sign-in's cookie: URL-safe Base64, as `backend.start` writes it. */
 const sessionId = /^[\w-]{1,128}$/
@@ -1827,7 +1977,12 @@ function pendingCookies(
       if (!entry.silent) return ''
       return entry.check ? '~~' : '~'
     })()
-    return `${head}${mark}:${encodeURIComponent(entry.returnTo ?? '/')}${third}${sealed(entry)}`
+    const path = `${head}${mark}:${encodeURIComponent(entry.returnTo ?? '/')}`
+    // A silent sign-in's organization comes fifth, after empty parts for a missing refusal path or
+    // sealed state.
+    if (entry.silent && entry.organization)
+      return `${path}${refused || ':'}${sealed(entry) || ':'}:${entry.organization}`
+    return `${path}${third}${sealed(entry)}`
   }
   // A value above the budget, which a browser refuses, returns to `/`: first at a refusal, then
   // also after the sign-in.
@@ -2125,8 +2280,16 @@ function answered(error: RequestError) {
  * ```
  */
 export function loginStatus(refusal: RequestError) {
-  if (transient(refusal) || refusal.status < 400) return 503
+  if (BackendSessions.transient(refusal) || refusal.status < 400) return 503
   return refusal.status
+}
+
+/** Returns the 503 `temporarily_unavailable` response of a failed store or Durable Object call. */
+function unavailable() {
+  return Response.json(
+    { error: 'temporarily_unavailable' },
+    { headers: { 'cache-control': 'no-store' }, status: 503 },
+  )
 }
 
 /** Returns the response to a refused start of a redirect sign-in, as `GET /login` describes. */
@@ -2261,14 +2424,6 @@ function signedOut(request: Request, options: { scope: BackendCookie.Scope }) {
       scope,
     }) !== undefined
   )
-}
-
-/**
- * Returns whether a refusal of a session's read can pass at a later read: no response, a rate limit,
- * or a server error.
- */
-function transient(error: RequestError) {
-  return error.status === 0 || error.status === 429 || error.status >= 500
 }
 
 /**

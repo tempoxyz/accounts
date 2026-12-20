@@ -3,10 +3,13 @@
  * `clientAssertion`, which only a backend holds, it calls the backend's routes.
  * @module
  */
+import * as Accounts from '../Accounts.js'
 import type * as EmailActions from '../actions/email.js'
 import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
+import * as EmailCode from '../internal/EmailCode.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as StoreValue from '../internal/StoreValue.js'
 import type * as TempoAccount from '../internal/TempoAccount.js'
 import * as Plugin from '../Plugin.js'
 import type * as Session from '../Session.js'
@@ -95,14 +98,24 @@ export function email(options: email.Options = {}) {
       // holds it too, so a later instance on the store, such as another tab, skips the chain.
       const unlisted = new Map<number, number>()
       const store = backend ? undefined : DefaultStore.get(config.store)
+      /**
+       * Adds the unexpired deadlines of `value`, a stored value of {@link unlistedKey}, to
+       * `unlisted`.
+       */
+      function hold(value: unknown) {
+        for (const [chain, deadline] of unlistedOf(value))
+          unlisted.set(chain, Math.max(unlisted.get(chain) ?? 0, deadline))
+      }
+      // The other instances on the store hear each refusal through the store's `connect`, so an
+      // instance that read the stored refusals before it sends no refused chain either. The
+      // returned function holds the listener while the instance lives.
+      const post = store?.connect?.(unlistedKey(config), hold)
       // The read of the stored refusals, shared by every sign-in. A failed read clears it, so the
       // next sign-in reads again.
       let loadingUnlisted: Promise<void> | undefined
       function loadUnlisted() {
         loadingUnlisted ??= (async () => {
-          const value = await store?.getItem(unlistedKey(config))
-          for (const [chain, deadline] of unlistedOf(value))
-            unlisted.set(chain, Math.max(unlisted.get(chain) ?? 0, deadline))
+          hold(await store?.getItem(unlistedKey(config)))
         })().catch(() => {
           loadingUnlisted = undefined
         })
@@ -135,7 +148,8 @@ export function email(options: email.Options = {}) {
         /**
          * Emails a sign-in code to `email`. The response is the same for every address, so it
          * reveals no account. Tempo ID emails the code after its response, so the call does not
-         * report a failed send.
+         * report a failed send. The call returns without waiting for the store reads or the
+         * module that `signIn` needs.
          *
          * @throws {Accounts.RequestError} When Tempo ID refuses the request, with one of these
          *   `reason` values, which
@@ -148,8 +162,8 @@ export function email(options: email.Options = {}) {
          *   - `backend_sign_in_not_permitted`: On a backend, the app has no client secret or keys,
          *     or does not hold backend sign-in.
          * @throws {Accounts.RequestError} With `rejected` and status 400, when `clientId` names a
-         *   third-party app, such as an origin, without client authentication. The call sends no
-         *   request.
+         *   third-party app, such as an origin, without client authentication. The call reads no
+         *   store and sends no request.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when the request
          *   receives no response, such as offline.
          *
@@ -167,23 +181,24 @@ export function email(options: email.Options = {}) {
               userIp: parameters.userIp,
             })
           }
-          // The stored refusals and the stored chain load beside the request, so the sign-in that
-          // follows reads no store before its request. A page loads the chain with the instance. A
-          // failed read of the chain keeps it, and the sign-in reads it again.
-          await Promise.all([
-            import('../actions/email.js').then((EmailActions) =>
-              EmailActions.sendCode(config, { email: parameters.email }),
-            ),
-            context.chain.load().catch(() => undefined),
-            loadUnlisted(),
-          ])
+          EmailCode.firstParty(config)
+          const sent = EmailCode.sendCode(config, { email: parameters.email })
+          // Only signIn needs these preloads. It joins pending reads and retries failed loads,
+          // so the form can accept the code as soon as the request succeeds.
+          void import('../actions/email.js').catch(() => undefined)
+          void context.chain.load().catch(() => undefined)
+          void loadUnlisted()
+          return sent
         },
         /**
          * Signs the user in with the emailed code, sets the instance's session, and returns it.
          * With an access key, the session holds it. On a browser page, the session holds the
          * user's Tempo Account from the sign-in's own response, with no request after it. A chain
-         * that Tempo ID does not list leaves the account out. After Tempo ID refuses the chain, a
-         * sign-in on it sends no chain for 10 minutes, also on a later instance on the same `store`.
+         * that Tempo ID does not list leaves the account out.
+         *
+         * After Tempo ID refuses the chain, a sign-in on it sends no chain for 10 minutes, also on
+         * another instance on the same `store`. An instance that read the store before hears the
+         * refusal through the store's `connect`, such as that of `Store.memory`.
          *
          * A new user of an app whose first account is a passkey holds no account to sign the access
          * key. On the page of an app with `tempo-id:sign`, Tempo ID then returns the passkey
@@ -208,10 +223,10 @@ export function email(options: email.Options = {}) {
          * `reason`.
          *
          * @throws {Accounts.RequestError} With `rejected` and status 400, when `clientId` names a
-         *   third-party app, such as an origin, without client authentication. The call sends no
-         *   request.
+         *   third-party app, such as an origin, without client authentication. The call skips the
+         *   access key callback, reads no store, and sends no request.
          * @throws {Accounts.RequestError} With `invalid_field`, the field `code`, and status 0,
-         *   when `code` holds other than 6 digits. The call sends no request, and prompts for no
+         *   unless `code` is a string with 6 digits. The call sends no request, and prompts for no
          *   passkey, so the code stays valid.
          * @throws {Accounts.RequestError} When Tempo ID refuses the sign-in. After a refusal of a
          *   `link`, the code stays valid, so call again without `link`.
@@ -242,7 +257,9 @@ export function email(options: email.Options = {}) {
          *     whole number of seconds or holds milliseconds, or an `accessKey.limits` `period` is fractional, negative,
          *     or above `Number.MAX_SAFE_INTEGER` seconds. The call throws before the request that
          *     carries the access key.
-         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative. The call
+         *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
+         *     33658.
+         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits. The call
          *     throws before the request that carries the access key.
          *   - `empty_limits` or `empty_scopes` with status 0: `accessKey.limits` or
          *     `accessKey.scopes` is empty. The call throws before the request that carries the
@@ -251,6 +268,9 @@ export function email(options: email.Options = {}) {
          *     name one call on a target, or `spenders` or a scope's `recipients` hold the zero
          *     address or a repeated address. The call throws before the request that carries the
          *     access key.
+         *   - `scope_without_limit` with status 0: An `accessKey.scopes` entry names a token that
+         *     Tempo ID lists, such as pathUSD, which `accessKey.limits` leaves out. The call throws
+         *     before the request that carries the access key.
          *   - `expiry_exceeds_maximum`, `limit_exceeds_maximum`: The access key exceeds the
          *     headless
          *     [ceiling](https://github.com/tempoxyz/id/blob/main/docs/errors.md#headless-ceiling).
@@ -262,7 +282,10 @@ export function email(options: email.Options = {}) {
          * @throws {Accounts.RequestError} On a page, when Tempo ID refuses the authorization. The
          *   user is signed in, and `signedIn` is `true`.
          *   - `foreign_account`: The access key names a Tempo Account that is not the user's.
+         *   - `organization_membership_required`: The user is not a member of `organization`,
+         *     which `meta.organization` names.
          *   - `rejected`: The user holds no Tempo Account, and the app's first realm creates none.
+         *   - `sso_required`: The organization in `meta.organization` requires enterprise SSO.
          *   - `upgrade_required`: The call cannot run a passkey ceremony, and the access key waits
          *     for a wallet.tempo passkey's upgrade. For a user without an account,
          *     `meta.credentialId` names the email's passkey.
@@ -275,7 +298,7 @@ export function email(options: email.Options = {}) {
          *   - `webauthn_rejected`: The assertion of the passkey step did not verify, or was spent
          *     before.
          * @throws {Accounts.RequestError} On a backend, when Tempo ID refuses the access key. It
-         *   returns the key rule, negative limit, empty limits or scopes, headless ceiling, and
+         *   returns the key rule, limit outside the uint256 range, empty limits or scopes, headless ceiling, and
          *   `challenge_not_permitted` refusals of the authorization request, and these `reason`
          *   values:
          *   - `foreign_account`: The access key names an account that is not the user's.
@@ -295,6 +318,8 @@ export function email(options: email.Options = {}) {
          * @throws {Accounts.RequestError} With `invalid_field`, `rate_limited`,
          *   `upstream_unavailable`, or `unexpected`, when a field is missing or malformed, or a
          *   retry later may succeed.
+         * @throws {Accounts.RequestError} With `server_error` and `status` 200, when the sign-in
+         *   response holds an ID token that the app cannot read.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. Before the code verifies, `signedIn` is `false`
          *   and the session does not change. The request may have spent the code, so if Tempo ID
@@ -308,6 +333,10 @@ export function email(options: email.Options = {}) {
          *   otherwise. The code stays valid.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending.
+         * @throws {Error} Without client authentication, with the store's error, when the store's
+         *   read fails. The call throws before any request, since the session's save would fail
+         *   too, so the code stays valid. A stored chain selection that throws
+         *   `Store.InvalidValueError` keeps the configured chain.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request, so the code stays valid.
@@ -324,12 +353,30 @@ export function email(options: email.Options = {}) {
         async signIn(
           parameters: email.signIn.Parameters,
         ): Promise<email.signIn.ReturnType> {
-          // The request names the instance's chain, so the stored selection loads first. A failed read
-          // keeps the chain. The change starts at the call, so a sign-out after it overtakes it.
-          const loading = context.chain.load().catch(() => undefined)
+          if (!backend) EmailCode.firstParty(config)
+          // The request names the instance's chain, so the stored selection loads first. On a page,
+          // the store also holds the session, so after a failed read its save fails too. The sign-in
+          // then rejects before the request spends the code. An entry that holds no valid value
+          // fails its own read only, and keeps the chain. The change starts at the call, so a
+          // sign-out after it overtakes it.
+          const reading = context.chain.load().then(
+            () => undefined,
+            (error: unknown) => ({ error }),
+          )
+          const loading = reading.then(() => undefined)
           const change = context.session.change({ loading })
           // The stored refusals load once, beside the chain's first read.
-          await Promise.all([loading, loadUnlisted()])
+          const [read] = await Promise.all([reading, loadUnlisted()])
+          // The sign-in sent nothing, so the error ends no session, whatever it is.
+          if (
+            !backend &&
+            read &&
+            !(read.error instanceof StoreValue.InvalidValueError)
+          ) {
+            change.release()
+            if (change.overtaken()) throw new Accounts.SupersededError()
+            throw read.error
+          }
           const { challenge, code, link, userIp } = parameters
           const accessKey = SignIn.accessKey(context, parameters.accessKey, {
             account: parameters.account,
@@ -369,6 +416,7 @@ export function email(options: email.Options = {}) {
               email: parameters.email,
               getFn,
               link,
+              organization: parameters.organization,
               registration: parameters.registration,
             }
             const EmailActions = await import('../actions/email.js')
@@ -383,8 +431,11 @@ export function email(options: email.Options = {}) {
               return { result, saved: undefined }
             const deadline = Date.now() + unlistedTtl
             unlisted.set(chain, deadline)
-            // The refusal only saves a request, so a failed write keeps the sign-in. The write runs
-            // beside the session's commit, since neither depends on the other.
+            // The refusal only saves a request, so a failed post or write keeps the sign-in. The
+            // write runs beside the session's commit, since neither depends on the other.
+            try {
+              post?.({ [chain]: deadline })
+            } catch {}
             const saved = saveUnlisted().catch(() => undefined)
             return { result, saved }
           })().catch(change.fail)
@@ -483,6 +534,7 @@ export declare namespace email {
     /** The parameters on a backend, which an instance with `clientSecret` or `clientAssertion` is. */
     type Backend = Shared & {
       link?: undefined
+      organization?: undefined
       registration?: undefined
       /** The end user's IP address, which rate limits count in place of the backend's. */
       userIp?: string | undefined
@@ -496,6 +548,13 @@ export declare namespace email {
        * code stays valid, so call again without `link`.
        */
       link?: string | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
       /**
        * Whether to return passkey registration options as `registration`, in the same request as
        * the sign-in, which `passkey.register` takes. Defaults to `false`.

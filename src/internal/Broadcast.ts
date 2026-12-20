@@ -1,6 +1,6 @@
 /**
- * The messages in memory between the instances on one store, for a store in a runtime without a
- * page's `BroadcastChannel`, such as React Native or Node.
+ * The messages in memory between the instances on one store, such as the instances of one page or
+ * process on one `Store.memory`.
  * @module
  */
 import type * as Store from '../Store.js'

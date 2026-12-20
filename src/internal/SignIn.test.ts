@@ -8,6 +8,8 @@ import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Permissions from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
+import * as Session from '../Session.js'
+import * as Store from '../Store.js'
 import * as SignIn from './SignIn.js'
 
 /** Returns the plugin context of an instance with `options`. */
@@ -25,7 +27,7 @@ function context(options: Accounts.create.Options) {
         id: 'probe',
       }),
     ],
-    store: false,
+    store: options.store ?? false,
   })
   return captured!
 }
@@ -96,6 +98,31 @@ describe('accessKey', () => {
     expect(() =>
       SignIn.accessKey(context({}), permissions, { account: false }),
     ).toThrow(TypeError)
+  })
+})
+
+describe('cancellationUser', () => {
+  test('reads the expired session without waiting for another instance to release the lock', async () => {
+    const store = Store.memory()
+    const other = context({ store }).session
+    await other.change().commit(
+      Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() - 1,
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    )
+    const reader = context({ store }).session
+
+    await other.exclusive(async () => {
+      let user: string | null | undefined
+      const read = SignIn.cancellationUser(reader).then((value) => {
+        user = value
+      })
+      await expect.poll(() => user).toBe('user_1')
+      await read
+    })
+    expect(reader.get()?.user?.id).toBe('user_1')
   })
 })
 

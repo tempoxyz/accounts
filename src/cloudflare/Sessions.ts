@@ -21,21 +21,31 @@ const maxNameSize = 1024
  * `namespace` that its session ID names, whose class `DurableObject.sessions` returns. An object's
  * name holds the app's client ID beside the session ID, so one namespace serves several apps.
  *
- * The plugin calls the returned function once with the instance's `clientId`, `dpop`, `scope`, and
+ * The plugin calls the returned function once with the instance's `clientId`, `dpop`, `issuer`, `scope`, and
  * `url`. It returns the operations of the sessions, each of which calls the RPC method of the same
- * name on the object of its session ID, with the instance's `scope` and `url`. The object uses each
+ * name on the object of its session ID, with the instance's `issuer`, `scope` and `url`. The object uses each
  * of the two that its `config` does not name. The object signs each DPoP proof with the `dpop` of
  * its `config`, since no `CryptoKey` crosses RPC. Each call thus names the thumbprint of the
  * instance's DPoP key, and the object refuses a call that issues or uses tokens if `config` holds
- * another DPoP key, or none. `end`, `close`, `link`, and `unlink` sign no proof, so they pass. `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the
- * index of its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
- * `discard`. Its `store` keeps each entry in the object that the entry's key names, so every
- * request's instance shares the `viem` plugin's marks of registered access keys. An object of an
- * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, and the
+ * another DPoP key, or none. `end`, `close`, `link`, and `unlink` sign no proof, so they pass.
+ * `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the index of
+ * its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
+ * `discard`. `end` without `sid` then calls `unlinkTag` on the object of the ended session's `sid`
+ * with the tag that the plugin gave both the session and its entry at the sign-in, so each sign-in again leaves no entry in
+ * the index, and a session that a sign-in saves again under the ID keeps its own. Its `store` keeps
+ * each entry in the object that the entry's key names, so every
+ * request's instance shares the `viem` plugin's marks of registered access keys. The object of a
+ * key also holds the `lock` of the key, so the instances of several isolates attach the key
+ * authorization of an access key one at a time. A hold ends when its `fn` settles, or when the
+ * request of its isolate ends. An object of an
+ * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, `unlinkTag`, and the
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
  * error, so during a rollout such a sign-in reuses the browser's Tempo ID session, and a silent
  * sign-in of `handler.authenticate` may show Tempo ID's sign-in page. Deploy the object before a
- * page that runs `authenticate` in `silent` mode.
+ * page that runs `authenticate` in `silent` mode. Such an object drops `organization` too, and its
+ * `complete` checks no organization, so the tokens of such a sign-in name no organization. An
+ * object of this release refuses the callback of a sign-in that named `organization` with tokens
+ * of another organization, or none.
  *
  * A value that is no session ID, or whose object name exceeds 1024 bytes, such as the value of a
  * crafted cookie, names no session, since no object stores one under it. `get`, `headers`,
@@ -86,6 +96,7 @@ export function durableObject(
     // No `CryptoKey` crosses RPC, so each call names the instance's DPoP key by its thumbprint,
     // and the object refuses the call if its own DPoP key differs.
     const jkt = app.dpop && Dpop.thumbprint(app.dpop)
+    const settings = { issuer: app.issuer, jkt, scope, tempoIdUrl }
     const stub = (id: string) =>
       namespace.getByName(Rpc.name({ clientId: app.clientId, id }))
     const index = (sid: string) =>
@@ -102,7 +113,7 @@ export function durableObject(
       async complete(options) {
         if (!named(options.id)) throw new PendingNotFoundError()
         const { pending, ...rest } = options
-        const call = { ...rest, jkt, scope, tempoIdUrl }
+        const call = { ...rest, ...settings }
         // An object of an earlier release reads no `pending`, and would find no sign-in in its
         // store. It has no `redeem`, so a sealed sign-in's call throws there instead.
         return current(
@@ -127,29 +138,42 @@ export function durableObject(
             await stub(id).endSid({
               id,
               issuedAt,
-              jkt,
+              ...settings,
               revoke,
-              scope,
               sid,
-              tempoIdUrl,
             }),
           )
-        // An object of an earlier release reads only `id` from `end`, and would revoke. It has no
-        // `discard`, so the call throws instead. An object that reads no `issuedAt` from `discard`
-        // or `end` ends the session of any issue.
-        else if (revoke === false)
-          Rpc.unwrap(
-            await stub(id).discard({ id, issuedAt, jkt, scope, tempoIdUrl }),
+        else {
+          // An object of an earlier release reads only `id` from `end`, and would revoke. It has no
+          // `discard`, so the call throws instead. An object that reads no `issuedAt` from `discard`
+          // or `end` ends the session of any issue.
+          const ended = Rpc.unwrap(
+            revoke === false
+              ? await stub(id).discard({ id, issuedAt, ...settings })
+              : await stub(id).end({ id, issuedAt, ...settings }),
           )
-        else
-          Rpc.unwrap(
-            await stub(id).end({ id, issuedAt, jkt, scope, tempoIdUrl }),
-          )
+          // The object of the `sid` drops the entry of the tag, so each sign-in again of the `sid`
+          // leaves no entry. An entry that a sign-in links again under the ID holds another tag, and
+          // stays. A failed write keeps the entry, which a logout token drops, and `end` still
+          // resolves. An object of an earlier release returns no tag. An index object of an earlier
+          // release lacks `unlinkTag`, and its `unlink` would drop the entry of any tag, so the call
+          // throws and the entry stays.
+          if (ended?.tag !== undefined)
+            await index(ended.sid)
+              .unlinkTag({
+                id,
+                ...settings,
+                sid: ended.sid,
+                tag: ended.tag,
+              })
+              .then(Rpc.unwrap)
+              .catch(() => undefined)
+        }
       },
       async get(options) {
         if (!named(options.id)) return undefined
         const wire = Rpc.unwrap(
-          await stub(options.id).get({ ...options, jkt, scope, tempoIdUrl }),
+          await stub(options.id).get({ ...options, ...settings }),
         )
         return wire && current(Rpc.fromWire(wire), options.id)
       },
@@ -158,41 +182,37 @@ export function durableObject(
         return Rpc.unwrap(
           await stub(options.id).headers({
             ...options,
-            jkt,
-            scope,
-            tempoIdUrl,
+            ...settings,
           }),
         )
       },
       async issue(options) {
-        Rpc.unwrap(
-          await stub(options.id).issue({ ...options, jkt, scope, tempoIdUrl }),
-        )
+        Rpc.unwrap(await stub(options.id).issue({ ...options, ...settings }))
       },
       async close(options) {
         return Rpc.unwrap(
           await index(options.sid).close({
             ...options,
-            jkt,
-            scope,
-            tempoIdUrl,
+            ...settings,
           }),
         )
       },
       async link(options) {
         return Rpc.unwrap(
-          await index(options.sid).link({ ...options, jkt, scope, tempoIdUrl }),
+          await index(options.sid).link({
+            ...options,
+            ...settings,
+          }),
         )
       },
       async save(options) {
-        const { session } = options
+        const { session, tag } = options
         const saved = Rpc.unwrap(
           await stub(options.id).save({
             id: options.id,
-            jkt,
-            scope,
+            ...settings,
             session: Rpc.toWire(session),
-            tempoIdUrl,
+            ...(tag ? { tag } : {}),
           }),
         )
         // An object of an earlier release returns only `id`, while a deployment runs both releases.
@@ -207,10 +227,8 @@ export function durableObject(
         return Rpc.unwrap(
           await stub(options.id).start({
             ...options,
-            jkt,
+            ...settings,
             permissionsErrors: true,
-            scope,
-            tempoIdUrl,
           }),
         )
       },
@@ -220,6 +238,48 @@ export function durableObject(
       store: {
         async getItem(key) {
           return Rpc.unwrap(await stub(key).getItem({ key }))
+        },
+        // Each isolate holds its own memory, so the object of the key holds the lock, and the
+        // instances of two isolates attach the key authorization of one access key one at a time.
+        async lock(key, fn, options = {}) {
+          const { signal } = options
+          signal?.throwIfAborted()
+
+          // `fn` runs in this isolate, so its result and its error keep their class.
+          let status: 'running' | 'waiting' = 'waiting'
+          let result: ReturnType<typeof fn> | undefined
+          const held = stub(key)
+            .lock({ key }, async () => {
+              // A waiter that gave up runs no `fn`, and the next hold takes the lock at once.
+              if (signal?.aborted) return
+              status = 'running'
+              // A synchronous throw of `fn` rejects `result` too, so its error never crosses the RPC.
+              try {
+                result = fn()
+              } catch (error) {
+                result = Promise.reject(error)
+              }
+              await result.then(
+                () => undefined,
+                () => undefined,
+              )
+            })
+            .then(Rpc.unwrap)
+          // An abort ends only the wait. Once `fn` runs, the call waits for it.
+          await new Promise<void>((resolve, reject) => {
+            const abort = () => {
+              if (status === 'waiting') reject(signal!.reason)
+            }
+            signal?.addEventListener('abort', abort, { once: true })
+            // The chain never rejects, since `resolve` and `reject` settle the outer promise.
+            void held
+              .then(resolve, reject)
+              .finally(() => signal?.removeEventListener('abort', abort))
+          }).catch((error: unknown) => {
+            // A call that ends after `fn` started returns the result of `fn`.
+            if (!result) throw error
+          })
+          return await result!
         },
         async removeItem(key) {
           Rpc.unwrap(await stub(key).removeItem({ key }))
@@ -231,16 +291,14 @@ export function durableObject(
       async take(options) {
         if (!named(options.id)) return undefined
         return Rpc.unwrap(
-          await stub(options.id).take({ ...options, jkt, scope, tempoIdUrl }),
+          await stub(options.id).take({ ...options, ...settings }),
         )
       },
       async unlink(options) {
         Rpc.unwrap(
           await index(options.sid).unlink({
             ...options,
-            jkt,
-            scope,
-            tempoIdUrl,
+            ...settings,
           }),
         )
       },

@@ -3,7 +3,7 @@
  * chunk, so an app that names its sign-in plugins bundles none of the dialog's code.
  * @module
  */
-import { Address } from 'ox'
+import { Address, Solidity, Value } from 'ox'
 import {
   assertEvent,
   assign,
@@ -19,6 +19,7 @@ import type { dialog, Handoff } from '../plugins/dialog.js'
 import * as Session from '../Session.js'
 import * as Api from './Api.js'
 import type * as Funding from './Funding.js'
+import * as Mount from './Mount.js'
 import * as PopupWindow from './PopupWindow.js'
 import * as SignIn from './SignIn.js'
 
@@ -477,10 +478,11 @@ export function plugin(): Dialog {
             latest = call
             for (const earlier of waiting) earlier.send({ type: 'replace' })
           }
+          const change = context.session.change({ signIn: true })
           return await awaitChunk({
             accessKey: handoff.accessKey,
             call,
-            change: context.session.change(),
+            change,
             invoke: (resolved) => resolved.signIn(parameters),
             mode,
             reserve: !invalid,
@@ -489,7 +491,7 @@ export function plugin(): Dialog {
             validate: defer
               ? () => loaded_validate?.(context.config, { accessKey, funding })
               : undefined,
-          })
+          }).finally(change.release)
         }) as dialog.signIn.Fn,
         signMessage: async (parameters: dialog.signMessage.Parameters) => {
           if (!browser) {
@@ -537,6 +539,8 @@ export function plugin(): Dialog {
           const canReserve =
             browser &&
             hasTarget(context.config, context.session.get(), parameters) &&
+            (parameters.limits !== undefined ||
+              parameters.scopes !== undefined) &&
             validLimits(parameters.limits)
           const reserved = canReserve
             ? PopupWindow.reserve(context.config, {
@@ -642,10 +646,10 @@ export function plugin(): Dialog {
       void context.session.reload().then(
         async (session) => {
           if (session && !Session.expired(session)) return
-          // The page starts its mount authorization as it renders, after this read, so the chunk
-          // waits for the page first, as the loaded `dialog` plugin does.
-          await rendered()
-          await context.session.settled()
+          // The page starts its mount authorization as it renders, after this read, and can start
+          // it after a read of its own, so the chunk waits for the page and for its reads first, as
+          // the loaded `dialog` plugin does.
+          await Mount.settled(context.session)
           // Without an authorization, the instance can keep the expired session, which shows a
           // sign-in.
           const current = context.session.get()
@@ -800,6 +804,21 @@ function needsFullValidation(accessKey: Permissions) {
     )
   )
     return true
+  // `Request.permissions` refuses a scope on a listed token that the limits leave out, and only the
+  // loaded chunk holds the token list.
+  const limits = accessKey.limits
+  if (
+    limits &&
+    Array.isArray(accessKey.scopes) &&
+    accessKey.scopes.some(
+      (scope) =>
+        Address.validate(scope.address, { strict: false }) &&
+        !limits.some(
+          (entry) => entry.token.toLowerCase() === scope.address.toLowerCase(),
+        ),
+    )
+  )
+    return true
   return false
 }
 
@@ -908,9 +927,11 @@ function validPermissions(accessKey: Permissions) {
     const seen = new Set<string>()
     for (const entry of accessKey.limits) {
       if (typeof entry.limit === 'bigint') {
-        if (entry.limit < 0n) return false
+        if (entry.limit < 0n || entry.limit > Solidity.maxUint256) return false
       } else if (typeof entry.limit === 'string') {
         if (!/^(\d+\.?\d*|\.\d+)$/.test(entry.limit)) return false
+        // TIP-20 tokens use six decimals, so check the same base units as the loaded plugin.
+        if (Value.from(entry.limit, 6) > Solidity.maxUint256) return false
       } else {
         return false
       }
@@ -949,6 +970,13 @@ function validPermissions(accessKey: Permissions) {
     const rules = new Map<string, Set<string | undefined>>()
     for (const scope of accessKey.scopes) {
       if (scope.recipients && !validAddresses(scope.recipients)) return false
+      // The loaded chunk parses a signature. A selector holds 4 bytes.
+      if (
+        typeof scope.selector === 'string' &&
+        scope.selector.startsWith('0x') &&
+        !/^0x[0-9a-f]{8}$/i.test(scope.selector)
+      )
+        return false
       if (!Address.validate(scope.address, { strict: false })) continue
       const key = scope.address.toLowerCase()
       const call =
@@ -965,22 +993,6 @@ function validPermissions(accessKey: Permissions) {
     }
   }
   return true
-}
-
-/**
- * Resolves once the page finishes its load and its main thread is idle (within 1 second), so an
- * authorization that runs at mount starts before the default dialog loads its chunk.
- */
-async function rendered() {
-  if (document.readyState !== 'complete')
-    await new Promise((resolve) =>
-      window.addEventListener('load', resolve, { once: true }),
-    )
-  await new Promise<void>((resolve) => {
-    if (typeof requestIdleCallback === 'function')
-      requestIdleCallback(() => resolve(), { timeout: 1_000 })
-    else setTimeout(resolve, 0)
-  })
 }
 
 /**

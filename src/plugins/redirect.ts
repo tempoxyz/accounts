@@ -12,6 +12,7 @@ import type * as Funding from '../internal/Funding.js'
 import * as Login from '../internal/Login.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
+import type { WithAccount, WithAddress } from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 
@@ -33,7 +34,12 @@ import * as Session from '../Session.js'
  * `everywhere`, since the logout sends the app's cookies, not the browser's. The plugin then sets a
  * flag at the start of `signOut`, in the instance's `store`. The next `signIn` requests
  * `prompt=login`, so Tempo ID shows its sign-in page before it returns to the app. A sign-in
- * without a sign-out before it reuses the browser's session. Each sign-in sends the email of the
+ * without a sign-out before it reuses the browser's session. Each sign-out writes a flag of its own.
+ * A sign-out without `everywhere` of an instance without the plugin on the same `store` marks the
+ * session, and the next `signIn` requests `prompt=login` too, without the stored email.
+ * A sign-in removes the flag only in one atomic step: with the store's `update`, or in IndexedDB,
+ * the default store in a browser. On any other store, it keeps the flag and stores the flag that it
+ * answered, so a later sign-in sends `prompt=login` only for a flag that no sign-in answered. Each sign-in sends the email of the
  * last signed-in user as `login_hint`, so once the browser's Tempo ID session expires, the sign-in
  * page holds the user's address. The `store` keeps the email after the session expires, and
  * `signOut` removes it. A sign-in's `loginHint` comes before it.
@@ -41,7 +47,9 @@ import * as Session from '../Session.js'
  * Without `open`, the plugin's `restore` hook completes the redirect at the first `session.get()`
  * of a page load. It checks the callback's state, redeems its code once, and removes `code`, `iss`,
  * and `state` from the address bar. An app calls `session.get()` before any routing that reads the
- * URL.
+ * URL. Without `code` or `state`, the app’s `error` and `guest` parameters load no redirect actions.
+ * A page other than a redirect URI keeps a `code` that it did not request, such as the callback of
+ * another provider, unless its `iss` names Tempo ID.
  *
  * @example
  * ```ts
@@ -100,6 +108,38 @@ export function redirect(options: redirect.Options = {}) {
   // call receives none. An instance's configuration keys it, so instances that share the plugin keep
   // their own.
   const completing = new WeakMap<Plugin.Context['config'], Promise<void>>()
+  // The pending sign-in with `open` of each instance, which a sign-in of the same parameters, chain
+  // and count of sign-outs joins. It keeps a snapshot of the parameters, so a later change of the
+  // caller's object never matches the pending one.
+  type Entry = {
+    /** The time of the call, in milliseconds since the epoch. */
+    at: number
+    /** Login hint reads in flight across candidates on the same store. */
+    batch: Map<string, Promise<unknown>>
+    /** The instance's configuration that shapes the request, at the call. */
+    defaults: {
+      clientId: unknown
+      redirectUri: unknown
+      resource: unknown
+      url: unknown
+    }
+    /**
+     * The copy of the caller's object, which joins none once it no longer matches `snapshot`, such
+     * as after a change of a nested object that the caller shares.
+     */
+    parameters: redirect.signIn.Parameters
+    promise: Promise<Session.GuestSession | Session.Session | undefined>
+    /** The chain and matching parameters once the stored selection loads. */
+    selection: {
+      chainId?: number
+      permissionsChain?: number
+      signOutVersion: number | undefined
+      snapshot?: string | undefined
+    }
+    signOuts: number
+    store: Plugin.Context['config']['store']
+  }
+  const signingIn = new WeakMap<Plugin.Context['config'], Entry>()
   // The flag of each instance that signed out since its last sign-in through `open`, so a sign-in that
   // starts before the stored flag is written still sends `prompt=login`.
   const signingOut = new WeakMap<Plugin.Context['config'], string>()
@@ -145,6 +185,80 @@ export function redirect(options: redirect.Options = {}) {
     }
   }
 
+  // The saved session names the user, so once the browser's Tempo ID session expires, the
+  // sign-in page holds their address. After a restart, only the store holds it. A refresh
+  // that the server refuses erases the session, so the stored email of the last sign-in
+  // follows it. A failed read only drops the hint. The app's `loginHint` comes first.
+  // The store reads both in one round.
+  async function hint(
+    context: Plugin.Context,
+    parameters: redirect.signIn.Parameters,
+    getItem = (key: string) =>
+      DefaultStore.get(context.config.store)?.getItem(key),
+  ) {
+    if (parameters.loginHint) return parameters.loginHint
+    const current = context.session.get() ?? context.session.renewing()
+    if (current?.user) return current.user.email
+    const [session, email] = await Promise.all([
+      context.session.load().catch(() => undefined),
+      // A pending write of the email settles first. Without one, the read joins the round.
+      (async () => {
+        const pending = hintWrites.get(context.config)
+        if (pending) await pending
+        return getItem(hintKey(context.config))
+      })().catch(() => undefined),
+    ])
+    if (session?.user) return session.user.email
+    if (unhinted.has(context.config)) return undefined
+    return typeof email === 'string' ? email : undefined
+  }
+
+  function browserReads(
+    context: Plugin.Context,
+    parameters: redirect.signIn.Parameters,
+    batch?: Entry['batch'],
+  ) {
+    // The system browser keeps its Tempo ID session after the app signs out, so the first
+    // sign-in after a sign-out asks the user to sign in again, also after a restart of the app.
+    // The flag only adds the prompt, so a failed read or removal of it alone never fails the
+    // sign-in.
+    const store = DefaultStore.get(context.config.store)
+    // The session's sign-out starts in the same tick as `signOut`, before the hook of `redirect`
+    // sets its flag, so a sign-out that runs at the call keeps `ended` pending. The sign-in
+    // opens without waiting for its revocation and logout, and asks for `prompt=login`.
+    const ended = context.session.ended()
+    const landed = written.get(context.config)
+    // Overlapping calls can share a pending login hint. A peer can sign out between calls,
+    // so each independent request reads the flag and its answer from the store.
+    const getItem = (key: string) => {
+      const pending = batch?.get(key)
+      if (pending) return pending
+      const read = store?.getItem(key)
+      if (batch && read) {
+        batch.set(key, read)
+        const clear = () => batch.delete(key)
+        void read.then(clear, clear)
+      }
+      return read
+    }
+    const values = Promise.all([
+      hint(context, parameters, getItem),
+      store?.getItem(signedOutKey(context.config)).then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error }),
+      ),
+      // Only a store without an atomic removal holds an answer. A failed read shows no answer,
+      // so the sign-in still sends `prompt=login`.
+      store && !store.update && !DefaultStore.indexedDbOf(context.config.store)
+        ? store.getItem(answeredKey(context.config)).catch(() => undefined)
+        : undefined,
+      // The session's own mark shows a sign-out of an instance without this plugin, which writes
+      // no flag of its own. The system browser keeps its Tempo ID session after it too.
+      context.session.signedOut(),
+    ])
+    return { ended, landed, store, values }
+  }
+
   return Plugin.from({
     actions: (context) => {
       const config = configOf(context)
@@ -172,11 +286,19 @@ export function redirect(options: redirect.Options = {}) {
           throw new TypeError(
             'Missing page: the sign-in returns to a page. Pass the page request on a server, or sign in with `redirect.signIn` and `open`.',
           )
-        const url = Login.url({
-          chain: request?.chain,
-          returnTo: request?.returnTo ?? window.location.href,
-          url: context.config.url,
-        })
+        // The sign-in page of a logout's handoff skips the handoff's redirect. Only the page leaves
+        // for it, so a server's response always starts its own handoff. The site proxy's origin is
+        // Tempo ID's to choose, so only the page's shape decides: a sign-in page with a handoff that
+        // returns to this page's origin. Any other value starts a new handoff.
+        const url =
+          Login.signInUrl(request?.signInUrl, {
+            origin: window.location.origin,
+          }) ??
+          Login.url({
+            chain: request?.chain,
+            returnTo: request?.returnTo ?? window.location.href,
+            url: context.config.url,
+          })
         // The page returns with no state of its own host, so a signed-out mark of an earlier
         // sign-out of the app would keep it signed out. The call is a sign-in, so the mark goes
         // first. The write never rejects.
@@ -193,10 +315,12 @@ export function redirect(options: redirect.Options = {}) {
          *
          * With a `Request`, a server answers a page request before the page renders. It returns a
          * `302` response for a top-level `GET` of a document without Tempo ID's hint cookies, and
-         * `undefined` for any other request, such as a frame, a fetch, or a request on `http:`. For
-         * a Tempo ID with a site proxy, the response goes straight to the site's sign-in page, and
-         * keeps the handoff's state in a cookie of the page's own host. Only a server under Tempo
-         * ID's account hint domain, such as `tempo.xyz`, receives the hint cookies.
+         * `undefined` for any other request, such as a frame, a fetch, or a request on `http:`. The
+         * response goes to the session handoff on Tempo ID's origin, as the page's call does. Tempo
+         * ID's finish then opens a step that waits, such as a wallet upgrade, before the page loads.
+         * A cookie of the page's own host marks the sign-in, so the page signs in past an earlier
+         * sign-out of the app. Only a server under Tempo ID's account hint domain, such as
+         * `tempo.xyz`, receives the hint cookies.
          *
          * Without a `Request`, the page leaves with `location.replace`. Call it only for a browser
          * without a Tempo ID session, such as after an authorization that returned `undefined`.
@@ -256,7 +380,11 @@ export function redirect(options: redirect.Options = {}) {
          * leaves only after the sign-out revokes its refresh token. With `open`, it builds the URL,
          * redeems the callback, sets the instance's session, and returns it. It returns `undefined`
          * when `open` resolves with no URL, such as for a dismissed browser. The session holds no
-         * Tempo Account.
+         * Tempo Account. A sign-in with `open` that starts while another of the same parameters is
+         * pending, such as at a double tap, joins it, so the browser opens once. One after a
+         * sign-out or a `switchChain` joins none, nor does one with other parameters, such as a
+         * new `challenge`, or with a function as `accessKey`. With `open`, each interactive call
+         * that uses the instance’s `accessKey` reads it once, even if the call joins another.
          *
          * With `guest: true`, the request adds `guest=offer`. A return with `guest=1`, after the
          * user selects "Continue as guest", sets a guest session in place of a redemption: with
@@ -277,12 +405,17 @@ export function redirect(options: redirect.Options = {}) {
          *     for an `accessKey.limits` `period` that is fractional, negative, or above
          *     `Number.MAX_SAFE_INTEGER` seconds,
          *     [`invalid_field`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_field)
-         *     for a negative `accessKey.limits` entry, or for a `funding` amount, currency, or token
+         *     for an `accessKey.limits` entry outside the uint256 range, or for a `funding` amount, currency, or token
          *     that Tempo ID refuses, with the `field`, such as `funding.amount`,
          *     [`duplicate_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_limit)
          *     for two `accessKey.limits` on one token, such as by its symbol and by its address,
+         *     [`unsupported_call`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#unsupported_call)
+         *     for a scope whose selector is neither a 4-byte selector nor a function signature,
          *     [`duplicate_scope`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_scope)
          *     for two `accessKey.scopes` of one call on a target,
+         *     [`scope_without_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#scope_without_limit)
+         *     for an `accessKey.scopes` entry on a token that Tempo ID lists, such as pathUSD, when
+         *     `accessKey.limits` leaves the token out,
          *     [`invalid_recipients`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_recipients)
          *     for the zero address or a repeated address in `spenders` or a scope's `recipients`, or
          *     [`empty_limits`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#empty_limits)
@@ -315,9 +448,12 @@ export function redirect(options: redirect.Options = {}) {
          *     [rule](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#rules). Its
          *     `message` is the `error_description`, or without one, a message that states the fault
          *     and the fix. Its `uri` is the `error_uri`.
+         *   - With `open`, with `server_error`, status 0, and `signedIn`, when the code exchange
+         *     receives no response and body within 25 seconds, such as offline. Start the sign-in again.
          *   - With `open`, with `invalid_grant`, when the code was already redeemed, expired, or
          *     carried no key authorization. Only the first redemption, within 10 minutes of the
          *     approval, returns the access key. Start the sign-in again.
+         *     For a refused code, the error keeps the issuer's `field`, `meta`, and `uri`.
          *   - With `open`, with `invalid_client`, when the code exchange's client authentication
          *     fails, such as for a rotated `clientSecret`. Check `clientSecret` or
          *     `clientAssertion`.
@@ -332,7 +468,9 @@ export function redirect(options: redirect.Options = {}) {
          *     an unexpected failure of the redemption. Retry the request.
          *
          *   Without `open`, `session.get()` on the callback's page throws the refusals of the
-         *   callback and of the redemption instead. It throws `invalid_request` when the store
+         *   callback and of the redemption instead. If the callback matches stored state but lacks
+         *   a code, error, or guest selection, it throws `invalid_request` with the `field` `code`.
+         *   It throws `invalid_request` when the store
          *   holds no state of the redirect whose code the tab redeemed, such as after another tab
          *   completed it. If the tab started the redirect with a custom `store` that holds no
          *   state of it, such as one that expired the state, it throws `invalid_request` with
@@ -364,320 +502,489 @@ export function redirect(options: redirect.Options = {}) {
          * await accounts.redirect.signIn()
          * ```
          */
-        async signIn(
+        signIn(
           parameters: redirect.signIn.Parameters = {},
         ): Promise<Session.GuestSession | Session.Session | undefined> {
-          // Without `open`, the sign-in leaves the page, so outside one, such as in Node, React
-          // Native, a Web Worker or Deno with `--location`, it refuses before any read, and the
-          // store keeps no PKCE verifier of a redirect that never leaves. An instance without a
-          // redirect URI has no redirect at all, so that refusal comes first. React Native sets
-          // `window` to its global object, without a document, so only `document` shows a page.
-          if (!open && typeof document === 'undefined') {
-            if (context.config.redirectUri === undefined)
-              throw new RedirectUriRequiredError()
-            throw new TypeError(
-              'Missing `open`: outside a page, a redirect has no page to leave. Pass `open` to the plugin, to show the sign-in URL, such as in a system browser.',
-            )
+          // The system browser shows one sign-in at a time, and `expo-web-browser` rejects a second
+          // one while the first shows. So a sign-in with `open` of the same parameters that starts
+          // while another of the instance is pending, such as at a double tap, joins it.
+          // A sign-out or a `switchChain` since the pending one started needs a sign-in of its own,
+          // with `prompt=login` or on the new chain. Some `open` functions never settle when the
+          // user closes the browser, so a sign-in joins only within `joinInterval` of the pending
+          // one's call, before the browser covers the app.
+          if (!open) return signIn_(parameters)
+          // One copy, so the snapshot, the request and a later check read each value of the caller's
+          // object once, and a later change of it never changes the request. An object other than a
+          // plain one gets no snapshot, so it stays as it is.
+          const prototype = Object.getPrototypeOf(parameters)
+          if (prototype !== Object.prototype && prototype !== null)
+            return signIn_(parameters)
+          const copy = { ...parameters }
+          const defaults = {
+            clientId: context.config.clientId,
+            redirectUri: context.config.redirectUri,
+            resource: context.config.resource,
+            url: context.config.url,
           }
-          // The request names the instance's chain, so its access key waits for the stored
-          // selection. The reads of the hint and of the sign-out flag need no chain, so they run
-          // beside it. A failed read of the selection alone keeps the chain. The change starts at
-          // the call, so a sign-out after it overtakes it.
+          const at = Date.now()
+          const started = signOuts.get(context.config) ?? 0
+          const joined = signingIn.get(context.config)
           const loading = context.chain.load()
           const kept = loading.catch(() => undefined)
-          const change = open && context.session.change({ loading: kept })
-          // The saved session names the user, so once the browser's Tempo ID session expires, the
-          // sign-in page holds their address. After a restart, only the store holds it. A refresh
-          // that the server refuses erases the session, so the stored email of the last sign-in
-          // follows it. A failed read only drops the hint. The app's `loginHint` comes first.
-          // The store reads both in one round.
-          const hint = async () => {
-            if (parameters.loginHint) return parameters.loginHint
-            const current = context.session.get() ?? context.session.renewing()
-            if (current?.user) return current.user.email
-            const [session, email] = await Promise.all([
-              context.session.load().catch(() => undefined),
-              // A pending write of the email settles first. Without one, the read joins the round.
-              (async () => {
-                const pending = hintWrites.get(context.config)
-                if (pending) await pending
-                return DefaultStore.get(context.config.store)?.getItem(
-                  hintKey(context.config),
-                )
-              })().catch(() => undefined),
-            ])
-            if (session?.user) return session.user.email
-            if (unhinted.has(context.config)) return undefined
-            return typeof email === 'string' ? email : undefined
+          // A sign-out during the load still overtakes a call that ends up opening its own browser.
+          const change = context.session.change({ loading: kept })
+          // Restore the chain before reading the app's permissions. Store them on the copy so
+          // matching calls and the request use the same value.
+          const selection: Entry['selection'] = {
+            signOutVersion: context.session.signOutVersion
+              ? context.session.signOutVersion()
+              : 0,
           }
-          // A silent sign-in shows no Tempo ID page, so it requests nothing that needs one.
-          const silent = parameters.prompt === 'none'
-          if (
-            silent &&
-            (parameters.accessKey ||
-              parameters.challenge !== undefined ||
-              parameters.funding !== undefined)
-          )
-            throw new TypeError(
-              'Invalid `prompt: "none"`: a silent sign-in shows no Tempo ID page, so it takes no `accessKey`, `challenge`, or `funding`. Remove them, or remove `prompt`.',
-            )
-          // The actions load beside the reads of the store, so a store over a network adds no round
-          // trip before the URL. A sign-in that returns before it builds the URL awaits no load, so
-          // the catch keeps its failed load from an unhandled rejection.
-          const load = () => {
-            const actions = import('../actions/redirect.js')
-            void actions.catch(() => undefined)
-            return actions
-          }
-          // A silent sign-in on the page often returns before it builds the URL, so its actions load
-          // only after those checks.
-          const actions = silent && !change ? undefined : load()
-          /** Returns the request, on the selected chain. */
-          const request = () => ({
-            accessKey: silent
-              ? undefined
-              : SignIn.accessKey(context, parameters.accessKey, {
-                  challenge: parameters.challenge !== undefined,
-                }),
-            challenge: parameters.challenge,
-            funding: parameters.funding,
-            ...(silent ? { prompt: 'none' as const } : {}),
-            resource: parameters.resource,
-          })
-          if (!change) {
-            // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
-            // sign-in after it would sign the user straight back in.
-            if (silent && (await context.session.signedOut())) return undefined
-            // A refused silent sign-in returns to the page, which would start another one, so a tab
-            // tries once an hour. A throttled tab returns before the reads.
-            if (silent && !silentAllowed(config)) return undefined
-            const loaded = actions ?? load()
-            // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
-            // that runs, such as at a switch of account, revokes its refresh token first. The
-            // revocation and the logout each settle within their own deadline.
-            const [loginHint] = await Promise.all([
-              hint(),
-              context.session.ended(),
-              kept,
-            ])
-            // A sign-out that started during the reads holds requests in flight too. Without one,
-            // `ended` resolves at once.
-            await context.session.ended()
-            const RedirectActions = await loaded
-            // A sign-out that started during the reads keeps the Tempo ID session too.
-            if (silent && (await context.session.signedOut())) return undefined
-            if (!silent) {
-              await RedirectActions.start(config, { ...request(), loginHint })
-              return undefined
-            }
-            // The copy and the mark read the configuration in one tick, after the last await, so an
-            // app that changes it during the reads, such as its `redirectUri` or `url`, starts with
-            // its current values and marks the issuer that the request goes to. Of starts that
-            // overlap, only the first marks. A start that sends no request rolls the mark back, and
-            // a failed pushed request waits a minute. A failure after a pushed request succeeds keeps
-            // the hour mark.
-            const push = { state: 'none' as 'failed' | 'none' | 'succeeded' }
-            const baseFetch = config.fetch ?? globalThis.fetch
-            const startConfig = Object.defineProperties(
-              Object.create(Object.getPrototypeOf(config)),
-              {
-                ...Object.getOwnPropertyDescriptors(config),
-                clientId: {
-                  configurable: true,
-                  enumerable: true,
-                  value: config.clientId,
-                  writable: true,
-                },
-                fetch: {
-                  configurable: true,
-                  enumerable: true,
-                  value: (async (...args: Parameters<typeof fetch>) => {
-                    push.state = 'failed'
-                    const response = await baseFetch(...args)
-                    if (response.ok) {
-                      const body = await response
-                        .clone()
-                        .text()
-                        .catch(() => undefined)
-                      if (body !== undefined) {
-                        try {
-                          const parsed: unknown = JSON.parse(body)
-                          if (
-                            typeof parsed === 'object' &&
-                            parsed !== null &&
-                            'request_uri' in parsed &&
-                            typeof parsed.request_uri === 'string'
-                          )
-                            push.state = 'succeeded'
-                        } catch {
-                          // Invalid JSON fails the pushed authorization request.
-                        }
-                      }
-                    }
-                    return response
-                  }) as typeof fetch,
-                  writable: true,
-                },
-                url: {
-                  configurable: true,
-                  enumerable: true,
-                  value: config.url,
-                  writable: true,
-                },
-              },
-            ) as typeof config
-            const silentMark = markSilent(startConfig)
-            if (!silentMark) return undefined
-            try {
-              await RedirectActions.start(startConfig, {
-                ...request(),
-                loginHint,
+          const prepare = () => {
+            selection.chainId = context.config.chainId
+            if (copy.accessKey === undefined && copy.prompt !== 'none') {
+              const permissions = SignIn.accessKey(context, undefined, {
+                challenge: copy.challenge !== undefined,
               })
-              return undefined
+              copy.accessKey = permissions
+                ? copyPermissions(permissions)
+                : false
+              if (permissions) selection.permissionsChain = selection.chainId
+            }
+            selection.snapshot = snapshotOf(copy, defaults)
+          }
+          const eligible =
+            joined &&
+            at - joined.at < joinInterval &&
+            joined.signOuts === started
+              ? joined
+              : undefined
+          const batch =
+            eligible && eligible.store === context.config.store
+              ? eligible.batch
+              : new Map<string, Promise<unknown>>()
+          let reads: ReturnType<typeof browserReads> | undefined
+          const start = (ready?: Promise<void>) => {
+            const release = () => {
+              if (signingIn.get(context.config) === pending)
+                signingIn.delete(context.config)
+            }
+            // Invalid silent parameters can reject before signIn_ reaches its store reads.
+            // In that case a failure to snapshot nested parameters has no other consumer.
+            void ready?.catch(() => undefined)
+            const promise = signIn_(copy, {
+              batch,
+              change,
+              loading,
+              reads,
+              ready,
+              release,
+              selection,
+            })
+            const pending = {
+              at,
+              batch,
+              defaults,
+              parameters: copy,
+              promise,
+              selection,
+              signOuts: started,
+              store: context.config.store,
+            }
+            const current = signingIn.get(context.config)
+            if (!current || current.at <= at)
+              signingIn.set(context.config, pending)
+            void promise.then(release, release)
+            return promise
+          }
+          if (!eligible) return start(kept.then(prepare))
+
+          // Start a distinct request’s reads beside the chain load. If the inputs can still
+          // match, the marker reads belong to whichever request the restored permissions select.
+          if (
+            eligible.selection.chainId === undefined &&
+            !invalidSilent(copy) &&
+            distinctInputs(copy, eligible.parameters)
+          ) {
+            try {
+              reads = browserReads(context, copy, batch)
+              // A joining call has no consumer for its own batch if it later shares the browser.
+              void reads.values.catch(() => undefined)
             } catch (error) {
-              if (push.state === 'failed') silentMark.retry()
-              else if (push.state === 'none') silentMark.rollback()
-              throw error
+              return Promise.reject(error)
             }
           }
 
-          // The system browser keeps its Tempo ID session after the app signs out, so the first
-          // sign-in after a sign-out asks the user to sign in again, also after a restart of the app.
-          // The flag only adds the prompt, so a failed read or removal of it alone never fails the
-          // sign-in.
-          const store = DefaultStore.get(context.config.store)
-          // The session's sign-out starts in the same tick as `signOut`, before the hook of `redirect`
-          // sets its flag, so a sign-out that runs at the call keeps `ended` pending. The sign-in
-          // opens without waiting for its revocation and logout, and asks for `prompt=login`.
-          const ended = context.session.ended()
-          const landed = written.get(context.config)
-          const [loginHint, flag, failure] = await Promise.all([
-            hint(),
-            store?.getItem(signedOutKey(context.config)).then(
-              (value) => ({ value }),
-              (error: unknown) => ({ error }),
-            ),
+          return kept.then(() => {
+            prepare()
+            // Other calls waiting on the same load decide in call order. If the browser closed
+            // during the read, the entry that was pending at the call can still match.
+            const current = signingIn.get(context.config)
+            if (
+              selection.snapshot !== undefined &&
+              (signOuts.get(context.config) ?? 0) === started
+            ) {
+              const matches = (entry: Entry) =>
+                entry.at <= at &&
+                at - entry.at < joinInterval &&
+                entry.signOuts === started &&
+                entry.selection.chainId === selection.chainId &&
+                entry.selection.permissionsChain ===
+                  selection.permissionsChain &&
+                entry.selection.snapshot === selection.snapshot &&
+                snapshotOf(entry.parameters, entry.defaults) ===
+                  selection.snapshot
+              if (current && current !== eligible && matches(current))
+                return current.promise
+              if (matches(eligible)) return eligible.promise
+            }
+            if (selection.snapshot === undefined)
+              return signIn_(copy, { batch, change, loading, reads, selection })
+            return start()
+          })
+        },
+      }
+
+      async function signIn_(
+        parameters: redirect.signIn.Parameters,
+        pendingCall?: {
+          batch: Entry['batch']
+          change: ReturnType<typeof context.session.change>
+          loading: Promise<void>
+          reads?: ReturnType<typeof browserReads> | undefined
+          ready?: Promise<void> | undefined
+          release?: () => void
+          selection: Entry['selection']
+        },
+      ): Promise<Session.GuestSession | Session.Session | undefined> {
+        // Without `open`, the sign-in leaves the page, so outside one, such as in Node, React
+        // Native, a Web Worker or Deno with `--location`, it refuses before any read, and the
+        // store keeps no PKCE verifier of a redirect that never leaves. An instance without a
+        // redirect URI has no redirect at all, so that refusal comes first. React Native sets
+        // `window` to its global object, without a document, so only `document` shows a page.
+        if (!open && typeof document === 'undefined') {
+          if (context.config.redirectUri === undefined)
+            throw new RedirectUriRequiredError()
+          throw new TypeError(
+            'Missing `open`: outside a page, a redirect has no page to leave. Pass `open` to the plugin, to show the sign-in URL, such as in a system browser.',
+          )
+        }
+        // The request names the instance's chain, so its access key waits for the stored
+        // selection. The reads of the hint and of the sign-out flag need no chain, so they run
+        // beside it. A failed read of the selection alone keeps the chain. The change starts at
+        // the call, so a sign-out after it overtakes it.
+        const loading = pendingCall?.loading ?? context.chain.load()
+        const kept = loading.catch(() => undefined)
+        const change =
+          open &&
+          (pendingCall?.change ?? context.session.change({ loading: kept }))
+        const versionOf = context.session.signOutVersion ?? (() => 0)
+        const version = pendingCall
+          ? pendingCall.selection.signOutVersion
+          : versionOf()
+        const requestHint = (email: string | undefined) => {
+          const explicit = parameters.loginHint
+          if (!email || email === explicit || version === undefined)
+            return { loginHint: explicit }
+          return {
+            readLoginHint: () => (version === versionOf() ? email : explicit),
+          }
+        }
+        // A silent sign-in shows no Tempo ID page, so it requests nothing that needs one.
+        const silent = parameters.prompt === 'none'
+        if (invalidSilent(parameters))
+          throw new TypeError(
+            'Invalid `prompt: "none"`: a silent sign-in shows no Tempo ID page, so it takes no `accessKey`, `challenge`, or `funding`. Remove them, or remove `prompt`.',
+          )
+        // The actions load beside the reads of the store, so a store over a network adds no round
+        // trip before the URL. A sign-in that returns before it builds the URL awaits no load, so
+        // the catch keeps its failed load from an unhandled rejection.
+        const load = () => {
+          const actions = import('../actions/redirect.js')
+          void actions.catch(() => undefined)
+          return actions
+        }
+        // A silent sign-in on the page often returns before it builds the URL, so its actions load
+        // only after those checks.
+        const actions = silent && !change ? undefined : load()
+        /** Returns the request, on the selected chain. */
+        const request = () => ({
+          accessKey: silent
+            ? undefined
+            : SignIn.accessKey(context, parameters.accessKey, {
+                challenge: parameters.challenge !== undefined,
+              }),
+          challenge: parameters.challenge,
+          funding: parameters.funding,
+          organization: parameters.organization,
+          ...(silent ? { prompt: 'none' as const } : {}),
+          resource: parameters.resource,
+        })
+        if (!change) {
+          // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
+          // sign-in after it would sign the user straight back in.
+          if (silent && (await context.session.signedOut())) return undefined
+          // A refused silent sign-in returns to the page, which would start another one, so a tab
+          // tries once an hour. A throttled tab returns before the reads.
+          if (silent && !silentAllowed(config)) return undefined
+          const loaded = actions ?? load()
+          // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
+          // that runs, such as at a switch of account, revokes its refresh token first. The
+          // revocation and the logout each settle within their own deadline.
+          const [loginHint] = await Promise.all([
+            hint(context, parameters),
+            context.session.ended(),
+            kept,
+          ])
+          // A sign-out that started during the reads holds requests in flight too. Without one,
+          // `ended` resolves at once.
+          await context.session.ended()
+          const RedirectActions = await loaded
+          // A sign-out that started during the reads keeps the Tempo ID session too.
+          if (silent && (await context.session.signedOut())) return undefined
+          if (!silent) {
+            await RedirectActions.start(config, {
+              ...request(),
+              ...requestHint(loginHint),
+            })
+            return undefined
+          }
+          // The copy and the mark read the configuration in one tick, after the last await, so an
+          // app that changes it during the reads, such as its `redirectUri` or `url`, starts with
+          // its current values and marks the issuer that the request goes to. Of starts that
+          // overlap, only the first marks. A start that sends no request rolls the mark back, and
+          // a failed pushed request waits a minute. A failure after a pushed request succeeds keeps
+          // the hour mark.
+          const push = { state: 'none' as 'failed' | 'none' | 'succeeded' }
+          const baseFetch = config.fetch ?? globalThis.fetch
+          const startConfig = Object.defineProperties(
+            Object.create(Object.getPrototypeOf(config)),
+            {
+              ...Object.getOwnPropertyDescriptors(config),
+              clientId: {
+                configurable: true,
+                enumerable: true,
+                value: config.clientId,
+                writable: true,
+              },
+              fetch: {
+                configurable: true,
+                enumerable: true,
+                value: (async (...args: Parameters<typeof fetch>) => {
+                  push.state = 'failed'
+                  const response = await baseFetch(...args)
+                  if (response.ok) {
+                    const body = await response
+                      .clone()
+                      .text()
+                      .catch(() => undefined)
+                    if (body !== undefined) {
+                      try {
+                        const parsed: unknown = JSON.parse(body)
+                        if (
+                          typeof parsed === 'object' &&
+                          parsed !== null &&
+                          'request_uri' in parsed &&
+                          typeof parsed.request_uri === 'string'
+                        )
+                          push.state = 'succeeded'
+                      } catch {
+                        // Invalid JSON fails the pushed authorization request.
+                      }
+                    }
+                  }
+                  return response
+                }) as typeof fetch,
+                writable: true,
+              },
+              url: {
+                configurable: true,
+                enumerable: true,
+                value: config.url,
+                writable: true,
+              },
+            },
+          ) as typeof config
+          const silentMark = markSilent(startConfig)
+          if (!silentMark) return undefined
+          try {
+            await RedirectActions.start(startConfig, {
+              ...request(),
+              ...requestHint(loginHint),
+            })
+            return undefined
+          } catch (error) {
+            if (push.state === 'failed') silentMark.retry()
+            else if (push.state === 'none') silentMark.rollback()
+            throw error
+          }
+        }
+
+        const { ended, landed, store, values } =
+          pendingCall?.reads ??
+          browserReads(context, parameters, pendingCall?.batch)
+        const [[loginHint, flag, answeredFlag, marked], failure] =
+          await Promise.all([
+            values,
             loading.then(
               () => undefined,
               (error: unknown) => ({ error }),
             ),
+            pendingCall?.ready,
           ])
-          // A store that fails the reads of two entries, such as `Store.file` on a file without valid
-          // JSON, fails the save of the session too, so the sign-in rejects before the user signs in.
-          // A store that parses each entry alone, such as `Store.postgres`, saves the session under
-          // its own entry, so an entry that holds no valid value keeps the chain and opens.
-          if (
-            failure &&
-            !(failure.error instanceof StoreValue.InvalidValueError) &&
-            flag &&
-            'error' in flag &&
-            !(flag.error instanceof StoreValue.InvalidValueError)
-          ) {
-            // The sign-in sent no request, and started no Tempo ID session, so a sign-out that
-            // overtook it ended everything already, and the change runs no cleanup of its own.
-            if (change.overtaken()) throw new SupersededError()
-            await change.fail(failure.error)
-          }
-          const stored = flag && 'value' in flag ? flag.value : undefined
-          // `ended` resolves at once without a sign-out, so it settles before the reads, and the
-          // race returns its value. A pending `ended` loses the race to `true`.
-          const ending = await Promise.race([ended, Promise.resolve(true)])
-          // The count and the flag are read after the reads, so a sign-out whose hook ran during them
-          // is the one that this sign-in answers. The change starts before the reads, so a sign-out
-          // that starts during them overtakes this sign-in. Each sign-out writes a flag of its own,
-          // so a sign-in removes only the flag that it read, not a newer one that another instance on
-          // the same store wrote since.
-          const started = signOuts.get(context.config) ?? 0
-          const own = signingOut.get(context.config)
-          // The store held the instance's flag before the read, so a read that succeeds shows it, or
-          // shows that another instance's sign-in since removed it. A failed read shows neither. A
-          // store without `update`, or one that other processes share, such as `Store.redis` on a
-          // cluster, can drop a newer flag at a removal. Only a `local` store with `update`, such as
-          // `Store.memory` or the device's secure store, shows the removal of this flag.
-          const read =
-            flag !== undefined &&
-            'value' in flag &&
-            !!store?.local &&
-            !!store.update
-          const unread = read && own === landed ? undefined : own
-          // A custom store may return `null` for a missing item.
-          const signedOut = ending || unread !== undefined || stored != null
-          // After a sign-out, the system browser keeps its Tempo ID session, so a silent sign-in
-          // would sign the user straight back in.
-          if (silent && signedOut) {
-            if (change.overtaken()) throw new SupersededError()
-            return undefined
-          }
-          const RedirectActions = await (actions ?? load())
-          const { pending, url } = await RedirectActions.createUrl(config, {
+        // A store that fails the reads of two entries, such as `Store.file` on a file without valid
+        // JSON, fails the save of the session too, so the sign-in rejects before the user signs in.
+        // A store that parses each entry alone, such as `Store.postgres`, saves the session under
+        // its own entry, so an entry that holds no valid value keeps the chain and opens.
+        if (
+          failure &&
+          !(failure.error instanceof StoreValue.InvalidValueError) &&
+          flag &&
+          'error' in flag &&
+          !(flag.error instanceof StoreValue.InvalidValueError)
+        ) {
+          // The sign-in sent no request, and started no Tempo ID session, so a sign-out that
+          // overtook it ended everything already, and the change runs no cleanup of its own.
+          if (change.overtaken()) throw new SupersededError()
+          await change.fail(failure.error)
+        }
+        // On a store without an atomic removal, a sign-in keeps the flag and stores the flag that
+        // it answered, so only a flag that no sign-in answered asks for a new login.
+        const stored =
+          flag && 'value' in flag && flag.value !== answeredFlag
+            ? flag.value
+            : undefined
+        // `ended` resolves at once without a sign-out, so it settles before the reads, and the
+        // race returns its value. A pending `ended` loses the race to `true`.
+        const ending = await Promise.race([ended, Promise.resolve(true)])
+        // The count and the flag are read after the reads, so a sign-out whose hook ran during them
+        // is the one that this sign-in answers. The change starts before the reads, so a sign-out
+        // that starts during them overtakes this sign-in. Each sign-out writes a flag of its own,
+        // so a sign-in removes only the flag that it read, not a newer one that another instance on
+        // the same store wrote since.
+        const started = signOuts.get(context.config) ?? 0
+        const own = signingOut.get(context.config)
+        // The store held the instance's flag before the read, so a read that succeeds shows it, or
+        // shows that another instance's sign-in since removed it. A failed read shows neither. A
+        // store without `update`, or one that other processes share, such as `Store.redis` on a
+        // cluster, can drop a newer flag at a removal. Only a `local` store with `update`, such as
+        // `Store.memory` or the device's secure store, shows the removal of this flag.
+        const read =
+          flag !== undefined &&
+          'value' in flag &&
+          !!store?.local &&
+          !!store.update
+        const unread = read && own === landed ? undefined : own
+        // A custom store may return `null` for a missing item.
+        const flagged = ending || unread !== undefined || stored != null
+        // A sign-out of an instance without this plugin leaves only the session's mark, and no flag
+        // for the sign-in to remove.
+        const signedOut = flagged || marked
+        // After a sign-out, the system browser keeps its Tempo ID session, so a silent sign-in
+        // would sign the user straight back in.
+        if (silent && signedOut) {
+          if (change.overtaken()) throw new SupersededError()
+          return undefined
+        }
+        const RedirectActions = await (actions ?? load())
+        // Permission selection and pending authorization must name the same chain, even if
+        // the app switches chains while the store or access key is loading.
+        const chainId = pendingCall?.selection.permissionsChain
+        const auth =
+          chainId === undefined
+            ? config
+            : (Object.defineProperties(
+                {},
+                {
+                  ...Object.getOwnPropertyDescriptors(config),
+                  chainId: { enumerable: true, value: chainId },
+                },
+              ) as typeof config)
+        const { pending, refresh, url } = await RedirectActions.createUrl(
+          auth,
+          {
             ...request(),
-            loginHint,
+            // A preset can delay the removal of the stored email until after the read. A sign-out
+            // of an instance without this plugin leaves the email, so its mark drops it too.
+            ...requestHint(
+              ending || unread !== undefined || marked
+                ? parameters.loginHint
+                : loginHint,
+            ),
             ...(signedOut ? { prompt: 'login' as const } : {}),
+          },
+        )
+        const refreshed = refresh?.()
+        const callback = await open(refreshed ? await refreshed : url, {
+          redirectUri: pending.redirectUri,
+        }).finally(pendingCall?.release)
+        if (!callback) return undefined
+        // A sign-out that completed while `open` was pending ended the session, so the sign-in
+        // redeems no code. A redemption only issues tokens that the commit then revokes. The browser
+        // can hold a new Tempo ID session, so after a sign-out with `everywhere`, the check logs out again.
+        // Only a callback that would redeem a code runs the check: a refusal, such as a silent
+        // sign-in's `login_required`, or a guest selection leaves no new session to log out of.
+        if (redeems(callback, pending)) await change.check()
+        const result = await (async () => {
+          const returned = Callback.url(callback)
+          // `open` resolves with any URL that the browser returns, so the code of a URL outside
+          // the redirect URI never reaches the token endpoint.
+          Callback.checkRedirectUri(callback, {
+            redirectUri: pending.redirectUri,
           })
-          const callback = await open(url, { redirectUri: pending.redirectUri })
-          if (!callback) return undefined
-          // A sign-out that completed while `open` was pending ended the session, so the sign-in
-          // redeems no code. A redemption only issues tokens that the commit then revokes. The browser
-          // can hold a new Tempo ID session, so after a sign-out with `everywhere`, the check logs out again.
-          // Only a callback that would redeem a code runs the check: a refusal, such as a silent
-          // sign-in's `login_required`, or a guest selection leaves no new session to log out of.
-          if (redeems(callback, pending)) await change.check()
-          const result = await (async () => {
-            const returned = Callback.url(callback)
-            // `open` resolves with any URL that the browser returns, so the code of a URL outside
-            // the redirect URI never reaches the token endpoint.
-            Callback.checkRedirectUri(callback, {
-              redirectUri: pending.redirectUri,
-            })
-            return RedirectActions.handleCallback(config, {
-              pending,
-              url: returned,
-            })
-          })().catch((error: unknown) => {
-            // The user selected "Continue as guest", which issues no tokens.
-            if (SignIn.guestSelected(context, error)) return undefined
-            // A browser without a Tempo ID session refuses a silent sign-in, which leaves no session.
-            if (silent && SignIn.interactive(error)) return 'signedOut' as const
-            return change.fail(error)
+          return RedirectActions.handleCallback(config, {
+            pending,
+            url: returned,
           })
-          if (result === 'signedOut') return undefined
-          // A guest selection keeps the browser's Tempo ID session, so the signed-out flag stays, and
-          // the next sign-in still sends `prompt=login`.
-          if (!result) return await SignIn.guest(context, { change })
-          const session = SignIn.toSession(result)
-          await change.commit(session)
-          if ((signOuts.get(context.config) ?? 0) !== started) return session
-          signingOut.delete(context.config)
-          if (!signedOut) return session
-          await (async () => {
-            const key = signedOutKey(context.config)
-            // A store whose `update` is one conditional write, such as `Store.postgres`, removes the flag
-            // only while it holds the read value, so another instance's newer flag stays. A sign-out of
-            // this instance since the read keeps its flag on any store, also where `update` reads and
-            // writes in two calls, such as `Store.redis` on a cluster.
-            if (store?.update) {
-              await store.update(key, (current) => ({
-                result: undefined,
-                value:
-                  current != null &&
-                  (current === stored || current === own) &&
-                  (signOuts.get(context.config) ?? 0) === started
-                    ? undefined
-                    : current,
-              }))
-              return
-            }
-            const current = await store?.getItem(key)
-            if (current == null) return
-            if (current !== stored && current !== own) return
-            // A sign-out of this instance during the read writes a newer flag, which stays. Without
-            // `update`, the store has no atomic removal, so another instance's sign-out at this moment
-            // can still lose its flag.
-            if ((signOuts.get(context.config) ?? 0) !== started) return
-            await store?.removeItem(key)
-          })().catch(() => undefined)
-          return session
-        },
+        })().catch((error: unknown) => {
+          // The user selected "Continue as guest", which issues no tokens.
+          if (SignIn.guestSelected(context, error)) return undefined
+          // A browser without a Tempo ID session refuses a silent sign-in, which leaves no session.
+          if (silent && SignIn.interactive(error)) return 'signedOut' as const
+          return change.fail(error)
+        })
+        if (result === 'signedOut') return undefined
+        // A guest selection keeps the browser's Tempo ID session, so the signed-out flag stays, and
+        // the next sign-in still sends `prompt=login`.
+        if (!result) return await SignIn.guest(context, { change })
+        const session = SignIn.toSession(result)
+        await change.commit(session)
+        if ((signOuts.get(context.config) ?? 0) !== started) return session
+        signingOut.delete(context.config)
+        if (!flagged) return session
+        await (async () => {
+          const key = signedOutKey(context.config)
+          // The flag is removed only while it holds the value that this sign-in read, so another
+          // instance's newer flag stays. A sign-out of this instance since the read keeps its flag on
+          // any store, also where `update` reads and writes in two calls, such as `Store.redis` on
+          // a cluster.
+          const answered = (current: unknown) =>
+            current != null &&
+            (current === stored || current === own) &&
+            (signOuts.get(context.config) ?? 0) === started
+          // A store whose `update` is one conditional write, such as `Store.postgres`.
+          if (store?.update) {
+            await store.update(key, (current) => ({
+              result: undefined,
+              value: answered(current) ? undefined : current,
+            }))
+            return
+          }
+          // IndexedDB, the default store in a browser, deletes in the transaction of its read,
+          // which every tab's write of the flag waits for.
+          const indexedDb = DefaultStore.indexedDbOf(context.config.store)
+          if (indexedDb) return await indexedDb.removeIf(key, answered)
+          // Any other store has no atomic removal: a read and a removal would drop a flag that
+          // another instance's sign-out wrote between them, and a later sign-in would reuse the
+          // browser's Tempo ID session of the previous user. The flag stays, and the sign-in stores
+          // the flag that it answered under a key of its own. A newer flag differs from it, so its
+          // sign-in still asks for a new login, and a lost write of the answer only asks again.
+          if (!store) return
+          const current = await store.getItem(key)
+          if (answered(current))
+            await store.setItem(answeredKey(context.config), current)
+        })().catch(() => undefined)
+        return session
       }
     },
     hooks: {
@@ -705,7 +1012,23 @@ export function redirect(options: redirect.Options = {}) {
           await context.session.ended()
           if (!kept() || hinted.get(context.config) === email) return
           // The memo follows a write that succeeds, so a failed write retries at the next sign-in.
-          await store?.setItem(hintKey(context.config), email)
+          // The memo starts empty at each launch, and a refresh of the restored session runs the
+          // hook. A local store's `update`, such as the device's secure store, reads the email and
+          // writes only another one, so the refresh writes nothing. If the read fails, such as for an
+          // entry that holds no JSON, `setItem` replaces the entry. A sign-out that started during
+          // the read queued its removal behind it, so the email is then not written again.
+          if (store?.local && store.update)
+            await store
+              .update(hintKey(context.config), () => ({
+                result: undefined,
+                value: email,
+              }))
+              .catch(() =>
+                kept()
+                  ? store.setItem(hintKey(context.config), email)
+                  : undefined,
+              )
+          else await store?.setItem(hintKey(context.config), email)
           if (kept()) {
             hinted.set(context.config, email)
             unhinted.delete(context.config)
@@ -767,11 +1090,8 @@ export function redirect(options: redirect.Options = {}) {
               // store has not already started completing a callback on this page.
               const store = DefaultStore.get(context.config.store)
               const params = new URLSearchParams(location.search)
-              const hasCallback =
-                params.has('code') ||
-                params.has('error') ||
-                params.has('guest') ||
-                params.has('state')
+              // A denial or guest selection needs state. An unsolicited code still needs cleanup.
+              const hasCallback = params.has('code') || params.has('state')
               if (!hasCallback && (!store || !completedStores.has(store)))
                 return Promise.resolve()
               if (store) completedStores.add(store)
@@ -779,21 +1099,23 @@ export function redirect(options: redirect.Options = {}) {
                 const change = context.session.change()
                 const config = configOf(context)
                 // A page holds one result for each app and chain, a failure too, which applies once.
+                // Only a silent redirect reads the sign-out mark, beside the code exchange. A sign-out
+                // that starts after the change overtakes the change, and the commit revokes its tokens.
                 const RedirectActions = await import('../actions/redirect.js')
-                const result = await RedirectActions.complete(config).catch(
-                  (error: unknown) => {
-                    if (typeof error === 'object' && error !== null) {
-                      if (applied.has(error)) return undefined
-                      applied.add(error)
-                    }
-                    // The user selected "Continue as guest", which issues no tokens.
-                    if (SignIn.guestSelected(context, error))
-                      return 'guest' as const
-                    // A silent sign-in that found no Tempo ID session restores no session, and no error.
-                    if (SignIn.silentRefusal(error)) return undefined
-                    return change.fail(error)
-                  },
-                )
+                const result = await RedirectActions.complete(config, {
+                  signedOut: () => context.session.signedOut(),
+                }).catch((error: unknown) => {
+                  if (typeof error === 'object' && error !== null) {
+                    if (applied.has(error)) return undefined
+                    applied.add(error)
+                  }
+                  // The user selected "Continue as guest", which issues no tokens.
+                  if (SignIn.guestSelected(context, error))
+                    return 'guest' as const
+                  // A silent sign-in that found no Tempo ID session restores no session, and no error.
+                  if (SignIn.silentRefusal(error)) return undefined
+                  return change.fail(error)
+                })
                 if (result === 'guest') {
                   await SignIn.guest(context, { change })
                   return
@@ -802,6 +1124,21 @@ export function redirect(options: redirect.Options = {}) {
                 // chain, which applies once, so an instance created after a sign-out restores no session.
                 if (!result || applied.has(result)) return
                 applied.add(result)
+                // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
+                // redirect that started before it restores no session, as a silent sign-in after it
+                // starts none. No session holds the refresh token, so the session revokes it under
+                // the lock, unless a logout can have ended it, and keeps one without an answer.
+                // An earlier call of `complete` without `signedOut`, such as the app's own, ran no
+                // read, so the plugin reads the sign-out itself.
+                const silent = SignIn.silentResult(result)
+                const signedOut =
+                  silent !== undefined &&
+                  (silent.signedOut ??
+                    (await context.session.signedOut().catch(() => false)))
+                if (signedOut) {
+                  context.session.discard(SignIn.toSession(result))
+                  return
+                }
                 await change.commit(SignIn.toSession(result))
               })().finally(() => {
                 completing.set(context.config, Promise.resolve())
@@ -815,6 +1152,74 @@ export function redirect(options: redirect.Options = {}) {
   })
 }
 
+/** Copies the permission values that the browser request reads after the store settles. */
+function copyPermissions(
+  value: WithAccount | WithAddress,
+): WithAccount | WithAddress {
+  const { chainId, expiry, limits, scopes } = value
+  const key = (() => {
+    if ('address' in value) {
+      const { access, address, type, witness } = value
+      return { access, address, type, witness }
+    }
+    const { account } = value
+    if (account) return { account }
+    const { publicKey } = value
+    return publicKey ? { publicKey, type: value.type } : {}
+  })()
+  return {
+    ...key,
+    chainId,
+    expiry,
+    limits: limits?.map(({ limit, period, spenders, token }) => ({
+      limit,
+      period,
+      spenders: spenders && [...spenders],
+      token,
+    })),
+    scopes:
+      scopes === 'any'
+        ? scopes
+        : scopes?.map(({ address, recipients, selector }) => ({
+            address,
+            recipients: recipients && [...recipients],
+            selector,
+          })),
+  }
+}
+
+function invalidSilent(parameters: redirect.signIn.Parameters) {
+  return (
+    parameters.prompt === 'none' &&
+    (parameters.accessKey ||
+      parameters.challenge !== undefined ||
+      parameters.funding !== undefined)
+  )
+}
+
+/**
+ * Whether the copied inputs already distinguish two browser requests, before the chain and the
+ * default permissions are known. Never evaluate a nested getter just to start store reads early.
+ */
+function distinctInputs(
+  a: redirect.signIn.Parameters,
+  b: redirect.signIn.Parameters,
+) {
+  const keys = Object.keys({ ...a, ...b }) as (keyof typeof a)[]
+  return keys.some((key) => {
+    const left = a[key]
+    const right = b[key]
+    if (typeof left === 'function' || typeof right === 'function') return true
+    // The missing access key can resolve to the explicit one after the chain loads.
+    if (key === 'accessKey' && (left === undefined || right === undefined))
+      return false
+    // Objects of equal contents join even when they are not the same object.
+    return (
+      left !== right && (typeof left !== 'object' || typeof right !== 'object')
+    )
+  })
+}
+
 /** How long a tab waits before another silent sign-in, in milliseconds: an hour. */
 const silentInterval = 60 * 60 * 1000
 
@@ -823,6 +1228,55 @@ const silentInterval = 60 * 60 * 1000
  * milliseconds: a minute.
  */
 const silentRetryInterval = 60 * 1000
+
+/**
+ * How long after a sign-in with `open` a sign-in of the same parameters joins it, in milliseconds:
+ * a second. A double tap lands within it, before the browser covers the app.
+ */
+const joinInterval = 1000
+
+/**
+ * Returns a snapshot of a sign-in's parameters and the instance's defaults as JSON, with the keys of
+ * each object in order and without its `undefined` values. A string and a bigint never share a
+ * snapshot. Returns `undefined`, so the sign-in joins none, if any value is an object other than a
+ * plain object or an array, whose values may come from its prototype, a function, such as of an
+ * `accessKey`, whose result may change at each call, or a cycle.
+ */
+function snapshotOf(parameters: redirect.signIn.Parameters, defaults: unknown) {
+  const opaque = Symbol('opaque')
+  const seen = new Set<object>()
+  const canonical = (value: unknown): unknown => {
+    if (typeof value === 'bigint') return `n:${value}`
+    if (typeof value === 'string') return `s:${value}`
+    if (typeof value === 'function' || typeof value === 'symbol') return opaque
+    if (typeof value !== 'object' || value === null) return value
+    const prototype = Object.getPrototypeOf(value)
+    if (
+      seen.has(value) ||
+      (!Array.isArray(value) &&
+        prototype !== Object.prototype &&
+        prototype !== null)
+    )
+      return opaque
+    seen.add(value)
+    if (Array.isArray(value)) {
+      const items = value.map(canonical)
+      seen.delete(value)
+      return items.includes(opaque) ? opaque : items
+    }
+    const entries = Object.entries(value)
+      .filter(([, entry]) => entry !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([key, entry]) => [key, canonical(entry)] as const)
+    seen.delete(value)
+    return entries.some(([, entry]) => entry === opaque)
+      ? opaque
+      : Object.fromEntries(entries)
+  }
+  const snapshot = canonical({ defaults, parameters })
+  if (snapshot === opaque) return undefined
+  return JSON.stringify(snapshot)
+}
 
 /**
  * Returns whether `callback` would redeem a code of `pending`: a URL within its redirect URI, with
@@ -947,6 +1401,14 @@ export declare namespace redirect {
        * origin. Defaults to the request's URL, or the page's.
        */
       returnTo?: string | undefined
+      /**
+       * The sign-in page that `signOut` with `returnTo` resolved with, whose session handoff the
+       * logout started. The page leaves for it in place of a new handoff, which saves a redirect.
+       * Only an `https` or `http` URL of a `/login` page with `handoff`, whose `return_to` is on the
+       * page's origin, counts. A server's response ignores it. Absent or otherwise, the sign-in
+       * starts a new handoff.
+       */
+      signInUrl?: string | undefined
     }
   }
 
@@ -986,16 +1448,31 @@ export declare namespace redirect {
       /**
        * The address that Tempo ID's sign-in page fills in its email field, as OpenID Connect's
        * `login_hint`, such as the email of a session whose refresh Tempo ID refused. The field stays
-       * editable. Defaults to the saved session's email.
+       * editable. Defaults to the saved session's email. A sign-in that overlaps a
+       * sign-out uses only an explicit `loginHint`.
        */
       loginHint?: string | undefined
       /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+       *
+       * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+       * `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
+      /**
        * `none` signs in only a browser that holds a Tempo ID session, and shows no Tempo ID page, as
        * OpenID Connect's `prompt=none`. Without a Tempo ID session, the callback restores no session,
-       * and no error. It requests no access key, and takes no `accessKey`, `challenge`, or
+       * and no error. It skips the default access key and takes no `accessKey`, `challenge`, or
        * `funding`. A tab tries at most once an hour, so a page that calls it at each load never
-       * loops. After a failed pushed request, it waits a minute. With `open`, a sign-out before it
-       * returns `undefined` without a request.
+       * loops. After a failed pushed request, it waits a minute.
+       *
+       * With `open`, a sign-out before it returns `undefined` without a request. Without `open`,
+       * the callback's page restores no session after a sign-out without `everywhere`, and revokes
+       * the refresh token. During another tab's sign-out with `everywhere`, it sends no revocation,
+       * since that logout ends the token.
        */
       prompt?: 'none' | undefined
       /**
@@ -1025,6 +1502,14 @@ function hintKey(config: Plugin.Context['config']) {
  */
 function signedOutKey(config: Plugin.Context['config']) {
   return `tempo-id:signed-out:${JSON.stringify([new URL(config.url).origin, config.clientId])}`
+}
+
+/**
+ * Returns the store's key of the last sign-out flag that a sign-in answered, on a store without an
+ * atomic removal of the flag.
+ */
+function answeredKey(config: Plugin.Context['config']) {
+  return `tempo-id:signed-out-answered:${JSON.stringify([new URL(config.url).origin, config.clientId])}`
 }
 
 /** The results and failures of `Actions.redirect.complete` that an instance applied, of every instance on the page. */

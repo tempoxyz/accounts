@@ -24,7 +24,10 @@ const key = 'tempo-id:dpop'
  * only with the DPoP key that bound them, so the DPoP key stays as long as the session. In a
  * browser, `store` defaults to IndexedDB, the instance's default store, which keeps the
  * non-extractable private key as it is. Outside a browser without `store`, each call creates a new
- * DPoP key, which lasts as long as the process.
+ * DPoP key, which lasts as long as the process. `Accounts.create` throws for such a DPoP key beside
+ * a store that keeps the session across runs, such as `Store.file`, the default file of a `cli:`
+ * client ID, or the secure store of the `expo` preset, since the next run could not refresh the
+ * session. Pass that store to the plugin, such as `secureStore()` from `accounts/expo`.
  *
  * An entry that holds no DPoP key, such as one that a store serialized, is replaced by a new DPoP
  * key, and a session that the old one bound cannot refresh. Outside a browser, a store with
@@ -40,7 +43,8 @@ const key = 'tempo-id:dpop'
  * and writes nothing over the stored one. If the store rejects the write, such as on a full quota,
  * the new DPoP key lasts for the page only.
  *
- * Concurrent calls read and write the entry under one lock, so a first load in each returns one
+ * A call that finds a stored DPoP key in a `private` store with a `lock` takes no lock. Concurrent
+ * calls that find none read and write the entry under one lock, so a first load in each returns one
  * DPoP key: the `lock` of a store with `private`, which spans the processes of `Store.file`, such as
  * two first runs of a CLI, and otherwise Web Locks, which span the tabs of a browser and one
  * process outside it. Without either, concurrent first calls can each create a DPoP key, and only
@@ -51,6 +55,9 @@ const key = 'tempo-id:dpop'
  *
  * @throws {TypeError} In a runtime without `crypto.subtle`, such as React Native, before any read or
  *   write of `store`. Create the instance without the plugin there, so Tempo ID issues Bearer tokens.
+ * @throws {TypeError} For a `private` `store` in a runtime without a global `CryptoKey`, such as under
+ *   a WebCrypto polyfill that defines none, before any read or write of `store`. The plugin restores
+ *   no stored DPoP key there.
  *
  * @example
  * ```ts
@@ -64,21 +71,26 @@ const key = 'tempo-id:dpop'
 export async function dpop(options: dpop.Options = {}) {
   Dpop.supported()
   const store = DefaultStore.get(options.store)
+  // A stored DPoP key passes only as an instance of `CryptoKey`. Without the global, a `private`
+  // store could write the key as `{}`, and each launch would bind a new key that no restored session
+  // refreshes. Another store, or none, keeps no DPoP key, so its DPoP key lasts as long as the process.
+  if (store?.private && typeof CryptoKey === 'undefined')
+    throw new TypeError(
+      'Invalid DPoP key: the runtime has no global `CryptoKey`, which identifies a stored DPoP key. Install a WebCrypto polyfill that defines it, or create the instance without `dpop`.',
+    )
   const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
     ?.locks
 
   const value = await (async () => {
     // A shared JSON store, such as `Store.postgres`, keeps no `CryptoKey` and no private JWK, so it
     // holds no DPoP key, and the factory sends it no query.
-    if (!store || (store.json && !store.private)) return await Dpop.create()
+    if (!store || (store.json && !store.private))
+      return Dpop.from({ ...(await Dpop.create()), lifetime: 'process' })
     const load = async () => {
       // A refused read, such as of a closed IndexedDB, keeps the stored DPoP key, so the factory
       // writes no new one over it.
-      const stored = await store.getItem(key).catch(() => failed)
-      if (stored === failed) return await Dpop.create()
-      if (await valid(stored)) return Dpop.from(stored as Dpop.Dpop)
-
-      const restored = store.private ? await imported(stored) : undefined
+      const restored = await read(store)
+      if (restored === failed) return await Dpop.create()
       if (restored) return restored
 
       const created = await Dpop.create()
@@ -101,25 +113,58 @@ export async function dpop(options: dpop.Options = {}) {
     // the lock that its caller holds. The `lock` of a `private` store spans its processes, such as
     // the lock file of `Store.file`, so two first runs of a CLI keep one DPoP key. A shared store
     // keeps no DPoP key, so its lock only adds rounds. A refused lock reads the store without it.
-    if (store.private && store.lock)
+    if (store.private && store.lock) {
+      // A stored DPoP key never changes, so a later run, such as each run of a CLI, reads it
+      // without the lock. Only a call that finds no DPoP key takes the lock, and reads again there.
+      // A read that throws before it returns a promise takes the lock too, whose `load` reads again.
+      const restored = await read(store).catch((): typeof failed => failed)
+      if (restored !== failed && restored) return restored
       return await store.lock(`${key}:exclusive`, load).catch(() => load())
+    }
     if (!locks) return await load()
     // A page without site storage, such as an opaque origin, refuses the lock before `load` runs.
     return await locks.request(`${key}:exclusive`, load).catch(() => load())
   })()
 
-  return Plugin.from({ config: () => ({ dpop: value }), id: 'dpop' })
+  // Outside a browser, only a `private` store, such as `Store.file`, keeps the DPoP key across runs.
+  // Another store, such as `Store.memory`, or none, keeps it as long as the process, so
+  // `Accounts.create` refuses it beside a store that keeps the session across runs. A key beside a
+  // shared store is already marked, since that store keeps it in no runtime.
+  const kept =
+    value.lifetime || store?.private || typeof indexedDB !== 'undefined'
+  const dpop = kept ? value : Dpop.from({ ...value, lifetime: 'process' })
+
+  return Plugin.from({ config: () => ({ dpop }), id: 'dpop' })
 }
 
 export declare namespace dpop {
   type Options = {
     /**
      * Where the DPoP key stays across loads, under `tempo-id:dpop`. Pass the instance's `store` to
-     * keep the DPoP key beside the session, such as `Store.file()` for a CLI. Defaults to IndexedDB in
-     * a browser. Absent outside a browser, each call creates a new DPoP key.
+     * keep the DPoP key beside the session, such as `Store.file()` for a CLI, or `secureStore()` from
+     * `accounts/expo` for an Expo app. Defaults to IndexedDB in
+     * a browser. Outside a browser, absent or a store that is not `private`, such as
+     * `Store.memory()`, the DPoP key lasts as long as the process, which `Accounts.create` refuses
+     * beside a store that keeps the session across runs, such as the default file of a `cli:` client ID.
      */
     store?: Store | undefined
   }
+}
+
+/**
+ * Resolves with the DPoP key that `store` holds, or `undefined` if its entry holds none. Only a
+ * `private` store keeps a DPoP key as a JWK pair. Resolves with `failed` if the store rejects the
+ * read. Rejects if `getItem` throws before it returns a promise, so the lock's `catch` runs `load`
+ * again.
+ */
+async function read(
+  store: Store,
+): Promise<Dpop.Dpop | typeof failed | undefined> {
+  const stored = await store.getItem(key).catch(() => failed)
+  if (stored === failed) return failed
+  if (await valid(stored)) return Dpop.from(stored as Dpop.Dpop)
+  if (!store.private) return undefined
+  return await imported(stored)
 }
 
 /**

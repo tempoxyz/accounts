@@ -125,6 +125,9 @@ declare namespace create {
  */
 async function first(proof: first.Proof) {
   const now = Date.now()
+  // The verifier read the clock before this check did, so a proof that expired since then is
+  // refused. Otherwise the cleanup below would delete its entry, and a copy could pass again.
+  if (proof.expiresAt <= now) return false
   for (const [id, expiresAt] of proofs) if (expiresAt <= now) proofs.delete(id)
   if (proofs.has(proof.id)) return false
   proofs.set(proof.id, proof.expiresAt)

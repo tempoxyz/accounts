@@ -66,6 +66,8 @@ function signIn() {
 /** Returns the session of the page's cookie from the server, or `null` without one. */
 async function restore() {
   const response = await fetch(`${backend}/auth/session`)
+  // A 503 of an unavailable store holds no session.
+  if (!response.ok) return null
   const body = (await response.json()) as { session: Session | null }
   return body.session
 }

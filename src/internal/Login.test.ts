@@ -3,7 +3,6 @@
  * the URL of Tempo ID's sign-in.
  * @module
  */
-import * as Crypto from 'node:crypto'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Login from './Login.js'
 
@@ -66,33 +65,39 @@ describe('Login.redirect', () => {
     `)
   })
 
-  test("returns an uncached redirect to the site's sign-in page, with a new state in one of eight cookie slots of the page's own host", () => {
+  test("returns an uncached redirect through the handoff on Tempo ID's origin, with a state in one of eight cookie slots of the page's own host that marks the page's sign-in, and passes a page that returns with a state", () => {
     const request = new Request('https://wallet.tempo.xyz/activity?tab=1', {
       headers: navigation,
     })
+    // A state cookie of the page's own host, which an unfinished sign-in left.
+    const state = 'A'.repeat(43)
+    const pair = `__Host-tempo-id-login.3=${state}`
 
-    const first = Login.redirect(request)
+    const response = Login.redirect(request)
+    const [set = '', ...attributes] = (
+      response?.headers.get('set-cookie') ?? ''
+    ).split('; ')
+    // Requests, such as one per tab, spread over eight slots, so the cookies stay bounded.
     const names = new Set(
       Array.from(
         { length: 256 },
         () => Login.redirect(request)?.headers.get('set-cookie')?.split('=')[0],
       ),
     )
-    const [pair = '', ...attributes] = (
-      first?.headers.get('set-cookie') ?? ''
-    ).split('; ')
-    const name = pair.slice(0, pair.indexOf('='))
-    const state = pair.slice(pair.indexOf('=') + 1)
-    const digest = Crypto.createHash('sha256').update(state).digest('hex')
-    const location = new URL(first?.headers.get('location') ?? '')
-    // A cross-host return could not send the state from this host, and a Tempo ID on another port
-    // has no site.
+    // A return to another host could not read the page's cookie.
     const other = Login.redirect(request, {
       returnTo: 'https://dashboard.tempo.xyz/',
-    })
-    const port = Login.redirect(request, { url: 'https://id.tempo.xyz:8443' })
-    // A Tempo ID without a site ignores the state of the site's handoff.
-    const portPending = Login.redirect(
+    })?.headers.get('set-cookie')
+    // Tempo ID's finish returned from another site to a page with such a state, whose authorization
+    // takes the pending session. A typed URL with the same state starts a new handoff.
+    const returned = (site: string) =>
+      Login.redirect(
+        new Request(request, {
+          headers: { ...navigation, cookie: pair, 'sec-fetch-site': site },
+        }),
+      )?.status
+    // A Tempo ID without a site ignores that state.
+    const port = Login.redirect(
       new Request(request, {
         headers: {
           ...navigation,
@@ -101,44 +106,29 @@ describe('Login.redirect', () => {
         },
       }),
       { url: 'https://id.tempo.xyz:8443' },
-    )?.status
-    // Tempo ID's finish returns from another site to a page with a state, whose authorization takes
-    // the pending session. A typed URL with the same state, such as from another tab's unfinished
-    // sign-in, starts a new handoff.
-    const pending = (site: string) =>
-      Login.redirect(
-        new Request(request, {
-          headers: { ...navigation, cookie: pair, 'sec-fetch-site': site },
-        }),
-      )?.status
+    )?.headers.get('location')
 
     expect({
       attributes,
-      cacheControl: first?.headers.get('cache-control'),
-      digest: location.searchParams.get('handoff') === digest,
-      location: `${location.origin}${location.pathname}?return_to=${location.searchParams.get('return_to')}`,
-      name:
-        name ===
-        `__Host-tempo-id-login.${Number.parseInt(digest.slice(0, 2), 16) % 8}`,
-      // Requests, such as one per tab, spread over eight slots, so the cookies stay bounded.
+      cacheControl: response?.headers.get('cache-control'),
+      // The page's restore reads the state, so it authorizes past an earlier sign-out of the app.
+      cookie: Login.states(set).length,
+      location: response?.headers.get('location'),
       names: names.size,
-      other: {
-        cookie: other?.headers.get('set-cookie'),
-        location: other?.headers.get('location'),
+      other,
+      port,
+      returned: {
+        crossSite: returned('cross-site'),
+        none: returned('none'),
+        sameOrigin: returned('same-origin'),
+        sameSite: returned('same-site'),
       },
-      pending: {
-        crossSite: pending('cross-site'),
-        none: pending('none'),
-        sameOrigin: pending('same-origin'),
-      },
-      port: port?.headers.get('location'),
-      portPending,
       // The page's script reads the slots for its authorization. Only the exact names of the
       // eight slots count, not a lookalike with a leading U+00A0 or a ninth slot.
       states: Login.states(
         `a=b; ${pair}; __Host-tempo-id-login.1=short; \u00a0${pair}; ${pair.replace(/\.\d=/, '.8=')}`,
       ).map((value) => (value === state ? '<state>' : value)),
-      status: first?.status,
+      status: response?.status,
     }).toMatchInlineSnapshot(`
       {
         "attributes": [
@@ -148,21 +138,17 @@ describe('Login.redirect', () => {
           "SameSite=Lax",
         ],
         "cacheControl": "no-store",
-        "digest": true,
-        "location": "https://tempo.com/login?return_to=https://wallet.tempo.xyz/activity?tab=1",
-        "name": true,
+        "cookie": 1,
+        "location": "https://id.tempo.xyz/i/session/handoff?return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity%3Ftab%3D1",
         "names": 8,
-        "other": {
-          "cookie": null,
-          "location": "https://id.tempo.xyz/i/session/handoff?return_to=https%3A%2F%2Fdashboard.tempo.xyz%2F",
-        },
-        "pending": {
+        "other": null,
+        "port": "https://id.tempo.xyz:8443/i/session/handoff?return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity%3Ftab%3D1",
+        "returned": {
           "crossSite": undefined,
           "none": 302,
           "sameOrigin": 302,
+          "sameSite": undefined,
         },
-        "port": "https://id.tempo.xyz:8443/i/session/handoff?return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity%3Ftab%3D1",
-        "portPending": 302,
         "states": [
           "<state>",
         ],
@@ -261,29 +247,126 @@ describe('Login.redirect', () => {
     )
   })
 
-  test("names the page's chain at the site's sign-in page and at the handoff", () => {
+  test("names the page's chain at the handoff of a Tempo ID with a site", () => {
     const request = new Request('https://wallet.tempo.xyz/activity', {
       headers: navigation,
     })
 
-    const site = Login.redirect(request, { chain: 'testnet' })
-    const handoff = Login.redirect(
-      new Request('https://wallet.example.org/activity', {
-        headers: navigation,
-      }),
-      { chain: 'testnet', url: 'https://id.example.org' },
+    const response = Login.redirect(request, { chain: 'testnet' })
+
+    expect(response?.headers.get('location')).toMatchInlineSnapshot(
+      `"https://id.tempo.xyz/i/session/handoff?chain=testnet&return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity"`,
+    )
+  })
+
+  test("names the page's chain at the handoff of a Tempo ID without a site", () => {
+    const request = new Request('https://wallet.example.org/activity', {
+      headers: navigation,
+    })
+
+    const response = Login.redirect(request, {
+      chain: 'testnet',
+      url: 'https://id.example.org',
+    })
+
+    expect(response?.headers.get('location')).toMatchInlineSnapshot(
+      `"https://id.example.org/i/session/handoff?chain=testnet&return_to=https%3A%2F%2Fwallet.example.org%2Factivity"`,
+    )
+  })
+})
+
+describe('Login.signInUrl', () => {
+  const origin = 'https://wallet.tempo.xyz'
+  const page = (search: string, base = 'https://tempo.com/login') =>
+    `${base}?${search}`
+  const rows = [
+    [
+      'a logout handoff to the page',
+      page(`return_to=${encodeURIComponent(`${origin}/`)}&handoff=abc`),
+    ],
+    ['a script URL', 'javascript:alert(document.domain)'],
+    [
+      'a page without handoff',
+      page(`return_to=${encodeURIComponent(`${origin}/`)}`),
+    ],
+    [
+      'a return to another origin',
+      page(
+        `return_to=${encodeURIComponent('https://evil.example/')}&handoff=abc`,
+      ),
+    ],
+    [
+      'another path',
+      page(
+        `return_to=${encodeURIComponent(`${origin}/`)}&handoff=abc`,
+        'https://tempo.com/phish',
+      ),
+    ],
+    ['no value', undefined],
+  ] as const
+
+  test("accepts only a sign-in page with a handoff that returns to the page's origin", () => {
+    const results = Object.fromEntries(
+      rows.map(([name, value]) => [name, Login.signInUrl(value, { origin })]),
     )
 
-    expect([
-      site?.headers
-        .get('location')
-        ?.replace(/handoff=[0-9a-f]+/, 'handoff=<digest>'),
-      handoff?.headers.get('location'),
-    ]).toMatchInlineSnapshot(`
-      [
-        "https://tempo.com/login?chain=testnet&return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity&handoff=<digest>",
-        "https://id.example.org/i/session/handoff?chain=testnet&return_to=https%3A%2F%2Fwallet.example.org%2Factivity",
-      ]
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "a logout handoff to the page": "https://tempo.com/login?return_to=https%3A%2F%2Fwallet.tempo.xyz%2F&handoff=abc",
+        "a page without handoff": undefined,
+        "a return to another origin": undefined,
+        "a script URL": undefined,
+        "another path": undefined,
+        "no value": undefined,
+      }
+    `)
+  })
+})
+
+describe('Login.signInUrl', () => {
+  const origin = 'https://wallet.tempo.xyz'
+  const page = (search: string, base = 'https://tempo.com/login') =>
+    `${base}?${search}`
+  const rows = [
+    [
+      'a logout handoff to the page',
+      page(`return_to=${encodeURIComponent(`${origin}/`)}&handoff=abc`),
+    ],
+    ['a script URL', 'javascript:alert(document.domain)'],
+    [
+      'a page without handoff',
+      page(`return_to=${encodeURIComponent(`${origin}/`)}`),
+    ],
+    [
+      'a return to another origin',
+      page(
+        `return_to=${encodeURIComponent('https://evil.example/')}&handoff=abc`,
+      ),
+    ],
+    [
+      'another path',
+      page(
+        `return_to=${encodeURIComponent(`${origin}/`)}&handoff=abc`,
+        'https://tempo.com/phish',
+      ),
+    ],
+    ['no value', undefined],
+  ] as const
+
+  test("accepts only a sign-in page with a handoff that returns to the page's origin", () => {
+    const results = Object.fromEntries(
+      rows.map(([name, value]) => [name, Login.signInUrl(value, { origin })]),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "a logout handoff to the page": "https://tempo.com/login?return_to=https%3A%2F%2Fwallet.tempo.xyz%2F&handoff=abc",
+        "a page without handoff": undefined,
+        "a return to another origin": undefined,
+        "a script URL": undefined,
+        "another path": undefined,
+        "no value": undefined,
+      }
     `)
   })
 })
