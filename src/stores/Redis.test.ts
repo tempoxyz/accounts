@@ -6,6 +6,8 @@ import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Path from 'node:path'
 import * as Util from 'node:util'
+import * as V8 from 'node:v8'
+import * as Vm from 'node:vm'
 import { Cluster, Redis as IORedis } from 'ioredis'
 import { GenericContainer, Wait } from 'testcontainers'
 import { describe, expect, test } from 'vite-plus/test'
@@ -986,6 +988,188 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: a sign-out of one instance empties the session of an instance on another store of the same client at once', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const connection = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    const client = {
+      sendCommand: (args: string[]) =>
+        connection.call(...(args as [string, ...string[]])),
+    }
+    await Redis.create(client).setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // Each instance creates its own store on the app's one client, as two modules of an app do. The
+    // session holds no refresh token, so its sign-out sends no request.
+    const create = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        store: Redis.create(client),
+        url: 'http://127.0.0.1:9',
+      })
+    const first = create()
+    const second = create()
+    await Promise.all([first.session.get(), second.session.get()])
+
+    // The second instance reads no store before its next refresh, so only a message tells it of the
+    // sign-out.
+    const status = await (async () => {
+      try {
+        await first.signOut()
+        await expect
+          .poll(() => second.session.status.get().status, { timeout: 1_000 })
+          .toBe('signedOut')
+        return second.session.status.get().status
+      } finally {
+        connection.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect(status).toMatchInlineSnapshot(`"signedOut"`)
+  }, 120_000)
+
+  test('behavior: connect delivers a message to the stores of the same client, and to no store of another client', async () => {
+    // The client connects at its first command, and `connect` sends none, so the test needs no server.
+    const connection = new IORedis({ lazyConnect: true })
+    const client = {
+      sendCommand: (args: string[]) =>
+        connection.call(...(args as [string, ...string[]])),
+    }
+    const other = {
+      sendCommand: (args: string[]) =>
+        connection.call(...(args as [string, ...string[]])),
+    }
+    const received: string[] = []
+    const post = Redis.create(client).connect!('session', () => {})
+    Redis.create(client).connect!('session', () => received.push('same'))
+    Redis.create(other).connect!('session', () => received.push('other'))
+
+    post('signed out')
+    // Each listener receives the message in a later microtask, which runs before this one.
+    await Promise.resolve()
+    connection.disconnect()
+
+    expect(received).toMatchInlineSnapshot(`
+      [
+        "same",
+      ]
+    `)
+  })
+
+  test('behavior: connect delivers a message between the stores of one client object only, and runs no trap of a Proxy client', async () => {
+    // The client connects at its first command, and `connect` sends none, so the test needs no server.
+    const connection = new IORedis({ lazyConnect: true })
+    const sendCommand = (args: string[]) =>
+      connection.call(...(args as [string, ...string[]]))
+    const base = { sendCommand }
+    // A client from `Object.create` with its own `sendCommand`, such as one for another database.
+    const derived = Object.assign(Object.create(base) as typeof base, {
+      sendCommand,
+    })
+    // Two Proxies of one target, each with its own `sendCommand`, such as one for each database.
+    const target = { sendCommand }
+    const routed = [
+      new Proxy(target, { get: () => sendCommand }),
+      new Proxy(target, { get: () => sendCommand }),
+    ] as const
+    const lying = new Proxy(Object.preventExtensions({ sendCommand }), {
+      defineProperty: () => true,
+    })
+    const refusing = new Proxy(
+      { sendCommand },
+      {
+        defineProperty() {
+          throw new TypeError('The client is read-only.')
+        },
+      },
+    )
+    // A remote object, such as one of Comlink, answers each property that it lacks with a function.
+    const remote = new Proxy(
+      { sendCommand },
+      {
+        get: (target, key) =>
+          Reflect.get(target, key) ?? (() => () => undefined),
+      },
+    )
+    const received: string[] = []
+    const pairs = {
+      derived: [base, derived],
+      lying: [lying, lying],
+      refusing: [refusing, refusing],
+      remote: [remote, remote],
+      routed,
+      same: [base, base],
+    } as const
+
+    for (const [name, [from, to]] of Object.entries(pairs)) {
+      Redis.create(to).connect!('session', () => received.push(name))
+      Redis.create(from).connect!('session', () => {})('signed out')
+    }
+    // Each listener receives the message in a later microtask, which runs before this one.
+    await Promise.resolve()
+    connection.disconnect()
+
+    expect(received).toMatchInlineSnapshot(`
+      [
+        "lying",
+        "refusing",
+        "remote",
+        "same",
+      ]
+    `)
+  })
+
+  test('behavior: connect of a client holds no session name of an instance that the app dropped', async () => {
+    // A script reads Node's collector after this flag.
+    V8.setFlagsFromString('--expose-gc')
+    const gc = Vm.runInNewContext('gc') as () => void
+    // The client connects at its first command, and `connect` sends none, so the test needs no server.
+    const connection = new IORedis({ lazyConnect: true })
+    const client = {
+      sendCommand: (args: string[]) =>
+        connection.call(...(args as [string, ...string[]])),
+    }
+    const connect = Redis.create(client).connect!
+    gc()
+    const before = process.memoryUsage().heapUsed
+
+    // Each name holds 1 kB, as a name of an instance that the app creates for one configuration.
+    for (let index = 0; index < 20_000; index++)
+      connect(`${'x'.repeat(1_000)}${index}`, () => {})
+    // The collector frees the listeners after this job, and their names in a later task.
+    await expect
+      .poll(
+        () => {
+          gc()
+          return process.memoryUsage().heapUsed - before
+        },
+        { timeout: 5_000 },
+      )
+      .toBeLessThan(5_000_000)
+    // The client keeps its `connect`, which another store of the client shares.
+    const shared = Redis.create(client).connect === connect
+    connection.disconnect()
+
+    expect(shared).toMatchInlineSnapshot(`true`)
+  })
+
   test('behavior: a refresh that waits for the refresh of another instance on the store writes no session', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
@@ -1072,6 +1256,325 @@ describe('Store.redis', () => {
         "writes": [
           "refresh-token-1",
         ],
+      }
+    `)
+  }, 120_000)
+
+  test('behavior: instances in one process wait for the refresh lock in memory, so each takes it with one attempt', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    // Each attempt to take a lock, a `SET` with `NX`.
+    let attempts = 0
+    const store = Redis.create({
+      sendCommand: (args) => {
+        if (args[0] === 'SET' && args.includes('NX')) attempts++
+        return client.call(...(args as [string, ...string[]]))
+      },
+    })
+    // `fetch` records each request, and answers the refresh with new tokens after 300 milliseconds.
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      async fetch(input, init) {
+        const token = new URLSearchParams(String(init?.body)).get(
+          'refresh_token',
+        )
+        requests.push(`${new URL(String(input)).pathname} ${token}`)
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        return Response.json({
+          access_token: 'access-token-1',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-1',
+          token_type: 'Bearer',
+        })
+      },
+      url: 'http://127.0.0.1:9',
+    })
+    // Three instances on the store, such as the instances of three requests of one Worker isolate,
+    // each with its own memory of refreshes.
+    const instances = Array.from({ length: 3 }, () =>
+      BackendSessions.create(accounts.config, { shared: true, store }),
+    )
+    const { id } = await instances[0]!.save({
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() - 1000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    const sessions = await (async () => {
+      try {
+        return await Promise.all(
+          instances.map((instance) => instance.get({ id })),
+        )
+      } finally {
+        client.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({
+      accessTokens: sessions.map((session) =>
+        session?.method === 'tempo-id' ? session.accessToken : undefined,
+      ),
+      attempts,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessTokens": [
+          "access-token-1",
+          "access-token-1",
+          "access-token-1",
+        ],
+        "attempts": 3,
+        "requests": [
+          "/oauth2/token refresh-token",
+        ],
+      }
+    `)
+  }, 120_000)
+
+  test('behavior: a hold whose attempt gets no answer keeps the other holds of the key on the store waiting for at most a second', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    // The first attempt to take the lock gets no answer, such as a command that a pooled connection
+    // never sends. It never reaches Redis.
+    let attempts = 0
+    const store = Redis.create({
+      sendCommand: (args) => {
+        if (args[0] === 'SET' && args.includes('NX') && attempts++ === 0)
+          return new Promise(() => {})
+        return client.call(...(args as [string, ...string[]]))
+      },
+    })
+
+    void store.lock!('key', () => Promise.resolve('first'))
+    const results = await (async () => {
+      try {
+        return await Promise.all(
+          ['second', 'third'].map((name) =>
+            store.lock!('key', () => Promise.resolve(name), {
+              signal: AbortSignal.timeout(10_000),
+            }),
+          ),
+        )
+      } finally {
+        client.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({ attempts, results }).toMatchInlineSnapshot(`
+      {
+        "attempts": 3,
+        "results": [
+          "second",
+          "third",
+        ],
+      }
+    `)
+  }, 120_000)
+
+  test('behavior: a release whose answer never comes keeps the other holds of the key on the store waiting for at most a second', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    // Redis runs the first release, which deletes the lock, and its answer never comes.
+    let releases = 0
+    const store = Redis.create({
+      async sendCommand(args) {
+        const result = await client.call(...(args as [string, ...string[]]))
+        if (args[0] === 'EVAL' && args[1]?.includes('DEL') && releases++ === 0)
+          return new Promise(() => {})
+        return result
+      },
+    })
+    const calls: string[] = []
+
+    void store.lock!('key', () => Promise.resolve(calls.push('first')))
+    const second = await (async () => {
+      try {
+        return await store.lock!(
+          'key',
+          () => Promise.resolve(calls.push('second')),
+          { signal: AbortSignal.timeout(10_000) },
+        )
+      } finally {
+        client.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({ calls, releases, second }).toMatchInlineSnapshot(`
+      {
+        "calls": [
+          "first",
+          "second",
+        ],
+        "releases": 2,
+        "second": 2,
+      }
+    `)
+  }, 120_000)
+
+  test('behavior: a hold whose renewals fail keeps the other holds of the key on the store waiting only until its lock in Redis expires', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    // Each renewal of a lease fails, such as on a connection that drops each script that extends it.
+    const store = Redis.create({
+      async sendCommand(args) {
+        if (args[0] === 'EVAL' && args[1]?.includes('PEXPIRE'))
+          throw new Error('connection lost')
+        return client.call(...(args as [string, ...string[]]))
+      },
+    })
+    const calls: string[] = []
+    const end = Promise.withResolvers<void>()
+
+    // A hold whose `fn` stays pending past the lease of its lock in Redis.
+    const first = store.lock!('key', async () => {
+      await end.promise
+      calls.push('first ended')
+    })
+    const second = await (async () => {
+      try {
+        return await store.lock!(
+          'key',
+          () => Promise.resolve(calls.push('second')),
+          { signal: AbortSignal.timeout(60_000) },
+        )
+      } finally {
+        end.resolve()
+        await first
+        client.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({ calls, second }).toMatchInlineSnapshot(`
+      {
+        "calls": [
+          "second",
+          "first ended",
+        ],
+        "second": 1,
+      }
+    `)
+  }, 120_000)
+
+  test('behavior: a hold whose lock in Redis is gone at a renewal lets the next hold of the key on the store take the lock', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    const store = Redis.create({
+      sendCommand: (args) => client.call(...(args as [string, ...string[]])),
+    })
+    const calls: string[] = []
+    const end = Promise.withResolvers<void>()
+
+    // Redis drops the lock of a hold whose `fn` stays pending, such as at an eviction.
+    const first = store.lock!('key', async () => {
+      await client.del('key:lock')
+      await end.promise
+      calls.push('first ended')
+    })
+    // The first renewal, after 10 seconds, finds the lock gone, before the lease of 30 seconds ends.
+    const second = await (async () => {
+      try {
+        return await store.lock!(
+          'key',
+          () => Promise.resolve(calls.push('second')),
+          { signal: AbortSignal.timeout(20_000) },
+        )
+      } finally {
+        end.resolve()
+        await first
+        client.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({ calls, second }).toMatchInlineSnapshot(`
+      {
+        "calls": [
+          "second",
+          "first ended",
+        ],
+        "second": 1,
+      }
+    `)
+  }, 120_000)
+
+  test('behavior: a renewal whose reply has no primitive form renews nothing, and rejects nothing', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    // The client answers each renewal with an object that has no primitive form.
+    let renewals = 0
+    const store = Redis.create({
+      async sendCommand(args) {
+        const result = await client.call(...(args as [string, ...string[]]))
+        if (args[0] === 'EVAL' && args[1]?.includes('PEXPIRE')) {
+          renewals++
+          return Object.create(null)
+        }
+        return result
+      },
+    })
+
+    const result = await (async () => {
+      try {
+        return await store.lock!('key', async () => {
+          await expect
+            .poll(() => renewals, { interval: 500, timeout: 15_000 })
+            .toBe(1)
+          return 'done'
+        })
+      } finally {
+        client.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({ renewals, result }).toMatchInlineSnapshot(`
+      {
+        "renewals": 1,
+        "result": "done",
       }
     `)
   }, 120_000)

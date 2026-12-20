@@ -4968,6 +4968,8 @@ describe('RequestError', () => {
       'missing_key',
       'missing_permissions',
       'name_unavailable',
+      'open_app',
+      'organization_app_access_required',
       'organization_exists',
       'organization_has_providers',
       'organization_membership_required',
@@ -19137,6 +19139,55 @@ describe('switchChain', () => {
         },
         "hookCalls": 1,
       }
+    `)
+  })
+})
+
+describe('Plugin.Context.session.recover', () => {
+  test('resolves without a session from a call in the `actions` and the `setup` of a plugin', async () => {
+    const calls: Promise<unknown>[] = []
+    Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          actions(context) {
+            calls.push(
+              context.session.recover({
+                refusedToken: 'access-token',
+                requestedAt: Date.now(),
+              }),
+            )
+            return {}
+          },
+          id: 'record',
+          setup(context) {
+            calls.push(
+              context.session.recover({
+                refusedToken: 'access-token',
+                requestedAt: Date.now(),
+              }),
+            )
+          },
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const results = await Promise.all(calls)
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "received": false,
+          "session": undefined,
+        },
+        {
+          "received": false,
+          "session": undefined,
+        },
+      ]
     `)
   })
 })

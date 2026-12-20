@@ -48,6 +48,8 @@ import * as Session from '../Session.js'
  * of a page load. It checks the callback's state, redeems its code once, and removes `code`, `iss`,
  * and `state` from the address bar. An app calls `session.get()` before any routing that reads the
  * URL. Without `code` or `state`, the app’s `error` and `guest` parameters load no redirect actions.
+ * A page other than a redirect URI keeps a `code` that it did not request, such as the callback of
+ * another provider, unless its `iss` names Tempo ID.
  *
  * @example
  * ```ts
@@ -290,9 +292,11 @@ export function redirect(options: redirect.Options = {}) {
         // returns to this page's origin. Any other value starts a new handoff.
         const url =
           Login.signInUrl(request?.signInUrl, {
+            chain: request?.chain,
             origin: window.location.origin,
           }) ??
           Login.url({
+            chain: request?.chain,
             returnTo: request?.returnTo ?? window.location.href,
             url: context.config.url,
           })
@@ -1387,6 +1391,12 @@ export declare namespace redirect {
 
   namespace login {
     type Options = {
+      /**
+       * The name of the chain that the sign-in creates an account on, such as `testnet`, which the
+       * page uses. Tempo ID offers a root account on that chain the upgrade to a configurable account.
+       * The URL of a new handoff and the accepted `signInUrl` both name it. Defaults to none.
+       */
+      chain?: string | undefined
       /**
        * The absolute URL that Tempo ID returns to after the sign-in, on an enabled first-party app's
        * origin. Defaults to the request's URL, or the page's.

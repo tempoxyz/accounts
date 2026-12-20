@@ -65,7 +65,6 @@ describe('dialog', () => {
       [
         {
           "limit": 10000000n,
-          "period": undefined,
           "token": "0x20C0000000000000000000000000000000000001",
         },
       ]

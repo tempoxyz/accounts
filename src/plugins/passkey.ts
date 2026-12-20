@@ -4,6 +4,7 @@
  */
 import * as Accounts from '../Accounts.js'
 import type * as PasskeyActions from '../actions/passkey.js'
+import * as Api from '../internal/Api.js'
 import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
@@ -268,6 +269,10 @@ export function passkey(options: passkey.Options = {}) {
          *   - `session_required`: The user is not signed in to Tempo ID. With `status` 0 and no
          *     request, the user signed out of the app with `signOut` without `everywhere`, or with
          *     `everywhere` and a rejection or a logout without an answer yet, and did not sign in again.
+         *   - `session_changed`: The browser's Tempo ID session is not the one that signed the app in,
+         *     such as after a sign-in of another user in another tab. The call throws after the
+         *     options request, before any prompt, so the passkey never belongs to another user. Sign
+         *     in again.
          *   - `passkey_limit`: The user holds 10 passkeys.
          *   - `passkey_register_not_permitted`: No app at the page's origin holds the
          *     `tempo-id:sign` scope.
@@ -311,12 +316,12 @@ export function passkey(options: passkey.Options = {}) {
          *   and the authenticator drops the new passkey. With `accessKey`, a sign-out that completes
          *   after the proof's assertion also throws it. Tempo ID then holds the passkey, and the call
          *   revokes the new tokens, so the user can sign in with the new passkey.
-         * @throws {Store.InvalidFileError} With `accessKey`, before any request, when the
-         *   `Store.file` file holds no valid JSON object. Remove the file, and sign in again.
-         * @throws {Error} With `accessKey`, before any request, with the store's error, when the
-         *   read of the store fails, such as for a database that does not respond. The store also
-         *   holds the session, so its save would fail after the creation prompt. A stored chain
-         *   selection that throws `Store.InvalidValueError` keeps the configured chain instead.
+         * @throws {Store.InvalidFileError} Before any request, when the `Store.file` file holds no
+         *   valid JSON object. Remove the file, and sign in again.
+         * @throws {Error} Before any request, with the store's error, when the read of the store
+         *   fails, such as for a database that does not respond. The store holds the session, whose
+         *   ID the options request names. A stored chain selection that throws
+         *   `Store.InvalidValueError` keeps the configured chain instead.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request.
@@ -359,9 +364,16 @@ export function passkey(options: passkey.Options = {}) {
                 )
           const loading = reading.then(() => undefined)
           const change = context.session.change({ loading })
-          const [signedOut, read] = await Promise.all([
+          // The stored session names the Tempo ID session that signed the app in. A new instance reads
+          // it beside the mark, so a call right after `Accounts.create` names it too.
+          const stored = context.session.load({ expired: 'keep' }).then(
+            () => undefined,
+            (error: unknown) => ({ error }),
+          )
+          const [signedOut, read, unread] = await Promise.all([
             context.session.signedOut(),
             reading,
+            stored,
           ])
           if (signedOut)
             throw new Accounts.RequestError({
@@ -371,6 +383,20 @@ export function passkey(options: passkey.Options = {}) {
               reason: 'session_required',
               status: 0,
             })
+          // Options without the session's ID accept any browser session, so a failed read throws.
+          if (unread) {
+            if (change.overtaken()) throw new Accounts.SupersededError()
+            throw unread.error
+          }
+
+          // The options name the Tempo ID session that signed the app in, so Tempo ID refuses them
+          // where another user's sign-in, such as in another tab, replaced the browser's session.
+          // `get` returns an expired session that `load` kept, and `renewing` one that an earlier
+          // load moved to renewal.
+          const accessToken = (
+            context.session.get() ?? context.session.renewing()
+          )?.accessToken
+          const sessionId = accessToken ? Api.sessionId(accessToken) : undefined
 
           // The type parameter follows the caller's parameters. The union narrows on `accessKey`.
           const input: passkey.register.Parameters = parameters
@@ -389,6 +415,7 @@ export function passkey(options: passkey.Options = {}) {
             return (await PasskeyActions.register(config, {
               ...input,
               ...ceremonies,
+              sessionId,
             }).catch(superseded)) as passkey.register.ReturnType<parameters>
           }
 
@@ -400,6 +427,7 @@ export function passkey(options: passkey.Options = {}) {
             return (await PasskeyActions.register(config, {
               ...rest,
               ...ceremonies,
+              sessionId,
             } as PasskeyActions.register.Options<undefined>).catch(
               superseded,
             )) as passkey.register.ReturnType<parameters>
@@ -416,6 +444,7 @@ export function passkey(options: passkey.Options = {}) {
             ...rest,
             accessKey,
             ...ceremonies,
+            sessionId,
           }).catch(change.fail)
           // The registration's response lists the new passkey's account, so the session holds it.
           const session = SignIn.toSession({
@@ -710,7 +739,9 @@ export function passkey(options: passkey.Options = {}) {
          *   this sign-in was pending, also after the email step. If a sign-out completes before
          *   the passkey prompt, the call shows no prompt. If it completes during the prompt, the
          *   call sends no assertion. A sign-in that starts before a sign-out empties the
-         *   session sends no request, and throws it once the session empties.
+         *   session sends no request until the session empties. It then throws for a sign-out
+         *   with `everywhere`, and continues after one without, unless another sign-out started
+         *   here, or another tab signed in or out, while it ran.
          * @throws {Store.InvalidFileError} Before any request, when the `Store.file` file holds no
          *   valid JSON object. Remove the file, and sign in again.
          * @throws {Error} Before any request, with the store's error, when the read of the store
@@ -757,9 +788,13 @@ export function passkey(options: passkey.Options = {}) {
             (error: unknown) => ({ error }),
           )
           const loading = reading.then(() => undefined)
-          const change = context.session.change({ loading })
-          // A sign-out that has not emptied the session yet overtakes the sign-in once it does, so the
-          // sign-in waits for that beside the read of the chain, and sends no options request in vain.
+          const change = context.session.change({
+            followsSignOut: true,
+            loading,
+          })
+          // A sign-out with `everywhere` that has not emptied the session yet overtakes the sign-in once
+          // it does, so the sign-in waits for any such sign-out beside the read of the chain, and sends
+          // no options request in vain.
           // The wait skips the sign-out's revocation and logout. Without such a sign-out, it ends at
           // once.
           const emptying = context.session.emptied()

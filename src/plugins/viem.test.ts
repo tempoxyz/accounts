@@ -12,6 +12,7 @@ import * as Os from 'node:os'
 import * as Path from 'node:path'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
+import { AbortController as NativeAbortController } from 'abort-controller'
 import { Address, Base64, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
@@ -1236,6 +1237,93 @@ describe('viem', () => {
         "KeyAlreadyRevoked": "Accounts.AccessKeyRequiredError",
         "KeyExpired": "Accounts.AccessKeyRequiredError",
         "KeyNotFound": "Accounts.AccessKeyRequiredError",
+      }
+    `)
+  })
+
+  test('pay sends one fill for a registered access key that the chain holds revoked, and no fallback reads of the nonce, the fees, or the gas', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const token = Tokens.ousd(4217).address
+    const store = Store.memory()
+    const accessKey = createAccessKey({
+      chainId: 4217,
+      limits: [{ limit: 100_000_000n, token }],
+      owner,
+    })
+    const address = KeyAuthorization.fromRpc(accessKey.keyAuthorization).address
+    const name = `tempo-id:registered:${JSON.stringify([4217, accessKey.account.toLowerCase(), address.toLowerCase()])}`
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'tempo-example-mobile',
+      plugins: [
+        viem({
+          // The node refuses each call of the access key, as Tempo's node refuses a revoked one.
+          transport: custom(
+            {
+              request(args) {
+                if (args.method === 'eth_chainId')
+                  return Promise.resolve('0x1079')
+                sent.push(args.method)
+                return Promise.reject(
+                  Object.assign(
+                    new Error(
+                      'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+                    ),
+                    { code: -32003 },
+                  ),
+                )
+              },
+            },
+            { retryCount: 0 },
+          ),
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    // An earlier transaction registered the access key, so the fill carries no key authorization.
+    const { keyAuthorizationManager } = accounts.viem
+      .account as Account.AccessKeyAccount
+    await keyAuthorizationManager!.remove({
+      accessKey: address,
+      address: accessKey.account,
+      chainId: 4217,
+    })
+    await expect.poll(() => store.getItem(name)).toBeDefined()
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: 'ousd',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
+
+    expect({ error, sent }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.AccessKeyRequiredError",
+        "sent": [
+          "eth_fillTransaction",
+        ],
       }
     `)
   })
@@ -3349,6 +3437,69 @@ describe('viem', () => {
           "eth_sendRawTransactionSync",
         ],
         "transaction": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      }
+    `)
+  })
+
+  test("sends a payment with React Native's AbortSignal, which has no `throwIfAborted` or `reason`, and rejects with an AbortError once it aborts", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [viem({ transport: payTransport({ sent, sponsored: true }) })],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    // React Native installs this polyfill as its global `AbortController`.
+    const signal = () =>
+      new NativeAbortController() as unknown as globalThis.AbortController
+    const [live, before] = [signal(), signal()]
+    before.abort()
+    const payment = {
+      amount: '1',
+      session,
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    } as const
+
+    const results = [
+      await accounts.pay({ ...payment, signal: live.signal }).then(
+        (result) => result.transaction,
+        (error: Error) => `${error.name}: ${error.message}`,
+      ),
+      await accounts.pay({ ...payment, signal: before.signal }).then(
+        (result) => result.transaction,
+        (error: Error) => `${error.name}: ${error.message}`,
+      ),
+    ]
+
+    expect({ results, sent }).toMatchInlineSnapshot(`
+      {
+        "results": [
+          "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "AbortError: The operation was aborted.",
+        ],
+        "sent": [
+          "eth_fillTransaction",
+          "eth_sendRawTransactionSync",
+          "feePayerSignature",
+        ],
       }
     `)
   })

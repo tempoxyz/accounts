@@ -481,6 +481,71 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
+  test('behavior: dpop with the store keeps one DPoP key across instances of the object, so a session that it bound refreshes after a restart', async () => {
+    const { result } = await run([
+      "const { dpop } = await import('../plugins/dpop.ts')",
+      "const Dpop = await import('../internal/Dpop.ts')",
+      "const { Base64 } = await import('ox')",
+      'const name = \'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\'',
+      'const requests = []',
+      '/** Returns an instance of the object on its storage, as each start of the object creates one. */',
+      'const start = async () => {',
+      '  const store = DurableObjectStore.create(this.ctx.storage)',
+      '  return Accounts.create({',
+      '    chain: 1337,',
+      "    clientId: 'https://app.example.com',",
+      '    async fetch(input) {',
+      '      requests.push(new URL(String(input)).pathname)',
+      "      return Response.json({ access_token: 'access-token-1', expires_in: 3600, refresh_token: 'refresh-token-1', token_type: 'DPoP' })",
+      '    },',
+      '    plugins: [await dpop({ store })],',
+      '    store,',
+      "    url: 'http://127.0.0.1:9',",
+      '  })',
+      '}',
+      'const first = await start()',
+      'const jkt = Dpop.thumbprint(first.config.dpop)',
+      'const payload = Base64.fromString(JSON.stringify({ cnf: { jkt }, exp: Math.floor(Date.now() / 1000) + 3600 }), { pad: false, url: true })',
+      'await first.config.store.setItem(name, {',
+      "  state: { session: Session.from({ accessToken: 'header.' + payload + '.signature', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+      '  version: 0,',
+      '})',
+      'const restarted = await start()',
+      'await restarted.session.get()',
+      'const refreshed = await restarted.session.refresh().then((session) => session?.refreshToken, (error) => error?.reason)',
+      'return Response.json({ lifetime: restarted.config.dpop.lifetime ?? null, refreshed, requests, same: Dpop.thumbprint(restarted.config.dpop) === jkt })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "lifetime": null,
+        "refreshed": "refresh-token-1",
+        "requests": [
+          "/oauth2/token",
+        ],
+        "same": true,
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: concurrent first calls of dpop with the store keep one DPoP key, which the next start of the object restores', async () => {
+    const { result } = await run([
+      "const { dpop } = await import('../plugins/dpop.ts')",
+      "const Dpop = await import('../internal/Dpop.ts')",
+      'const plugins = await Promise.all([dpop({ store }), dpop({ store })])',
+      'const [first, second] = plugins.map((plugin) => Dpop.thumbprint(plugin.config().dpop))',
+      'const restarted = await dpop({ store: DurableObjectStore.create(this.ctx.storage) })',
+      'return Response.json({ restored: Dpop.thumbprint(restarted.config().dpop) === first, same: second === first })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "restored": true,
+        "same": true,
+      }
+    `)
+  }, 30_000)
+
   test('behavior: session.refresh that Tempo ID refuses throws after one request', async () => {
     const { result } = await run([
       'const requests = []',

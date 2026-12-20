@@ -417,6 +417,8 @@ export declare namespace RequestError {
     | 'missing_key'
     | 'missing_permissions'
     | 'name_unavailable'
+    | 'open_app'
+    | 'organization_app_access_required'
     | 'organization_exists'
     | 'organization_has_providers'
     | 'organization_membership_required'
@@ -2510,6 +2512,7 @@ export function create<
       },
       name,
       reads: session.reads,
+      recover: (options) => recover(options),
       // A refresh after a refusal joins a refresh in progress, and `session.accessToken` joins it,
       // so the tokens rotate once. If the joined refresh resolves with the refused refresh token,
       // such as a margin refresh that returned stored tokens or a refresh that committed them
@@ -2561,19 +2564,6 @@ export function create<
       stored: session.stored,
       unmark: session.unmark,
     },
-  }
-
-  const namespaces: Record<string, unknown> = {}
-  for (const plugin of plugins) {
-    // An own property, so an ID such as `__proto__` names a namespace and sets no prototype.
-    if (plugin.actions)
-      Object.defineProperty(namespaces, plugin.id, {
-        configurable: true,
-        enumerable: true,
-        value: plugin.actions(context),
-        writable: true,
-      })
-    plugin.setup?.(context)
   }
 
   // The result of a refresh after a refusal: the session, and whether Tempo ID issued tokens to a
@@ -2981,9 +2971,18 @@ export function create<
       return promise
     }
     // A refresh whose request read the access token no earlier adopts only tokens that this
-    // request's refresh would adopt too, so the refusal joins it.
+    // request's refresh would adopt too, so the refusal joins it. Each entry reads later than the
+    // entries before it, so a binary search finds the first one, and a burst of refusals costs
+    // no scan of every entry.
     const entries = recovering.get(refusedToken) ?? []
-    const joined = entries.find((entry) => requestedAt <= entry.requestedAt)
+    let low = 0
+    let high = entries.length
+    while (low < high) {
+      const middle = (low + high) >>> 1
+      if (entries[middle]!.requestedAt < requestedAt) low = middle + 1
+      else high = middle
+    }
+    const joined = entries[low]
     if (joined) return joined.promise
     // The pending refresh can adopt tokens that another context received before this request read
     // its access token. After it, this refresh keeps the tokens that Tempo ID issued after the
@@ -3024,16 +3023,14 @@ export function create<
             if (accessToken === undefined) return followed
             const entry = { promise: followed, requestedAt: Date.now() }
             const remove = () => {
-              const rest = (recovering.get(accessToken) ?? []).filter(
-                (other) => other !== entry,
-              )
-              if (rest.length > 0) recovering.set(accessToken, rest)
-              else recovering.delete(accessToken)
+              const rest = recovering.get(accessToken) ?? []
+              const index = rest.indexOf(entry)
+              if (index !== -1) rest.splice(index, 1)
+              if (rest.length === 0) recovering.delete(accessToken)
             }
-            recovering.set(accessToken, [
-              ...(recovering.get(accessToken) ?? []),
-              entry,
-            ])
+            const list = recovering.get(accessToken) ?? []
+            list.push(entry)
+            recovering.set(accessToken, list)
             followed.then(remove, remove)
             return followed
           })
@@ -3045,14 +3042,31 @@ export function create<
         return result
       })
       .finally(() => {
-        const rest = (recovering.get(refusedToken) ?? []).filter(
-          (entry) => entry.promise !== promise,
-        )
-        if (rest.length > 0) recovering.set(refusedToken, rest)
-        else recovering.delete(refusedToken)
+        // An entry that awaits the entry before it settles after it, so the search ends at the first
+        // entry.
+        const rest = recovering.get(refusedToken) ?? []
+        const index = rest.findIndex((entry) => entry.promise === promise)
+        if (index !== -1) rest.splice(index, 1)
+        if (rest.length === 0) recovering.delete(refusedToken)
       })
-    recovering.set(refusedToken, [...entries, { promise, requestedAt }])
+    entries.push({ promise, requestedAt })
+    recovering.set(refusedToken, entries)
     return promise
+  }
+
+  // The plugins start after every member of `context` holds its value, so an `actions` or a
+  // `setup` callback that calls one, such as `session.recover`, reads no member before it.
+  const namespaces: Record<string, unknown> = {}
+  for (const plugin of plugins) {
+    // An own property, so an ID such as `__proto__` names a namespace and sets no prototype.
+    if (plugin.actions)
+      Object.defineProperty(namespaces, plugin.id, {
+        configurable: true,
+        enumerable: true,
+        value: plugin.actions(context),
+        writable: true,
+      })
+    plugin.setup?.(context)
   }
 
   /**

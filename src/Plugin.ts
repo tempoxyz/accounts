@@ -298,6 +298,30 @@ export type Context = {
      */
     reads: () => Promise<boolean>
     /**
+     * Refreshes the session's tokens after an API refused `refusedToken`, which its request read at
+     * `requestedAt`, as `session.fetch` does, and returns the session. The refresh sends no request
+     * if the store holds tokens received after `requestedAt`, such as from a refresh of another
+     * process. Tempo ID did not confirm the grant of those tokens since the refusal, so a caller
+     * that an API refuses again calls once more with `last`. Overlapping calls with one refused
+     * access token share one refresh. Rejects as `session.refresh` does.
+     */
+    recover: (options: {
+      /**
+       * Whether the refresh adopts no tokens that another context received before it, so Tempo ID
+       * checks the grant of the session. Defaults to `false`.
+       */
+      last?: boolean | undefined
+      /** The access token that the API refused. */
+      refusedToken: string
+      /** When the refused request read `refusedToken`, in milliseconds since the epoch. */
+      requestedAt: number
+    }) => Promise<{
+      /** Whether Tempo ID issued the tokens of `session` to this refresh, after the refusal. */
+      received: boolean
+      /** The session after the refresh. Absent without a session. */
+      session: Session.Any | undefined
+    }>
+    /**
      * Refreshes the session's tokens after Tempo ID refused its live access token, and returns the
      * session. The call joins a refresh in progress in the instance, which then sends no second
      * request, and `session.accessToken` joins this one. If a joined refresh resolves while the

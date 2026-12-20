@@ -4,6 +4,19 @@
  */
 import { RequestError } from '../Accounts.js'
 
+/**
+ * The reason of each refusal for an organization that Tempo ID returns to a callback as
+ * `access_denied` without a `reason`, by the start of its `error_description`.
+ */
+const organizationRefusals = [
+  ['Organization app access required: ', 'organization_app_access_required'],
+  ['Organization membership required: ', 'organization_membership_required'],
+  ['SSO required: ', 'sso_required'],
+] as const
+
+/** An organization ID, `org_` and 24 base62 characters, as a refusal's description names it. */
+const organizationId = /\borg_[0-9A-Za-z]{24}\b/
+
 /** The default port of each web scheme, which a WHATWG `URL` leaves out of the host. */
 const webPorts: Record<string, string> = { http: ':80', https: ':443' }
 
@@ -279,6 +292,11 @@ export declare namespace checkState {
  * `code` and status 0. Its message is the `error_description`, or without one, a message that states
  * the fault and the fix. A callback with `guest=1` and no `code` returns {@link guestSelected}.
  * Returns `undefined` for a callback without an `error`.
+ *
+ * A callback carries no `reason`. An `access_denied` whose description starts as a refusal of
+ * Tempo ID for an organization returns its `reason`: `organization_app_access_required`,
+ * `organization_membership_required`, or `sso_required`. It has the `field` `organization`, and
+ * `meta.organization` if the description names one. {@link denied} thus reads it as no user's denial.
  */
 export function error(url: URL, options: error.Options) {
   const code = parameter(url, { ...options, name: 'error' })
@@ -289,16 +307,38 @@ export function error(url: URL, options: error.Options) {
   )
     return guestSelected()
   if (!code) return undefined
+  const description = parameter(url, {
+    ...options,
+    name: 'error_description',
+  })
   return new RequestError({
     code,
     message:
-      parameter(url, { ...options, name: 'error_description' }) ??
+      description ??
       (Object.hasOwn(messages, code)
         ? messages[code as keyof typeof messages]
         : `Refused callback: \`${code}\`, without a description. Start the request again.`),
+    ...(code === 'access_denied' ? organizationRefusal(description) : {}),
     status: 0,
     uri: parameter(url, { ...options, name: 'error_uri' }),
   })
+}
+
+/**
+ * Returns the `field`, `meta`, and `reason` of a refusal of Tempo ID for an organization from the
+ * `error_description` of a callback's `access_denied`, or nothing for any other description.
+ */
+function organizationRefusal(description: string | undefined) {
+  const refusal = organizationRefusals.find(([prefix]) =>
+    description?.startsWith(prefix),
+  )
+  if (!refusal || !description) return {}
+  const organization = organizationId.exec(description)?.[0]
+  return {
+    field: 'organization',
+    ...(organization ? { meta: { organization } } : {}),
+    reason: refusal[1],
+  }
 }
 
 export declare namespace error {

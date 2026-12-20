@@ -15,8 +15,10 @@ import type * as Store from '../Store.js'
  * `lock` and a `connect` in memory: the instances on one store send one refresh, and a sign-out of
  * one empties the session of the others at once. The store sets `local`, since only the object
  * reads its storage, so an instance's `session.refresh` that Tempo ID refuses throws after one
- * request. A Durable Object's storage refuses a `CryptoKey`, so the store keeps a guest account's
- * key pair as a P256 private key. Create one store for each object, such as in a field of its class.
+ * request. The store sets `durable`, since the object's storage keeps each value after a restart of
+ * the object. A Durable Object's storage refuses a `CryptoKey`, so the store keeps a guest account's
+ * key pair as a P256 private key, and the `dpop` plugin its private key as a JWK. Create one store
+ * for each object, such as in a field of its class.
  *
  * @example
  * ```ts
@@ -97,6 +99,9 @@ export function create(storage: create.Storage): create.ReturnType {
     // compatibility date before 2025-05-05 has no `WeakRef`, so its instances read sign-outs from
     // the store instead.
     ...(typeof WeakRef === 'function' ? { connect } : {}),
+    // The object's storage keeps each value after a restart of the object, so the `dpop` plugin
+    // keeps its private key there, and the next start refreshes the session.
+    durable: true,
     async getItem(key) {
       const entry = await storage.get<Expiry.Entry<unknown>>(
         `${valuePrefix}${key}`,

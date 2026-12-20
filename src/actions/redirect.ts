@@ -38,7 +38,9 @@ import type {
  * failed removal rejects. It removes the callback parameters from the URL and keeps the app’s
  * `history.state`. A callback that denies the
  * redirect, such as `error=access_denied`, throws a `RequestError` with that `code` and status 0.
- * For an unsolicited code, cleanup keeps only the registered callback parameters present in the URL.
+ * For an unsolicited code at a redirect URI, also with a trailing slash, or with Tempo ID's `iss`,
+ * cleanup keeps only the registered callback parameters present in the URL. Another page keeps its
+ * own `code`, such as the callback of another provider.
  * A callback with stored state but no code, error, or guest selection throws a `RequestError` with
  * `invalid_request` and the `field` `code`. The result carries an access key when `start`
  * received `accessKey`.
@@ -71,11 +73,41 @@ export function complete(
     Verifier.issuerOf(auth),
     Verifier.resourcesOf(auth),
   ])
+  // An instance with another redirect URI or public issuer shares the owner's completion, and removes
+  // an unsolicited code at its own redirect URI, or with its own issuer's `iss`.
+  const instance = JSON.stringify([
+    owner,
+    auth.redirectUri ?? null,
+    Api.issuer(auth),
+  ])
   const store = DefaultStore.get(auth.store)!
   let results = completed.get(store)
   if (!results) completed.set(store, (results = new Map()))
+  const own = results.get(instance)
+  if (own) return own
   const pending = results.get(owner)
-  if (pending) return pending
+  if (pending) {
+    const result = pending.then((authorization) => {
+      // The instance that completed first leaves a code at a redirect URI other than its own. A
+      // navigation since then is a page that it did not read. A change of the fragment alone is not.
+      const url = new URL(window.location.href)
+      const redirectUri = auth.redirectUri ?? url.origin
+      if (
+        outcomes.get(pending)?.skipped ===
+          url.origin + url.pathname + url.search &&
+        url.searchParams.has('code') &&
+        returned(auth, url, [redirectUri])
+      )
+        clear(url, {
+          mine: false,
+          registered: new URL(redirectUri).searchParams,
+        })
+      return authorization
+    })
+    results.set(instance, result)
+    return result
+  }
+  const outcome: Outcome = {}
   const result = (async () => {
     const url = new URL(window.location.href)
     // The tab's ticket starts the code exchange before the store's first read, which waits behind
@@ -172,128 +204,27 @@ export function complete(
     // Each await below surfaces a failed removal. A removal that fails after a refused exchange
     // rejects into this handler, not unhandled.
     removed?.catch(() => undefined)
-    // The app keeps its own query and fragment, without the callback's parameters, which include the
-    // issuer's `iss` (RFC 9207). A code this page did not request is dropped too, since it redeems for
-    // whoever crafted its request. A page that is no callback of this page keeps its own `state` and
-    // `error` parameters.
-    const callback = [
-      'code',
-      'error',
-      'error_description',
-      'error_uri',
-      'guest',
-      'iss',
-      'state',
-    ]
-    if (mine || url.searchParams.has('code')) {
-      const clean = new URL(url)
-      // Count only registered values, in one pass over the incoming query.
-      const received = new Map<string, Map<string, number>>()
-      if (!mine) {
-        for (const [name, value] of registered) {
-          if (!callback.includes(name)) continue
-          const counts = received.get(name)
-          if (counts) counts.set(value, 0)
-          else received.set(name, new Map([[value, 0]]))
-        }
-        if (received.size > 0)
-          for (const [name, value] of url.searchParams) {
-            const counts = received.get(name)
-            if (!counts) continue
-            const count = counts.get(value)
-            if (count !== undefined) counts.set(value, count + 1)
-          }
-      }
-      for (const name of callback) {
-        clean.searchParams.delete(name)
-        const counts = received.get(name)
-        for (const value of registered.getAll(name)) {
-          // An issuer can replace a registered value. On an unsolicited return, restore
-          // at most the number of copies of each registered value the page received.
-          if (counts) {
-            const count = counts.get(value)
-            if (!count) continue
-            counts.set(value, count - 1)
-          }
-          clean.searchParams.append(name, value)
-        }
-      }
-      const path = clean.pathname + clean.search + clean.hash
+    // Tempo ID returns only to a redirect URI, so a code on another page is the app's own, such as the
+    // callback of another provider. The ticket of an abandoned redirect can name another redirect URI
+    // than the instance's own, so both count.
+    if (
+      mine ||
+      (url.searchParams.has('code') &&
+        returned(auth, url, [
+          ticket?.redirectUri,
+          auth.redirectUri ?? url.origin,
+        ]))
+    ) {
       try {
-        let state: unknown = window.history.state
-        // The Pages Router replays both URLs on Back. Its internal route can differ from the visible path.
-        if (
-          state &&
-          typeof state === 'object' &&
-          '__N' in state &&
-          state.__N === true
-        ) {
-          let route = clean
-          if ('url' in state && typeof state.url === 'string') {
-            try {
-              route = new URL(state.url, url)
-            } catch {
-              // An unusable internal route falls back to the clean visible URL.
-            }
-          }
-          if (route !== clean) {
-            for (const name of callback) {
-              // Only remove values the visible URL lost. Rewrites can add their own route parameters.
-              const removed = new Map<string, number>()
-              for (const value of url.searchParams.getAll(name))
-                removed.set(value, (removed.get(value) ?? 0) + 1)
-              const kept = new Map<string, number>()
-              for (const value of clean.searchParams.getAll(name)) {
-                kept.set(value, (kept.get(value) ?? 0) + 1)
-                const n = removed.get(value)
-                if (n === 1) removed.delete(value)
-                else if (n) removed.set(value, n - 1)
-              }
-              if (!removed.size) continue
-              const values = route.searchParams.getAll(name)
-              route.searchParams.delete(name)
-              for (const value of values) {
-                // A rewrite can repeat a callback value. Keep only its registered copies.
-                if (removed.has(value)) {
-                  const n = kept.get(value)
-                  if (!n) continue
-                  kept.set(value, n - 1)
-                }
-                route.searchParams.append(name, value)
-              }
-            }
-          }
-          state = {
-            ...state,
-            as: path,
-            url: route.pathname + route.search + route.hash,
-          }
-        }
-        // The App Router treats its own state as an internal update. Let it adopt the URL first.
-        const appRouter =
-          state &&
-          typeof state === 'object' &&
-          '__NA' in state &&
-          state.__NA === true
-        if (appRouter) window.history.replaceState(null, '', path)
-        try {
-          window.history.replaceState(state, '', path)
-        } catch (error) {
-          // Once the URL is clean, restoring custom fields is best effort.
-          if (!appRouter) {
-            // Same-origin code can mutate the in-memory state after the browser stored its copy.
-            if (
-              !(error instanceof DOMException) ||
-              error.name !== 'DataCloneError'
-            )
-              throw error
-            window.history.replaceState(null, '', path)
-          }
-        }
+        clear(url, { mine, registered })
       } catch (error) {
         await discard(auth, early)
         throw error
       }
+    } else {
+      // An instance that shares this completion, with another redirect URI, removes the code at its
+      // own redirect URI.
+      outcome.skipped = url.origin + url.pathname + url.search
     }
 
     // A denial of this page's redirect throws, so the app never mistakes it for a page load
@@ -383,7 +314,9 @@ export function complete(
       SignIn.markSilentResult(authorization, { signedOut: await signedOut })
     return authorization
   })()
+  outcomes.set(result, outcome)
   results.set(owner, result)
+  results.set(instance, result)
   return result
 }
 
@@ -485,7 +418,8 @@ export declare namespace createUrl {
     /**
      * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
      * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
-     * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+     * `openid` scope. A user who is not a member returns with `access_denied` and the reason
+     * `organization_membership_required`.
      *
      * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
      * `organization_membership_required`.
@@ -1249,6 +1183,152 @@ function exclusive<value>(
 }
 
 /**
+ * Removes the callback's parameters from the address bar, which include the issuer's `iss` (RFC 9207),
+ * and keeps the app's own query, fragment, and `history.state`. A code that this page did not request
+ * is removed too, since it redeems for whoever crafted its request. For such a code, `mine` is
+ * `false`, and only the `registered` parameters of the redirect URI that the URL holds stay.
+ */
+function clear(
+  url: URL,
+  options: { mine: boolean; registered: URLSearchParams },
+) {
+  const { mine, registered } = options
+  const callback = [
+    'code',
+    'error',
+    'error_description',
+    'error_uri',
+    'guest',
+    'iss',
+    'state',
+  ]
+  const clean = new URL(url)
+  // Count only registered values, in one pass over the incoming query.
+  const received = new Map<string, Map<string, number>>()
+  if (!mine) {
+    for (const [name, value] of registered) {
+      if (!callback.includes(name)) continue
+      const counts = received.get(name)
+      if (counts) counts.set(value, 0)
+      else received.set(name, new Map([[value, 0]]))
+    }
+    if (received.size > 0)
+      for (const [name, value] of url.searchParams) {
+        const counts = received.get(name)
+        if (!counts) continue
+        const count = counts.get(value)
+        if (count !== undefined) counts.set(value, count + 1)
+      }
+  }
+  for (const name of callback) {
+    clean.searchParams.delete(name)
+    const counts = received.get(name)
+    for (const value of registered.getAll(name)) {
+      // An issuer can replace a registered value. On an unsolicited return, restore
+      // at most the number of copies of each registered value the page received.
+      if (counts) {
+        const count = counts.get(value)
+        if (!count) continue
+        counts.set(value, count - 1)
+      }
+      clean.searchParams.append(name, value)
+    }
+  }
+  const path = clean.pathname + clean.search + clean.hash
+  let state: unknown = window.history.state
+  // The Pages Router replays both URLs on Back. Its internal route can differ from the visible path.
+  if (
+    state &&
+    typeof state === 'object' &&
+    '__N' in state &&
+    state.__N === true
+  ) {
+    let route = clean
+    if ('url' in state && typeof state.url === 'string') {
+      try {
+        route = new URL(state.url, url)
+      } catch {
+        // An unusable internal route falls back to the clean visible URL.
+      }
+    }
+    if (route !== clean) {
+      for (const name of callback) {
+        // Only remove values the visible URL lost. Rewrites can add their own route parameters.
+        const removed = new Map<string, number>()
+        for (const value of url.searchParams.getAll(name))
+          removed.set(value, (removed.get(value) ?? 0) + 1)
+        const kept = new Map<string, number>()
+        for (const value of clean.searchParams.getAll(name)) {
+          kept.set(value, (kept.get(value) ?? 0) + 1)
+          const n = removed.get(value)
+          if (n === 1) removed.delete(value)
+          else if (n) removed.set(value, n - 1)
+        }
+        if (!removed.size) continue
+        const values = route.searchParams.getAll(name)
+        route.searchParams.delete(name)
+        for (const value of values) {
+          // A rewrite can repeat a callback value. Keep only its registered copies.
+          if (removed.has(value)) {
+            const n = kept.get(value)
+            if (!n) continue
+            kept.set(value, n - 1)
+          }
+          route.searchParams.append(name, value)
+        }
+      }
+    }
+    state = {
+      ...state,
+      as: path,
+      url: route.pathname + route.search + route.hash,
+    }
+  }
+  // The App Router treats its own state as an internal update. Let it adopt the URL first.
+  const appRouter =
+    state && typeof state === 'object' && '__NA' in state && state.__NA === true
+  if (appRouter) window.history.replaceState(null, '', path)
+  try {
+    window.history.replaceState(state, '', path)
+  } catch (error) {
+    // Once the URL is clean, restoring custom fields is best effort.
+    if (!appRouter) {
+      // Same-origin code can mutate the in-memory state after the browser stored its copy.
+      if (!(error instanceof DOMException) || error.name !== 'DataCloneError')
+        throw error
+      window.history.replaceState(null, '', path)
+    }
+  }
+}
+
+/**
+ * Returns whether `url` is a page that Tempo ID returns to: one of `redirectUris`, also with one
+ * trailing slash, or a page whose `iss` names the instance's issuer, such as the per-request redirect
+ * URI of a popup.
+ */
+function returned(
+  auth: Config,
+  url: URL,
+  redirectUris: readonly (string | undefined)[],
+) {
+  const issuer = Api.issuer(auth)
+  if (
+    url.searchParams
+      .getAll('iss')
+      .some((iss) => URL.canParse(iss) && new URL(iss).origin === issuer)
+  )
+    return true
+  // One trailing slash, which a host adds, counts, in constant time for any path.
+  const trim = (path: string) => (path.endsWith('/') ? path.slice(0, -1) : path)
+  const path = trim(url.pathname)
+  return redirectUris.some((redirectUri) => {
+    if (redirectUri === undefined) return false
+    const target = new URL(redirectUri)
+    return target.origin === url.origin && trim(target.pathname) === path
+  })
+}
+
+/**
  * The redirect this page load returns from, for each store, app, configured chain, Tempo ID
  * deployment, and configured resources, so its code is redeemed once, and only by an instance that
  * started it, also after `switchChain`.
@@ -1257,6 +1337,19 @@ const completed = new WeakMap<
   object,
   Map<string, Promise<complete.ReturnType>>
 >()
+
+/** What a completion did, which an instance that shares it reads. */
+type Outcome = {
+  /**
+   * The URL, without its fragment, that the completion left as it was, since the page is none of its
+   * redirect URIs. Absent after a cleanup, and for the redirect of another app's instance, whose
+   * callback stays.
+   */
+  skipped?: string | undefined
+}
+
+/** The outcome of each completion. */
+const outcomes = new WeakMap<Promise<complete.ReturnType>, Outcome>()
 
 /**
  * The index rows that each store's `start` calls wrote in this page, so a write of the index keeps

@@ -22,11 +22,13 @@ import { KeyAuthorization, TempoAddress, TxEnvelopeTempo } from 'ox/tempo'
 import {
   createClient,
   custom,
+  decodeFunctionData,
   encodeAbiParameters,
   encodeErrorResult,
   encodeEventTopics,
   encodeFunctionResult,
   http,
+  RpcRequestError,
   type Transport,
   zeroAddress,
 } from 'viem'
@@ -44,7 +46,13 @@ import { device } from '../plugins/device.js'
 import { viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
-import { ChainError, LimitError, MaxAmountRequiredError, mpp } from './index.js'
+import {
+  BalanceError,
+  ChainError,
+  LimitError,
+  MaxAmountRequiredError,
+  mpp,
+} from './index.js'
 
 describe('mpp', () => {
   test.each([
@@ -220,6 +228,69 @@ describe('mpp', () => {
       expect(credentials).toEqual([false])
     },
   )
+
+  test('sends one fill for a charge of an access key that the chain holds revoked, and no fallback reads of the nonce, the fees, or the gas', async () => {
+    const sent: string[] = []
+    // The node refuses each call of the access key, as Tempo's node refuses a revoked one.
+    const transport = custom(
+      {
+        request(request: { method: string }) {
+          if (request.method === 'eth_chainId') return Promise.resolve('0xa5bf')
+          sent.push(request.method)
+          return Promise.reject(
+            Object.assign(
+              new Error(
+                'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+              ),
+              { code: -32003 },
+            ),
+          )
+        },
+      },
+      { retryCount: 0 },
+    )
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'revoked',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: { session: session({ expiry: 86_400 }) },
+      version: 0,
+    })
+    const accounts = instance({
+      fetch: () =>
+        Promise.resolve(
+          new Response(null, {
+            headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+            status: 402,
+          }),
+        ),
+      store,
+      transport,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .fetch('https://mpp.test/paid')
+      .catch((error: unknown) => (error as Error).name)
+
+    expect({ error, sent }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.AccessKeyRequiredError",
+        "sent": [
+          "eth_fillTransaction",
+        ],
+      }
+    `)
+  })
 
   test.each(['fixed', 'instance'] as const)(
     'refuses a request of a session manager of the %s session with Accounts.AccessKeyRequiredError once the chain holds its access key revoked',
@@ -1000,6 +1071,119 @@ describe('mpp', () => {
     await expect(stream[Symbol.asyncIterator]().next()).rejects.toBeInstanceOf(
       ChainError,
     )
+  })
+
+  test('rejects the iteration of a stream with mpp.BalanceError for an automatic top-up whose deposit the node refuses for the balance', async () => {
+    const held = session({ expiry: 3600 })
+    const chainId = 42431
+    const escrow = Tip1034.Precompile.Protocol.tip20ChannelEscrow
+    const token = '0x20c0000000000000000000000000000000000000'
+    const descriptor = {
+      authorizedSigner: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: held.accessKey!.privateKey! }),
+      ),
+      expiringNonceHash: Bytes.toHex(Bytes.random(32)),
+      operator: '0x0000000000000000000000000000000000000000',
+      payee: '0x00000000000000000000000000000000000000aa',
+      payer: held.accessKey!.account,
+      salt: Bytes.toHex(Bytes.random(32)),
+      token,
+    } as const
+    const channelId = Tip1034.Precompile.Channel.computeId({
+      ...descriptor,
+      chainId,
+      escrow,
+    })
+    const channelStore = Tip1034.Client.createChannelStore()
+    await channelStore.set({
+      chainId,
+      channelId,
+      cumulativeAmount: 0n,
+      deposit: 10_000_000n,
+      descriptor,
+      escrow,
+      opened: true,
+      origin: 'https://mpp.test',
+    })
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'stream',
+      realm: 'mpp.test',
+      request: {
+        amount: '1',
+        chainId,
+        currency: token,
+        decimals: 6,
+        recipient: descriptor.payee,
+        sessionProtocol: 'v2',
+        unitType: 'chunk',
+      },
+    })
+    // The endpoint asks for a voucher above the channel's deposit, so the manager tops it up.
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!new Request(input, init).headers.has('authorization'))
+        return new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+          status: 402,
+        })
+      return new Response(
+        Tip1034.Precompile.Protocol.formatNeedVoucherEvent({
+          acceptedCumulative: '0',
+          channelId,
+          deposit: '10000000',
+          requiredCumulative: '20000000',
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      )
+    }) as typeof globalThis.fetch
+    // The node refuses the top-up's fill: the account holds 0.25 of the 10 that it deposits.
+    const methods: string[] = []
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          methods.push(request.method)
+          if (request.method !== 'eth_fillTransaction')
+            throw new Error(`The node does not answer ${request.method}.`)
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [250_000n, 10_000_000n, token],
+                errorName: 'InsufficientBalance',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const manager = instance({ fetch, transport })
+      .mpp({ session: held })
+      .session({ channelStore })
+
+    const stream = await manager.sse('https://mpp.test/stream')
+    const error = await stream[Symbol.asyncIterator]()
+      .next()
+      .catch((error: unknown) => error)
+
+    expect({
+      amount: (error as BalanceError).amount,
+      error: error instanceof BalanceError,
+      methods,
+    }).toMatchInlineSnapshot(`
+      {
+        "amount": "9.75",
+        "error": true,
+        "methods": [
+          "eth_fillTransaction",
+        ],
+      }
+    `)
   })
 
   test("reads only the fixed session's active registration mark from the store of `backend({ store })` without the `viem` plugin", async () => {
@@ -2222,6 +2406,76 @@ describe('mpp', () => {
     `)
   })
 
+  test("rejects an MCP tool call with an AbortError once its signal without `throwIfAborted` or `reason` aborts during the charge's preparation", async () => {
+    // React Native installs this polyfill as its global `AbortController`.
+    const controller =
+      new NativeAbortController() as unknown as globalThis.AbortController
+    const events: string[] = []
+    // The node aborts the call at the first read of the charge's preparation.
+    const transport = custom({
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string }) {
+        if (!controller.signal.aborted) {
+          events.push(`abort at ${request.method}`)
+          controller.abort()
+        }
+        throw new Error(`The node does not answer ${request.method}.`)
+      },
+    })
+    const store = Store.memory()
+    const accounts = instance({ store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'charge',
+      realm: 'mcp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    // The tool answers each call without a credential with a charge of 0.01.
+    const client = {
+      callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+        if (params._meta?.['org.paymentauth/credential'] !== undefined) {
+          events.push('paid call')
+          return Promise.resolve({ content: [] })
+        }
+        events.push('payment required')
+        return Promise.reject(
+          Object.assign(new Error('Payment Required'), {
+            code: -32042,
+            data: { challenges: [challenge] },
+          }),
+        )
+      },
+    }
+
+    const error = await accounts
+      .mpp()
+      .mcp(client)
+      .callTool({ arguments: {}, name: 'fortune' }, undefined, {
+        signal: controller.signal,
+      })
+      .catch((error: unknown) => error)
+
+    expect({ error, events }).toMatchInlineSnapshot(`
+      {
+        "error": [AbortError: The operation was aborted.],
+        "events": [
+          "payment required",
+          "abort at eth_fillTransaction",
+        ],
+      }
+    `)
+  })
+
   test("signs and sends no charge of a request in `push` mode once the request's signal aborts during the charge's preparation", async () => {
     const controller = new AbortController()
     const events: string[] = []
@@ -2279,6 +2533,47 @@ describe('mpp', () => {
         "events": [
           "abort at eth_fillTransaction",
         ],
+      }
+    `)
+  })
+
+  test('rejects a charge with an AbortError, and sends no credential, once its signal without `throwIfAborted` or `reason` aborts at the challenge', async () => {
+    // React Native installs this polyfill as its global `AbortController`.
+    const controller =
+      new NativeAbortController() as unknown as globalThis.AbortController
+    const endpoint = server({ amount: '0.01' })
+    const store = Store.memory()
+    // Node's `Request` takes only its own `AbortSignal`, so the endpoint drops the polyfill's. The
+    // request aborts once the endpoint answers it with the challenge.
+    const accounts = instance({
+      fetch: (async (input, init) => {
+        const response = await endpoint.fetch(input, { ...init, signal: null })
+        if (response.status === 402) controller.abort()
+        return response
+      }) as typeof globalThis.fetch,
+      store,
+      transport: fill(),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .mpp()
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect({
+      credentials: endpoint.credentials,
+      error,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [AbortError: The operation was aborted.],
       }
     `)
   })
@@ -3142,6 +3437,517 @@ describe('mpp', () => {
         ],
         "error": true,
         "message": "The charge is on chain 4217, but the payer acts on chain 42431. Pay on chain 42431.",
+      }
+    `)
+  })
+
+  test('rejects a charge of a fixed session that the node refuses for a low balance with mpp.BalanceError, which names the amount and the token that the account lacks', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const methods: string[] = []
+    // The node refuses the charge's fill: the account holds 0.25 of the 0.5 that the charge costs.
+    const transport = custom({
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string }) {
+        methods.push(request.method)
+        throw new RpcRequestError({
+          body: request,
+          error: {
+            code: 3,
+            data: encodeErrorResult({
+              abi: Abis.tip20,
+              args: [250_000n, 500_000n, token],
+              errorName: 'InsufficientBalance',
+            }),
+            message: 'execution reverted',
+          },
+          url: 'http://127.0.0.1:9',
+        })
+      },
+    })
+    const endpoint = server({ amount: '0.5' })
+
+    const error = await instance({ fetch: endpoint.fetch, transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect({
+      amount: (error as BalanceError).amount,
+      cause: (error as Error).cause instanceof Error,
+      credentials: endpoint.credentials,
+      error: error instanceof BalanceError,
+      message: (error as Error).message,
+      methods,
+      token: (error as BalanceError).token,
+    }).toMatchInlineSnapshot(`
+      {
+        "amount": "0.25",
+        "cause": true,
+        "credentials": [
+          false,
+        ],
+        "error": true,
+        "message": "The Tempo Account holds 0.25 less of the token 0x20C0000000000000000000000000000000000000 than the payment costs. Deposit 0.25 of the token.",
+        "methods": [
+          "eth_fillTransaction",
+        ],
+        "token": "0x20C0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test.each([
+    // The recipient's transfer of 0.75 is the first that 0.25 does not cover.
+    { balance: 250_000n, expected: '1.25', splits: ['0.25', '0.5'] },
+    // The transfers of 0.75 and 0.25 leave nothing for the split of 0.5.
+    { balance: 1_000_000n, expected: '0.5', splits: ['0.25', '0.5'] },
+    // The recipient's transfer of 0.5 leaves 0.25 for the first split of 0.5. Each transfer is 0.5,
+    // so the payer reads the balance.
+    { balance: 750_000n, expected: '0.75', splits: ['0.5', '0.5'] },
+    // A deposit arrives before the read, so the read selects no transfer, and the amount covers the
+    // whole charge from the lowest balance that the refusal admits.
+    {
+      balance: 750_000n,
+      expected: '1.25',
+      read: 2_000_000n,
+      splits: ['0.5', '0.5'],
+    },
+  ] as {
+    balance: bigint
+    expected: string
+    read?: bigint
+    splits: string[]
+  }[])(
+    'rejects a charge with splits of $splits that a balance of $balance does not cover with mpp.BalanceError, whose amount is what the whole charge lacks',
+    async ({ balance, expected, read = balance, splits }) => {
+      const token = '0x20c0000000000000000000000000000000000000'
+      // The node runs the transaction's transfers in order, and refuses the fill at the first one
+      // that the rest of the balance does not cover, as a TIP-20 transfer does.
+      const transport = custom(
+        {
+          // oxlint-disable-next-line typescript/require-await
+          async request(request: { method: string; params?: unknown }) {
+            if (request.method === 'eth_call')
+              return encodeFunctionResult({
+                abi: Abis.tip20,
+                functionName: 'balanceOf',
+                result: read,
+              })
+            if (request.method !== 'eth_fillTransaction')
+              throw new Error(`The node does not answer ${request.method}.`)
+            const [tx] = request.params as [{ calls: { data: Hex.Hex }[] }]
+            let available = balance
+            for (const call of tx.calls) {
+              const { args } = decodeFunctionData({
+                abi: Abis.tip20,
+                data: call.data,
+              })
+              const amount = args[1] as bigint
+              if (amount > available)
+                throw new RpcRequestError({
+                  body: request,
+                  error: {
+                    code: 3,
+                    data: encodeErrorResult({
+                      abi: Abis.tip20,
+                      args: [available, amount, token],
+                      errorName: 'InsufficientBalance',
+                    }),
+                    message: 'execution reverted',
+                  },
+                  url: 'http://127.0.0.1:9',
+                })
+              available -= amount
+            }
+            throw new Error('The balance covers the charge.')
+          },
+        },
+        { retryCount: 0 },
+      )
+      const recipient = (byte: string) => `0x${byte.repeat(20)}` as const
+      const challenge = Challenge.fromMethod(Methods.charge, {
+        id: 'splits',
+        realm: 'mpp.test',
+        request: {
+          amount: '1.5',
+          chainId: 42431,
+          currency: token,
+          decimals: 6,
+          recipient: recipient('aa'),
+          splits: splits.map((amount, index) => ({
+            amount,
+            recipient: recipient(['bb', 'cc'][index]!),
+          })),
+        },
+      })
+      // oxlint-disable-next-line typescript/require-await
+      const fetch = (async () =>
+        new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+          status: 402,
+        })) as typeof globalThis.fetch
+
+      const error = await instance({ fetch, transport })
+        .mpp({ session: session({ expiry: 3600 }) })
+        .fetch('http://mpp.test/fortune')
+        .catch((error: unknown) => error)
+
+      expect(error).toBeInstanceOf(BalanceError)
+      expect((error as BalanceError).amount).toBe(expected)
+    },
+  )
+
+  test("rejects a charge with splits with the signal's reason for an abort during the read of the balance", async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const controller = new AbortController()
+    const reason = new Error('The request was cancelled.')
+    // The node refuses the first split of 0.5, and the request aborts during the read of the balance.
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          if (request.method === 'eth_call') {
+            controller.abort(reason)
+            return encodeFunctionResult({
+              abi: Abis.tip20,
+              functionName: 'balanceOf',
+              result: 750_000n,
+            })
+          }
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [250_000n, 500_000n, token],
+                errorName: 'InsufficientBalance',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'splits',
+      realm: 'mpp.test',
+      request: {
+        amount: '1.5',
+        chainId: 42431,
+        currency: token,
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        splits: [
+          {
+            amount: '0.5',
+            recipient: '0x00000000000000000000000000000000000000bb',
+          },
+          {
+            amount: '0.5',
+            recipient: '0x00000000000000000000000000000000000000cc',
+          },
+        ],
+      },
+    })
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async () =>
+      new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      })) as typeof globalThis.fetch
+
+    const error = await instance({ fetch, transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error).toBe(reason)
+  })
+
+  test.each([
+    {
+      args: [0n, 500_000n, '0x20c0000000000000000000000000000000000001'],
+      name: 'another token than the currency',
+    },
+    {
+      args: [
+        0n,
+        1_000_000_000_000n,
+        '0x20c0000000000000000000000000000000000000',
+      ],
+      name: 'an amount of no transfer of the charge',
+    },
+  ] as const)(
+    "rejects a charge with the node's own refusal, not mpp.BalanceError, for a balance refusal of $name",
+    async ({ args }) => {
+      const transport = custom(
+        {
+          // oxlint-disable-next-line typescript/require-await
+          async request(request: { method: string }) {
+            throw new RpcRequestError({
+              body: request,
+              error: {
+                code: 3,
+                data: encodeErrorResult({
+                  abi: Abis.tip20,
+                  args,
+                  errorName: 'InsufficientBalance',
+                }),
+                message: 'execution reverted',
+              },
+              url: 'http://127.0.0.1:9',
+            })
+          },
+        },
+        { retryCount: 0 },
+      )
+      const endpoint = server({ amount: '0.5' })
+
+      const error = await instance({ fetch: endpoint.fetch, transport })
+        .mpp({ session: session({ expiry: 3600 }) })
+        .fetch('http://mpp.test/fortune')
+        .catch((error: unknown) => error)
+
+      expect({
+        error: (error as Error).name,
+        sent: endpoint.credentials,
+      }).toMatchInlineSnapshot(`
+        {
+          "error": "TransactionExecutionError",
+          "sent": [
+            false,
+          ],
+        }
+      `)
+    },
+  )
+
+  test("rejects a charge in a currency that is no TIP-20 token with the node's own refusal, not mpp.BalanceError, for the currency's balance refusal", async () => {
+    // The endpoint names a contract as the currency, whose revert data names itself and any amount.
+    const currency = '0x1111111111111111111111111111111111111111'
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [0n, 10_000n, currency],
+                errorName: 'InsufficientBalance',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'contract',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency,
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async () =>
+      new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      })) as typeof globalThis.fetch
+
+    const error = await instance({ fetch, transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect((error as Error).name).toMatchInlineSnapshot(
+      `"TransactionExecutionError"`,
+    )
+  })
+
+  test("rejects a charge with the endpoint's error, not mpp.BalanceError, for an error of the endpoint that holds a balance refusal's data", async () => {
+    const data = encodeErrorResult({
+      abi: Abis.tip20,
+      args: [0n, 10_000n, '0x20c0000000000000000000000000000000000000'],
+      errorName: 'InsufficientBalance',
+    })
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'endpoint',
+      realm: 'mpp.test',
+      request: {
+        amount: '10000',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    const refusal = Object.assign(new Error('The endpoint failed.'), { data })
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new Request(input, init).headers.has('authorization')) throw refusal
+      return new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      })
+    }) as typeof globalThis.fetch
+
+    const error = await instance({ fetch, transport: fill() })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect(error).toBe(refusal)
+  })
+
+  test("rejects a charge of a fixed session that aborts during the node's balance refusal with the signal's reason", async () => {
+    const controller = new AbortController()
+    let reason: unknown
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          reason = new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [
+                  250_000n,
+                  500_000n,
+                  '0x20c0000000000000000000000000000000000000',
+                ],
+                errorName: 'InsufficientBalance',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+          controller.abort(reason)
+          throw reason
+        },
+      },
+      { retryCount: 0 },
+    )
+    const endpoint = server({ amount: '0.5' })
+
+    const error = await instance({ fetch: endpoint.fetch, transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error).toBe(reason)
+  })
+
+  test("rejects a charge with RetryClosedError of kind 'balance', not mpp.BalanceError, once the user denies the device code of its deposit", async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    // The node refuses each fill for the balance of the token, and reports a zero balance on reads.
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          if (request.method === 'eth_call') return `0x${'00'.repeat(32)}`
+          if (request.method !== 'eth_fillTransaction')
+            throw new Error(`The node does not answer ${request.method}.`)
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [0n, 500_000n, token],
+                errorName: 'InsufficientBalance',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    // Tempo ID issues a device code, and the user denies it.
+    const tempoId = Http.createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(request.url === '/device/code' ? 200 : 400, {
+          'Content-Type': 'application/json',
+        })
+        response.end(
+          JSON.stringify(
+            request.url === '/device/code'
+              ? {
+                  device_code: 'device_1',
+                  expires_in: 60,
+                  interval: 0.01,
+                  user_code: 'ABCD-EFGH',
+                  verification_uri: 'https://id.tempo.xyz/device',
+                }
+              : { error: 'access_denied' },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as Net.AddressInfo).port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`,
+      {
+        state: {
+          session: session({
+            expiry: 3600,
+            limits: [{ limit: 10_000_000n, token }],
+          }),
+        },
+        version: 0,
+      },
+    )
+    const endpoint = server({ amount: '0.5' })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        viem({ transport }),
+        device({ onCode: () => {} }),
+        mpp({ fetch: endpoint.fetch }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .fetch('http://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect({
+      cause: ((error as Error).cause as Error | undefined)?.name,
+      kind: (error as { kind?: unknown }).kind,
+      name: (error as Error).name,
+    }).toMatchInlineSnapshot(`
+      {
+        "cause": "mpp.BalanceError",
+        "kind": "balance",
+        "name": "Plugins.viem.RetryClosedError",
       }
     `)
   })
@@ -4390,6 +5196,829 @@ describe('mpp', () => {
           ],
           "status": 200,
         },
+      }
+    `)
+  })
+
+  test('adopts the tokens of another process on `Store.file` from `fetch` to an origin of `identity.scope` that refuses the access token, as `session.fetch` does', async () => {
+    // Runs a request whose refusal arrives after another instance on the same file refreshed the
+    // tokens, as a CLI does beside a server on the user's file.
+    async function run(caller: 'mpp' | 'session') {
+      const requests: string[] = []
+      let origin = ''
+      let version = 1
+      let other: (() => Promise<unknown>) | undefined
+      const token = (version: number) =>
+        [
+          { alg: 'RS256', typ: 'at+jwt' },
+          {
+            aud: [origin],
+            exp: Math.floor(Date.now() / 1000) + 3600,
+            iss: origin,
+            sub: 'user_1',
+            version,
+          },
+        ]
+          .map((part) =>
+            Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+          )
+          .concat('signature')
+          .join('.')
+      const server = Http.createServer((request, response) => {
+        const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+        if (pathname === '/oauth2/token') {
+          version++
+          requests.push(`POST /oauth2/token -> token ${version}`)
+          response.setHeader('content-type', 'application/json')
+          return response.end(
+            JSON.stringify({
+              access_token: token(version),
+              expires_in: 3600,
+              refresh_token: `refresh-token-${version}`,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        const sent = JSON.parse(
+          Base64.toString(
+            request.headers.authorization?.split(' ')[1]?.split('.')[1] ?? '',
+          ),
+        ) as { version: number }
+        requests.push(`${request.method} ${pathname} token ${sent.version}`)
+        if (sent.version !== 1) return response.end('notes')
+        // The other process refreshes before the API answers the refusal.
+        const refreshing = other ?? (() => Promise.resolve())
+        other = undefined
+        // The callback of the server returns nothing, so the answer follows the refresh.
+        void refreshing().then(() => {
+          response.writeHead(401, {
+            'www-authenticate': 'Bearer error="invalid_token"',
+          })
+          response.end()
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+      onTestFinished(
+        () => new Promise<void>((resolve) => server.close(() => resolve())),
+      )
+      const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+      onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+      const path = Path.join(directory, 'store.json')
+      await Store.file(path).setItem(
+        `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+        {
+          state: {
+            session: {
+              ...session({ chainId: 1337, expiry: 3600 }),
+              accessToken: token(1),
+              refreshToken: 'refresh-token-1',
+            },
+          },
+          version: 0,
+        },
+      )
+      const create = () =>
+        Accounts.create({
+          chain: 1337,
+          clientId: 'https://app.example.com',
+          plugins: [
+            viem({ transport: http('http://127.0.0.1:9') }),
+            mpp({ identity: { scope: [origin] } }),
+          ],
+          store: Store.file(path),
+          url: origin,
+        })
+      const accounts = create()
+      const otherAccounts = create()
+      other = () => otherAccounts.session.refresh()
+      await Promise.all([accounts.session.get(), otherAccounts.session.get()])
+
+      const url = `${origin}/notes`
+      const response =
+        caller === 'mpp'
+          ? await accounts.mpp().fetch(url)
+          : await accounts.session.fetch({ url })
+
+      return { requests, status: response.status }
+    }
+
+    const [mppFetch, sessionFetch] = await Promise.all([
+      run('mpp'),
+      run('session'),
+    ])
+
+    expect({ mppFetch, sessionFetch }).toMatchInlineSnapshot(`
+      {
+        "mppFetch": {
+          "requests": [
+            "GET /notes token 1",
+            "POST /oauth2/token -> token 2",
+            "GET /notes token 2",
+          ],
+          "status": 200,
+        },
+        "sessionFetch": {
+          "requests": [
+            "GET /notes token 1",
+            "POST /oauth2/token -> token 2",
+            "GET /notes token 2",
+          ],
+          "status": 200,
+        },
+      }
+    `)
+  })
+
+  test('refreshes once more from `fetch` to an origin of `identity.scope` that refuses the tokens of another process on `Store.file` too, and sends the request again or ends the session at the refusal of its refresh token, as `session.fetch` does', async () => {
+    // Runs a request whose refusal arrives after another instance on the same file refreshed the
+    // tokens. The API refuses the tokens of both versions. With `ended`, Tempo ID then ends the
+    // grant, so it refuses each refresh token too.
+    async function run(caller: 'mpp' | 'session', ended: boolean) {
+      const requests: string[] = []
+      let origin = ''
+      let revoked = false
+      let version = 1
+      let other: (() => Promise<unknown>) | undefined
+      const token = (version: number) =>
+        [
+          { alg: 'RS256', typ: 'at+jwt' },
+          {
+            aud: [origin],
+            exp: Math.floor(Date.now() / 1000) + 3600,
+            iss: origin,
+            sub: 'user_1',
+            version,
+          },
+        ]
+          .map((part) =>
+            Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+          )
+          .concat('signature')
+          .join('.')
+      const server = Http.createServer((request, response) => {
+        const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+        if (pathname === '/oauth2/token') {
+          response.setHeader('content-type', 'application/json')
+          if (revoked) {
+            requests.push('POST /oauth2/token -> invalid_grant')
+            response.statusCode = 400
+            return response.end(JSON.stringify({ error: 'invalid_grant' }))
+          }
+          version++
+          requests.push(`POST /oauth2/token -> token ${version}`)
+          return response.end(
+            JSON.stringify({
+              access_token: token(version),
+              expires_in: 3600,
+              refresh_token: `refresh-token-${version}`,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        if (!request.headers.authorization) {
+          requests.push(`${request.method} ${pathname}`)
+          return response.end()
+        }
+        const sent = JSON.parse(
+          Base64.toString(
+            request.headers.authorization.split(' ')[1]?.split('.')[1] ?? '',
+          ),
+        ) as { version: number }
+        requests.push(`${request.method} ${pathname} token ${sent.version}`)
+        if (sent.version === 3) return response.end('notes')
+        // The other process refreshes before the API answers the refusal, and Tempo ID can end
+        // the grant after it.
+        const refreshing = other ?? (() => Promise.resolve())
+        other = undefined
+        // The callback of the server returns nothing, so the answer follows the refresh.
+        void refreshing().then(() => {
+          revoked = ended
+          response.writeHead(401, {
+            'www-authenticate': 'Bearer error="invalid_token"',
+          })
+          response.end()
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+      onTestFinished(
+        () => new Promise<void>((resolve) => server.close(() => resolve())),
+      )
+      const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+      onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+      const path = Path.join(directory, 'store.json')
+      await Store.file(path).setItem(
+        `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+        {
+          state: {
+            session: {
+              ...session({ chainId: 1337, expiry: 3600 }),
+              accessToken: token(1),
+              refreshToken: 'refresh-token-1',
+            },
+          },
+          version: 0,
+        },
+      )
+      const create = () =>
+        Accounts.create({
+          chain: 1337,
+          clientId: 'https://app.example.com',
+          plugins: [
+            viem({ transport: http('http://127.0.0.1:9') }),
+            mpp({ identity: { scope: [origin] } }),
+          ],
+          store: Store.file(path),
+          url: origin,
+        })
+      const accounts = create()
+      const otherAccounts = create()
+      other = () => otherAccounts.session.refresh()
+      await Promise.all([accounts.session.get(), otherAccounts.session.get()])
+
+      const url = `${origin}/notes`
+      const response =
+        caller === 'mpp'
+          ? await accounts.mpp().fetch(url)
+          : await accounts.session.fetch({ url })
+
+      return {
+        requests,
+        session: accounts.session.status.get().status,
+        status: response.status,
+      }
+    }
+
+    const [mppFetch, sessionFetch, mppEnded, sessionEnded] = await Promise.all([
+      run('mpp', false),
+      run('session', false),
+      run('mpp', true),
+      run('session', true),
+    ])
+
+    expect({ mppEnded, mppFetch, sessionEnded, sessionFetch })
+      .toMatchInlineSnapshot(`
+        {
+          "mppEnded": {
+            "requests": [
+              "GET /notes token 1",
+              "POST /oauth2/token -> token 2",
+              "GET /notes token 2",
+              "POST /oauth2/token -> invalid_grant",
+            ],
+            "session": "signedOut",
+            "status": 401,
+          },
+          "mppFetch": {
+            "requests": [
+              "GET /notes token 1",
+              "POST /oauth2/token -> token 2",
+              "GET /notes token 2",
+              "POST /oauth2/token -> token 3",
+              "GET /notes token 3",
+            ],
+            "session": "signedIn",
+            "status": 200,
+          },
+          "sessionEnded": {
+            "requests": [
+              "GET /notes token 1",
+              "POST /oauth2/token -> token 2",
+              "GET /notes token 2",
+              "POST /oauth2/token -> invalid_grant",
+            ],
+            "session": "signedOut",
+            "status": 401,
+          },
+          "sessionFetch": {
+            "requests": [
+              "GET /notes token 1",
+              "POST /oauth2/token -> token 2",
+              "GET /notes token 2",
+              "POST /oauth2/token -> token 3",
+              "GET /notes token 3",
+            ],
+            "session": "signedIn",
+            "status": 200,
+          },
+        }
+      `)
+  })
+
+  test('refreshes with a request from `fetch` to an origin of `identity.scope` that refuses the access token of the resend at a `use_dpop_nonce` refusal, when another process saved its tokens before the resend read its access token', async () => {
+    const dpop = await Dpop.create()
+    const memory = Store.memory()
+    // Each version of the tokens holds the same access key.
+    const held = session({ chainId: 1337, expiry: 3600 })
+    const requests: string[] = []
+    let key = ''
+    let origin = ''
+    let version = 2
+    // The token of each version binds the instance's DPoP key, and names Tempo ID's origin.
+    const token = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        {
+          aud: [origin],
+          cnf: { jkt: Dpop.thumbprint(dpop) },
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          iss: origin,
+          sub: 'user_1',
+          version,
+        },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+      if (pathname === '/oauth2/token') {
+        version++
+        requests.push(`POST /oauth2/token -> token ${version}`)
+        response.setHeader('content-type', 'application/json')
+        return response.end(
+          JSON.stringify({
+            access_token: token(version),
+            expires_in: 3600,
+            refresh_token: `refresh-token-${version}`,
+            token_type: 'DPoP',
+          }),
+        )
+      }
+      // The revocation of the refresh token that the adoption replaced runs beside the call.
+      if (pathname === '/oauth2/revoke') return response.end()
+      const read = (value: string | undefined) =>
+        JSON.parse(Base64.toString(value?.split('.')[1] ?? '')) as {
+          nonce?: string | undefined
+          version?: number | undefined
+        }
+      const { nonce } = read(request.headers.dpop as string | undefined)
+      const { version: sent } = read(
+        request.headers.authorization?.split(' ')[1],
+      )
+      requests.push(
+        `${request.method} ${pathname} token ${sent} nonce ${nonce}`,
+      )
+      const refuse = (error: string) => {
+        response.writeHead(401, {
+          'dpop-nonce': 'nonce-1',
+          'www-authenticate': `DPoP error="${error}"`,
+        })
+        response.end()
+      }
+      if (sent === 1 && nonce === 'nonce-1') return refuse('invalid_token')
+      if (nonce === 'nonce-1') return response.end('notes')
+      // Another process saves the tokens of version 2 after the request read its access token,
+      // and before the API answers the refusal of the proof.
+      void (async () => {
+        const arrived = Date.now()
+        await expect.poll(() => Date.now()).toBeGreaterThan(arrived)
+        await memory.setItem(key, {
+          state: {
+            session: {
+              ...held,
+              accessToken: token(2),
+              expiresAt: Date.now() + 3_600_000,
+              receivedAt: Date.now(),
+              refreshToken: 'refresh-token-2',
+            },
+          },
+          version: 0,
+        })
+        refuse('use_dpop_nonce')
+      })()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    key = `tempo-id:session:["${origin}","https://app.example.com",1337]`
+    await memory.setItem(key, {
+      state: {
+        session: {
+          ...held,
+          accessToken: token(1),
+          refreshToken: 'refresh-token-1',
+        },
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      dpop,
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: [origin] } }),
+      ],
+      // The store holds no lock and sends no change, as a store of another process.
+      store: Store.from({
+        getItem: (item) => memory.getItem(item),
+        removeItem: (item) => memory.removeItem(item),
+        setItem: (item, value) => memory.setItem(item, value),
+      }),
+      url: origin,
+    })
+    await accounts.session.get()
+
+    const response = await accounts.mpp().fetch(`${origin}/notes`)
+
+    expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes token 1 nonce undefined",
+          "GET /notes token 1 nonce nonce-1",
+          "POST /oauth2/token -> token 3",
+          "GET /notes token 3 nonce nonce-1",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test('sends the tokens of a refresh beside the call from `fetch` to an origin of `identity.scope` that refuses the tokens of another process too, with the current ID token, and rotates the refresh token no more', async () => {
+    const memory = Store.memory()
+    // Each version of the tokens holds the same access key.
+    const held = session({ chainId: 1337, expiry: 3600 })
+    const requests: string[] = []
+    let key = ''
+    let origin = ''
+    let release: () => void = () => {}
+    const released = new Promise<void>((resolve) => (release = resolve))
+    let version = 2
+    const jwt = (typ: string, version: number) =>
+      [
+        { alg: 'RS256', typ },
+        {
+          aud: [origin],
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          iss: origin,
+          sub: 'user_1',
+          version,
+        },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+      if (pathname === '/oauth2/token') {
+        version++
+        requests.push(`POST /oauth2/token -> token ${version}`)
+        response.setHeader('content-type', 'application/json')
+        return response.end(
+          JSON.stringify({
+            access_token: jwt('at+jwt', version),
+            expires_in: 3600,
+            id_token: jwt('JWT', version),
+            refresh_token: `refresh-token-${version}`,
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      // The revocation of the refresh token that the adoption replaced runs beside the call.
+      if (pathname === '/oauth2/revoke') return response.end()
+      const read = (value: string | string[] | undefined) =>
+        typeof value === 'string'
+          ? (
+              JSON.parse(Base64.toString(value.split('.')[1] ?? '')) as {
+                version?: number | undefined
+              }
+            ).version
+          : undefined
+      const sent = read(request.headers.authorization?.split(' ')[1])
+      const id = read(request.headers['tempo-id-token'])
+      requests.push(`${request.method} ${pathname} token ${sent} id ${id}`)
+      const refuse = () => {
+        response.writeHead(401, {
+          'www-authenticate': 'Bearer error="invalid_token"',
+        })
+        response.end()
+      }
+      if (sent === 3) return response.end('notes')
+      if (pathname === '/other') return refuse()
+      // The API answers the resend with the tokens of version 2 after another call refreshed them.
+      if (sent === 2) return void released.then(refuse)
+      // Another process saves the tokens of version 2 after the request read its access token,
+      // and before the API answers the refusal.
+      void (async () => {
+        const arrived = Date.now()
+        await expect.poll(() => Date.now()).toBeGreaterThan(arrived)
+        await memory.setItem(key, {
+          state: {
+            session: {
+              ...held,
+              accessToken: jwt('at+jwt', 2),
+              expiresAt: Date.now() + 3_600_000,
+              idToken: jwt('JWT', 2),
+              receivedAt: Date.now(),
+              refreshToken: 'refresh-token-2',
+            },
+          },
+          version: 0,
+        })
+        refuse()
+      })()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    key = `tempo-id:session:["${origin}","https://app.example.com",1337]`
+    await memory.setItem(key, {
+      state: {
+        session: {
+          ...held,
+          accessToken: jwt('at+jwt', 1),
+          idToken: jwt('JWT', 1),
+          refreshToken: 'refresh-token-1',
+        },
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: [origin] } }),
+      ],
+      // The store holds no lock and sends no change, as a store of another process.
+      store: Store.from({
+        getItem: (item) => memory.getItem(item),
+        removeItem: (item) => memory.removeItem(item),
+        setItem: (item, value) => memory.setItem(item, value),
+      }),
+      url: origin,
+    })
+    await accounts.session.get()
+
+    const pending = accounts.mpp().fetch(`${origin}/notes`)
+    await expect.poll(() => requests.at(-1)).toMatch(/^GET \/notes token 2/)
+    // Another call refreshes the tokens of version 2 while the API holds the resend.
+    const other = await accounts.session.fetch({ url: `${origin}/other` })
+    release()
+    const response = await pending
+
+    expect({ other: other.status, requests, status: response.status })
+      .toMatchInlineSnapshot(`
+        {
+          "other": 200,
+          "requests": [
+            "GET /notes token 1 id 1",
+            "GET /notes token 2 id 2",
+            "GET /other token 2 id undefined",
+            "POST /oauth2/token -> token 3",
+            "GET /other token 3 id undefined",
+            "GET /notes token 3 id 3",
+          ],
+          "status": 200,
+        }
+      `)
+  })
+
+  test('refreshes once more from `fetch` to an origin of `identity.scope` that refuses the tokens of another process in the resend at a `use_dpop_nonce` refusal of the resend of mppx', async () => {
+    const dpop = await Dpop.create()
+    const memory = Store.memory()
+    // Each version of the tokens holds the same access key.
+    const held = session({ chainId: 1337, expiry: 3600 })
+    const requests: string[] = []
+    let key = ''
+    let origin = ''
+    let version = 2
+    // The token of each version binds the instance's DPoP key, and names Tempo ID's origin.
+    const token = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        {
+          aud: [origin],
+          cnf: { jkt: Dpop.thumbprint(dpop) },
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          iss: origin,
+          sub: 'user_1',
+          version,
+        },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+      if (pathname === '/oauth2/token') {
+        version++
+        requests.push(`POST /oauth2/token -> token ${version}`)
+        response.setHeader('content-type', 'application/json')
+        return response.end(
+          JSON.stringify({
+            access_token: token(version),
+            expires_in: 3600,
+            refresh_token: `refresh-token-${version}`,
+            token_type: 'DPoP',
+          }),
+        )
+      }
+      // The revocation of the refresh token that the adoption replaced runs beside the call.
+      if (pathname === '/oauth2/revoke') return response.end()
+      const read = (value: string | undefined) =>
+        JSON.parse(Base64.toString(value?.split('.')[1] ?? '')) as {
+          nonce?: string | undefined
+          version?: number | undefined
+        }
+      const { nonce } = read(request.headers.dpop as string | undefined)
+      const { version: sent } = read(
+        request.headers.authorization?.split(' ')[1],
+      )
+      requests.push(
+        `${request.method} ${pathname} token ${sent} nonce ${nonce}`,
+      )
+      const refuse = (error: string) => {
+        response.writeHead(401, {
+          'dpop-nonce': 'nonce-1',
+          'www-authenticate': `DPoP error="${error}"`,
+        })
+        response.end()
+      }
+      if (sent === 3) return response.end('notes')
+      if (sent === 2 && nonce !== 'nonce-1') return refuse('use_dpop_nonce')
+      if (sent === 2) return refuse('invalid_token')
+      // Another process saves the tokens of version 2 after the request read its access token,
+      // and before the API answers the refusal.
+      void (async () => {
+        const arrived = Date.now()
+        await expect.poll(() => Date.now()).toBeGreaterThan(arrived)
+        await memory.setItem(key, {
+          state: {
+            session: {
+              ...held,
+              accessToken: token(2),
+              expiresAt: Date.now() + 3_600_000,
+              receivedAt: Date.now(),
+              refreshToken: 'refresh-token-2',
+            },
+          },
+          version: 0,
+        })
+        response.writeHead(401, {
+          'www-authenticate': 'DPoP error="invalid_token"',
+        })
+        response.end()
+      })()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    key = `tempo-id:session:["${origin}","https://app.example.com",1337]`
+    await memory.setItem(key, {
+      state: {
+        session: {
+          ...held,
+          accessToken: token(1),
+          refreshToken: 'refresh-token-1',
+        },
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      dpop,
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: [origin] } }),
+      ],
+      // The store holds no lock and sends no change, as a store of another process.
+      store: Store.from({
+        getItem: (item) => memory.getItem(item),
+        removeItem: (item) => memory.removeItem(item),
+        setItem: (item, value) => memory.setItem(item, value),
+      }),
+      url: origin,
+    })
+    await accounts.session.get()
+
+    const response = await accounts.mpp().fetch(`${origin}/notes`)
+
+    expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes token 1 nonce undefined",
+          "GET /notes token 2 nonce undefined",
+          "GET /notes token 2 nonce nonce-1",
+          "POST /oauth2/token -> token 3",
+          "GET /notes token 3 nonce nonce-1",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test('settles `fetch` to an origin of `identity.scope` that refuses the access token, and a later sign-out, when the access key of the tokens that another process saved expires while the refresh reads the store', async () => {
+    const memory = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const requests: string[] = []
+    let origin = ''
+    let key = ''
+    // The read of the rotations waits until the access key of the stored tokens expires, after
+    // the refresh adopted them.
+    let expiring: Session.Session | undefined
+    const store = Store.from({
+      async getItem(item) {
+        if (expiring && item === `${key}:rotated`) {
+          const stored = expiring
+          expiring = undefined
+          await expect
+            .poll(() => Session.expired(stored), { timeout: 5_000 })
+            .toBeTruthy()
+        }
+        return memory.getItem(item)
+      },
+      removeItem: (item) => memory.removeItem(item),
+      setItem: (item, value) => memory.setItem(item, value),
+    })
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+      const authorization = request.headers.authorization?.split(' ')[1]
+      requests.push(
+        `${request.method} ${pathname}${authorization ? ` ${authorization}` : ''}`,
+      )
+      if (pathname.startsWith('/oauth2/') || authorization !== 'access-token')
+        return response.end()
+      // Another process saves tokens of the same account before the API answers the refusal.
+      // Their access key expires within two seconds.
+      void (async () => {
+        const arrived = Date.now()
+        await expect.poll(() => Date.now()).toBeGreaterThan(arrived)
+        const stored = {
+          ...session({ chainId: 1337, expiry: 2, owner }),
+          accessToken: 'access-token-2',
+          receivedAt: Date.now(),
+          refreshToken: 'refresh-token-2',
+        }
+        await memory.setItem(key, { state: { session: stored }, version: 0 })
+        expiring = stored
+        response.writeHead(401, {
+          'www-authenticate': 'Bearer error="invalid_token"',
+        })
+        response.end()
+      })()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    key = `tempo-id:session:["${origin}","https://app.example.com",1337]`
+    await memory.setItem(key, {
+      state: {
+        session: {
+          ...session({ chainId: 1337, expiry: 3600, owner }),
+          refreshToken: 'refresh-token',
+        },
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({ identity: { scope: [origin] } }),
+      ],
+      store,
+      url: origin,
+    })
+    await accounts.session.get()
+
+    const response = await accounts.mpp().fetch(`${origin}/notes`)
+    await accounts.signOut()
+
+    expect({
+      requests,
+      session: accounts.session.status.get().status,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes access-token",
+          "POST /oauth2/revoke",
+        ],
+        "session": "signedOut",
+        "status": 401,
       }
     `)
   })
