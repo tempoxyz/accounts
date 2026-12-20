@@ -19141,6 +19141,55 @@ describe('switchChain', () => {
   })
 })
 
+describe('Plugin.Context.session.recover', () => {
+  test('resolves without a session from a call in the `actions` and the `setup` of a plugin', async () => {
+    const calls: Promise<unknown>[] = []
+    Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          actions(context) {
+            calls.push(
+              context.session.recover({
+                refusedToken: 'access-token',
+                requestedAt: Date.now(),
+              }),
+            )
+            return {}
+          },
+          id: 'record',
+          setup(context) {
+            calls.push(
+              context.session.recover({
+                refusedToken: 'access-token',
+                requestedAt: Date.now(),
+              }),
+            )
+          },
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const results = await Promise.all(calls)
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "received": false,
+          "session": undefined,
+        },
+        {
+          "received": false,
+          "session": undefined,
+        },
+      ]
+    `)
+  })
+})
+
 describe('Plugin.Context.session.refresh', () => {
   test('sends no request, runs no `before`, and returns the session, when the session holds another refresh token', async () => {
     const store = Store.memory()
