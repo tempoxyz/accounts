@@ -12,6 +12,7 @@ import {
 } from 'xstate'
 import * as Broadcast from '../internal/Broadcast.js'
 import * as Clock from '../internal/Clock.js'
+import * as Lock from '../internal/Lock.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import type * as Store from '../Store.js'
 
@@ -23,8 +24,11 @@ import type * as Store from '../Store.js'
  * that share the database take each value once. `lock` holds the key `<key>:lock` with a lease of
  * 30 seconds, set to a token of the hold with `SET` and `NX`, renews the lease each 10 seconds
  * while the hold runs, until the lease ends 120 seconds after the hold starts, and releases it with
- * an `EVAL` that deletes only that token. A crashed holder's lock expires within 30 seconds, and a
- * hung holder's at about 120 seconds. `update` reads with `GET` and writes with an `EVAL` that sets
+ * an `EVAL` that deletes only that token. The holds of a key on the returned store wait in memory, so
+ * each sends one `SET`, and only a hold that waits for another process sends one each 10
+ * milliseconds. If an attempt gets no answer within 1 second, the next hold sends its own. A
+ * crashed holder's lock expires within 30 seconds, and a hung holder's at about 120 seconds.
+ * `update` reads with `GET` and writes with an `EVAL` that sets
  * the key only if it still holds the value read and no `lock` holds the key, and reads again otherwise. On
  * Redis Cluster, where the key and its lock occupy two hash slots, `update` writes under `lock`,
  * with the same `EVAL` on the key alone, so a holder whose lease expired overwrites no later write.
@@ -96,19 +100,42 @@ export function create(client: create.Client): Store.Store {
     return typeof value === 'string' ? StoreValue.parse(value) : undefined
   }
 
-  // Each replica holds its own client, so a lock in memory orders no other replica's writes, such
-  // as two sign-ins of one `sid` that rewrite its logout index at once.
-  async function lock<result>(
+  // The holds of a key on this store wait in memory, so each takes the lock in Redis with one
+  // attempt, and only a hold that waits for another process polls. Each answer of Redis to the hold
+  // renews its turn: an attempt for `attemptLease`, and the lock and each renewal that Redis
+  // confirms until the lock in Redis expires, counted from the command's start. The release gets
+  // `attemptLease`. So a hold whose command gets no answer, or whose lock in Redis expired, frees
+  // the queue no later than Redis.
+  const queue = Lock.create()
+
+  function lock<result>(
     key: string,
     fn: () => Promise<result>,
     options?: Store.lock.Options,
+  ) {
+    return queue(
+      key,
+      (_, renew) => hold(key, fn, { renew, signal: options?.signal }),
+      { lease: attemptLease, signal: options?.signal },
+    )
+  }
+
+  // Each replica holds its own client, so a lock in memory orders no other replica's writes, such
+  // as two sign-ins of one `sid` that rewrite its logout index at once.
+  async function hold<result>(
+    key: string,
+    fn: () => Promise<result>,
+    options: {
+      renew: (lease: number) => void
+      signal: AbortSignal | undefined
+    },
   ) {
     const name = `${key}:lock`
     // Each hold sets a token of its own, so a holder whose lease expired deletes no lock that
     // another replica took since.
     const token = crypto.randomUUID()
     // A waiter that gave up takes no lock, and sends no further attempt.
-    options?.signal?.throwIfAborted()
+    options.signal?.throwIfAborted()
     // A failed attempt can still have taken the lock, such as one whose reply the connection lost,
     // so it gives the lock back before it rejects, and no later hold waits on its lease.
     const attempt = () =>
@@ -118,13 +145,21 @@ export function create(client: create.Client): Store.Store {
           throw error
         },
       )
-    while ((await attempt()) !== 'OK') {
-      await new Promise((resolve) => setTimeout(resolve, 10))
-      options?.signal?.throwIfAborted()
-    }
+    // The start of the attempt that took the lock, from which its lease in Redis runs. The turn in
+    // memory counts on the monotonic clock, which a step of the wall clock does not move.
+    const taken = await (async () => {
+      while (true) {
+        const at = performance.now()
+        if ((await attempt()) === 'OK') return at
+        // The holds of the key on this store keep waiting while this hold polls for another process.
+        options.renew(attemptLease)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        options.signal?.throwIfAborted()
+      }
+    })()
     // An attempt in flight at the abort can still take the lock, which then goes back at once, so a
     // waiter that gave up runs no fn and holds no lock.
-    if (options?.signal?.aborted) {
+    if (options.signal?.aborted) {
       await send(['EVAL', release, '1', name, token]).catch(() => undefined)
       options.signal.throwIfAborted()
     }
@@ -133,17 +168,32 @@ export function create(client: create.Client): Store.Store {
     // expires within `lease`. Each renewal caps the lease at the deadline of the hold, also if a
     // timer runs late, so the lock of a hold that never settles expires at `holdLimit`.
     const deadline = Date.now() + holdLimit
+    // The end of the lease in Redis that the last confirmed command set, at the latest.
+    let expiry = taken + lease
+    options.renew(expiry - performance.now())
     const renewal = createActor(
       machines.renewal.provide({
         actions: {
           // The timer of the next renewal does not wait on this one. A failed renewal leaves the
           // lease, which the next renewal extends, or which expires.
           renew: () => {
+            const at = performance.now()
             const left = Math.min(lease, deadline - Date.now())
             if (left <= 0) return
-            void send(['EVAL', renew, '1', name, token, String(left)]).catch(
-              () => undefined,
-            )
+            // Only a renewal that Redis confirms during the hold renews the turn in memory, and one
+            // that finds the lock gone ends it, so the holds of the key on this store wait no
+            // longer than other processes. A client can return the integer reply as a string or
+            // a `bigint`, and a reply of another shape renews nothing.
+            void send(['EVAL', renew, '1', name, token, String(left)])
+              .then((reply) => {
+                if (renewal.getSnapshot().status === 'done') return
+                if (reply === 0 || reply === '0' || reply === 0n)
+                  return options.renew(0)
+                if (reply !== 1 && reply !== '1' && reply !== 1n) return
+                expiry = at + left
+                options.renew(expiry - performance.now())
+              })
+              .catch(() => undefined)
           },
         },
       }),
@@ -155,6 +205,9 @@ export function create(client: create.Client): Store.Store {
       return await fn()
     } finally {
       renewal.send({ type: 'hold.end' })
+      // The holds of the key on this store wait at most `attemptLease` for the answer to the
+      // release. Then the next hold sends its own attempt, which Redis refuses while the lock stays.
+      options.renew(Math.min(attemptLease, expiry - performance.now()))
       // A failed release leaves the lease, which expires within `lease`.
       await send(['EVAL', release, '1', name, token]).catch(() => undefined)
     }
@@ -323,6 +376,12 @@ export function create(client: create.Client): Store.Store {
 /** The refusal of an `ioredis` Cluster client for a command whose keys occupy two hash slots. */
 const crossSlot =
   'All the keys in a pipeline command should belong to the same slot'
+
+/**
+ * Milliseconds that the holds of a key on one store wait in memory for an answer to the attempt of
+ * the hold before them, after which the next hold sends an attempt of its own.
+ */
+const attemptLease = 1_000
 
 /**
  * Milliseconds that a `lock` holds without a renewal, so the lock of a crashed holder expires. A
