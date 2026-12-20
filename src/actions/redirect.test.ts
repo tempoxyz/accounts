@@ -701,6 +701,8 @@ describe('handleCallback with `claim`', () => {
      * answers the claim's submission. Absent, the server answers as Tempo ID does.
      */
     mode?: 'ignore' | 'refuse' | 'stall' | undefined
+    /** Runs as the claim's submission arrives, before the server answers it. */
+    onClaim?: (() => void) | undefined
     /** The redirect's state, whose claim the transaction hands to the passkey. */
     pending: () =>
       | Pending.Addressed
@@ -756,6 +758,7 @@ describe('handleCallback with `claim`', () => {
       const digest = TxEnvelopeTempo.getSignPayload(envelope)
       if (request.url === '/v1/account/claim' && mode === 'stall') return
       if (request.url === '/v1/account/claim') {
+        options.onClaim?.()
         const { id, signature } = JSON.parse(body) as {
           id: string
           signature: `0x${string}`
@@ -829,11 +832,18 @@ describe('handleCallback with `claim`', () => {
    */
   async function redeem(
     mode: 'ignore' | 'refuse' | 'stall' | undefined,
-    options: { signal?: AbortSignal | undefined } = {},
+    options: {
+      onClaim?: (() => void) | undefined
+      signal?: AbortSignal | undefined
+    } = {},
   ) {
     const key = Account.fromP256(P256.randomPrivateKey())
     let started: Awaited<ReturnType<typeof createUrl>> | undefined
-    const server = await serve({ mode, pending: () => started!.pending })
+    const server = await serve({
+      mode,
+      onClaim: options.onClaim,
+      pending: () => started!.pending,
+    })
     const auth = from({
       chain: 42431,
       clientId: 'https://app.example.com',
@@ -968,6 +978,28 @@ describe('handleCallback with `claim`', () => {
           "transactionHash": undefined,
         },
         "requests": [
+          "POST /oauth2/token",
+        ],
+      }
+    `)
+  })
+
+  test('waits for the response of a claim submission that an abort of `signal` follows, and redeems the code of the claim that Tempo ID accepted', async () => {
+    const controller = new AbortController()
+
+    const { outcome, requests } = await redeem(undefined, {
+      onClaim: () => controller.abort(new Error('Stopped.')),
+      signal: controller.signal,
+    })
+
+    expect({ outcome, requests }).toMatchInlineSnapshot(`
+      {
+        "outcome": {
+          "user": "user_1",
+        },
+        "requests": [
+          "POST /oauth2/token",
+          "POST /v1/account/claim",
           "POST /oauth2/token",
         ],
       }

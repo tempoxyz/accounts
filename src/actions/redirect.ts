@@ -720,10 +720,10 @@ export declare namespace handleCallback {
     /** What `createUrl` returned to keep. */
     pending: pending
     /**
-     * Stops the claim of a `pending` with `claim`. If it aborts before Tempo ID accepts the claim,
-     * the redemption signs and submits no further claim, and rejects with the signal's reason. If
-     * Tempo ID accepted the claim first, the account changed hands, so the redemption still
-     * exchanges the code, and returns its tokens. Absent, the claim runs to its end.
+     * Stops the claim of a `pending` with `claim`. If it aborts before the claim's submission, the
+     * redemption signs and submits no claim, and rejects with the signal's reason. A submission that
+     * was sent waits for its response. If Tempo ID accepts it, the account changed hands, so the
+     * redemption still exchanges the code, and returns its tokens. Absent, the claim runs to its end.
      */
     signal?: AbortSignal | undefined
     /** The absolute callback URL that Tempo ID redirected to, not only its path. */
@@ -1033,7 +1033,8 @@ declare namespace redeem {
  * submits it with `Actions.account.claim`, and returns its receipt. A claim whose transaction
  * expired returns a fresh claim of the same ID, whose signature the call submits once more. Each
  * submission waits for its response for `Api.exchangeTimeout`. After an abort of `options.signal`,
- * the call signs and submits nothing more, and rejects with the signal's reason.
+ * the call signs and submits nothing more, and rejects with the signal's reason. A submission that
+ * it sent before the abort still waits for its response.
  *
  * @throws {RequestError} With `invalid_claim` and status 0, without `options.account`, for another
  *   account or key than the claimed one, or for a transaction that does more than the claim asks.
@@ -1077,22 +1078,21 @@ async function submit(
     stop()
     const signature = await Claim.sign(pending, { claim, owner })
     stop()
-    // A submission without a response settles at the deadline, as a code exchange does.
+    // A submission without a response settles at the deadline, as a code exchange does. An abort
+    // leaves a sent submission to its response, since Tempo ID can accept it before the abort, and
+    // only its receipt names the handover.
     const controller = new AbortController()
     let late = false
     const timer = setTimeout(() => {
       late = true
       controller.abort()
     }, Api.exchangeTimeout)
-    const abort = () => controller.abort()
-    signal?.addEventListener('abort', abort, { once: true })
     try {
       return await send(auth, {
         id: pending.id,
         signal: controller.signal,
         signature,
       }).catch((error: unknown) => {
-        stop()
         if (!late) throw error
         throw new RequestError({
           code: 'server_error',
@@ -1103,7 +1103,6 @@ async function submit(
       })
     } finally {
       clearTimeout(timer)
-      signal?.removeEventListener('abort', abort)
     }
   }
 
@@ -1126,7 +1125,7 @@ declare namespace submit {
     claim: Claim.Claim
     /** The pending claim of the `claim_pending` refusal. */
     pending: Claim.Pending
-    /** Stops the claim before its next signature or submission, and aborts a submission. */
+    /** Stops the claim before its next signature or submission. */
     signal?: AbortSignal | undefined
   }
 }

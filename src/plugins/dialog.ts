@@ -1423,8 +1423,8 @@ export declare namespace dialog {
        * guest session.
        *
        * The sign-in redeems the code on the page, so it sends no web message. It offers no guest,
-       * and takes no `challenge`. A close, an abort, or a later sign-in stops the claim before its
-       * signature lands.
+       * and takes no `challenge`. A close, an abort, a sign-out, or a later sign-in stops a claim
+       * that is not submitted yet.
        *
        * @throws {Accounts.RequestError} With `invalid_claim` and status 0, for a key that is no
        *   local secp256k1 or P256 key, for `guest` without a guest session, beside `challenge`,

@@ -1035,8 +1035,8 @@ async function authorize<
     if (ours && denial) throw denial
     // The signal, a close, and a later sign-in end the call while its code redeems too, which writes
     // nothing. No caller then holds the tokens that the redemption returns, so they are revoked.
-    // The end of the call, and a sign-out, also stop a claim that has not landed, so no account
-    // changes hands. A sign-out's tokens still reach the commit, which revokes them.
+    // The end of the call, and a sign-out, also stop a claim that is not submitted yet, so no
+    // account changes hands. A sign-out's tokens still reach the commit, which revokes them.
     const claiming = new AbortController()
     const stopClaim = (source: AbortSignal) => () =>
       claiming.abort(source.reason)
