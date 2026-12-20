@@ -203,6 +203,15 @@ export async function authorize<
   // RFC 8628 §3.2 makes `interval` optional, so a response without it waits 5 seconds
   // between polls, and never polls without a wait.
   const interval_code = DeviceCode.interval(code.interval)
+  // The interval and the backoff that each wait of the grant shares, so a wait that follows an
+  // aborted one keeps them. RFC 8628 §3.5 adds 5 seconds at each `slow_down`, for each later poll.
+  let interval = interval_code
+  // Doubles at each transient failure in a row, and returns to 1 once a poll is answered.
+  let backoff = 1
+  // When the code response arrived, or the last poll left or settled, on the monotonic clock. Each
+  // wait counts from it, so the time in `onCode` counts toward the interval, and a wait that starts
+  // while a poll is in flight polls one interval after it. A step of the wall clock moves no poll.
+  let polled = performance.now()
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
   // The claim's submission and handover, which each wait of the grant shares.
@@ -225,15 +234,9 @@ export async function authorize<
           })
     if (signal?.aborted) throw aborted()
 
-    let interval = interval_code
-    // Doubles at each transient failure in a row, and returns to 1 once a poll is answered.
-    let backoff = 1
-    let failure: unknown
-    while (remaining() > 0) {
-      if (signal?.aborted) throw aborted()
-      // A wait never outlasts the code, so a doubled interval ends at its expiry. An abort ends the
-      // wait at once, so no poll follows it.
-      await new Promise<void>((resolve, reject) => {
+    /** Resolves after `delay` milliseconds, or rejects at once when `signal` aborts. */
+    const sleep = (delay: number) =>
+      new Promise<void>((resolve, reject) => {
         const abort = () => {
           clearTimeout(timer)
           reject(aborted())
@@ -243,10 +246,27 @@ export async function authorize<
             signal?.removeEventListener('abort', abort)
             resolve()
           },
-          Math.min(interval * backoff * 1000, remaining(), 2 ** 31 - 1),
+          Math.min(delay, 2 ** 31 - 1),
         )
         signal?.addEventListener('abort', abort, { once: true })
       })
+    /** Milliseconds until the next poll: one interval after the last poll, within the code's life. */
+    const due = () =>
+      Math.min(
+        interval * backoff * 1000 - (performance.now() - polled),
+        remaining(),
+      )
+
+    let failure: unknown
+    while (remaining() > 0) {
+      if (signal?.aborted) throw aborted()
+      // A wait never outlasts the code, so a doubled interval ends at its expiry. An abort ends the
+      // wait at once, so no poll follows it. Another wait of the grant may poll, or change the
+      // interval or the backoff, during the sleep, so the wait reads the due time again after it.
+      // Each sleep lasts at most one interval. An answer that resets the backoff moves `polled`, so
+      // its due time comes after the end of a sleep that began before it.
+      for (let delay = due(); delay > 0; delay = due())
+        await sleep(Math.min(delay, interval * 1000))
       // No poll follows the expiry, since none redeems the code. So `cause` keeps the failure of the
       // last poll.
       if (remaining() <= 0) break
@@ -282,12 +302,17 @@ export async function authorize<
           handedOver: claimed
             ? machines.submitted(lifecycle.getSnapshot())
             : undefined,
+          onSend: () => (polled = performance.now()),
           signal: expiry.signal,
         },
       )
         .catch((error: unknown) => {
           // A failure after an approval keeps its error, so the caller still empties the session.
           if (error instanceof RequestError && error.signedIn) throw error
+          // A rate limit, a server error, or a request without a response doubles the wait until a
+          // poll is answered, since the code stays valid. A later wait keeps it, also after an abort.
+          // A poll that the code's expiry ended doubles nothing, since the wait ends.
+          if (transient(error) && !expiry.signal.aborted) backoff *= 2
           if (signal?.aborted) throw aborted()
           // A refusal keeps its error, also at the code's expiry. An expiry after the handover names
           // its receipt, as the wait's own expiry does.
@@ -298,26 +323,27 @@ export async function authorize<
           )
             throw expired(error)
           if (!transient(error)) throw error
+          // At the code's expiry, the wait ends with `expired_token`, whose cause is this failure.
           failure = error
-          // The code expired while the poll waited, so the wait ends with `expired_token`.
-          if (expiry.signal.aborted) return undefined
-          // A rate limit, a server error, or a request without a response doubles the wait until a
-          // poll is answered, since the code stays valid.
-          backoff *= 2
           return undefined
         })
-        .finally(() => clearTimeout(timer.handle))
+        .finally(() => {
+          clearTimeout(timer.handle)
+          polled = performance.now()
+        })
       if (result?.status === 'approved')
         return withLifetime(result.authorization)
+      // An answer resets the backoff, and a `slow_down` raises the interval, also for a wait that
+      // aborted, so a later wait keeps them.
+      if (result) backoff = 1
+      if (result?.status === 'pending' && result.slowDown) interval += 5
       if (signal?.aborted) throw aborted()
       if (!result) continue
-      backoff = 1
       if (result.status === 'claim_pending') {
         if (claimed) await submit(claimed, result.claim, { aborted, signal })
         if (signal?.aborted) throw aborted()
         continue
       }
-      if (result.slowDown) interval += 5
     }
     throw expired(failure)
   }
@@ -549,7 +575,11 @@ export declare namespace authorize {
     verificationUriComplete: string
     /**
      * Resolves with the authorization once the user approves. A denial or expiry rejects the wait,
-     * even if the code expired before the wait began.
+     * even if the code expired before the wait began. Each poll follows the code response or the
+     * last poll by `interval`, so the time before the wait, such as in `onCode`, counts toward it.
+     *
+     * A monotonic clock times the interval, so a step of the wall clock moves no poll. A later wait
+     * of the grant keeps the backoff and each `slow_down`.
      *
      * A poll that fails with a network error, a rate limit, or a server error doubles the wait
      * until a poll is answered. The poll continues until the code expires. A poll without a response
@@ -819,10 +849,10 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
   auth: Config,
   options: request.Options,
 ): Promise<poll.ReturnType<chainId, hasAccessKey, true>> {
-  const { accessKey: resolved, claim, deviceCode, signal } = options
+  const { accessKey: resolved, claim, deviceCode, onSend, signal } = options
   // The pending claim of a `claim_pending` refusal, which only a poll with `claim` returns.
   let pending: Claim.Pending | undefined
-  const body = await Api.token(answered(auth, { signal }), {
+  const body = await Api.token(answered(auth, { onSend, signal }), {
     device_code: deviceCode,
     grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
   }).catch((error: unknown) => {
@@ -935,6 +965,8 @@ declare namespace request {
      * before it throws. Absent, as for a poll, no approval is refused for it.
      */
     handedOver?: boolean | undefined
+    /** Runs as the poll's request leaves, at each fetch. */
+    onSend?: (() => void) | undefined
     /** Aborts the wait for the poll's response. Absent, the poll ends only with its response. */
     signal?: AbortSignal | undefined
   }
@@ -992,11 +1024,12 @@ function bounded<value>(
  * continues, and an approval that it carries reaches the caller.
  */
 function answered(auth: Config, options: answered.Options = {}): Config {
-  const { signal } = options
+  const { onSend, signal } = options
   return {
     ...auth,
     fetch: ((input, init) => {
       const controller = signal ? new AbortController() : undefined
+      onSend?.()
       // A fetch that throws at once, such as at a fault in its own setup, keeps its error.
       const response = (auth.fetch ?? fetch)(
         input,
@@ -1022,6 +1055,8 @@ function answered(auth: Config, options: answered.Options = {}): Config {
 
 declare namespace answered {
   type Options = {
+    /** Runs as each request leaves. */
+    onSend?: (() => void) | undefined
     /** Aborts the wait for each response of the poll. Absent, a request ends only with its response. */
     signal?: AbortSignal | undefined
   }
