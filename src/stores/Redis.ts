@@ -30,9 +30,9 @@ import type * as Store from '../Store.js'
  * with the same `EVAL` on the key alone, so a holder whose lease expired overwrites no later write.
  * So the `backend` plugin's replicas write the logout index of each `sid` in a read and a write, without the lock, and a
  * logout token ends every session of the `sid`. The store needs Redis 6.2 or later. The instances on
- * one store hear each other's saved changes in memory through `connect`, also through another store
- * of the same `client`, so a sign-out empties the session of every such instance in the process at
- * once. An instance in another process reads the sign-out from Redis at its next refresh.
+ * the stores of one `client` hear each other's saved changes in memory through `connect`. So a
+ * sign-out empties the session of each such instance in the process at once. An instance in another
+ * process reads the sign-out from Redis at its next refresh.
  *
  * `client` is any client with `sendCommand(args)`, such as a `redis` client.
  *
@@ -328,20 +328,28 @@ const connections = Symbol('redis.connections')
 
 /**
  * Returns the `connect` of `client`, which each store of the client shares. A client that holds no
- * new property, such as a frozen wrapper, gives each store its own `connect`.
+ * new property, such as a frozen wrapper or a Proxy whose `defineProperty` trap throws, gives each
+ * store its own `connect`.
  */
 function connection(client: create.Client) {
-  const owner = client as {
-    [connections]?: NonNullable<Store.Store['connect']>
-  }
-  // `Reflect.defineProperty` reports a refusal instead of throwing. A configurable property lets a
-  // Proxy's `get` trap return another value without breaking the Proxy's invariants.
-  if (!owner[connections])
+  const connect = Broadcast.create()
+  // The store reads only an own data property that holds a function. A client that inherits the
+  // property, such as one from `Object.create`, gets a `connect` of its own. A Proxy's `get`
+  // trap can answer every key, so the store never reads the property through `get`.
+  try {
+    const shared = Reflect.getOwnPropertyDescriptor(client, connections)?.value
+    if (typeof shared === 'function')
+      return shared as NonNullable<Store.Store['connect']>
+    // A configurable property lets a Proxy's `getOwnPropertyDescriptor` trap report another value
+    // without breaking the Proxy's invariants.
     Reflect.defineProperty(client, connections, {
       configurable: true,
-      value: Broadcast.create(),
+      value: connect,
     })
-  return owner[connections] ?? Broadcast.create()
+  } catch {
+    // A Proxy's trap can throw, also for a broken invariant. The store then keeps its own `connect`.
+  }
+  return connect
 }
 
 /** The refusal of an `ioredis` Cluster client for a command whose keys occupy two hash slots. */
