@@ -6,10 +6,42 @@
  * @module
  */
 import type * as Sheet from '../internal/Sheet.js'
+import { P256 } from 'ox'
+import { Account } from 'viem/tempo'
 import { createActor } from 'xstate'
 import { describe, expect, test } from 'vite-plus/test'
 import { getShortestPaths } from 'xstate/graph'
-import { machines } from './dialog.js'
+import * as Accounts from '../Accounts.js'
+import { machines, signIn } from './dialog.js'
+
+describe('signIn', () => {
+  test('refuses `claim` beside `challenge`, also a function that the request reads later, before any request', async () => {
+    const auth = Accounts.from({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    })
+    const claim = Account.fromP256(P256.randomPrivateKey())
+    const refusal = (error: Accounts.RequestError) => error.reason ?? error.name
+
+    const refusals = await Promise.all([
+      signIn(auth, { challenge: 'Sign in', claim }).catch(refusal),
+      signIn(auth, {
+        challenge: () => Promise.resolve('Sign in'),
+        claim,
+      }).catch(refusal),
+      signIn(auth, { claim }).catch(refusal),
+    ])
+
+    expect(refusals).toMatchInlineSnapshot(`
+      [
+        "invalid_claim",
+        "invalid_claim",
+        "Actions.dialog.PageRequiredError",
+      ]
+    `)
+  })
+})
 
 describe('machines.dialog', () => {
   describe('machine', () => {

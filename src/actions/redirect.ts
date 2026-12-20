@@ -720,9 +720,10 @@ export declare namespace handleCallback {
     /** What `createUrl` returned to keep. */
     pending: pending
     /**
-     * Stops the claim of a `pending` with `claim`. After an abort, the redemption signs and submits
-     * no claim, and rejects with the signal's reason. A claim that Tempo ID received before the
-     * abort can still land. Absent, the claim runs to its end.
+     * Stops the claim of a `pending` with `claim`. If it aborts before Tempo ID accepts the claim,
+     * the redemption signs and submits no further claim, and rejects with the signal's reason. If
+     * Tempo ID accepted the claim first, the account changed hands, so the redemption still
+     * exchanges the code, and returns its tokens. Absent, the claim runs to its end.
      */
     signal?: AbortSignal | undefined
     /** The absolute callback URL that Tempo ID redirected to, not only its path. */
