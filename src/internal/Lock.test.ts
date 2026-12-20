@@ -207,6 +207,32 @@ describe('create', () => {
     `)
   })
 
+  test('keeps the next call waiting past the lease of a call that renews it', async () => {
+    const lock = Lock.create()
+    const calls: string[] = []
+    const first = lock(
+      'key',
+      async (_, renew) => {
+        renew(60_000)
+        // Let the clock pass the first lease, after which a waiter would retire an unrenewed call.
+        const at = Date.now()
+        await expect.poll(Date.now).toBeGreaterThan(at + 100)
+        calls.push('first ended')
+      },
+      { lease: 20 },
+    )
+    const second = lock('key', () => Promise.resolve(calls.push('second')))
+
+    await Promise.all([first, second])
+
+    expect(calls).toMatchInlineSnapshot(`
+      [
+        "first ended",
+        "second",
+      ]
+    `)
+  })
+
   test('rejects without a wait for a signal that already aborted', async () => {
     const lock = Lock.create()
     const controller = new AbortController()
@@ -311,6 +337,33 @@ describe('machines.lease', () => {
       `)
   })
 
+  test('restarts the lease of its owner at a renewal', () => {
+    const actor = createActor(Lock.machines.lease, { input: 1000 }).start()
+    actor.send({ at: 0, type: 'turn.granted' })
+    actor.send({ at: 10, type: 'turn.claimed' })
+    actor.send({ at: 500, lease: 30_000, type: 'lease.renewed' })
+    actor.send({ at: 30_499, type: 'lease.checked' })
+    const owned = actor.getSnapshot()
+    actor.send({ at: 30_500, type: 'lease.checked' })
+
+    expect([
+      owned.value,
+      owned.context,
+      Lock.machines.duration(owned),
+      actor.getSnapshot().value,
+    ]).toMatchInlineSnapshot(`
+      [
+        "owned",
+        {
+          "expiresAt": 30500,
+          "lease": 30000,
+        },
+        30000,
+        "retired",
+      ]
+    `)
+  })
+
   test('cancels a queued call before it receives a grant', () => {
     const actor = createActor(Lock.machines.lease, { input: 1000 }).start()
     actor.send({ type: 'call.ended' })
@@ -327,6 +380,10 @@ describe('machines.lease', () => {
       'lease.checked': (s) =>
         s.matches('granted') || s.matches('owned')
           ? [{ at: s.context.expiresAt, type: 'lease.checked' }]
+          : [],
+      'lease.renewed': (s) =>
+        s.matches('owned')
+          ? [{ at: 20, lease: 1000, type: 'lease.renewed' }]
           : [],
       'turn.claimed': (s) =>
         s.matches('granted') ? [{ at: 10, type: 'turn.claimed' }] : [],

@@ -18,7 +18,8 @@ import * as Clock from './Clock.js'
 /**
  * Returns a lock that runs each call of a name after the earlier calls of that name settle, in the
  * order of the calls. A rejected call releases the lock too. A waiter can retire a hold past its
- * optional lease even if its owner no longer runs. An aborted `options.signal` ends a
+ * optional lease even if its owner no longer runs. `fn` receives no `check`, and a `renew` that
+ * restarts the lease of its call at the given milliseconds. An aborted `options.signal` ends a
  * call's wait, which then rejects with the signal's reason and runs no `fn`. It serves the callers that share the
  * returned function, such as the instances on one store.
  *
@@ -31,9 +32,7 @@ import * as Clock from './Clock.js'
  * await store.lock?.('session', async () => 'value')
  * ```
  */
-export function create(
-  queues = new Map<string, Queue>(),
-): NonNullable<Store.Store['lock']> {
+export function create(queues = new Map<string, Queue>()): create.ReturnType {
   const expiring = new Set<Queue>()
   let pass: Generator<Queue> | undefined
   let scheduled: { at: number } | undefined
@@ -148,7 +147,14 @@ export function create(
         const owner = queue.head!
         if (owner === turn) {
           turn.lease?.send({ at: performance.now(), type: 'turn.claimed' })
-          return await fn()
+          // A lock in memory has no holder in another process, so it passes no `check`.
+          return await fn(undefined, (lease) =>
+            turn.lease?.send({
+              at: performance.now(),
+              lease,
+              type: 'lease.renewed',
+            }),
+          )
         }
         // A Worker's time is sampled per request. No waiter arms a timer beyond the full lease.
         const state = owner.lease?.getSnapshot()
@@ -173,6 +179,19 @@ export function create(
       release(queue, turn, { type: 'call.ended' })
     }
   }
+}
+
+export declare namespace create {
+  type ReturnType = <result>(
+    name: string,
+    /**
+     * Runs once the call holds the lock. `renew(lease)` restarts the lease of the call at `lease`
+     * milliseconds, such as when the holder confirms a lock of its own. After a waiter retired the
+     * call, `renew` does nothing.
+     */
+    fn: (check: undefined, renew: (lease: number) => void) => Promise<result>,
+    options?: Store.lock.Options,
+  ) => Promise<result>
 }
 
 /**
@@ -245,6 +264,13 @@ export namespace machines {
           expiresAt: args.event.at + Math.min(handoff, args.context.lease),
         }
       }),
+      renew: assign((args) => {
+        assertEvent(args.event, 'lease.renewed')
+        return {
+          expiresAt: args.event.at + args.event.lease,
+          lease: args.event.lease,
+        }
+      }),
     },
     guards: {
       expired: (args) => {
@@ -271,7 +297,10 @@ export namespace machines {
         },
       },
       owned: {
-        on: { 'lease.checked': { guard: 'expired', target: 'retired' } },
+        on: {
+          'lease.checked': { guard: 'expired', target: 'retired' },
+          'lease.renewed': { actions: 'renew' },
+        },
       },
       queued: {
         on: { 'turn.granted': { actions: 'grant', target: 'granted' } },
@@ -288,13 +317,14 @@ export namespace machines {
     type Context = {
       /** The instant the current grant or ownership expires. */
       expiresAt: number
-      /** The full duration from the claim. */
+      /** The full duration from the claim, or from the last renewal. */
       lease: number
     }
     /** The input from the request that runs, cancels, or checks a call. */
     type Event =
       | { type: 'call.ended' }
       | { at: number; type: 'lease.checked' }
+      | { at: number; lease: number; type: 'lease.renewed' }
       | { at: number; type: 'turn.claimed' }
       | { at: number; type: 'turn.granted' }
     /** The state of one call. */

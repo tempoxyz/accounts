@@ -1158,6 +1158,53 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: a hold whose attempt gets no answer keeps the other holds of the key on the store waiting for at most a second', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    // The first attempt to take the lock gets no answer, such as a command that a pooled connection
+    // never sends. It never reaches Redis.
+    let attempts = 0
+    const store = Redis.create({
+      sendCommand: (args) => {
+        if (args[0] === 'SET' && args.includes('NX') && attempts++ === 0)
+          return new Promise(() => {})
+        return client.call(...(args as [string, ...string[]]))
+      },
+    })
+
+    void store.lock!('key', () => Promise.resolve('first'))
+    const results = await (async () => {
+      try {
+        return await Promise.all(
+          ['second', 'third'].map((name) =>
+            store.lock!('key', () => Promise.resolve(name), {
+              signal: AbortSignal.timeout(10_000),
+            }),
+          ),
+        )
+      } finally {
+        client.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({ attempts, results }).toMatchInlineSnapshot(`
+      {
+        "attempts": 3,
+        "results": [
+          "second",
+          "third",
+        ],
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a process whose hold never settles exits once nothing else keeps it alive', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
