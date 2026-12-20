@@ -3709,7 +3709,7 @@ function create(options: {
                 createCredential: async (
                   parameters: Parameters<typeof method.createCredential>[0],
                 ) => {
-                  signal?.throwIfAborted()
+                  if (signal?.aborted) throw Retry.aborted(signal)
                   return (credential = await method.createCredential({
                     ...parameters,
                     context: {
@@ -3743,7 +3743,7 @@ function create(options: {
             })
             .catch(async (error: unknown) => {
               // Viem wraps the reason of an abort before a signature in its own error.
-              if (signal?.aborted) throw signal.reason
+              if (signal?.aborted) throw Retry.aborted(signal)
               throw (
                 (await spent(error, { charge: current, mark: false })) ??
                 refusal(error)
