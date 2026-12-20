@@ -3610,16 +3610,14 @@ function create(options: {
       !Address.isEqual(token, charge.token)
     )
       return undefined
-    // The balance before the charge, for each transfer that the node can have refused.
-    const balances = charge.transfers.flatMap((amount, index) =>
-      amount === required
-        ? [
-            charge.transfers
-              .slice(0, index)
-              .reduce((sum, transfer) => sum + transfer, available),
-          ]
-        : [],
-    )
+    // The balance before the charge, for each transfer that the node can have refused: the balance
+    // at the refusal, and the transfers before it. One pass keeps the sum of the transfers before.
+    const balances: bigint[] = []
+    let before = available
+    for (const transfer of charge.transfers) {
+      if (transfer === required) balances.push(before)
+      before += transfer
+    }
     // The Tempo Account whose balance pays the charge.
     const owner = account?.address ?? address
     const [first] = balances
