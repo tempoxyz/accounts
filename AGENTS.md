@@ -6,7 +6,7 @@ Follow the [Uphill rules](.agents/uphill/rules.md), which `uphill rules --write`
 
 - `accounts` is the SDK of Tempo ID (`id.tempo.xyz`). Apps use it to sign users in, keep their session and access key, and act on Tempo with it.
 - `tempoxyz/id` holds the server, its HTTP API, and its docs. This repository holds the package, its docs, and `examples/`. The playgrounds live in `tempoxyz/id`.
-- The package runs in browsers, React Native, Node, and Workers. Entries stay free of platform imports, except `accounts/cloudflare`, `accounts/expo`, and `index.native.ts`.
+- The package runs in browsers, React Native, Node, and Workers. Entries stay free of platform imports, except `accounts/cloudflare`, `accounts/expo`, and each `.native.ts` entry, which a `react-native` condition names.
 - Tempo ID issues every token, except the placeholder tokens of `accounts/test`, which only test builds import. The package holds tokens and access keys only in the instance's `store`.
 - Tokens, refresh tokens, client secrets, private keys, and DPoP keys never appear in errors, events, or logs.
 - Redirect or post only to a configured `redirectUri` or Tempo ID's own origin.
@@ -343,7 +343,7 @@ The Uphill rules hold the commit message rules. These add the rules of this repo
 
 ## Repository Layout
 
-- `src/` is the published package `accounts`. Its entries are in `package.json` `exports`: `.`, `./cloudflare`, `./expo`, `./internal`, `./lite`, `./mpp`, `./plugins`, one `./plugins/<plugin>` for each plugin but `expo`, `./react`, `./test`, and `./wagmi`. Metro removes no unused exports, so a React Native app imports each plugin from its own entry.
+- `src/` is the published package `accounts`. Its entries are in `package.json` `exports`: `.`, `./cloudflare`, `./expo`, `./internal`, `./lite`, `./mpp`, `./plugins`, one `./plugins/<plugin>` for each plugin but `expo`, with a `react-native` condition that installs `crypto.getRandomValues` first, `./react`, `./test`, and `./wagmi`. Metro removes no unused exports, so a React Native app imports each plugin from its own entry.
 - `src/actions/` holds the actions that `Actions` exports. `src/plugins/` holds the plugins.
 - `src/stores/` holds each store that `Store` exports, such as `Store.memory`. `Store.ts` holds only the `Store` type and `Store.from`.
 - `src/internal/handlers/` holds each route handler, such as `Relay.ts`, the relay route. `src/internal/Handler.ts` holds the `Handler` type that each returns.

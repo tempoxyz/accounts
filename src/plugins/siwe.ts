@@ -22,8 +22,9 @@ import { RequestError } from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import * as Api from '../internal/Api.js'
 import * as BackendOperations from '../internal/BackendOperations.js'
+import { settings } from '../internal/ViemSettings.js'
 import type { backend } from './backend.js'
-import { settings, viem } from './viem.js'
+import { viem } from './viem.js'
 
 /**
  * A sign-in or an approval that does not verify for its challenge and its account. `complete` and
