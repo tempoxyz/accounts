@@ -1561,7 +1561,10 @@ export function create(options: create.Options): create.ReturnType {
     const session = context().session
     if (!session) return
     if (refreshToken === session.refreshToken) return
-    if (!read) return void revokeReplaced(current, since)
+    // A pending rotation names no successor, which matches a session without a refresh token, and its
+    // refresh can withdraw it unsent. So a drop for such a session reads the rotations under the lock.
+    if (!read || !session.refreshToken)
+      return void revokeReplaced(current, since)
     // Another context rotated the dropped token into the adopted session, so `revokeReplaced`
     // revokes nothing. The instance holds that session now, and a later drop of it revokes it.
     // A failed read reads them under the lock.
