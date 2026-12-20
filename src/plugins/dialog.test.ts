@@ -1,14 +1,19 @@
 /**
  * Runs the dialog plugin's machines of a page with `backend` on their own, with no frame: the
  * preload, its outcomes, its held result, and a sign-in that cancels it, the read of a `session`
- * call, and the machine of the instance's sign-ins and reads.
+ * call, and the machine of the instance's sign-ins and reads. Without `backend`, `dialog.session`
+ * renews a stored session whose access key expired, against a `fetch` that answers as Tempo ID.
  * @module
  */
+import { Base64 } from 'ox'
 import { createActor, fromPromise, waitFor } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as DefaultAccounts from '../internal/DefaultAccounts.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
+import * as Plugin from '../Plugin.js'
+import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { machines } from './dialog.js'
 import { dialog } from './index.js'
@@ -84,6 +89,152 @@ describe('dialog', () => {
       }
     `)
   })
+})
+
+describe('dialog.session', () => {
+  /**
+   * Creates a first-party instance whose store holds a session with an expired access token, and
+   * whose `fetch` renews it at `POST /v1/authorize` once `gate` resolves. A plugin's `restore`
+   * hook runs `restore`.
+   */
+  async function create(options: {
+    clientId: string
+    gate?: Promise<void> | undefined
+    instance: 'default' | 'dialog'
+    restore?: (() => Promise<void>) | undefined
+  }) {
+    const { clientId, gate, restore } = options
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:["http://127.0.0.1:9","${clientId}",42431]`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-expired',
+            expiresAt: Date.now() - 60_000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const idToken = [
+      {},
+      {
+        aud: clientId,
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: 'http://127.0.0.1:9',
+        sub: 'user_1',
+      },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const authorizing = Promise.withResolvers<void>()
+    const requests: string[] = []
+    const parameters = {
+      accessKey: false,
+      chain: 42431,
+      clientId,
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const { pathname } = new URL(String(input))
+        requests.push(`${init?.method ?? 'GET'} ${pathname}`)
+        if (pathname !== '/v1/authorize') return new Response(null)
+        authorizing.resolve()
+        await gate
+        return Response.json({
+          tokens: {
+            access_token: 'access-renewed',
+            expires_in: 3600,
+            id_token: idToken,
+            refresh_token: 'refresh-renewed',
+          },
+          type: 'tokens',
+        })
+      }) as typeof globalThis.fetch,
+      redirectUri: 'https://app.example/',
+      store,
+      url: 'http://127.0.0.1:9',
+    } as const
+    const probe = Plugin.from({
+      hooks: { restore: async () => await restore?.() },
+      id: 'probe',
+    })
+    const accounts =
+      options.instance === 'default'
+        ? DefaultAccounts.create({ ...parameters, plugins: [probe] })
+        : Accounts.create({ ...parameters, plugins: [dialog(), probe] })
+    return { accounts, authorizing: authorizing.promise, requests }
+  }
+
+  for (const instance of ['default', 'dialog'] as const) {
+    test(`returns the renewed session to a call during the renewal of another call, with the ${instance} plugin`, async () => {
+      const gate = Promise.withResolvers<void>()
+      const { accounts, authorizing, requests } = await create({
+        clientId: `tempo-dialog-concurrent-${instance}`,
+        gate: gate.promise,
+        instance,
+      })
+
+      const first = accounts.dialog.session()
+      await authorizing
+      const second = accounts.dialog.session()
+      gate.resolve()
+      const sessions = await Promise.all([first, second])
+
+      expect(sessions.map((session) => session?.accessToken))
+        .toMatchInlineSnapshot(`
+          [
+            "access-renewed",
+            "access-renewed",
+          ]
+        `)
+      expect(
+        requests.filter((request) => request === 'POST /v1/authorize').length,
+      ).toMatchInlineSnapshot(`1`)
+    })
+
+    test(`renews a session that an earlier \`session.get\` found expired, with the ${instance} plugin`, async () => {
+      const { accounts } = await create({
+        clientId: `tempo-dialog-renewing-${instance}`,
+        instance,
+      })
+      // The read empties the expired session, which the instance keeps as the renewing session.
+      await accounts.session.get()
+
+      const session = await accounts.dialog.session()
+
+      expect(session?.accessToken).toMatchInlineSnapshot(`"access-renewed"`)
+    })
+
+    test(`returns \`null\` in a plugin's \`restore\` hook, which the renewal around it waits for, with the ${instance} plugin`, async () => {
+      let read: (() => Promise<unknown>) | undefined
+      const reads: unknown[] = []
+      const { accounts } = await create({
+        clientId: `tempo-dialog-restore-${instance}`,
+        instance,
+        restore: async () => void reads.push(await read?.()),
+      })
+      read = () => accounts.dialog.session()
+
+      const session = await accounts.session.get({ reauthorize: true })
+
+      expect({
+        accessToken: session?.accessToken,
+        reads,
+      }).toMatchInlineSnapshot(`
+        {
+          "accessToken": "access-renewed",
+          "reads": [
+            null,
+          ],
+        }
+      `)
+    })
+  }
 })
 
 describe('machines.preload', () => {

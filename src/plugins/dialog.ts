@@ -636,7 +636,8 @@ export function create<const options extends dialog.Options = {}>(
          * If the access key of the stored session expired, the call renews the session as
          * `accounts.session.get({ reauthorize: true })` does, and returns the renewed session. A
          * first-party page so shows no sign-in to a returning user. A third-party app renews
-         * nothing, and a failed renewal returns `null`.
+         * nothing, and a failed renewal returns `null`. A call in a callback inside an
+         * authorization, such as a plugin's `restore` hook, renews nothing either.
          * @throws {Accounts.RequestError} With `backend`, for a failed read, such as a 503
          *   `temporarily_unavailable`, or a `server_error` for a session without its method or account.
          * @throws {DOMException} With the name `AbortError`, if a sign-in is in progress at the call
@@ -656,11 +657,19 @@ export function create<const options extends dialog.Options = {}>(
             // A returning user's access key can expire between two visits. `session.get` renews it
             // from the browser's Tempo ID session, as `useSession` does at a mount, so the page
             // shows no sign-in. It authorizes nothing where it may not, such as for a third-party
-            // app. A failed renewal shows a sign-in, as the expired session does without one.
-            const expired = context.session.get()
+            // app. A failed renewal shows a sign-in, as the expired session does without one. An
+            // earlier load, such as the one of a renewal in progress, moves the expired session to
+            // `renewing`, and `session.get` then waits for that renewal.
+            const expired = context.session.get() ?? context.session.renewing()
             const instance = instances.get(context.config)
+            // A callback inside an authorization, such as a plugin's `restore` hook, renews
+            // nothing, since the renewal waits for that authorization, which waits for the callback.
+            const renews =
+              expired !== undefined &&
+              Session.tempoId(expired) &&
+              !context.session.delegating?.()
             const stored =
-              expired && Session.tempoId(expired) && instance
+              renews && instance
                 ? await instance.session
                     .get({ reauthorize: true })
                     .catch(() => context.session.load())

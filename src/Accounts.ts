@@ -2491,6 +2491,7 @@ export function create<
     session: {
       authorize: session.authorize,
       change: session.change,
+      delegating: session.delegating,
       discard: session.discard,
       emptied: session.emptied,
       ended: session.ended,

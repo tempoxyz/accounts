@@ -3242,6 +3242,8 @@ export function create(options: create.Options): create.ReturnType {
         actor.send({ type: 'delegate.end' })
       }
     },
+    delegating: () =>
+      actor !== undefined && actor.getSnapshot().context.delegations > 0,
     discard(session) {
       // A logout since the call can have ended the token, and a second revocation counts as a reuse.
       if (actor) void revokeUnsaved(session, context())
@@ -4118,6 +4120,11 @@ export declare namespace create {
      * that waits for `idle` never waits for itself.
      */
     delegate: <value>(fn: () => Promise<value>) => Promise<value>
+    /**
+     * Returns whether a callback that `delegate` runs is in progress, such as a plugin's `restore`
+     * hook. A call in it that waits for the authorization around it never settles.
+     */
+    delegating: () => boolean
     /**
      * Revokes the refresh token of `session`, which no change saved, such as a renewal that a retry
      * discards, beside the caller. It ends no Tempo ID session. It waits for a sign-out with
