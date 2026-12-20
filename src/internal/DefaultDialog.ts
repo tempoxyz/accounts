@@ -478,7 +478,10 @@ export function plugin(): Dialog {
             latest = call
             for (const earlier of waiting) earlier.send({ type: 'replace' })
           }
-          const change = context.session.change({ signIn: true })
+          const change = context.session.change({
+            followsSignOut: true,
+            signIn: true,
+          })
           return await awaitChunk({
             accessKey: handoff.accessKey,
             call,

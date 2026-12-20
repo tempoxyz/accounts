@@ -304,6 +304,8 @@ export declare namespace RetryClosedError {
  * import { Addresses } from 'viem/tempo'
  *
  * const accounts = Accounts.create({
+ *   // The ID of the app's first-party registration. Only a first-party app signs in with `email`.
+ *   clientId: 'example-app',
  *   plugins: [
  *     email(),
  *     // A function returns the options of each chain. `viem()` uses each chain's own RPC.
@@ -4078,8 +4080,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // The settings key returns the plugin's chains and transports, which the wagmi plugin reads.
         // No client holds the key, so it shadows no member.
         get(_, key) {
-          if (key === settings) return own
-          if (key === attach) return attachInstance
+          if (key === ViemSettings.settings) return own
+          if (key === ViemSettings.attach) return attachInstance
           return Reflect.get(get(), key)
         },
         getOwnPropertyDescriptor(_, key) {
@@ -4098,7 +4100,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       attachInstance(instance)
       const namespace = (
         instance as unknown as {
-          viem: viem.Namespace & { [settings]: viem.Settings }
+          viem: viem.Namespace & { [ViemSettings.settings]: viem.Settings }
         }
       ).viem
       // A client on the first chain names the actions, since the instance's chain may be one that
@@ -4107,7 +4109,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const sample = build(
         {
           account: Signer.live(() => undefined),
-          chain: namespace[settings].chains[0],
+          chain: namespace[ViemSettings.settings].chains[0],
           transport: custom({ request: () => Promise.resolve(undefined) }),
         },
         {
@@ -4138,7 +4140,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
     id: 'viem',
   })
   // The options stay on the plugin, so the wagmi connector rebuilds it over the config's chains.
-  return Object.assign(plugin, { [pluginOptions]: options })
+  return Object.assign(plugin, { [ViemSettings.pluginOptions]: options })
 }
 
 export declare namespace viem {
@@ -4626,25 +4628,6 @@ export declare namespace viem {
    */
   type Namespace = Client & ((overrides?: Overrides) => Client)
 }
-
-/**
- * The key of `accounts.viem` that wires an instance's session and device hooks when another plugin
- * creates a fallback `viem` namespace without running `extend`.
- */
-export const attach: typeof ViemSettings.attach = ViemSettings.attach
-
-/**
- * The key of `accounts.viem` that returns the plugin's {@link viem.Settings}. The entries of the
- * package do not export it, so only the package's own plugins read it.
- */
-export const settings: typeof ViemSettings.settings = ViemSettings.settings
-
-/**
- * The key of a `viem` plugin that holds the options it was created with. The entries of the package
- * do not export it, so only the package's own plugins read it.
- */
-export const pluginOptions: typeof ViemSettings.pluginOptions =
-  ViemSettings.pluginOptions
 
 /**
  * Returns the retries of a client: the plugin's `retry`, with the call's `retry` over it. A call's

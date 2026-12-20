@@ -47,8 +47,24 @@ if (command === 'login' && session?.accessKey) {
   const { user } = await accounts.device.signIn()
   console.log(`Signed in as ${user.email}.`)
 } else if (command === 'logout') {
-  await accounts.signOut()
-  console.log('Signed out.')
+  try {
+    await accounts.signOut()
+    console.log('Signed out.')
+  } catch (error) {
+    // Offline, the sign-out still forgets the session, and the next `logout` revokes its refresh
+    // token. A refused redirect also has status 0, but a retry meets the same redirect, so its
+    // message, which names the fix, shows.
+    if (
+      !(error instanceof Accounts.RequestError) ||
+      error.code !== 'server_error' ||
+      error.status !== 0
+    )
+      throw error
+    console.log(
+      'Signed out on this device. Tempo ID did not answer the revocation. Run `logout` again to revoke the session.',
+    )
+    process.exitCode = 1
+  }
 } else if (!session?.accessKey) {
   console.log('Not signed in. Run `login`.')
   process.exitCode = 1

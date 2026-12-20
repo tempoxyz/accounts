@@ -1688,9 +1688,6 @@ export function tokens(
   response: TokenResponse,
   options: tokens.Options = {},
 ): Tokens {
-  // A success response without tokens, an access token, or a lifetime, such as from a proxy, would
-  // save a session that sends no credential and never expires. The refusal quotes none of the
-  // response, which can hold a token, and has no `cause`.
   if (
     typeof response !== 'object' ||
     response === null ||
@@ -1699,12 +1696,7 @@ export function tokens(
     typeof response.expires_in !== 'number' ||
     !Number.isFinite(response.expires_in)
   )
-    throw new RequestError({
-      code: 'server_error',
-      message:
-        "Invalid response: the token response holds no access token or no lifetime. Check the instance's `url`, then retry the request.",
-      status: 200,
-    })
+    throw invalidTokens()
   const receivedAt = Date.now()
   // A wall clock that steps back during the request never lengthens the lifetime.
   const start = Math.min(options.sentAt ?? receivedAt, receivedAt)
@@ -1732,16 +1724,38 @@ export declare namespace tokens {
 
 /**
  * Reads the `tokens` of a headless response: a token response, or `Tokens` that the server read
- * already. `Tokens` return as they are. Any other value goes through `tokens`, which refuses it unless
- * it is a complete token response.
+ * already. `Tokens` with an access token and a finite `expiresAt` return as they are. Any other value
+ * goes through `tokens`, which refuses it unless it is a complete token response.
  */
 export function headlessTokens(
   value: Headless['tokens'],
   options: tokens.Options = {},
 ): Tokens {
-  if (typeof value === 'object' && value !== null && 'accessToken' in value)
-    return value
-  return tokens(value, options)
+  if (typeof value !== 'object' || value === null || !('accessToken' in value))
+    return tokens(value, options)
+  // The value comes from the response, so `Tokens` pass the same checks as a token response.
+  if (
+    typeof value.accessToken !== 'string' ||
+    value.accessToken === '' ||
+    typeof value.expiresAt !== 'number' ||
+    !Number.isFinite(value.expiresAt)
+  )
+    throw invalidTokens()
+  return value
+}
+
+/**
+ * Returns the refusal of a success response without tokens, an access token, or a lifetime, such
+ * as from a proxy, which would save a session that sends no credential and never expires. The
+ * refusal quotes none of the response, which can hold a token, and has no `cause`.
+ */
+function invalidTokens() {
+  return new RequestError({
+    code: 'server_error',
+    message:
+      "Invalid response: the token response holds no access token or no lifetime. Check the instance's `url`, then retry the request.",
+    status: 200,
+  })
 }
 
 /**

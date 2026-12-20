@@ -12,8 +12,9 @@ import * as Challenge from '../Challenge.js'
 import * as Handler from '../internal/Handler.js'
 import * as IdToken from '../internal/IdToken.js'
 import type { User } from '../internal/User.js'
+import { settings } from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
-import { settings, viem } from './viem.js'
+import { viem } from './viem.js'
 
 /**
  * Returns the plugin of a server that verifies what Tempo ID issues to its app, which adds

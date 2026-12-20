@@ -354,7 +354,10 @@ export function create<const options extends dialog.Options = {}>(
 
         // Without `backend`, the parameters are the page's own.
         const page: dialog.signIn.WithPage = parameters
-        const change = context.session.change({ signIn: true })
+        const change = context.session.change({
+          followsSignOut: true,
+          signIn: true,
+        })
         // The sign-in registers before its first await, so a sign-out here or in another tab that
         // overtakes it closes its dialog once that sign-out completes, before the user approves a
         // sign-in that the commit would discard.
@@ -785,10 +788,12 @@ export function create<const options extends dialog.Options = {}>(
          *   React Native, before any request or store write.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending. A sign-out here or in another tab rejects the sign-in once
-         *   the sign-out completes, even when the store holds no session. It closes the dialog
-         *   or its popup. A sign-out without `everywhere` that ran here as the sign-in started
-         *   rejects nothing, so `signOut()` and then `dialog.signIn()` in one click handler switch
-         *   the account. A sign-in in another tab, or another sign-in of the instance, that sets a
+         *   the sign-out completes, even when the store holds no session. On a store of each tab's
+         *   own with a `connect`, such as `Store.memory`, only a sign-out with `everywhere` in
+         *   another tab does. It closes the dialog or its popup. A sign-out without `everywhere`
+         *   that ran here as the sign-in started rejects nothing, so `signOut()` and then
+         *   `dialog.signIn()` in one click handler switch the account. A sign-in in another tab, or
+         *   another sign-in of the instance, that sets a
          *   session while the dialog waits for the user closes the dialog too, and the instance
          *   keeps that session. A page that sends `Cross-Origin-Opener-Policy: same-origin` cannot
          *   close the popup, but the instance redeems no approval from it.
