@@ -8,10 +8,12 @@ import type * as AccountActions from '../actions/account.js'
 import * as DialogActions from '../actions/dialog.js'
 import * as Api from '../internal/Api.js'
 import * as PopupWindow from '../internal/PopupWindow.js'
+import type * as Claim from '../internal/Claim.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import type * as Funding from '../internal/Funding.js'
 import * as Handler from '../internal/Handler.js'
 import * as Mount from '../internal/Mount.js'
+import type { Permissions } from '../Permissions.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
 import * as Popup from '../internal/Popup.js'
 import * as SignIn from '../internal/SignIn.js'
@@ -385,16 +387,69 @@ export function create<const options extends dialog.Options = {}>(
           // A plugin's challenge, such as the `siwe` plugin's, signs the user in to the app too. Its
           // message arrives after the dialog or the popup opens.
           const source =
-            page.challenge === undefined ? context.challenge() : undefined
-          const accessKey = handoff?.accessKey
-            ? handoff.accessKey.value
-            : SignIn.accessKey(context, page.accessKey, {
-                challenge: page.challenge !== undefined || source !== undefined,
+            page.challenge === undefined && page.claim === undefined
+              ? context.challenge()
+              : undefined
+          // The guest account's claim signs with the guest session's key pair, which the store
+          // drops after the claim. A session that the store holds, which the page has not read yet,
+          // such as after a reload, is read first. Only that read waits, so any other sign-in opens
+          // its popup within the click.
+          const stored =
+            page.claim === 'guest'
+              ? (context.session.get() ??
+                (await context.session.load().catch(() => undefined)))
+              : undefined
+          const guest = (() => {
+            if (page.claim !== 'guest') return undefined
+            if (!stored || !Session.guest(stored))
+              throw new Accounts.RequestError({
+                code: 'invalid_request',
+                field: 'claim',
+                message:
+                  'Invalid `claim`: the instance holds no guest session. Start a guest session, or pass the account to claim.',
+                reason: 'invalid_claim',
+                status: 0,
               })
+            return stored
+          })()
+          // The guest account's key loads its module only once it signs, after the popup opens.
+          const claim = guest
+            ? ({
+                address: guest.address,
+                keyType: 'p256',
+                publicKey: guest.publicKey,
+                sign: async (parameters: { hash: `0x${string}` }) =>
+                  (await import('../internal/GuestKey.js'))
+                    .account(context.config, { session: guest })
+                    .sign(parameters),
+                source: 'root',
+                type: 'local',
+              } as unknown as Claim.Claimable)
+            : (page.claim as Claim.Claimable | undefined)
+          const accessKey = (() => {
+            if (guest) return undefined
+            // A claim keeps the account's key as its access key, with the permissions of
+            // `accessKey`, or the instance's. The app holds the key, so the store keeps none.
+            if (claim) {
+              const value =
+                page.accessKey ??
+                context.accessKey() ??
+                context.defaultAccessKey()
+              if (value === false) return undefined
+              return (typeof value === 'function' ? value() : value) as
+                | Permissions
+                | undefined
+            }
+            if (handoff?.accessKey) return handoff.accessKey.value
+            return SignIn.accessKey(context, page.accessKey, {
+              challenge: page.challenge !== undefined || source !== undefined,
+            })
+          })()
           let message: string | undefined
           const next = PopupWindow.attach(
             {
               accessKey,
+              claim,
               challenge: source
                 ? async (signal) =>
                     (message = await source.message({
@@ -444,8 +499,10 @@ export function create<const options extends dialog.Options = {}>(
                 error === controller.signal.reason
               )
                 throw error
-              // The user selected "Continue as guest", which issues no tokens.
-              if (SignIn.guestSelected(context, error)) return undefined
+              // The user selected "Continue as guest", which issues no tokens. A claim offers no
+              // guest, and a guest session would claim nothing, so it fails.
+              if (!claim && SignIn.guestSelected(context, error))
+                return undefined
               return change.fail(error)
             },
           )
@@ -500,6 +557,16 @@ export function create<const options extends dialog.Options = {}>(
             return change.fail(page.signal.reason)
           }
           await change.commit(session)
+          // The guest key pair signs nothing for the account after the claim. A failed removal
+          // leaves the key pair, which the next guest session replaces.
+          if (guest)
+            await import('../actions/guest.js')
+              .then((Guest) =>
+                Guest.disconnect(context.config, {
+                  publicKey: guest.publicKey,
+                }),
+              )
+              .catch(() => undefined)
           return auth ? { ...session, auth } : session
         } finally {
           if (!handed) reserved?.popup.close()
@@ -1347,6 +1414,37 @@ export declare namespace dialog {
         | string
         | ((signal: AbortSignal) => Promise<string>)
         | undefined
+      /**
+       * An account whose key the app holds, which the user takes over with a passkey, as
+       * [Claimable accounts](https://github.com/tempoxyz/id/blob/main/docs/configurable-accounts.md#claimable-accounts)
+       * describes: a configurable account whose one owner is the key, or the key's own root
+       * account. The key is a local secp256k1 or P256 account, such as from
+       * `Account.fromSecp256k1`, `Account.fromP256`, or `Account.fromWebCryptoP256`. A new user
+       * signs up with a new passkey, and a signed-in user approves with a passkey of the user's.
+       * That passkey becomes the account's one owner, the account keeps its address and balance,
+       * and the user's other accounts stay.
+       *
+       * The call checks the claim's transaction with `Claim.verify`, signs its digest with the key,
+       * and submits it, then commits the session. The claim keeps the key as the session's access
+       * key, with the permissions of `accessKey`, or the instance's. With `accessKey: false`, the
+       * key signs nothing for the account after the claim.
+       *
+       * `guest` claims the instance's guest account with its key pair, and keeps no access key. Once
+       * the claim lands, the store drops the key pair, and the session of the user replaces the
+       * guest session.
+       *
+       * The sign-in redeems the code on the page, so it sends no web message. It offers no guest,
+       * and takes no `challenge`. A close, an abort, a sign-out, or a later sign-in stops a claim
+       * that is not submitted yet.
+       *
+       * @throws {Accounts.RequestError} With `invalid_claim` and status 0, for a key that is no
+       *   local secp256k1 or P256 key, for `guest` without a guest session, beside `challenge`,
+       *   and for a claim transaction that does more than the claim asks. Nothing is signed.
+       * @throws {Accounts.RequestError} With `claim_conflict` when the chain holds a configuration
+       *   of the account, or Tempo ID holds the account for a user. With `invalid_signature` when
+       *   Tempo ID refuses the key's signature.
+       */
+      claim?: Claim.Claimable | 'guest' | undefined
       /**
        * The amount that the app needs in the user's Tempo Account. After the approval, an account
        * that holds less opens Tempo ID's funding page before the callback, as

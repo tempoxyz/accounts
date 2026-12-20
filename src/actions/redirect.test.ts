@@ -10,9 +10,14 @@
  */
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { Address, Base64, Secp256k1 } from 'ox'
-import { AccountConfig, KeyAuthorization } from 'ox/tempo'
-import { Account } from 'viem/tempo'
+import { Address, Base64, P256, PublicKey, Secp256k1 } from 'ox'
+import {
+  AccountConfig,
+  KeyAuthorization,
+  SignatureEnvelope,
+  TxEnvelopeTempo,
+} from 'ox/tempo'
+import { Account, Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import { type Config, create, from, RequestError } from '../Accounts.js'
 import * as Pending from '../internal/Pending.js'
@@ -677,6 +682,487 @@ describe('handleCallback', () => {
         ],
       }
     `)
+  })
+})
+
+describe('handleCallback with `claim`', () => {
+  /** The passkey that the claim hands the account to. */
+  const passkey = '0x3333333333333333333333333333333333333333' as const
+
+  /**
+   * Starts a server in place of Tempo ID that answers the code exchange with the pending claim of
+   * `pending.claim` until a valid signature of its digest lands, as Tempo ID's claim does, and
+   * returns its requests.
+   */
+  async function serve(options: {
+    /**
+     * `ignore` answers each code exchange with tokens that name no account, as a Tempo ID that
+     * ignores the claim does. `other` names another account after the claim lands. `refuse`
+     * refuses the exchange after the claim lands. `stall` never
+     * answers the claim's submission. Absent, the server answers as Tempo ID does.
+     */
+    mode?: 'ignore' | 'other' | 'refuse' | 'stall' | undefined
+    /** Runs as the claim's submission arrives, before the server answers it. */
+    onClaim?: (() => void) | undefined
+    /** The redirect's state, whose claim the transaction hands to the passkey. */
+    pending: () =>
+      | Pending.Addressed
+      | Pending.Pending
+      | Pending.WithoutAccessKey
+  }) {
+    const { mode } = options
+    const requests: string[] = []
+    let landed = false
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () =>
+        answer({
+          body: Buffer.concat(chunks).toString(),
+          response,
+          url: request.url,
+        }),
+      )
+    })
+
+    /** Answers a request at its URL with its body, as Tempo ID does. */
+    function answer(incoming: {
+      body: string
+      response: Http.ServerResponse
+      url: string | undefined
+    }) {
+      const { body, response } = incoming
+      const request = { url: incoming.url }
+      const claim = options.pending().claim!
+      const send = (status: number, value: unknown) => {
+        response.writeHead(status, { 'content-type': 'application/json' })
+        response.end(JSON.stringify(value))
+      }
+      // The claim's transaction: the root account's upgrade in place to the passkey alone, whose
+      // fee the sponsor pays.
+      const envelope = TxEnvelopeTempo.from({
+        calls: [
+          Actions.accounts.upgrade.call({
+            owners: [{ owner: passkey, weight: 1 }],
+            threshold: 1,
+          }),
+        ],
+        chainId: claim.chain,
+        feePayerSignature: null,
+        gas: 1_000_000n,
+        maxFeePerGas: 20_000_000_000n,
+        maxPriorityFeePerGas: 0n,
+        nonce: 0n,
+        validBefore: Math.floor(Date.now() / 1000) + 270,
+      })
+      const digest = TxEnvelopeTempo.getSignPayload(envelope)
+      if (request.url === '/v1/account/claim' && mode === 'stall') return
+      if (request.url === '/v1/account/claim') {
+        options.onClaim?.()
+        const { id, signature } = JSON.parse(body) as {
+          id: string
+          signature: `0x${string}`
+        }
+        const valid = SignatureEnvelope.verify(
+          SignatureEnvelope.from(signature),
+          { address: claim.account, payload: digest },
+        )
+        if (id !== 'claim_1' || !valid)
+          return send(400, {
+            error: 'invalid_request',
+            reason: 'invalid_signature',
+          })
+        landed = true
+        return send(200, {
+          access_key: null,
+          account: claim.account,
+          chain_id: claim.chain,
+          transaction_hash: `0x${'ab'.repeat(32)}`,
+        })
+      }
+      if (landed && mode === 'refuse')
+        return send(400, {
+          error: 'invalid_grant',
+          error_description: 'The code is invalid.',
+        })
+      if (!landed && mode !== 'ignore')
+        return send(400, {
+          claim: {
+            digest,
+            expires_at: Math.floor(Date.now() / 1000) + 600,
+            id: 'claim_1',
+            transaction: TxEnvelopeTempo.serialize(envelope),
+          },
+          error: 'invalid_request',
+          reason: 'claim_pending',
+        })
+      const claims = Base64.fromString(
+        JSON.stringify({
+          aud: 'https://app.example.com',
+          email: 'user@example.com',
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+          sub: 'user_1',
+        }),
+        { pad: false, url: true },
+      )
+      return send(200, {
+        access_token: 'access-token',
+        ...(mode === 'ignore'
+          ? {}
+          : {
+              account:
+                mode === 'other'
+                  ? '0x4444444444444444444444444444444444444444'
+                  : claim.account,
+            }),
+        expires_in: 3600,
+        id_token: `e30.${claims}.signature`,
+        refresh_token: 'refresh-token',
+      })
+    }
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    return {
+      close: () => {
+        server.closeAllConnections()
+        return new Promise((resolve) => server.close(resolve))
+      },
+      requests,
+      url: `http://127.0.0.1:${port}`,
+    }
+  }
+
+  /**
+   * Starts a claim of a new P256 root account against `serve` in `mode`, and redeems its callback
+   * with `options`. Resolves with the redemption's outcome and the server's requests.
+   */
+  async function redeem(
+    mode: 'ignore' | 'other' | 'refuse' | 'stall' | undefined,
+    options: {
+      onClaim?: (() => void) | undefined
+      signal?: AbortSignal | undefined
+    } = {},
+  ) {
+    const key = Account.fromP256(P256.randomPrivateKey())
+    let started: Awaited<ReturnType<typeof createUrl>> | undefined
+    const server = await serve({
+      mode,
+      onClaim: options.onClaim,
+      pending: () => started!.pending,
+    })
+    const auth = from({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      url: server.url,
+    })
+
+    try {
+      started = await createUrl(auth, {
+        claim: key,
+        redirectUri: 'https://app.example.com/',
+      })
+      const url = new URL('https://app.example.com/')
+      url.search = new URLSearchParams({
+        code: 'code',
+        state: started.pending.state,
+      }).toString()
+      const outcome = await handleCallback(auth, {
+        claim: key,
+        pending: started.pending,
+        signal: options.signal,
+        url,
+      }).then(
+        (authorization) => ({ user: authorization.user.id }),
+        (error: RequestError) => ({
+          account: error.meta?.account === key.address,
+          message: error.message.replaceAll(key.address, '<account>'),
+          reason: error.reason,
+          signedIn: error.signedIn,
+          transactionHash: error.meta?.transactionHash,
+        }),
+      )
+      return { outcome, requests: server.requests }
+    } finally {
+      await server.close()
+    }
+  }
+
+  test("signs the pending claim of the code exchange with the root account's P256 key, submits it, and redeems the code again", async () => {
+    const key = Account.fromP256(P256.randomPrivateKey())
+    let started: Awaited<ReturnType<typeof createUrl>> | undefined
+    const server = await serve({ pending: () => started!.pending })
+    const auth = from({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      url: server.url,
+    })
+
+    try {
+      started = await createUrl(auth, {
+        claim: key,
+        redirectUri: 'https://app.example.com/',
+      })
+      const parameters = new URL(started.url).searchParams
+      const sent = JSON.parse(Base64.toString(parameters.get('claim')!))
+      const url = new URL('https://app.example.com/')
+      url.search = new URLSearchParams({
+        code: 'code',
+        state: started.pending.state,
+      }).toString()
+      const authorization = await handleCallback(auth, {
+        claim: key,
+        pending: started.pending,
+        url,
+      })
+
+      expect({
+        accessKey: 'accessKey' in authorization,
+        keyAuthorization: parameters.has('key_authorization'),
+        key: sent.key.type,
+        publicKey:
+          sent.key.public_key ===
+          PublicKey.toHex(PublicKey.fromHex(key.publicKey)),
+        root: sent.config === undefined && sent.account === key.address,
+        user: authorization.user.id,
+      }).toMatchInlineSnapshot(`
+        {
+          "accessKey": false,
+          "key": "p256",
+          "keyAuthorization": false,
+          "publicKey": true,
+          "root": true,
+          "user": "user_1",
+        }
+      `)
+      expect(server.requests).toMatchInlineSnapshot(`
+        [
+          "POST /oauth2/token",
+          "POST /v1/account/claim",
+          "POST /oauth2/token",
+        ]
+      `)
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('refuses tokens that name no claimed account, as a Tempo ID that ignores the claim issues, and submits no signature', async () => {
+    const { outcome, requests } = await redeem('ignore')
+
+    expect({ outcome, requests }).toMatchInlineSnapshot(`
+      {
+        "outcome": {
+          "account": false,
+          "message": "Invalid account: the response to a claim names no account, or another account than the claimed one. Start the claim again.",
+          "reason": undefined,
+          "signedIn": true,
+          "transactionHash": undefined,
+        },
+        "requests": [
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
+        ],
+      }
+    `)
+  })
+
+  test('signs and submits no claim after an abort of `signal`, and rejects with its reason', async () => {
+    const controller = new AbortController()
+    controller.abort(new Error('Stopped.'))
+
+    const { outcome, requests } = await redeem(undefined, {
+      signal: controller.signal,
+    })
+
+    expect({ outcome, requests }).toMatchInlineSnapshot(`
+      {
+        "outcome": {
+          "account": false,
+          "message": "Stopped.",
+          "reason": undefined,
+          "signedIn": undefined,
+          "transactionHash": undefined,
+        },
+        "requests": [
+          "POST /oauth2/token",
+        ],
+      }
+    `)
+  })
+
+  test('waits for the response of a claim submission that an abort of `signal` follows, and redeems the code of the claim that Tempo ID accepted', async () => {
+    const controller = new AbortController()
+
+    const { outcome, requests } = await redeem(undefined, {
+      onClaim: () => controller.abort(new Error('Stopped.')),
+      signal: controller.signal,
+    })
+
+    expect({ outcome, requests }).toMatchInlineSnapshot(`
+      {
+        "outcome": {
+          "user": "user_1",
+        },
+        "requests": [
+          "POST /oauth2/token",
+          "POST /v1/account/claim",
+          "POST /oauth2/token",
+        ],
+      }
+    `)
+  })
+
+  test('names the account and the transaction of a claim that landed, when the tokens of the next code exchange name another account', async () => {
+    const { outcome, requests } = await redeem('other')
+
+    expect({ outcome, requests }).toMatchInlineSnapshot(`
+      {
+        "outcome": {
+          "account": true,
+          "message": "The claim handed the account <account> to the user's passkey in transaction 0xabababababababababababababababababababababababababababababababab, but the sign-in failed: Invalid account: the response to a claim names no account, or another account than the claimed one. Start the claim again.",
+          "reason": undefined,
+          "signedIn": true,
+          "transactionHash": "0xabababababababababababababababababababababababababababababababab",
+        },
+        "requests": [
+          "POST /oauth2/token",
+          "POST /v1/account/claim",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
+        ],
+      }
+    `)
+  })
+
+  test('names the account and the transaction of a claim that landed, when the next code exchange fails', async () => {
+    const { outcome, requests } = await redeem('refuse')
+
+    expect({ outcome, requests }).toMatchInlineSnapshot(`
+      {
+        "outcome": {
+          "account": true,
+          "message": "The claim handed the account <account> to the user's passkey in transaction 0xabababababababababababababababababababababababababababababababab, but the sign-in failed: Invalid code: the code is wrong, expired, or already redeemed. Start sign-in again.",
+          "reason": undefined,
+          "signedIn": true,
+          "transactionHash": "0xabababababababababababababababababababababababababababababababab",
+        },
+        "requests": [
+          "POST /oauth2/token",
+          "POST /v1/account/claim",
+          "POST /oauth2/token",
+        ],
+      }
+    `)
+  })
+
+  test('throws `server_error` with status 0 for a claim submission without a response, once its deadline passes', async () => {
+    const { outcome, requests } = await redeem('stall')
+
+    expect({ outcome, requests }).toMatchInlineSnapshot(`
+      {
+        "outcome": {
+          "account": false,
+          "message": "The claim received no response in time. The claim can still land. Check the connection, and sign in again.",
+          "reason": undefined,
+          "signedIn": true,
+          "transactionHash": undefined,
+        },
+        "requests": [
+          "POST /oauth2/token",
+          "POST /v1/account/claim",
+        ],
+      }
+    `)
+  }, 40_000)
+
+  test('refuses `challenge` beside `claim` before any request, and offers no guest with a claim', async () => {
+    const key = Account.fromP256(P256.randomPrivateKey())
+    const auth = from({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      guest: true,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const challenged = await createUrl(auth, {
+      challenge: 'Sign in to Example',
+      claim: key,
+      redirectUri: 'https://app.example.com/',
+    }).catch((error: RequestError) => ({
+      message: error.message,
+      reason: error.reason,
+    }))
+    const claimed = await createUrl(auth, {
+      claim: key,
+      redirectUri: 'https://app.example.com/',
+    })
+    const unclaimed = await createUrl(auth, {
+      redirectUri: 'https://app.example.com/',
+    })
+
+    expect({
+      challenged,
+      guest: [
+        new URL(claimed.url).searchParams.get('guest'),
+        new URL(unclaimed.url).searchParams.get('guest'),
+      ],
+    }).toMatchInlineSnapshot(`
+      {
+        "challenged": {
+          "message": "Conflicting options: a claim takes no \`challenge\`, since the claimed account signs nothing before the claim lands. Remove \`challenge\`, or remove \`claim\`.",
+          "reason": "invalid_claim",
+        },
+        "guest": [
+          null,
+          "offer",
+        ],
+      }
+    `)
+  })
+
+  test('submits no signature without the claimed account, and throws `invalid_claim`', async () => {
+    const key = Account.fromP256(P256.randomPrivateKey())
+    let started: Awaited<ReturnType<typeof createUrl>> | undefined
+    const server = await serve({ pending: () => started!.pending })
+    const auth = from({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      url: server.url,
+    })
+
+    try {
+      started = await createUrl(auth, {
+        claim: key,
+        redirectUri: 'https://app.example.com/',
+      })
+      const url = new URL('https://app.example.com/')
+      url.search = new URLSearchParams({
+        code: 'code',
+        state: started.pending.state,
+      }).toString()
+      const error = (await handleCallback(auth, {
+        claim: Account.fromP256(P256.randomPrivateKey()),
+        pending: started.pending,
+        url,
+      }).catch((error: unknown) => error)) as RequestError
+
+      expect({ reason: error.reason, signedIn: error.signedIn })
+        .toMatchInlineSnapshot(`
+        {
+          "reason": "invalid_claim",
+          "signedIn": true,
+        }
+      `)
+      expect(server.requests).toMatchInlineSnapshot(`
+        [
+          "POST /oauth2/token",
+        ]
+      `)
+    } finally {
+      await server.close()
+    }
   })
 })
 

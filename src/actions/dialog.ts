@@ -25,6 +25,7 @@ import type { Authorization } from '../internal/Authorization.js'
 import type {
   Addressed,
   HasAccessKey,
+  Permissions,
   WithAccount,
   WithAddress,
 } from '../Permissions.js'
@@ -267,6 +268,8 @@ export declare namespace preload {
  * page holds no token.
  *
  * @throws {PageRequiredError} Outside a browser page, such as in Node or React Native.
+ * @throws {RequestError} With `invalid_claim` and status 0, for `claim` beside `challenge`, before
+ *   any request.
  *
  * @example
  * ```ts
@@ -297,6 +300,21 @@ export async function signIn(
   auth: Config,
   options: signIn.Options | signIn.BackendOptions = {},
 ): Promise<unknown> {
+  // A function `challenge` reaches the request only after it opens, so the check of `claim` reads
+  // the option itself. Tempo ID refuses a challenge beside a claim.
+  if (
+    !('backend' in options) &&
+    options.claim !== undefined &&
+    options.challenge !== undefined
+  )
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'challenge',
+      message:
+        'Conflicting options: a claim takes no `challenge`, since the claimed account signs nothing before the claim lands. Remove `challenge`, or remove `claim`.',
+      reason: 'invalid_claim',
+      status: 0,
+    })
   // React Native defines `window` without `location`, so the check reads `document`.
   if (typeof document === 'undefined') throw new PageRequiredError()
   if ('backend' in options) {
@@ -529,7 +547,8 @@ async function authorize<
         const pushed = !backend && pushes(auth)
         const responseMode = (() => {
           if (backend || crossOriginOpenerPolicy || auth.dpop) return undefined
-          if (pushed || rest.funding) return undefined
+          // A claimed account's code redeems on the page, whose key signs the claim first.
+          if (pushed || rest.funding || rest.claim) return undefined
           return 'web_message' as const
         })()
 
@@ -834,6 +853,17 @@ async function authorize<
         : (async () =>
             authorizeUrl(auth, {
               ...rest,
+              // A claim keeps the account's key as its access key, with the permissions of
+              // `accessKey`. Only a claim loads the claim's module.
+              claim: await (async () => {
+                if (!rest.claim) return undefined
+                const Claim = await import('../internal/Claim.js')
+                const claimed = await Claim.from(auth, {
+                  accessKey: rest.accessKey as Permissions | undefined,
+                  account: rest.claim,
+                })
+                return { ...claimed, encoded: Claim.encode(claimed.claim) }
+              })(),
               challenge: await (() => {
                 if (deferred) return undefined
                 if (typeof rest.challenge === 'function')
@@ -1012,12 +1042,24 @@ async function authorize<
     if (ours && denial) throw denial
     // The signal, a close, and a later sign-in end the call while its code redeems too, which writes
     // nothing. No caller then holds the tokens that the redemption returns, so they are revoked.
+    // The end of the call, and a sign-out, also stop a claim that is not submitted yet, so no
+    // account changes hands. A sign-out's tokens still reach the commit, which revokes them.
+    const claiming = new AbortController()
+    const stopClaim = (source: AbortSignal) => () =>
+      claiming.abort(source.reason)
+    ending.signal.addEventListener('abort', stopClaim(ending.signal), {
+      once: true,
+    })
+    if (rest.claim)
+      cancel?.addEventListener('abort', stopClaim(cancel), { once: true })
     const redemption = backend
       ? undefined
       : loadRedirect().then((redirect) =>
           redirect.handleCallback(auth, {
             accessKey: rest.accessKey,
+            claim: rest.claim,
             pending: pending!,
+            signal: claiming.signal,
             url: callbackUrl,
           }),
         )

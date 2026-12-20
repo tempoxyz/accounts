@@ -385,7 +385,9 @@ export declare namespace coverage {
 /**
  * Forgets the instance's guest account: removes its key pair from the store. The next guest session
  * creates a new guest account. The funds of the forgotten guest account stay on its address, and no
- * key signs for it again. The instance's session stays as it is, so call it after a sign-out.
+ * key signs for it again. The instance's session stays as it is, so call it after a sign-out. With
+ * `publicKey`, only that key pair goes, such as the key pair of a guest account that a claim handed
+ * to a passkey.
  *
  * @example
  * ```ts
@@ -394,11 +396,53 @@ export declare namespace coverage {
  * await Actions.guest.disconnect(accounts.config)
  * ```
  */
-export async function disconnect(auth: Config): Promise<void> {
+export async function disconnect(
+  auth: Config,
+  options: disconnect.Options = {},
+): Promise<void> {
   const store = GuestKey.storeOf(auth)
   const key = GuestKey.keyOf(auth)
+  const { publicKey } = options
   // The removal waits for a creation in progress, which would otherwise save the key pair after it.
-  await exclusive(store, { key }, () => store.removeItem(key))
+  await exclusive(store, { key }, async (check) => {
+    if (!publicKey) return await store.removeItem(key)
+    // With `publicKey`, a guest account that replaced that key pair keeps its own.
+    const matches = (value: unknown) => {
+      if (value === undefined || value === null) return false
+      try {
+        return (
+          PublicKey.toHex(
+            GuestKey.publicKeyOf(GuestKey.decode(value)),
+          ).toLowerCase() === publicKey.toLowerCase()
+        )
+      } catch {
+        return false
+      }
+    }
+    // The comparison and the removal are one write where the store can, so a key pair that another
+    // process saved after a takeover of the lock stays.
+    if (store.update) {
+      await store.update(key, (current) => ({
+        result: undefined,
+        value: matches(current) ? undefined : current,
+      }))
+      return
+    }
+    if (!matches(await store.getItem(key))) return
+    // A holder that lost the lock to another process removes nothing.
+    await check?.()
+    await store.removeItem(key)
+  })
+}
+
+export declare namespace disconnect {
+  type Options = {
+    /**
+     * The public key of the key pair to remove, such as a claimed guest session's. Absent, the
+     * store's key pair goes, whichever it is.
+     */
+    publicKey?: `0x${string}` | undefined
+  }
 }
 
 /**

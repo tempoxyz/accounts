@@ -10,6 +10,7 @@ import {
   RedirectUriRequiredError,
   RequestError,
 } from '../Accounts.js'
+import type * as Claim from './Claim.js'
 import type * as Funding from './Funding.js'
 import * as Pending from './Pending.js'
 import * as Permissions from './Permissions.js'
@@ -41,7 +42,21 @@ export async function authorizeUrl(
   auth: Config,
   options: authorizeUrl.Options,
 ): Promise<authorizeUrl.ReturnType> {
-  const { accessKey, readLoginHint } = options
+  const { claim, readLoginHint } = options
+  // Only the new passkey's account signs a challenge, which owns the claimed account only once the
+  // claim lands, so Tempo ID refuses a challenge beside a claim.
+  if (claim && options.challenge !== undefined)
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'challenge',
+      message:
+        'Conflicting options: a claim takes no `challenge`, since the claimed account signs nothing before the claim lands. Remove `challenge`, or remove `claim`.',
+      reason: 'invalid_claim',
+      status: 0,
+    })
+  // A claim keeps the account's key as its access key, if any, which the claim's transaction
+  // authorizes, so the request sends no key authorization.
+  const accessKey = claim ? claim.accessKey : options.accessKey
   const redirectUri = (() => {
     const named = options.redirectUri ?? auth.redirectUri
     if (named !== undefined) return named
@@ -68,6 +83,16 @@ export async function authorizeUrl(
       : { accessKey: accessKey ? ('address' as const) : false }),
     chainId: auth.chainId,
     ...(options.challenge !== undefined ? { challenge: true as const } : {}),
+    ...(claim
+      ? {
+          claim: {
+            ...claim.claim,
+            ...(claim.keyAuthorization
+              ? { keyAuthorization: claim.keyAuthorization }
+              : {}),
+          },
+        }
+      : {}),
     clientId: auth.clientId,
     issuer: new URL(auth.url).origin,
     // A posted result has no instance at completion. Keep the expected token claim
@@ -100,6 +125,7 @@ export async function authorizeUrl(
       accessKey: Boolean(accessKey),
       challenge: options.challenge,
     }),
+    ...(claim ? { claim: claim.encoded } : {}),
     client_id: auth.clientId,
     // In the web message mode, Tempo ID sets the challenge and redeems the code itself.
     ...(options.responseMode === 'web_message'
@@ -113,11 +139,12 @@ export async function authorizeUrl(
         }),
     ...(options.display ? { display: options.display } : {}),
     ...fundingParameters(options.funding),
+    // A guest session would claim nothing, so a claim offers no guest.
     ...guestParameters(auth, {
       challenge: options.challenge,
-      guest: options.guest,
+      guest: claim ? false : options.guest,
     }),
-    ...(authorization
+    ...(authorization && !claim
       ? {
           key_authorization: Base64.fromString(
             JSON.stringify(authorization),
@@ -188,6 +215,18 @@ export declare namespace authorizeUrl {
      * Tempo ID's page shows the message, from any app, with or without an access key.
      */
     challenge?: string | undefined
+    /**
+     * The claim of an account whose key the app holds, from `Claim.from`, which the user's passkey
+     * takes over at the approval. Its access key, if any, replaces `accessKey`, and the request
+     * sends no key authorization and offers no guest. `pending` keeps the claim. With `challenge`,
+     * the call throws `invalid_claim` with status 0. Absent, the request claims no account.
+     */
+    claim?:
+      | (Claim.from.ReturnType & {
+          /** The claim as base64url JSON, from `Claim.encode`, the `claim` parameter. */
+          encoded: string
+        })
+      | undefined
     /**
      * `popup` requests the compact screens of a popup, as OpenID Connect's `display=popup` does. The
      * last page then posts the callback to `window.opener` in place of the redirect, so only

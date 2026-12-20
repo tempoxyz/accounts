@@ -948,6 +948,80 @@ describe('Actions.guest.session in other processes', () => {
     `)
   }, 60_000)
 
+  test('`disconnect` with `publicKey` keeps the key pair that another process saved after it took the stale lock over, on `Store.file`', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const path = Path.join(directory, 'store.json')
+    // The first process blocks its event loop on a read of the FIFO, as a stalled process does, so
+    // it renews no lock. The parent writes to the FIFO to let it go on.
+    const fifo = Path.join(directory, 'stall')
+    ChildProcess.execFileSync('mkfifo', [fifo])
+    const program = await bundle([
+      "import * as NodeFs from 'node:fs'",
+      "import * as Accounts from '../Accounts.ts'",
+      "import * as Store from '../Store.ts'",
+      "import * as Guest from './guest.ts'",
+      'const queue = []',
+      'const waiters = []',
+      "process.on('message', (message) => { const waiter = waiters.shift(); if (waiter) waiter(message); else queue.push(message) })",
+      'const next = () => (queue.length > 0 ? Promise.resolve(queue.shift()) : new Promise((resolve) => waiters.push(resolve)))',
+      `const file = Store.file(${JSON.stringify(path)})`,
+      'const role = await next()',
+      'let stalled = false',
+      'const stall = (key) => {',
+      "  if (role === 'run' || stalled || !key.startsWith('tempo-id:guest:') || key.endsWith(':revision')) return",
+      '  stalled = true',
+      "  process.send('read')",
+      `  NodeFs.readFileSync(${JSON.stringify(fifo)})`,
+      '}',
+      'const store = Store.from({',
+      '  ...file,',
+      '  async getItem(key) {',
+      '    const value = await file.getItem(key)',
+      '    stall(key)',
+      '    return value',
+      '  },',
+      '  async update(key, fn) {',
+      '    stall(key)',
+      '    return await file.update(key, fn)',
+      '  },',
+      '})',
+      "const auth = Accounts.from({ chain: 4217, clientId: 'cli:guest-example', store, url: 'http://127.0.0.1:9' })",
+      "if (role === 'run') {",
+      '  await Guest.disconnect(auth)',
+      '  console.log((await Guest.session(auth)).address)',
+      '} else await Guest.disconnect(auth, { publicKey: role })',
+      'process.disconnect()',
+    ])
+    const options = { timeout: 30_000 }
+    const claimed = await Guest.session(config(Store.file(path)))
+
+    const first = start(program)
+    first.send(claimed.publicKey)
+    // The first process holds the lock, and stalls before it removes the claimed key pair.
+    await expect.poll(() => first.messages.includes('read'), options).toBe(true)
+    // The stall outlasts the lock, so its lock file is older than the stale lock.
+    const past = new Date(Date.now() - 60 * 60 * 1000)
+    for (const name of await Fs.readdir(directory))
+      if (name.endsWith('.lock'))
+        await Fs.utimes(Path.join(directory, name), past, past)
+    // The second process takes the stale lock over, forgets the claimed key pair, and saves a new
+    // one, whose guest account it can show for funding.
+    const second = start(program)
+    second.send('run')
+    const saved = (await second.output).trim()
+    await Fs.writeFile(fifo, 'go')
+    await first.output
+    const kept = await Guest.get(config(Store.file(path)))
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect([saved !== claimed.address, kept === saved]).toMatchInlineSnapshot(`
+      [
+        true,
+        true,
+      ]
+    `)
+  }, 60_000)
+
   test('refuses to create a guest account in a runtime without Web Locks, on a store without `lock`', async () => {
     // The program runs in Node without `navigator`, as a runtime without Web Locks. The store has
     // no `lock`, so nothing serializes two creations of the guest account.

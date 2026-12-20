@@ -482,6 +482,59 @@ export const accounts = Accounts.create({
 
 :::
 
+### Claim an account
+
+<SourceLink name="signIn.claim" path="src/plugins/dialog.ts">`claim`</SourceLink> hands an account whose key the app holds to the user, who takes it over with a passkey. The key is a secp256k1 or P256 key, and owns either its own root account or a configurable account, as one owner of weight 1. A new user signs up with a new passkey, and a signed-in user approves with a passkey of the user's. The account keeps its address and balance.
+
+The call checks the claim's transaction, signs its digest with the key, and submits it. The key stays the session's access key, with the permissions of `accessKey`. With `accessKey: false`, the key signs nothing for the account after the claim.
+
+:::warning
+The page holds the key, so each visitor needs a key of its own, such as a WebCrypto key pair that the page created and keeps on the device. Never read the key from a build variable, such as `import.meta.env`, since the bundle then gives it to every visitor.
+:::
+
+:::code-group
+
+```tsx [Claim.tsx]
+import type { WebCryptoP256 } from 'ox'
+import { Account } from 'viem/tempo'
+import { accounts } from './tempo.config.js'
+
+export function Claim(props: Claim.Props) {
+  return (
+    <button
+      onClick={() =>
+        accounts.dialog.signIn({
+          accessKey: false,
+          claim: Account.fromWebCryptoP256(props.keyPair), // [!code hl]
+        })
+      }
+      type="button"
+    >
+      Save your account
+    </button>
+  )
+}
+
+export declare namespace Claim {
+  type Props = {
+    /** The visitor's key pair, which the page created the account with, such as at a checkout. */
+    keyPair: WebCryptoP256.createKeyPair.ReturnType
+  }
+}
+```
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { react } from 'accounts/react'
+
+export const accounts = Accounts.create({
+  chain: 'testnet',
+  plugins: [react()],
+})
+```
+
+:::
+
 ### Offer a guest checkout
 
 <SourceLink name="Config.guest" path="src/Accounts.ts">`guest: true`</SourceLink> shows Continue as guest on the sign-in, in a frame or a popup. If the visitor selects it, <SourceLink name="signIn" path="src/plugins/dialog.ts">`dialog.signIn`</SourceLink> resolves with a guest session, whose key pair the instance keeps in its store. [Guest checkout](/docs/guides/guest-checkout) covers the guest session, and <SourceLink name="session" path="src/plugins/dialog.ts">`dialog.session`</SourceLink> never returns one.
@@ -495,6 +548,25 @@ export const accounts = Accounts.create({
   guest: true, // [!code hl]
   plugins: [react()],
 })
+```
+
+### Claim the guest account
+
+`claim: 'guest'` hands the guest account to the user, as [Claim an account](#claim-an-account) does for a key of the app. The guest session's key pair signs the claim. Once the claim lands, the store drops the key pair, and the user's session replaces the guest session.
+
+```tsx [SaveAccount.tsx]
+import { accounts } from './tempo.config.js'
+
+export function SaveAccount() {
+  return (
+    <button
+      onClick={() => accounts.dialog.signIn({ claim: 'guest' })} // [!code hl]
+      type="button"
+    >
+      Save your account
+    </button>
+  )
+}
 ```
 
 ### Load the frame at the first sign-in

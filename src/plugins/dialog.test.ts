@@ -9,6 +9,8 @@ import { getShortestPaths } from 'xstate/graph'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
+import * as SignIn from '../internal/SignIn.js'
+import * as Plugin from '../Plugin.js'
 import * as Store from '../Store.js'
 import { machines } from './dialog.js'
 import { dialog } from './index.js'
@@ -44,6 +46,31 @@ describe('dialog', () => {
         "Actions.dialog.PageRequiredError: No browser page: the sign-in shows in a frame or a popup, which only a page opens. Outside a page, sign in with the \`device\` plugin.",
       ]
     `)
+  })
+
+  test("reads the stored guest session of `claim: 'guest'` that the instance has not read yet, such as after a reload", async () => {
+    const options = {
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      guest: true,
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    } as const
+    const pick = Plugin.from({
+      actions: (context) => ({
+        guest: () =>
+          SignIn.guest(context, { change: context.session.change() }),
+      }),
+      id: 'pick',
+    })
+    await Accounts.create({ ...options, plugins: [pick] }).pick.guest()
+    const reloaded = Accounts.create({ ...options, plugins: [dialog()] })
+
+    const error = await reloaded.dialog
+      .signIn({ claim: 'guest' })
+      .catch((error: Error) => error.name)
+
+    expect(error).toMatchInlineSnapshot(`"Actions.dialog.PageRequiredError"`)
   })
 
   test('preserves private-field receivers on parameters', async () => {
