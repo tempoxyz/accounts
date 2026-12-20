@@ -697,10 +697,11 @@ describe('handleCallback with `claim`', () => {
   async function serve(options: {
     /**
      * `ignore` answers each code exchange with tokens that name no account, as a Tempo ID that
-     * ignores the claim does. `refuse` refuses the exchange after the claim lands. `stall` never
+     * ignores the claim does. `other` names another account after the claim lands. `refuse`
+     * refuses the exchange after the claim lands. `stall` never
      * answers the claim's submission. Absent, the server answers as Tempo ID does.
      */
-    mode?: 'ignore' | 'refuse' | 'stall' | undefined
+    mode?: 'ignore' | 'other' | 'refuse' | 'stall' | undefined
     /** Runs as the claim's submission arrives, before the server answers it. */
     onClaim?: (() => void) | undefined
     /** The redirect's state, whose claim the transaction hands to the passkey. */
@@ -808,7 +809,14 @@ describe('handleCallback with `claim`', () => {
       )
       return send(200, {
         access_token: 'access-token',
-        ...(mode === 'ignore' ? {} : { account: claim.account }),
+        ...(mode === 'ignore'
+          ? {}
+          : {
+              account:
+                mode === 'other'
+                  ? '0x4444444444444444444444444444444444444444'
+                  : claim.account,
+            }),
         expires_in: 3600,
         id_token: `e30.${claims}.signature`,
         refresh_token: 'refresh-token',
@@ -831,7 +839,7 @@ describe('handleCallback with `claim`', () => {
    * with `options`. Resolves with the redemption's outcome and the server's requests.
    */
   async function redeem(
-    mode: 'ignore' | 'refuse' | 'stall' | undefined,
+    mode: 'ignore' | 'other' | 'refuse' | 'stall' | undefined,
     options: {
       onClaim?: (() => void) | undefined
       signal?: AbortSignal | undefined
@@ -1001,6 +1009,28 @@ describe('handleCallback with `claim`', () => {
           "POST /oauth2/token",
           "POST /v1/account/claim",
           "POST /oauth2/token",
+        ],
+      }
+    `)
+  })
+
+  test('names the account and the transaction of a claim that landed, when the tokens of the next code exchange name another account', async () => {
+    const { outcome, requests } = await redeem('other')
+
+    expect({ outcome, requests }).toMatchInlineSnapshot(`
+      {
+        "outcome": {
+          "account": true,
+          "message": "The claim handed the account <account> to the user's passkey in transaction 0xabababababababababababababababababababababababababababababababab, but the sign-in failed: Invalid account: the response to a claim names no account, or another account than the claimed one. Start the claim again.",
+          "reason": undefined,
+          "signedIn": true,
+          "transactionHash": "0xabababababababababababababababababababababababababababababababab",
+        },
+        "requests": [
+          "POST /oauth2/token",
+          "POST /v1/account/claim",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
         ],
       }
     `)

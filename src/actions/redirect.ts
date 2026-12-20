@@ -585,6 +585,8 @@ export async function handleCallback<
   options: handleCallback.Options<pending, accessKey>,
 ): Promise<handleCallback.ReturnType<pending, accessKey>> {
   const { claim } = options
+  // A claim that landed gave the account to the user's passkey, so a refusal of its tokens names it.
+  let handover: AccountActions.claim.ReturnType | undefined
   return (await finish_revoke(auth, {
     // The access key of a claim is the account's key, which the app holds.
     accessKey:
@@ -595,11 +597,17 @@ export async function handleCallback<
         : options.accessKey,
     body: await redeem(auth, {
       claim,
+      onHandover: (receipt) => {
+        handover = receipt
+      },
       pending: options.pending,
       signal: options.signal,
       url: Callback.url(options.url),
     }),
     pending: options.pending,
+  }).catch((error: unknown) => {
+    if (!handover || !(error instanceof RequestError)) throw error
+    throw handedOver(error, handover)
   })) as handleCallback.ReturnType<pending, accessKey>
 }
 
@@ -897,6 +905,7 @@ async function redeem(auth: Config, options: redeem.Options) {
         pending: error.claim,
         signal: options.signal,
       })
+      options.onHandover?.(handover)
       return await send()
     }
   }
@@ -1013,6 +1022,10 @@ declare namespace redeem {
   type Options = {
     /** The account whose key signs the claim of `pending`, if any. */
     claim?: Claim.Claimable | undefined
+    /** Receives the receipt of the claim that Tempo ID accepted, before the next exchange. */
+    onHandover?:
+      | ((receipt: AccountActions.claim.ReturnType) => void)
+      | undefined
     /**
      * The redirect's state, of which the exchange reads `claim`, `redirectUri`, `silent`, `state`,
      * and `verifier`.
