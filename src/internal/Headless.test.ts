@@ -6,6 +6,7 @@
  */
 import { Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
+import { Authentication } from 'ox/webauthn'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import { type Config, RequestError } from '../Accounts.js'
@@ -236,6 +237,49 @@ describe('post', () => {
     expect({ error, requests }).toMatchInlineSnapshot(`
       {
         "error": "Accounts.SupersededError",
+        "requests": [],
+      }
+    `)
+  })
+})
+
+describe('sign', () => {
+  test('throws SupersededError, and shows no prompt, for a sign-in that a change supersedes while the ceremony loads', async () => {
+    const prompts: string[] = []
+    const requests: string[] = []
+    let signedOut = false
+    const auth = {
+      clientId: 'example',
+      fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return Promise.resolve(Response.json({}))
+      },
+      redirectUri: 'https://app.example.com/',
+      url: 'https://id.example.com',
+    } as Config
+    const options = Authentication.serializeOptions(
+      Authentication.getOptions({ challenge: '0x01', rpId: 'example.com' }),
+    )
+
+    const signing = Headless.sign(auth, {
+      getFn: () => {
+        prompts.push('prompt')
+        return Promise.reject(new Error('The prompt closed.'))
+      },
+      json: request(auth, {}),
+      step: { next: { options, type: 'webAuthn' } },
+      superseded: () => signedOut,
+    })
+    // The sign-out completes once the call waits for the module of the ceremony.
+    signedOut = true
+    const error = await signing.catch((error: Error) => error.name)
+
+    expect({ error, prompts, requests }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.SupersededError",
+        "prompts": [],
         "requests": [],
       }
     `)

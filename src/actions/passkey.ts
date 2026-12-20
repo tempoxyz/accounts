@@ -163,7 +163,9 @@ export function prepare<
       }).catch((error: unknown) => {
         // A superseded sign-in, such as one that a sign-out overtook, ends the handle's use, so the
         // handle requests no options that only a later sign-in could use.
-        if (!(error instanceof SupersededError)) pending ??= ahead()
+        if (error instanceof SupersededError || signInOptions.superseded?.())
+          throw error
+        pending ??= ahead()
         throw error
       })) as signIn.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
     },
@@ -799,8 +801,9 @@ export declare namespace signIn {
     /**
      * Returns whether a later change, such as a sign-out, superseded the sign-in. If it returns
      * `true` after the passkey verified, the call throws `Accounts.SupersededError` before the
-     * next prompt or `POST /v1/authorize`, and sends no more requests. Absent, nothing supersedes
-     * the sign-in.
+     * next prompt or `POST /v1/authorize`, or after a failure, and sends no more requests. A
+     * handle of {@link prepare} then requests no new options. Absent, nothing supersedes the
+     * sign-in.
      */
     superseded?: Headless.complete.Options['superseded']
   }

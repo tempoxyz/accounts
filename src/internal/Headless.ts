@@ -175,8 +175,10 @@ export async function complete(
     }
   } catch (error) {
     if (aborted !== undefined && error === aborted) throw error
-    // The change that superseded the sign-in decides its outcome, so the error keeps its type.
+    // The change that superseded the sign-in decides its outcome, whatever failed after it, such as
+    // the proof of a redemption.
     if (error instanceof SupersededError) throw error
+    if (options.superseded?.()) throw new SupersededError()
     return Api.signedIn(error)
   }
 }
@@ -208,8 +210,9 @@ export declare namespace complete {
     request: prepare.Options
     /**
      * Returns whether a later change, such as a sign-out, superseded the sign-in. If it returns
-     * `true` before a passkey step's prompt or before a `POST /v1/authorize`, the call throws
-     * `SupersededError` and sends no more requests. Absent, no change supersedes the sign-in.
+     * `true` before a passkey step's prompt or before a `POST /v1/authorize`, or after a failure,
+     * the call throws `SupersededError` and sends no more requests. Absent, no change supersedes
+     * the sign-in.
      */
     superseded?: (() => boolean) | undefined
     /**
@@ -535,8 +538,9 @@ export async function sign(
   options: sign.Options,
 ): Promise<sign.ReturnType> {
   const { getFn, json, step, superseded } = options
-  if (superseded?.()) throw new SupersededError()
   const { Authentication } = await import('./WebAuthn.js')
+  // The check follows the load of the module, so a change during it shows no prompt.
+  if (superseded?.()) throw new SupersededError()
   const deserialized = Authentication.deserializeOptions(step.next.options)
   const signed = await Authentication.sign(
     // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.

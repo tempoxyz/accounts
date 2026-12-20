@@ -12,6 +12,7 @@ import { P256, PublicKey, Secp256k1 } from 'ox'
 import { Authentication } from 'ox/webauthn'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as Dpop from '../internal/Dpop.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -2667,16 +2668,37 @@ describe('passkey', () => {
    * Signs in with an access key of a passkey-owned account, through `passkey.signIn` or a handle
    * of `passkey.prepare`, and signs out at `when`. Tempo ID answers the verification with
    * `result`: the passkey step that signs the access key, or a sign-in without an authorization,
-   * whose `POST /v1/authorize` returns the step. Returns the sign-in's error, the session after
-   * it, and the prompts and requests in their order.
+   * whose `POST /v1/authorize` returns the step. With `proof: 'fails'`, each DPoP proof fails once
+   * the sign-out completes. Returns the sign-in's error, the session after it, and the prompts and
+   * requests in their order.
    */
   async function overtaken(options: {
     prepared: boolean
+    proof?: 'fails' | undefined
     result: 'signed_in' | 'step'
     when: 'during the passkey step' | 'during the verification'
   }) {
-    const { prepared, result, when } = options
+    const { prepared, proof, result, when } = options
     const log: string[] = []
+    let signedOut = false
+    // A public key signs nothing, so each proof with it rejects.
+    const dpop =
+      proof === 'fails'
+        ? await (async () => {
+            const key = await Dpop.create()
+            const { publicKey } = await crypto.subtle.generateKey(
+              { name: 'ECDSA', namedCurve: 'P-256' },
+              false,
+              ['sign', 'verify'],
+            )
+            return Dpop.from({
+              ...key,
+              get privateKey() {
+                return signedOut ? publicKey : key.privateKey
+              },
+            })
+          })()
+        : undefined
     const gate = Promise.withResolvers<void>()
     const reached = Promise.withResolvers<void>()
     const serialized = Authentication.serializeOptions(
@@ -2686,6 +2708,7 @@ describe('passkey', () => {
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
+      ...(dpop ? { dpop } : {}),
       fetch: async (input, init) => {
         const { pathname } = new URL(
           input instanceof Request ? input.url : input,
@@ -2764,6 +2787,7 @@ describe('passkey', () => {
     await reached.promise
     await accounts.signOut()
     log.push('signedOut')
+    signedOut = true
     gate.resolve()
     const error = await signingIn
 
@@ -2828,6 +2852,15 @@ describe('passkey', () => {
       ['signed_in', 'during the verification'],
     ] as const)
       results.push(await overtaken({ prepared: true, result, when }))
+    // The proof of the authorization request fails after the sign-out.
+    results.push(
+      await overtaken({
+        prepared: true,
+        proof: 'fails',
+        result: 'signed_in',
+        when: 'during the verification',
+      }),
+    )
 
     // Nothing follows the sign-out: no prompt of the passkey step, no authorization request, and
     // no options request for the handle's next sign-in.
@@ -2851,6 +2884,17 @@ describe('passkey', () => {
             "prompt",
             "POST /v1/auth/passkey/verify",
             "prompt",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
             "POST /oauth2/revoke",
             "signedOut",
           ],
