@@ -214,6 +214,39 @@ describe('dpop', () => {
     }
   })
 
+  test('returns the stored DPoP key when the first read of a private store with a lock throws before it returns a promise', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-dpop-'))
+    const file = Path.join(directory, 'store.json')
+    const store = Store.file(file)
+    // The first read throws synchronously, such as an adapter whose client is not ready yet.
+    let reads = 0
+    const unready = Store.from({
+      ...store,
+      getItem(key) {
+        reads += 1
+        if (reads === 1) throw new Error('The client is not ready.')
+        return store.getItem(key)
+      },
+    })
+
+    try {
+      const first = keyOf(await dpop({ store }))
+      const second = keyOf(await dpop({ store: unready }))
+
+      expect({
+        reads,
+        same: Dpop.thumbprint(second) === Dpop.thumbprint(first),
+      }).toMatchInlineSnapshot(`
+        {
+          "reads": 2,
+          "same": true,
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
   test('returns one DPoP key for concurrent first calls on one store', async () => {
     const store = Store.memory()
 

@@ -89,11 +89,8 @@ export async function dpop(options: dpop.Options = {}) {
     const load = async () => {
       // A refused read, such as of a closed IndexedDB, keeps the stored DPoP key, so the factory
       // writes no new one over it.
-      const stored = await store.getItem(key).catch(() => failed)
-      if (stored === failed) return await Dpop.create()
-      if (await valid(stored)) return Dpop.from(stored as Dpop.Dpop)
-
-      const restored = store.private ? await imported(stored) : undefined
+      const restored = await read(store)
+      if (restored === failed) return await Dpop.create()
       if (restored) return restored
 
       const created = await Dpop.create()
@@ -119,14 +116,8 @@ export async function dpop(options: dpop.Options = {}) {
     if (store.private && store.lock) {
       // A stored DPoP key never changes, so a later run, such as each run of a CLI, reads it
       // without the lock. Only a call that finds no DPoP key takes the lock, and reads again there.
-      const stored = await store.getItem(key).catch(() => failed)
-      const restored =
-        stored === failed
-          ? undefined
-          : (await valid(stored))
-            ? Dpop.from(stored as Dpop.Dpop)
-            : await imported(stored)
-      if (restored) return restored
+      const restored = await read(store)
+      if (restored !== failed && restored) return restored
       return await store.lock(`${key}:exclusive`, load).catch(() => load())
     }
     if (!locks) return await load()
@@ -157,6 +148,23 @@ export declare namespace dpop {
      */
     store?: Store | undefined
   }
+}
+
+/**
+ * Resolves with the DPoP key that `store` holds, or `undefined` if its entry holds none. Only a
+ * `private` store keeps a DPoP key as a JWK pair. Resolves with `failed` if the store refuses the
+ * read, also with a `getItem` that throws before it returns a promise.
+ */
+async function read(
+  store: Store,
+): Promise<Dpop.Dpop | typeof failed | undefined> {
+  const stored = await (async () => await store.getItem(key))().catch(
+    () => failed,
+  )
+  if (stored === failed) return failed
+  if (await valid(stored)) return Dpop.from(stored as Dpop.Dpop)
+  if (!store.private) return undefined
+  return await imported(stored)
 }
 
 /**
