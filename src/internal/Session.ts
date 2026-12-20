@@ -182,6 +182,13 @@ type Message = {
    */
   logout?: boolean | undefined
   /**
+   * The ID of the message, on a page where the sender's store has a `connect`. The instances on that
+   * store hear the message through it first, so they skip its copy through the page's channel, and
+   * read it as from their own store. The instances on other stores, such as another tab's, receive
+   * only that copy.
+   */
+  nonce?: string | undefined
+  /**
    * Whether the message reports that the sender's sign-out with `everywhere` revoked no token of the
    * Tempo ID session: Tempo ID refused its logout, or the sender sent none. Until this message or
    * the end of the logout arrives, other tabs count the logout as one that can have revoked their
@@ -374,12 +381,19 @@ export function create(options: create.Options): create.ReturnType {
   // The other tabs' logouts that counted, by ID: whether their refusal counted, and the count of
   // other tabs' logouts once each started.
   const remotes = new Map<string, { refused: boolean; remote: number }>()
+  // The IDs of the messages that the store's `connect` delivered on a page, whose copies the page's
+  // channel delivers in a later task. Each copy drops its ID.
+  const heard = new Set<string>()
   // A sign-out applies at once, since the tab that signs out holds the lock through its logout
   // request, unless this instance runs a refresh. The refresh then reads the sign-out from the
   // store, and revokes its new tokens. Any other change waits for the lock. It then follows a
   // sign-out that asked for the lock first.
   const receive = (data: unknown, connected?: boolean) => {
     const message = data as Message | undefined
+    // The store's `connect` delivers in a microtask, before the page's channel delivers its copy.
+    const nonce = message?.nonce
+    if (connected && nonce !== undefined) heard.add(nonce)
+    else if (nonce !== undefined && heard.delete(nonce)) return
     /** Returns whether the start or the refusal of the message's logout counts, and records it. */
     const tally = (refused: boolean) => {
       const id = message?.id
@@ -431,18 +445,20 @@ export function create(options: create.Options): create.ReturnType {
       connection.channel.onmessage = (event: MessageEvent<Message>) =>
         receive(event.data)
   }
-  // Without a page's channel, other instances in the process on the same store hear each saved
-  // change directly, so one instance's sign-out empties the others' sessions at once, as across tabs.
-  // The store holds `receive` weakly, and the `post` that it returns holds `receive` while the
-  // instance lives.
-  const post =
-    enabled && !channel
-      ? store?.connect?.(name, (data) => receive(data, true))
-      : undefined
+  // Other instances in the process on the same store hear each saved change directly, so one
+  // instance's sign-out empties the others' sessions at once, as across tabs. On a page, they skip
+  // the copy of the page's channel, so they tell a message of their own store from another tab's,
+  // whose store can hold only that tab's session, such as `Store.memory`. The store holds `receive`
+  // weakly, and the `post` that it returns holds `receive` while the instance lives.
+  const post = enabled
+    ? store?.connect?.(name, (data) => receive(data, true))
+    : undefined
   /** Posts `message` to the instance's other tabs, and to the other instances on the store. */
   const broadcast = (message: Message) => {
-    connection?.channel.postMessage(message)
-    post?.(message)
+    const sent =
+      connection && post ? { ...message, nonce: crypto.randomUUID() } : message
+    connection?.channel.postMessage(sent)
+    post?.(sent)
   }
   const actor = enabled
     ? createActor(

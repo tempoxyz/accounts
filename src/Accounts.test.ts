@@ -16798,6 +16798,88 @@ describe('signOut', () => {
       }
     `)
   }, 20_000)
+  test("signs out another instance on the page's `Store.memory` at a sign-out without `everywhere`, and overtakes its sign-in, but not another tab's sign-in", async () => {
+    // Two instances of the page share one `Store.memory`, and a third stands for another tab, whose
+    // own store holds no session while it signs in. The sign-out ends the session that the page's
+    // instances share, so it overtakes the sign-in of the other instance on the store, and runs its
+    // hooks. It ends no session of the other tab's store, so that tab's sign-in stays.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          'const signedOut = { b: 0, c: 0 }',
+          'const fetch = async () => new Response(null, { status: 200 })',
+          'const create = (id, store) => Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'tempo-wallet',",
+          '  fetch,',
+          '  plugins: [',
+          '    Plugin.from({',
+          '      actions: (context) => ({ change: () => context.session.change({ signIn: true }) }),',
+          '      hooks: { afterSignOut: () => { if (id) signedOut[id]++ } },',
+          "      id: 'tab',",
+          '    }),',
+          '  ],',
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'const shared = Store.memory()',
+          'await shared.setItem(\'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\', {',
+          "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          'const a = create(undefined, shared)',
+          "const b = create('b', shared)",
+          "const c = create('c', Store.memory())",
+          'await Promise.all([a.session.get(), b.session.get(), c.session.get()])',
+          'const pending = { b: b.tab.change(), c: c.tab.change() }',
+          'await a.signOut()',
+          // The page's channel delivers in a later task than the store's `connect`.
+          'await new Promise((resolve) => setTimeout(resolve, 100))',
+          'console.log(JSON.stringify({',
+          '  overtaken: { b: pending.b.overtaken(), c: pending.c.overtaken() },',
+          '  session: { b: (await b.session.get())?.refreshToken ?? null },',
+          '  signedOut,',
+          '}))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "overtaken": {
+          "b": true,
+          "c": false,
+        },
+        "session": {
+          "b": null,
+        },
+        "signedOut": {
+          "b": 1,
+          "c": 0,
+        },
+      }
+    `)
+  }, 20_000)
+
   test("ends another tab's session at the end of a logout with `everywhere` that started before a change of that tab", async () => {
     // The other tab begins a change, such as a refresh, while the logout runs. The end of the logout
     // still empties its session, and a sign-in that the change then commits stays.
