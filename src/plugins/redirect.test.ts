@@ -3057,7 +3057,7 @@ describe('redirect', () => {
     }
   }, 20_000)
 
-  test("session.get keeps another page's own code and state, such as another provider's callback, and drops an unsolicited code at the redirect URI of each instance, also with a trailing slash, or with Tempo ID's iss", async () => {
+  test("session.get keeps another page's own code and state, such as another provider's callback, and drops an unsolicited code at the redirect URI of each instance, also with a trailing slash, or with Tempo ID's iss, and keeps the callback of another app's redirect", async () => {
     const directory = Fs.mkdtempSync(
       Path.join(Os.tmpdir(), 'accounts-redirect-'),
     )
@@ -3081,7 +3081,8 @@ describe('redirect', () => {
           'let assigned',
           "globalThis.document = { cookie: '' }",
           'globalThis.window = globalThis',
-          'globalThis.history = { replaceState: (_state, _title, path) => { replaced.push(path) }, state: null }',
+          '// A replacement changes the URL that a later instance of the page reads.',
+          'globalThis.history = { replaceState: (_state, _title, path) => { replaced.push(path); load(new URL(path, location.href).href) }, state: null }',
           'globalThis.sessionStorage = {',
           '  getItem: (key) => storage.get(key) ?? null,',
           '  removeItem: (key) => { storage.delete(key) },',
@@ -3114,9 +3115,9 @@ describe('redirect', () => {
           "await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))",
           'const url = `http://127.0.0.1:${server.address().port}`',
           `const path = ${JSON.stringify(Path.join(directory, 'session.json'))}`,
-          "const create = (redirectUri = 'https://app.example/callback', store = Store.file(path)) => Accounts.create({",
+          "const create = (redirectUri = 'https://app.example/callback', store = Store.file(path), clientId = 'example-web') => Accounts.create({",
           '  chain: 42431,',
-          "  clientId: 'example-web',",
+          '  clientId,',
           '  plugins: [redirect()],',
           '  redirectUri,',
           '  store,',
@@ -3138,7 +3139,21 @@ describe('redirect', () => {
           '    session = await create(redirectUri, store).session.get()',
           '  return { replaced: [...replaced], requests: [...requests], session: session?.user?.email ?? null }',
           '}',
+          '// Two instances of another app share the store of the instance whose redirect returns, and complete first.',
+          'async function foreign() {',
+          "  load('https://app.example/')",
+          '  await create().redirect.signIn({ accessKey: false })',
+          "  load(`https://app.example/callback?code=code&state=${new URL(assigned).searchParams.get('state')}`)",
+          '  replaced.length = 0',
+          '  requests.length = 0',
+          '  const store = Store.file(path)',
+          "  await create('https://app.example/other', store, 'other-web').session.get()",
+          "  await create(undefined, store, 'other-web').session.get()",
+          '  const session = await create(undefined, store).session.get()',
+          '  return { replaced: [...replaced], requests: [...requests], session: session?.user?.email ?? null }',
+          '}',
           'const results = {',
+          '  foreign: await foreign(),',
           "  issuer: await visit(`https://app.example/popup?code=late&state=popup&iss=${encodeURIComponent(url)}`, ['https://app.example/other']),",
           "  otherIssuer: await visit('https://app.example/integrations/github/callback?code=gh_code&state=gh_state&iss=https%3A%2F%2Fgithub.com'),",
           "  otherPage: await visit('https://app.example/integrations/github/callback?code=gh_code&state=gh_state'),",
@@ -3166,6 +3181,15 @@ describe('redirect', () => {
 
       expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
         {
+          "foreign": {
+            "replaced": [
+              "/callback",
+            ],
+            "requests": [
+              "/oauth2/token",
+            ],
+            "session": "user@example.com",
+          },
           "issuer": {
             "replaced": [
               "/popup",

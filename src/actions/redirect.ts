@@ -89,6 +89,7 @@ export function complete(
       const redirectUri = auth.redirectUri ?? url.origin
       if (
         authorization === undefined &&
+        !outcomes.get(pending)?.foreign &&
         url.searchParams.has('code') &&
         returned(auth, url, [redirectUri])
       )
@@ -101,6 +102,7 @@ export function complete(
     results.set(instance, result)
     return result
   }
+  const outcome: Outcome = {}
   const result = (async () => {
     const url = new URL(window.location.href)
     // The tab's ticket starts the code exchange before the store's first read, which waits behind
@@ -176,8 +178,12 @@ export function complete(
       auth.redirectUri ??
       url.origin
     const registered = new URL(redirectUri).searchParams
-    // Another instance of the page, such as one of another app, completes its own redirect.
-    if (stored != null && !Verifier.owns(auth, stored)) return undefined
+    // Another instance of the page, such as one of another app, completes its own redirect. An
+    // instance that shares this completion leaves its callback in the URL too.
+    if (stored != null && !Verifier.owns(auth, stored)) {
+      outcome.foreign = true
+      return undefined
+    }
     // A custom `store` may return `null` for a missing item.
     const ours = stored != null && state === stored.state
     // A callback of a redirect that this tab started, whose state the store lost, is this page's own
@@ -302,6 +308,7 @@ export function complete(
       SignIn.markSilentResult(authorization, { signedOut: await signedOut })
     return authorization
   })()
+  outcomes.set(result, outcome)
   results.set(owner, result)
   results.set(instance, result)
   return result
@@ -1288,7 +1295,7 @@ function clear(
 }
 
 /**
- * Returns whether `url` is a page that Tempo ID returns to: one of `redirectUris`, also with a
+ * Returns whether `url` is a page that Tempo ID returns to: one of `redirectUris`, also with one
  * trailing slash, or a page whose `iss` names the instance's issuer, such as the per-request redirect
  * URI of a popup.
  */
@@ -1304,14 +1311,13 @@ function returned(
       .some((iss) => URL.canParse(iss) && new URL(iss).origin === issuer)
   )
     return true
-  const path = url.pathname.replace(/\/+$/, '')
+  // One trailing slash, which a host adds, counts, in constant time for any path.
+  const trim = (path: string) => (path.endsWith('/') ? path.slice(0, -1) : path)
+  const path = trim(url.pathname)
   return redirectUris.some((redirectUri) => {
     if (redirectUri === undefined) return false
     const target = new URL(redirectUri)
-    return (
-      target.origin === url.origin &&
-      target.pathname.replace(/\/+$/, '') === path
-    )
+    return target.origin === url.origin && trim(target.pathname) === path
   })
 }
 
@@ -1324,6 +1330,18 @@ const completed = new WeakMap<
   object,
   Map<string, Promise<complete.ReturnType>>
 >()
+
+/** What a completion found, which an instance that shares it reads. */
+type Outcome = {
+  /**
+   * `true` when the store holds the redirect entry of another app's instance, so an instance that
+   * shares the completion keeps the callback in the URL.
+   */
+  foreign?: true | undefined
+}
+
+/** The outcome of each completion. */
+const outcomes = new WeakMap<Promise<complete.ReturnType>, Outcome>()
 
 /**
  * The index rows that each store's `start` calls wrote in this page, so a write of the index keeps
