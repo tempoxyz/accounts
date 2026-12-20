@@ -335,6 +335,51 @@ describe('create', () => {
     `)
   })
 
+  test('keeps the shorter lease of an owner for the later calls when the next call gives up', async () => {
+    const queues: NonNullable<Parameters<typeof Lock.create>[0]> = new Map()
+    const lock = Lock.create(queues)
+    const controller = new AbortController()
+    const end = Promise.withResolvers<void>()
+    const calls: string[] = []
+    const first = lock(
+      'key',
+      async (_, renew) => {
+        await expect.poll(() => queues.get('key')?.waiters.size).toBe(2)
+        renew(300)
+        // The next call arms its timer for the shorter lease, then gives up before it ends.
+        await expect.poll(() => queues.get('key')?.waiters.size).toBe(2)
+        controller.abort(new Error('gave up'))
+        await end.promise
+        calls.push('first ended')
+      },
+      { lease: 60_000 },
+    )
+    const second = lock('key', () => Promise.resolve(calls.push('second')), {
+      signal: controller.signal,
+    }).catch((error: Error) => error.message)
+    // The sweep of expired leases runs each second, later than this wait ends.
+    const third = lock('key', () => Promise.resolve(calls.push('third')), {
+      signal: AbortSignal.timeout(800),
+    })
+
+    try {
+      await third
+    } finally {
+      end.resolve()
+      await first
+    }
+
+    expect([calls, await second]).toMatchInlineSnapshot(`
+      [
+        [
+          "third",
+          "first ended",
+        ],
+        "gave up",
+      ]
+    `)
+  })
+
   test('rejects without a wait for a signal that already aborted', async () => {
     const lock = Lock.create()
     const controller = new AbortController()

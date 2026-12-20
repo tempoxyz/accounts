@@ -149,24 +149,18 @@ export function create(queues = new Map<string, Queue>()): create.ReturnType {
           turn.lease?.send({ at: performance.now(), type: 'turn.claimed' })
           // A lock in memory has no holder in another process, so it passes no `check`.
           return await fn(undefined, (lease) => {
-            if (!turn.lease) return
-            const before = turn.lease.getSnapshot().context.expiresAt
-            turn.lease.send({
+            turn.lease?.send({
               at: performance.now(),
               lease,
               type: 'lease.renewed',
             })
-            if (turn.lease.getSnapshot().context.expiresAt >= before) return
-            // The next call armed its timer for the earlier deadline, so a shorter one wakes it. A
-            // live call arms a new timer in the microtask scheduled by wake(). If it did not
-            // resume, let the later calls observe the shorter deadline.
-            const next = turn.next
-            const wake = next?.wake
-            if (!wake) return
-            wake()
-            queueMicrotask(() => {
-              if (next.wake === wake) wakeWaiters(queue)
-            })
+            // Each waiter armed its timer for at most `queue.longest`, so a shorter lease wakes
+            // every waiter, and none depends on another to observe the earlier deadline.
+            if (
+              turn.lease?.getSnapshot().matches('owned') &&
+              lease < queue.longest
+            )
+              wakeWaiters(queue)
           })
         }
         // A Worker's time is sampled per request. No waiter arms a timer beyond the full lease.
