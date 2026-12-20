@@ -183,10 +183,13 @@ export function create(options: create.Options): Handler.Handler {
             url: (() => {
               if (typeof url === 'function') return url(request)
               if (origin === undefined) return url ?? request.url
-              // The path joins the origin as text, since a path such as `//host` resolves to
-              // another origin.
+              // The path and query apply through the setters of a URL of the origin, so no path,
+              // such as `//host` or the opaque path of a non-HTTP URL, changes the origin.
               const { pathname, search } = new URL(request.url)
-              return `${origin}${pathname}${search}`
+              const target = new URL(origin)
+              target.pathname = pathname
+              target.search = search
+              return target.href
             })(),
           },
         })
@@ -354,7 +357,9 @@ export declare namespace create {
     /**
      * The public URL of the route, which each DPoP proof names, or a function of the request that
      * returns it. A public origin, such as `https://app.example`, takes the path and query of
-     * `request.url`. Set it behind a proxy that terminates TLS. Defaults to `request.url`.
+     * `request.url`. If a proxy maps a public route at the root to another path, pass a function
+     * that returns the route's URL. Set it behind a proxy that terminates TLS. Defaults to
+     * `request.url`.
      */
     url?: string | ((request: Request) => string) | undefined
     /** The verifier of the access token of each request. Absent, the handler checks no caller. */
