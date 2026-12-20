@@ -148,13 +148,20 @@ export function create(queues = new Map<string, Queue>()): create.ReturnType {
         if (owner === turn) {
           turn.lease?.send({ at: performance.now(), type: 'turn.claimed' })
           // A lock in memory has no holder in another process, so it passes no `check`.
-          return await fn(undefined, (lease) =>
-            turn.lease?.send({
+          return await fn(undefined, (lease) => {
+            if (!turn.lease) return
+            const before = turn.lease.getSnapshot().context.expiresAt
+            turn.lease.send({
               at: performance.now(),
               lease,
               type: 'lease.renewed',
-            }),
-          )
+            })
+            // The waiters armed their timers for the earlier deadline, so a shorter one wakes them.
+            if (turn.lease.getSnapshot().context.expiresAt >= before) return
+            queue.longest = 0
+            for (const pending of queue.waiters) pending.wake?.()
+            queue.waiters.clear()
+          })
         }
         // A Worker's time is sampled per request. No waiter arms a timer beyond the full lease.
         const state = owner.lease?.getSnapshot()

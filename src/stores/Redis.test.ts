@@ -1205,6 +1205,53 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: a release whose answer never comes keeps the other holds of the key on the store waiting for at most a second', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    // Redis runs the first release, which deletes the lock, and its answer never comes.
+    let releases = 0
+    const store = Redis.create({
+      async sendCommand(args) {
+        const result = await client.call(...(args as [string, ...string[]]))
+        if (args[0] === 'EVAL' && args[1]?.includes('DEL') && releases++ === 0)
+          return new Promise(() => {})
+        return result
+      },
+    })
+    const calls: string[] = []
+
+    void store.lock!('key', () => Promise.resolve(calls.push('first')))
+    const second = await (async () => {
+      try {
+        return await store.lock!(
+          'key',
+          () => Promise.resolve(calls.push('second')),
+          { signal: AbortSignal.timeout(10_000) },
+        )
+      } finally {
+        client.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({ calls, releases, second }).toMatchInlineSnapshot(`
+      {
+        "calls": [
+          "first",
+          "second",
+        ],
+        "releases": 2,
+        "second": 2,
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a hold whose renewals fail keeps the other holds of the key on the store waiting only until its lock in Redis expires', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)

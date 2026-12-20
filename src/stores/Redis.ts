@@ -103,8 +103,9 @@ export function create(client: create.Client): Store.Store {
   // The holds of a key on this store wait in memory, so each takes the lock in Redis with one
   // attempt, and only a hold that waits for another process polls. Each answer of Redis to the hold
   // renews its turn: an attempt for `attemptLease`, and the lock and each renewal that Redis
-  // confirms until the lock in Redis expires, counted from the command's start. So a hold whose
-  // attempt gets no answer, or whose lock in Redis expired, frees the queue no later than Redis.
+  // confirms until the lock in Redis expires, counted from the command's start. The release gets
+  // `attemptLease`. So a hold whose command gets no answer, or whose lock in Redis expired, frees
+  // the queue no later than Redis.
   const queue = Lock.create()
 
   function lock<result>(
@@ -144,10 +145,11 @@ export function create(client: create.Client): Store.Store {
           throw error
         },
       )
-    // The start of the attempt that took the lock, from which its lease in Redis runs.
+    // The start of the attempt that took the lock, from which its lease in Redis runs. The turn in
+    // memory counts on the monotonic clock, which a step of the wall clock does not move.
     const taken = await (async () => {
       while (true) {
-        const at = Date.now()
+        const at = performance.now()
         if ((await attempt()) === 'OK') return at
         // The holds of the key on this store keep waiting while this hold polls for another process.
         options.renew(attemptLease)
@@ -166,22 +168,27 @@ export function create(client: create.Client): Store.Store {
     // expires within `lease`. Each renewal caps the lease at the deadline of the hold, also if a
     // timer runs late, so the lock of a hold that never settles expires at `holdLimit`.
     const deadline = Date.now() + holdLimit
-    options.renew(taken + lease - Date.now())
+    // The end of the lease in Redis that the last confirmed command set, at the latest.
+    let expiry = taken + lease
+    options.renew(expiry - performance.now())
     const renewal = createActor(
       machines.renewal.provide({
         actions: {
           // The timer of the next renewal does not wait on this one. A failed renewal leaves the
           // lease, which the next renewal extends, or which expires.
           renew: () => {
-            const at = Date.now()
-            const left = Math.min(lease, deadline - at)
+            const at = performance.now()
+            const left = Math.min(lease, deadline - Date.now())
             if (left <= 0) return
-            // Only a renewal that Redis confirms renews the turn in memory, so the holds of the key
-            // on this store wait no longer than other processes. A client can return the integer
-            // reply as a string or a `bigint`.
+            // Only a renewal that Redis confirms during the hold renews the turn in memory, so the
+            // holds of the key on this store wait no longer than other processes. A client can
+            // return the integer reply as a string or a `bigint`.
             void send(['EVAL', renew, '1', name, token, String(left)]).then(
               (reply) => {
-                if (String(reply) === '1') options.renew(at + left - Date.now())
+                if (String(reply) !== '1') return
+                if (renewal.getSnapshot().status === 'done') return
+                expiry = at + left
+                options.renew(expiry - performance.now())
               },
               () => undefined,
             )
@@ -196,6 +203,9 @@ export function create(client: create.Client): Store.Store {
       return await fn()
     } finally {
       renewal.send({ type: 'hold.end' })
+      // The holds of the key on this store wait at most `attemptLease` for the answer to the
+      // release. Then the next hold sends its own attempt, which Redis refuses while the lock stays.
+      options.renew(Math.min(attemptLease, expiry - performance.now()))
       // A failed release leaves the lease, which expires within `lease`.
       await send(['EVAL', release, '1', name, token]).catch(() => undefined)
     }

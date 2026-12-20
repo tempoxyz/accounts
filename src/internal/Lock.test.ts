@@ -233,6 +233,42 @@ describe('create', () => {
     `)
   })
 
+  test('wakes a waiter at once when its owner shortens the lease', async () => {
+    const queues: NonNullable<Parameters<typeof Lock.create>[0]> = new Map()
+    const lock = Lock.create(queues)
+    const end = Promise.withResolvers<void>()
+    const calls: string[] = []
+    const first = lock(
+      'key',
+      async (_, renew) => {
+        // The waiter arms its timer for the full lease first.
+        await expect.poll(() => queues.get('key')?.waiters.size).toBe(1)
+        renew(0)
+        await end.promise
+        calls.push('first ended')
+      },
+      { lease: 60_000 },
+    )
+    // The sweep of expired leases runs each second, later than this wait ends.
+    const second = lock('key', () => Promise.resolve(calls.push('second')), {
+      signal: AbortSignal.timeout(500),
+    })
+
+    try {
+      await second
+    } finally {
+      end.resolve()
+      await first
+    }
+
+    expect(calls).toMatchInlineSnapshot(`
+      [
+        "second",
+        "first ended",
+      ]
+    `)
+  })
+
   test('rejects without a wait for a signal that already aborted', async () => {
     const lock = Lock.create()
     const controller = new AbortController()
