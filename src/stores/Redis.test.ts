@@ -1351,6 +1351,50 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: a renewal whose reply has no primitive form renews nothing, and rejects nothing', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    // The client answers each renewal with an object that has no primitive form.
+    let renewals = 0
+    const store = Redis.create({
+      async sendCommand(args) {
+        const result = await client.call(...(args as [string, ...string[]]))
+        if (args[0] === 'EVAL' && args[1]?.includes('PEXPIRE')) {
+          renewals++
+          return Object.create(null)
+        }
+        return result
+      },
+    })
+
+    const result = await (async () => {
+      try {
+        return await store.lock!('key', async () => {
+          await expect
+            .poll(() => renewals, { interval: 500, timeout: 15_000 })
+            .toBe(1)
+          return 'done'
+        })
+      } finally {
+        client.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({ renewals, result }).toMatchInlineSnapshot(`
+      {
+        "renewals": 1,
+        "result": "done",
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a process whose hold never settles exits once nothing else keeps it alive', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
