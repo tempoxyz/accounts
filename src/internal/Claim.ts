@@ -187,7 +187,17 @@ export async function from<const options extends from.Options>(
   ])
   const claimKey = await (async (): Promise<Key> => {
     if (owner.keyType === 'secp256k1') return { type: 'secp256k1' }
-    const publicKey = PublicKey.toHex(PublicKey.fromHex(owner.publicKey))
+    // The parser's own error quotes the value, which can be a private key in its place, so the
+    // refusal quotes none of it and has no `cause`.
+    const publicKey = (() => {
+      try {
+        return PublicKey.toHex(PublicKey.fromHex(owner.publicKey))
+      } catch {
+        throw invalid(
+          'Invalid `claim`: the P256 key holds no public key, such as a private key in its place. Pass the account that `Account.fromP256` or `Account.fromWebCryptoP256` returns.',
+        )
+      }
+    })()
     if (
       !Address.isEqual(
         Address.fromPublicKey(PublicKey.fromHex(publicKey)),
@@ -358,8 +368,8 @@ export function fromResponse(response: unknown): Pending | undefined {
  * digest, serialized as `POST /v1/account/claim` takes it: a 65-byte signature of a secp256k1
  * key, or the signature envelope of a P256 key.
  *
- * @throws {RequestError} With `invalid_claim` and status 0, as {@link verify} throws it. Nothing is
- *   signed.
+ * @throws {RequestError} With `invalid_claim` and status 0, for an `owner` that is not the key that
+ *   the claim names, and as {@link verify} throws it. Nothing is signed.
  *
  * @example
  * ```ts
@@ -373,8 +383,15 @@ export async function sign(
   pending: Pick<Pending, 'digest' | 'transaction'>,
   options: sign.Options,
 ): Promise<`0x${string}`> {
-  const digest = await verify(pending, options.claim)
-  return options.owner.sign({ hash: digest })
+  const { claim, owner } = options
+  // The digest of a root account does not name its sender, so only the claim's own key signs it.
+  const key = keyOf(claim)
+  if (!key || !Address.isEqual(owner.address, key))
+    throw invalid(
+      'Invalid `claim`: the key of the account is not the key that the claim names. Pass the account that the request named as `claim`.',
+    )
+  const digest = await verify(pending, claim)
+  return owner.sign({ hash: digest })
 }
 
 export declare namespace sign {
@@ -476,11 +493,9 @@ export async function verify(
   const same = (a: string | undefined, b: string | undefined) =>
     !!a && !!b && Address.isEqual(a as Address.Address, b as Address.Address)
   const { accessKey } = claim
-  // The key of a configurable account is its one owner, and the key of a root account is the
-  // account itself.
-  const keyAddress = claim.config
-    ? claim.config.owners[0]?.owner
-    : claim.account
+  const keyAddress = keyOf(claim)
+  // A grant that an earlier release saved names no key, whose only type was secp256k1.
+  const keyType = (claim.key as Key | undefined)?.type ?? 'secp256k1'
 
   const envelope = (() => {
     try {
@@ -588,7 +603,7 @@ export async function verify(
     if (
       !same(keyId, accessKey.address) ||
       !same(keyId, keyAddress) ||
-      Number(signatureType) !== (claim.key.type === 'secp256k1' ? 0 : 1)
+      Number(signatureType) !== (keyType === 'secp256k1' ? 0 : 1)
     )
       throw fail('authorizes another key than the owner key')
     if (BigInt(keyConfig.expiry) !== BigInt(accessKey.expiry))
@@ -773,6 +788,16 @@ function signer(account: Claimable): {
       'Invalid `claim`: the key of the account is no secp256k1 or P256 key that signs here. Pass a key that `Account.fromSecp256k1`, `Account.fromP256`, or `Account.fromWebCryptoP256` returns.',
     )
   return { config, owner: owner as Owner }
+}
+
+/**
+ * Returns the address of the key of `claim`: the one owner of a configurable account, or the root
+ * account itself.
+ */
+function keyOf(
+  claim: Pick<Claim, 'account' | 'config'>,
+): Address.Address | undefined {
+  return claim.config ? claim.config.owners[0]?.owner : claim.account
 }
 
 /** Returns the `invalid_claim` refusal, before any request. */

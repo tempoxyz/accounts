@@ -1018,6 +1018,7 @@ async function authorize<
     if (ours && denial) throw denial
     // The signal, a close, and a later sign-in end the call while its code redeems too, which writes
     // nothing. No caller then holds the tokens that the redemption returns, so they are revoked.
+    // The end of the call also stops a claim that has not landed, so no account changes hands.
     const redemption = backend
       ? undefined
       : loadRedirect().then((redirect) =>
@@ -1025,6 +1026,7 @@ async function authorize<
             accessKey: rest.accessKey,
             claim: rest.claim,
             pending: pending!,
+            signal: ending.signal,
             url: callbackUrl,
           }),
         )

@@ -488,24 +488,24 @@ export const accounts = Accounts.create({
 
 The call checks the claim's transaction, signs its digest with the key, and submits it. The key stays the session's access key, with the permissions of `accessKey`. With `accessKey: false`, the key signs nothing for the account after the claim.
 
+:::warning
+The page holds the key, so each visitor needs a key of its own, such as a WebCrypto key pair that the page created and keeps on the device. Never read the key from a build variable, such as `import.meta.env`, since the bundle then gives it to every visitor.
+:::
+
 :::code-group
 
 ```tsx [Claim.tsx]
+import type { WebCryptoP256 } from 'ox'
 import { Account } from 'viem/tempo'
 import { accounts } from './tempo.config.js'
 
-// The key that the app created the account with, such as at a checkout before sign-up.
-const key = Account.fromSecp256k1(
-  import.meta.env.VITE_ACCOUNT_KEY as `0x${string}`,
-)
-
-export function Claim() {
+export function Claim(props: Claim.Props) {
   return (
     <button
       onClick={() =>
         accounts.dialog.signIn({
           accessKey: false,
-          claim: key, // [!code hl]
+          claim: Account.fromWebCryptoP256(props.keyPair), // [!code hl]
         })
       }
       type="button"
@@ -513,6 +513,13 @@ export function Claim() {
       Save your account
     </button>
   )
+}
+
+export declare namespace Claim {
+  type Props = {
+    /** The visitor's key pair, which the page created the account with, such as at a checkout. */
+    keyPair: WebCryptoP256.createKeyPair.ReturnType
+  }
 }
 ```
 

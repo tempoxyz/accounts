@@ -389,11 +389,17 @@ export function create<const options extends dialog.Options = {}>(
               ? context.challenge()
               : undefined
           // The guest account's claim signs with the guest session's key pair, which the store
-          // drops after the claim.
+          // drops after the claim. A session that the store holds, which the page has not read yet,
+          // such as after a reload, is read first. Only that read waits, so any other sign-in opens
+          // its popup within the click.
+          const stored =
+            page.claim === 'guest'
+              ? (context.session.get() ??
+                (await context.session.load().catch(() => undefined)))
+              : undefined
           const guest = (() => {
             if (page.claim !== 'guest') return undefined
-            const current = context.session.get()
-            if (!current || !Session.guest(current))
+            if (!stored || !Session.guest(stored))
               throw new Accounts.RequestError({
                 code: 'invalid_request',
                 field: 'claim',
@@ -402,7 +408,7 @@ export function create<const options extends dialog.Options = {}>(
                 reason: 'invalid_claim',
                 status: 0,
               })
-            return current
+            return stored
           })()
           // The guest account's key loads its module only once it signs, after the popup opens.
           const claim = guest
@@ -491,8 +497,10 @@ export function create<const options extends dialog.Options = {}>(
                 error === controller.signal.reason
               )
                 throw error
-              // The user selected "Continue as guest", which issues no tokens.
-              if (SignIn.guestSelected(context, error)) return undefined
+              // The user selected "Continue as guest", which issues no tokens. A claim offers no
+              // guest, and a guest session would claim nothing, so it fails.
+              if (!claim && SignIn.guestSelected(context, error))
+                return undefined
               return change.fail(error)
             },
           )
@@ -1414,11 +1422,13 @@ export declare namespace dialog {
        * the claim lands, the store drops the key pair, and the session of the user replaces the
        * guest session.
        *
-       * The sign-in redeems the code on the page, so it sends no web message.
+       * The sign-in redeems the code on the page, so it sends no web message. It offers no guest,
+       * and takes no `challenge`. A close, an abort, or a later sign-in stops the claim before its
+       * signature lands.
        *
        * @throws {Accounts.RequestError} With `invalid_claim` and status 0, for a key that is no
-       *   local secp256k1 or P256 key, for `guest` without a guest session, and for a claim
-       *   transaction that does more than the claim asks. Nothing is signed.
+       *   local secp256k1 or P256 key, for `guest` without a guest session, beside `challenge`,
+       *   and for a claim transaction that does more than the claim asks. Nothing is signed.
        * @throws {Accounts.RequestError} With `claim_conflict` when the chain holds a configuration
        *   of the account, or Tempo ID holds the account for a user. With `invalid_signature` when
        *   Tempo ID refuses the key's signature.

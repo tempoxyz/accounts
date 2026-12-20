@@ -310,9 +310,54 @@ describe('from', () => {
       ]
     `)
   })
+
+  test('throws `invalid_claim` that quotes none of a private key in place of the public key of a P256 key', async () => {
+    const privateKey =
+      '0x7c1a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708' as const
+    const account = { ...keys.p256, publicKey: privateKey }
+
+    const error = (await Claim.from(auth, { account }).catch(
+      (error: unknown) => error,
+    )) as Accounts.RequestError
+
+    expect({
+      cause: error.cause,
+      message: error.message,
+      reason: error.reason,
+    }).toMatchInlineSnapshot(`
+      {
+        "cause": undefined,
+        "message": "Invalid \`claim\`: the P256 key holds no public key, such as a private key in its place. Pass the account that \`Account.fromP256\` or \`Account.fromWebCryptoP256\` returns.",
+        "reason": "invalid_claim",
+      }
+    `)
+  })
 })
 
 describe('sign', () => {
+  test('throws `invalid_claim` for a key that is not the key of the claim, such as the owner of a configurable account at the address of a root account', async () => {
+    const { claim } = await Claim.from(auth, { account: keys.p256 })
+    const impostor = {
+      ...configurable(keys.secp256k1),
+      address: keys.p256.address,
+    }
+
+    const error = (await Claim.sign(transaction(claim), {
+      claim,
+      owner: Claim.key(impostor),
+    }).catch((error: unknown) => error)) as Accounts.RequestError
+
+    expect({
+      message: error.message,
+      reason: error.reason,
+    }).toMatchInlineSnapshot(`
+      {
+        "message": "Invalid \`claim\`: the key of the account is not the key that the claim names. Pass the account that the request named as \`claim\`.",
+        "reason": "invalid_claim",
+      }
+    `)
+  })
+
   test("returns the key's signature of the digest, for each key type of a root account and of a configurable account", async () => {
     const accounts = Object.values(keys).flatMap((key) => [
       key,
@@ -396,6 +441,23 @@ describe('sign', () => {
 })
 
 describe('verify', () => {
+  test('returns the digest of a claim that an earlier release saved without `key`, whose key is secp256k1', async () => {
+    const { claim } = await Claim.from(auth, {
+      accessKey: {
+        expiry: 4102444800,
+        scopes: 'any',
+        limits: undefined,
+      } as never,
+      account: configurable(keys.secp256k1),
+    })
+    const { key: _key, ...saved } = claim
+    const pending = transaction(claim)
+
+    const digest = await Claim.verify(pending, saved as Claim.Claim)
+
+    expect(digest === pending.digest).toMatchInlineSnapshot(`true`)
+  })
+
   test('refuses an upgrade of a root account to other owners, an update in its place, another call, or an authorization of the key as secp256k1', async () => {
     const { claim } = await Claim.from(auth, { account: keys.p256 })
     const withAccessKey = {

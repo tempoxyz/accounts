@@ -43,6 +43,17 @@ export async function authorizeUrl(
   options: authorizeUrl.Options,
 ): Promise<authorizeUrl.ReturnType> {
   const { claim, readLoginHint } = options
+  // Only the new passkey's account signs a challenge, which owns the claimed account only once the
+  // claim lands, so Tempo ID refuses a challenge beside a claim.
+  if (claim && options.challenge !== undefined)
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'challenge',
+      message:
+        'Conflicting options: a claim takes no `challenge`, since the claimed account signs nothing before the claim lands. Remove `challenge`, or remove `claim`.',
+      reason: 'invalid_claim',
+      status: 0,
+    })
   // A claim keeps the account's key as its access key, if any, which the claim's transaction
   // authorizes, so the request sends no key authorization.
   const accessKey = claim ? claim.accessKey : options.accessKey
@@ -128,9 +139,10 @@ export async function authorizeUrl(
         }),
     ...(options.display ? { display: options.display } : {}),
     ...fundingParameters(options.funding),
+    // A guest session would claim nothing, so a claim offers no guest.
     ...guestParameters(auth, {
       challenge: options.challenge,
-      guest: options.guest,
+      guest: claim ? false : options.guest,
     }),
     ...(authorization && !claim
       ? {
@@ -206,7 +218,8 @@ export declare namespace authorizeUrl {
     /**
      * The claim of an account whose key the app holds, from `Claim.from`, which the user's passkey
      * takes over at the approval. Its access key, if any, replaces `accessKey`, and the request
-     * sends no key authorization. `pending` keeps the claim. Absent, the request claims no account.
+     * sends no key authorization and offers no guest. `pending` keeps the claim. With `challenge`,
+     * the call throws `invalid_claim` with status 0. Absent, the request claims no account.
      */
     claim?:
       | (Claim.from.ReturnType & {
