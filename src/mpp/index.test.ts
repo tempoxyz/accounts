@@ -3410,6 +3410,76 @@ describe('mpp', () => {
     },
   )
 
+  test("rejects a charge with splits with the signal's reason for an abort during the read of the balance", async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const controller = new AbortController()
+    const reason = new Error('The request was cancelled.')
+    // The node refuses the first split of 0.5, and the request aborts during the read of the balance.
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          if (request.method === 'eth_call') {
+            controller.abort(reason)
+            return encodeFunctionResult({
+              abi: Abis.tip20,
+              functionName: 'balanceOf',
+              result: 750_000n,
+            })
+          }
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [250_000n, 500_000n, token],
+                errorName: 'InsufficientBalance',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'splits',
+      realm: 'mpp.test',
+      request: {
+        amount: '1.5',
+        chainId: 42431,
+        currency: token,
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        splits: [
+          {
+            amount: '0.5',
+            recipient: '0x00000000000000000000000000000000000000bb',
+          },
+          {
+            amount: '0.5',
+            recipient: '0x00000000000000000000000000000000000000cc',
+          },
+        ],
+      },
+    })
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async () =>
+      new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      })) as typeof globalThis.fetch
+
+    const error = await instance({ fetch, transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error).toBe(reason)
+  })
+
   test.each([
     {
       args: [0n, 500_000n, '0x20c0000000000000000000000000000000000001'],

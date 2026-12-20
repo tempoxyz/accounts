@@ -3575,13 +3575,18 @@ function create(options: {
    * The node names only the first transfer that the balance does not cover, with the balance before
    * it. The transfers before it spent part of the balance, so the amount counts them. If several
    * transfers have the refused amount, the refused one is unknown, so one read of the balance gives
-   * the amount. A failed read returns `undefined`.
+   * the amount. A failed read returns `undefined`. An abort of `options.signal` during the read
+   * rejects with its reason.
    */
   async function insufficient(
     error: unknown,
-    options: { charge: Charged | undefined },
+    options: {
+      charge: Charged | undefined
+      /** The signal of the charge's request. Absent for a request without one. */
+      signal?: AbortSignal | undefined
+    },
   ) {
-    const { charge } = options
+    const { charge, signal } = options
     // Only the node's refusal, which the transport marks, names the balance. An error of the
     // endpoint, such as an MCP tool's, can hold the same revert data.
     if (!charge || !(error instanceof Error)) return undefined
@@ -3613,15 +3618,18 @@ function create(options: {
         ? charge.transfers
             .slice(0, indexes[0])
             .reduce((sum, amount) => sum + amount, available)
-        : await Actions.token
-            .getBalance(getClient({ chainId }), {
-              account: owner,
-              // A TIP-20 token holds 6 decimals, so the read asks for none.
-              decimals: 6,
-              token: charge.token,
-            })
-            .then((read) => read.amount)
-            .catch(() => undefined)
+        : await Retry.abortable(
+            Actions.token
+              .getBalance(getClient({ chainId }), {
+                account: owner,
+                // A TIP-20 token holds 6 decimals, so the read asks for none.
+                decimals: 6,
+                token: charge.token,
+              })
+              .then((read) => read.amount)
+              .catch(() => undefined),
+            { signal },
+          )
     if (balance === undefined) return undefined
     const amount = charge.amount - balance
     if (amount <= 0n) return undefined
@@ -3653,7 +3661,11 @@ function create(options: {
           throw (
             elsewhere(call) ??
             (await spent(error, { charge: call.charge, mark: marks })) ??
-            (await insufficient(error, { charge: call.charge })) ??
+            (await insufficient(error, {
+              charge: call.charge,
+              // Only a request that sent no credential rejects with the reason of its abort.
+              signal: call.sent ? undefined : signal,
+            })) ??
             refusal(error)
           )
         })
@@ -3752,7 +3764,7 @@ function create(options: {
               if (signal?.aborted) throw signal.reason
               throw (
                 (await spent(error, { charge: current, mark: false })) ??
-                (await insufficient(error, { charge: current })) ??
+                (await insufficient(error, { charge: current, signal })) ??
                 refusal(error)
               )
             })
