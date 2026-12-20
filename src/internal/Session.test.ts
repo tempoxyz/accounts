@@ -3557,6 +3557,33 @@ describe('machines.session', () => {
         { at: 2, local: true, signedIn: 1, signOut: true, stored: renewed },
         false,
       ],
+      [
+        "a sign-out without everywhere on a local store that holds no session, such as during this tab's sign-in",
+        { at: 2, connects: true, local: true, signedIn: 1, signOut: true },
+        false,
+      ],
+      [
+        "a sign-out without everywhere on a local store that holds no session, through the store's connect",
+        {
+          at: 2,
+          connected: true,
+          connects: true,
+          local: true,
+          signedIn: 1,
+          signOut: true,
+        },
+        true,
+      ],
+      [
+        'a sign-out without everywhere on a local store without connect that holds no session, such as from an instance in the same page',
+        { at: 2, local: true, signedIn: 1, signOut: true },
+        true,
+      ],
+      [
+        'a sign-out with everywhere on a local store that holds no session',
+        { at: 2, everywhere: true, local: true, signedIn: 1, signOut: true },
+        true,
+      ],
     ] as const
 
     for (const [name, options, expected] of cases)
@@ -3564,6 +3591,8 @@ describe('machines.session', () => {
         const result = machines.signsOut({
           at: undefined,
           connected: undefined,
+          connects: undefined,
+          everywhere: undefined,
           local: undefined,
           logout: undefined,
           signedIn: 0,

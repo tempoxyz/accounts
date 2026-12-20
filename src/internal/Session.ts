@@ -182,6 +182,13 @@ type Message = {
    */
   logout?: boolean | undefined
   /**
+   * The ID of the message, on a page where the sender's store has a `connect`. The instances on that
+   * store hear the message through it first, so they skip its copy through the page's channel, and
+   * read it as from their own store. The instances on other stores, such as another tab's, receive
+   * only that copy.
+   */
+  nonce?: string | undefined
+  /**
    * Whether the message reports that the sender's sign-out with `everywhere` revoked no token of the
    * Tempo ID session: Tempo ID refused its logout, or the sender sent none. Until this message or
    * the end of the logout arrives, other tabs count the logout as one that can have revoked their
@@ -374,12 +381,19 @@ export function create(options: create.Options): create.ReturnType {
   // The other tabs' logouts that counted, by ID: whether their refusal counted, and the count of
   // other tabs' logouts once each started.
   const remotes = new Map<string, { refused: boolean; remote: number }>()
+  // The IDs of the messages that the store's `connect` delivered on a page, whose copies the page's
+  // channel delivers in a later task. Each copy drops its ID.
+  const heard = new Set<string>()
   // A sign-out applies at once, since the tab that signs out holds the lock through its logout
   // request, unless this instance runs a refresh. The refresh then reads the sign-out from the
   // store, and revokes its new tokens. Any other change waits for the lock. It then follows a
   // sign-out that asked for the lock first.
   const receive = (data: unknown, connected?: boolean) => {
     const message = data as Message | undefined
+    // The store's `connect` delivers in a microtask, before the page's channel delivers its copy.
+    const nonce = message?.nonce
+    if (connected && nonce !== undefined) heard.add(nonce)
+    else if (nonce !== undefined && heard.delete(nonce)) return
     /** Returns whether the start or the refusal of the message's logout counts, and records it. */
     const tally = (refused: boolean) => {
       const id = message?.id
@@ -431,18 +445,26 @@ export function create(options: create.Options): create.ReturnType {
       connection.channel.onmessage = (event: MessageEvent<Message>) =>
         receive(event.data)
   }
-  // Without a page's channel, other instances in the process on the same store hear each saved
-  // change directly, so one instance's sign-out empties the others' sessions at once, as across tabs.
-  // The store holds `receive` weakly, and the `post` that it returns holds `receive` while the
-  // instance lives.
-  const post =
-    enabled && !channel
-      ? store?.connect?.(name, (data) => receive(data, true))
-      : undefined
+  // Other instances in the process on the same store hear each saved change directly, so one
+  // instance's sign-out empties the others' sessions at once, as across tabs. On a page, they skip
+  // the copy of the page's channel, so they tell a message of their own store from another tab's,
+  // whose store can hold only that tab's session, such as `Store.memory`. The store holds `receive`
+  // weakly, and the `post` that it returns holds `receive` while the instance lives.
+  const post = enabled
+    ? store?.connect?.(name, (data) => receive(data, true))
+    : undefined
   /** Posts `message` to the instance's other tabs, and to the other instances on the store. */
   const broadcast = (message: Message) => {
-    connection?.channel.postMessage(message)
-    post?.(message)
+    // A page outside a secure context, such as one on `http:`, has no `randomUUID`.
+    const sent =
+      connection && post
+        ? {
+            ...message,
+            nonce: crypto.randomUUID?.() ?? Bytes.toHex(Bytes.random(16)),
+          }
+        : message
+    connection?.channel.postMessage(sent)
+    post?.(sent)
   }
   const actor = enabled
     ? createActor(
@@ -1148,6 +1170,8 @@ export function create(options: create.Options): create.ReturnType {
       machines.signsOut({
         at: options.at,
         connected: options.connected,
+        connects: post !== undefined,
+        everywhere: options.everywhere,
         local: store?.local,
         logout: options.logout,
         signedIn,
@@ -7469,19 +7493,40 @@ export namespace machines {
    * store holds no session, or the message of its logout's end when the store is local, the message
    * came from another tab and not through the store's `connect`, and the instance signed in before
    * the logout. A local store, such as `Store.memory`, holds each tab's own session, which the other
-   * tab's sign-out cannot empty. A logout that succeeded, or received no answer, can have revoked
-   * the tokens of the browser's Tempo ID session, also those of that store. One that Tempo ID
-   * refused revoked none, so the session stays, and its own sign-out revokes it. A sign-in after the
-   * logout started, such as while the message waited for the lock, follows it, so it stays. A sign-in
-   * that started after the logout and still runs follows it too, so the end overtakes no such
-   * sign-in, as `overtaken` shows.
+   * tab's sign-out cannot empty. So on a local store with a `connect`, another tab's sign-out
+   * without `everywhere` signs out no tab whose store holds no session, and overtakes none of its
+   * sign-ins. Without one, a message of another instance on the store, such as one in the same
+   * page, comes only through the page's channel, as another tab's does, so such a sign-out signs
+   * the instance out, as on a shared store. A logout
+   * that succeeded, or received no answer, can have revoked the tokens of the browser's Tempo ID
+   * session, also those of that store. One that Tempo ID refused revoked none, so the session stays,
+   * and its own sign-out revokes it. A sign-in after the logout started, such as while the message
+   * waited for the lock, follows it, so it stays. A sign-in that started after the logout and still
+   * runs follows it too, so the end overtakes no such sign-in, as `overtaken` shows.
    */
   export function signsOut(
     options: machines.signsOut.Options,
   ): machines.signsOut.ReturnType {
-    const { at, connected, local, logout, signedIn, signOut, stored } = options
+    const {
+      at,
+      connected,
+      connects,
+      everywhere,
+      local,
+      logout,
+      signedIn,
+      signOut,
+      stored,
+    } = options
     if (!signOut && !logout) return false
-    if (!stored) return signOut
+    if (!stored)
+      return (
+        signOut &&
+        (everywhere === true ||
+          local !== true ||
+          connects !== true ||
+          connected === true)
+      )
     // A message through the store's `connect` comes from an instance on the same store, so the
     // stored session is the sender's too, as on a shared store.
     if (logout !== true || local !== true || connected === true) return false
@@ -7499,6 +7544,13 @@ export namespace machines {
       at: number | undefined
       /** Whether the message came through the store's `connect`, from an instance on the same store. */
       connected: boolean | undefined
+      /**
+       * Whether the store's `connect` carries the messages of the other instances on the store, so a
+       * message that came without it came from another store.
+       */
+      connects: boolean | undefined
+      /** Whether the other tab's sign-out ends the Tempo ID session too. */
+      everywhere: boolean | undefined
       /** Whether the store holds only this tab's values, as `Store.memory` does. */
       local: boolean | undefined
       /**

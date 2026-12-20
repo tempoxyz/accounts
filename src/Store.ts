@@ -16,8 +16,8 @@ export type Store = {
    * Adds `listener` for the messages that other instances on the store post at `key`, and returns
    * the function that posts a message to them. Each listener receives each message in a later
    * microtask. The store holds no listener of an instance that the app dropped. An instance's
-   * session posts each saved change through it where no page's `BroadcastChannel` exists, such as in
-   * React Native or Node, so another instance's sign-out empties its session at once.
+   * session posts each saved change through it, so another instance's sign-out empties its session
+   * at once. On a page, the instance posts the change to other tabs through a `BroadcastChannel` too.
    * `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` of `accounts/cloudflare`, the store of `accounts/expo`, and the default store of a `cli:` client ID set it. Absent, an instance outside a page reads another's sign-out only from
    * the store. Without `WeakRef`, `Store.memory` omits it.
    */

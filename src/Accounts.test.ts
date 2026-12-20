@@ -16879,6 +16879,126 @@ describe('signOut', () => {
       }
     `)
   }, 20_000)
+  test("signs out another instance on the page's `Store.memory` at a sign-out without `everywhere`, and overtakes its sign-in, but not another tab's sign-in", async () => {
+    // Two instances of the page share one `Store.memory`, and a third stands for another tab, whose
+    // own store holds no session while it signs in. The sign-out ends the session that the page's
+    // instances share, so it overtakes the sign-in of the other instance on the store, and runs its
+    // hooks. It ends no session of the other tab's store, so that tab's sign-in stays. A page outside
+    // a secure context, such as one on `http:`, has no `crypto.randomUUID`, and behaves the same.
+    // A store without `connect` cannot tell the instance on it from the other tab, so the sign-out
+    // overtakes both sign-ins.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          'const fetch = async () => new Response(null, { status: 200 })',
+          'const run = async (clientId, memory = () => Store.memory()) => {',
+          '  const signedOut = { b: 0, c: 0 }',
+          '  const create = (id, store) => Accounts.create({',
+          '    chain: 1337,',
+          '    clientId,',
+          '    fetch,',
+          '    plugins: [',
+          '      Plugin.from({',
+          '        actions: (context) => ({ change: () => context.session.change({ signIn: true }) }),',
+          '        hooks: { afterSignOut: () => { if (id) signedOut[id]++ } },',
+          "        id: 'tab',",
+          '      }),',
+          '    ],',
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  const shared = memory()',
+          '  await shared.setItem(`tempo-id:session:["http://127.0.0.1:9","${clientId}",1337]`, {',
+          "    state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '    version: 0,',
+          '  })',
+          '  const a = create(undefined, shared)',
+          "  const b = create('b', shared)",
+          "  const c = create('c', memory())",
+          '  await Promise.all([a.session.get(), b.session.get(), c.session.get()])',
+          '  const pending = { b: b.tab.change(), c: c.tab.change() }',
+          '  await a.signOut()',
+          // The page's channel delivers in a later task than the store's `connect`.
+          '  await new Promise((resolve) => setTimeout(resolve, 100))',
+          '  return {',
+          '    overtaken: { b: pending.b.overtaken(), c: pending.c.overtaken() },',
+          '    session: { b: (await b.session.get())?.refreshToken ?? null },',
+          '    signedOut,',
+          '  }',
+          '}',
+          "const secure = await run('tempo-wallet')",
+          "const connectless = await run('tempo-id', () => ({ ...Store.memory(), connect: undefined }))",
+          "Object.defineProperty(crypto, 'randomUUID', { configurable: true, value: undefined })",
+          "const insecure = await run('tempo-cash')",
+          'console.log(JSON.stringify({ connectless, insecure, secure }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "connectless": {
+          "overtaken": {
+            "b": true,
+            "c": true,
+          },
+          "session": {
+            "b": null,
+          },
+          "signedOut": {
+            "b": 1,
+            "c": 1,
+          },
+        },
+        "insecure": {
+          "overtaken": {
+            "b": true,
+            "c": false,
+          },
+          "session": {
+            "b": null,
+          },
+          "signedOut": {
+            "b": 1,
+            "c": 0,
+          },
+        },
+        "secure": {
+          "overtaken": {
+            "b": true,
+            "c": false,
+          },
+          "session": {
+            "b": null,
+          },
+          "signedOut": {
+            "b": 1,
+            "c": 0,
+          },
+        },
+      }
+    `)
+  }, 20_000)
+
   test("ends another tab's session at the end of a logout with `everywhere` that started before a change of that tab", async () => {
     // The other tab begins a change, such as a refresh, while the logout runs. The end of the logout
     // still empties its session, and a sign-in that the change then commits stays.
