@@ -232,7 +232,7 @@ A [guest session](/docs/guides/guest-checkout) holds no access key, so only `max
 
 ### Turn off the deposit page
 
-<SourceLink name="mpp.retry" path="src/mpp/index.ts">`retry`</SourceLink> names the failures that show a screen of Tempo ID, then pay again. With `balance: false`, a charge that the balance does not cover rejects as it is, with no deposit page.
+<SourceLink name="mpp.retry" path="src/mpp/index.ts">`retry`</SourceLink> names the failures that show a screen of Tempo ID, then pay again. With `balance: false`, a charge that the balance does not cover rejects with <SourceLink name="BalanceError" path="src/mpp/index.ts">`mpp.BalanceError`</SourceLink>, with no deposit page.
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
