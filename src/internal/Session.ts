@@ -1129,12 +1129,18 @@ export function create(options: create.Options): create.ReturnType {
   }): Promise<(() => Promise<void>) | undefined> {
     if (!actor || !writes) return undefined
     // A sign-out in progress here reads the store again under the lock, and handles later saves.
-    // Another tab's sign-out that applies here still overtakes the changes that started before it,
-    // such as a sign-in that follows this instance's sign-out, which the machine's `emptying` guard
-    // accepts only before that sign-out empties the session.
+    // Another tab's sign-out that arrives before this one empties the session still overtakes the
+    // changes in progress, such as a sign-in that follows this instance's sign-out. The store decides
+    // whether it applies, as in an adoption, so one that a later sign-in followed overtakes nothing.
+    // The run can empty the session during the read, so only the arrival checks the run.
     if (context().signingOut) {
+      if (!context().signingOut?.pending) return undefined
+      const stored = await (async () => writes.storage.getItem(name))().then(
+        (value) => value?.session,
+        () => undefined,
+      )
       if (
-        machines.signsOut({
+        !machines.signsOut({
           at: options.at,
           connected: options.connected,
           connects: post !== undefined,
@@ -1143,10 +1149,13 @@ export function create(options: create.Options): create.ReturnType {
           logout: options.logout,
           signedIn,
           signOut: options.signOut,
-          stored: undefined,
+          stored: stored ?? (options.logout ? context().session : undefined),
         })
       )
-        actor.send({ type: 'signOut.remote_join' })
+        return undefined
+      actor.send({ type: 'signOut.remote_join' })
+      if (options.logout && options.at !== undefined)
+        remoteEnds.push({ at: options.at, signOuts: context().signOuts })
       return undefined
     }
     // The first read of the store that the message starts follows the save that the message
@@ -5209,8 +5218,6 @@ export namespace machines {
       deferring: (args) => !args.context.loaded && args.context.reads > 0,
       /** Whether a callback inside an authorization runs. */
       delegating: (args) => args.context.delegations > 0,
-      /** Whether a sign-out run of this instance has not emptied the session yet. */
-      emptying: (args) => (args.context.signingOut?.pending ?? 0) > 0,
       /**
        * Whether a sign-out joins the one in progress. It joins a run that has not emptied the
        * session yet, whose emptying overtakes every change before it, and otherwise only while no
@@ -5354,11 +5361,7 @@ export namespace machines {
       // A sign-in that followed the sign-out holds the Tempo ID session, so the mark stays clear.
       'signOut.reject': { actions: 'reject', guard: 'sessionless' },
       'signOut.remote': { actions: ['signOut', 'remote'], target: '.settling' },
-      'signOut.remote_join': {
-        actions: 'join',
-        guard: 'emptying',
-        target: '.settling',
-      },
+      'signOut.remote_join': { actions: 'join', target: '.settling' },
       'signOut.start': { actions: 'start' },
     },
     states: {
@@ -5773,9 +5776,9 @@ export namespace machines {
         }
       | {
           /**
-           * Another tab's sign-out arrived while a run of this instance has not emptied the session
-           * yet. That run empties the session for both, and the sign-out overtakes the changes that
-           * started before it, as a join does. The `emptying` guard refuses it once no run is pending.
+           * Another tab's sign-out arrived while a run of this instance had not emptied the session
+           * yet. That run empties the session for both, and the sign-out overtakes the changes in
+           * progress, as a join does.
            */
           type: 'signOut.remote_join'
         }

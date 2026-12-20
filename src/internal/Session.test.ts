@@ -576,7 +576,7 @@ describe('machines.session', () => {
       `)
     })
 
-    test("counts the runs that emptied the session apart from joins, and joins another tab's sign-out only before a run empties the session", () => {
+    test("counts the runs that emptied the session apart from joins, also another tab's", () => {
       const actor = createActor(machines.session).start()
       const counts = () => {
         const { cleared, signOuts } = actor.getSnapshot().context
@@ -589,10 +589,8 @@ describe('machines.session', () => {
       const joined = counts()
       actor.send({ type: 'signOut' })
       const emptied = counts()
-      actor.send({ type: 'signOut.remote_join' })
-      const refused = counts()
 
-      expect({ emptied, joined, refused }).toMatchInlineSnapshot(`
+      expect({ emptied, joined }).toMatchInlineSnapshot(`
         {
           "emptied": {
             "cleared": 1,
@@ -601,10 +599,6 @@ describe('machines.session', () => {
           "joined": {
             "cleared": 0,
             "signOuts": 1,
-          },
-          "refused": {
-            "cleared": 1,
-            "signOuts": 2,
           },
         }
       `)
@@ -4293,21 +4287,26 @@ describe('create', () => {
         refreshToken: `refresh-${token}`,
         user,
       })
-    /** Returns a store over `backing` whose reads of the session wait while `hold` holds them. */
+    /** Returns a store over `backing` whose next read of the session after `hold` waits for `release`. */
     const holding = (backing: Store.Store) => {
-      let held: PromiseWithResolvers<void> | undefined
+      let gate: PromiseWithResolvers<void> | undefined
+      let open = true
       return {
         hold() {
-          held = Promise.withResolvers<void>()
+          gate = Promise.withResolvers<void>()
+          open = false
         },
         release() {
-          held?.resolve()
-          held = undefined
+          gate?.resolve()
+          gate = undefined
         },
         store: {
           ...backing,
           async getItem(key: string) {
-            if (key === 'tempo-id:session' && held) await held.promise
+            if (key === 'tempo-id:session' && !open) {
+              open = true
+              await gate?.promise
+            }
             return backing.getItem(key)
           },
         } satisfies Store.Store,
@@ -4417,6 +4416,48 @@ describe('create', () => {
           "result": "Accounts.SupersededError",
           "session": undefined,
           "status": "signedOut",
+        }
+      `)
+    })
+
+    test("follows that one at another instance's sign-out that arrives after a later sign-in in the store", async () => {
+      const backing = Store.memory()
+      const store = holding(backing)
+      const a = create({ ...options, store: store.store })
+      const c = create({ ...options, store: backing })
+      await a.change().commit(session('held'))
+      await c.load()
+      // Another instance's message of a sign-out that arrives late, after the store holds a sign-in.
+      const post = backing.connect!('tempo-id:session', () => {})
+
+      store.hold()
+      const signOut = a.signOut()
+      const signIn = a.change({ followsSignOut: true, signIn: true })
+      await c.change({ signIn: true }).commit(session('later'))
+      post({ at: Date.now(), signOut: true })
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      const signOuts = a.actor!.getSnapshot().context.signOuts
+      store.release()
+      await signOut
+      const overtaken = signIn.overtaken()
+      const result = await signIn.commit(session('next')).then(
+        () => 'committed',
+        (error: Error) => error.name,
+      )
+
+      expect({
+        overtaken,
+        result,
+        session: a.get()?.refreshToken,
+        signOuts,
+        status: a.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "overtaken": false,
+          "result": "committed",
+          "session": "refresh-next",
+          "signOuts": 0,
+          "status": "signedIn",
         }
       `)
     })
