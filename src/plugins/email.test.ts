@@ -650,7 +650,8 @@ describe('email', () => {
     computed?: unknown
     end: number
     key?: unknown
-    properties?: unknown
+    name?: unknown
+    properties?: unknown[] | undefined
     start: number
     type: string
     value?: unknown
@@ -686,19 +687,22 @@ describe('email', () => {
       )
       if (!plugin) return false
 
-      const property = nodes(options.properties).find(
-        (node) =>
-          node.type === 'Property' &&
-          node.computed === false &&
-          text(node.key) === 'clientId',
-      )
+      // Only the options' own properties, not those of a nested object, such as a plugin's options.
+      const property = options.properties?.find((value) => {
+        const [node] = nodes(value)
+        if (node?.type !== 'Property' || node.computed !== false) return false
+        const [key] = nodes(node.key)
+        // An identifier key has a `name`, and a quoted one, such as `'clientId'`, a `value`.
+        return (key?.name ?? key?.value) === 'clientId'
+      })
       if (!property) return true
-      const [value] = nodes(property.value)
+      const [value] = nodes(nodes(property)[0]?.value)
       // A value that the example reads at runtime, such as from the environment, names the app's own
       // registration.
       if (value?.type !== 'Literal' || typeof value.value !== 'string')
         return false
-      return ClientId.thirdParty(value.value)
+      // An instance with an empty client ID names the page origin in its place.
+      return value.value === '' || ClientId.thirdParty(value.value)
     })
   }
 
@@ -743,6 +747,10 @@ describe('email', () => {
       unnamed: false,
     },
     {
+      code: "Accounts.create({ 'clientId': 'example-app', plugins: [email()] })",
+      unnamed: false,
+    },
+    {
       code: "Accounts.create({ clientId: 'example-app' })\nAccounts.create({ plugins: [passkey()] })",
       unnamed: false,
     },
@@ -762,6 +770,14 @@ describe('email', () => {
     },
     {
       code: "Accounts.create({ clientId: 'example-app' })\nAccounts.create({ plugins: [email()] })",
+      unnamed: true,
+    },
+    {
+      code: "Accounts.create({ plugins: [email()], store: { clientId: 'example-app' } })",
+      unnamed: true,
+    },
+    {
+      code: "Accounts.create({ clientId: '', plugins: [email()] })",
       unnamed: true,
     },
     {
