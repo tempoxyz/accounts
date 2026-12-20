@@ -101,20 +101,29 @@ export function passkey(options: passkey.Options = {}) {
         return entry.promise
       }
 
-      // Returns the ceremony of a sign-in or of a registration's proof, whose first call throws once
-      // a sign-out overtakes the sign-in, also during the prompt. Its commit would throw and revoke
-      // the tokens, so an overtaken sign-in shows no prompt, sends no assertion, and `change.fail`
-      // throws `SupersededError`. The first call is the sign-in's assertion. The session's account keeps
-      // the function for its own signatures, which no later sign-out refuses.
+      // Returns the ceremony of a sign-in or of a registration's proof, whose calls throw once a
+      // sign-out overtakes the sign-in, also during the prompt, until `settle`. Its commit would
+      // throw and revoke the tokens, so an overtaken sign-in shows no prompt, sends no assertion, and
+      // `change.fail` throws `SupersededError`. The first call is the sign-in's assertion. A later
+      // call before `settle`, such as the passkey step that signs the access key, also belongs to
+      // the sign-in, so an overtaken one sends no `POST /v1/authorize`, whose tokens the commit
+      // would revoke. After `settle`, the session's account keeps the function for its own
+      // signatures, which no later sign-out refuses.
       function ceremony(
         change: ReturnType<Plugin.Context['session']['change']>,
         signal?: AbortSignal,
-      ): NonNullable<passkey.Options['getFn']> {
-        let call: 'account' | 'assertion' = 'assertion'
-        return async (parameters) => {
+      ): {
+        getFn: NonNullable<passkey.Options['getFn']>
+        settle: () => void
+      } {
+        let call: 'account' | 'assertion' | 'signIn' = 'assertion'
+        const run: NonNullable<passkey.Options['getFn']> = async (
+          parameters,
+        ) => {
           const checked = call === 'assertion'
-          call = 'account'
-          if (checked && change.overtaken())
+          const signingIn = call !== 'account'
+          if (checked) call = 'signIn'
+          if (signingIn && change.overtaken())
             throw new Accounts.SupersededError()
           // Only the assertion takes `signal`, since the browser runs one ceremony at a time. The
           // session's account signs later, without it. An abort before the prompt shows none.
@@ -141,9 +150,15 @@ export function passkey(options: passkey.Options = {}) {
             : pending)
           if (checked && signal?.aborted)
             throw new Error('The sign-in was aborted.')
-          if (checked && change.overtaken())
+          if (signingIn && change.overtaken())
             throw new Accounts.SupersededError()
           return credential as never
+        }
+        return {
+          getFn: run,
+          settle: () => {
+            call = 'account'
+          },
         }
       }
 
@@ -374,9 +389,10 @@ export function passkey(options: passkey.Options = {}) {
 
           // The type parameter follows the caller's parameters. The union narrows on `accessKey`.
           const input: passkey.register.Parameters = parameters
+          const proof = ceremony(change)
           const ceremonies = {
             createFn: creation(change, input.createFn ?? config.createFn),
-            getFn: ceremony(change),
+            getFn: proof.getFn,
           }
           // A registration without an access key commits no session, so only its rejection reports
           // the sign-out that overtook it.
@@ -417,6 +433,7 @@ export function passkey(options: passkey.Options = {}) {
             accessKey,
             ...ceremonies,
           }).catch(change.fail)
+          proof.settle()
           // The registration's response lists the new passkey's account, so the session holds it.
           const session = SignIn.toSession({
             ...result.authorization,
@@ -596,24 +613,26 @@ export function passkey(options: passkey.Options = {}) {
                   // The realms read of the handle answered already, so the new options need none.
                   prepared = request(prepared.available, next)
                 const handle = await prepared.handle
-                const getFn = ceremony(change)
+                const signing = ceremony(change)
                 let call: 'account' | 'assertion' = 'assertion'
                 const result = await handle
                   .signIn({
                     getFn: async (parameters) => {
-                      // Only the assertion is the sign-in's ceremony. The session's account keeps
-                      // the function for its own signatures.
-                      if (call === 'account') return await getFn(parameters)
+                      // Only the assertion is the prompt that a call during it joins. Later calls,
+                      // such as the passkey step, run the sign-in's ceremony as they are.
+                      if (call === 'account')
+                        return await signing.getFn(parameters)
                       call = 'account'
                       running = current
                       try {
-                        return await getFn(parameters)
+                        return await signing.getFn(parameters)
                       } finally {
                         if (running === current) running = undefined
                       }
                     },
                   })
                   .catch(change.fail)
+                signing.settle()
                 return finish(change, result, resolved.account)
               })()
               return current
@@ -709,7 +728,8 @@ export function passkey(options: passkey.Options = {}) {
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending, also after the email step. If a sign-out completes before
          *   the passkey prompt, the call shows no prompt. If it completes during the prompt, the
-         *   call sends no assertion. A sign-in that starts before a sign-out empties the
+         *   call sends no assertion. This also applies to the prompt of the passkey step that signs
+         *   the access key, so the call sends no authorization request. A sign-in that starts before a sign-out empties the
          *   session sends no request, and throws it once the session empties.
          * @throws {Store.InvalidFileError} Before any request, when the `Store.file` file holds no
          *   valid JSON object. Remove the file, and sign in again.
@@ -831,6 +851,7 @@ export function passkey(options: passkey.Options = {}) {
                 },
               }
             : config
+          const signing = ceremony(change, signal)
           const result = await PasskeyActions.signIn(requestConfig, {
             accessKey: SignIn.accessKey(context, parameters.accessKey, {
               account: parameters.account,
@@ -840,7 +861,7 @@ export function passkey(options: passkey.Options = {}) {
             chainId: config.chainId,
             challenge: parameters.challenge,
             credentialId: parameters.credentialId,
-            getFn: ceremony(change, signal),
+            getFn: signing.getFn,
             mediation: parameters.mediation,
             organization: parameters.organization,
             select: selecting,
@@ -856,6 +877,7 @@ export function passkey(options: passkey.Options = {}) {
                 : error,
             ),
           )
+          signing.settle()
           return finish(change, result, account)
         },
         /**
