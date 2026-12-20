@@ -212,7 +212,6 @@ describe('Permissions.fromAccessKey', () => {
             },
             {
               "limit": 7n,
-              "period": undefined,
               "token": "0x4d50500000000000000000000000000000000000",
             },
           ],
@@ -228,12 +227,36 @@ describe('Permissions.fromAccessKey', () => {
           "limits": [
             {
               "limit": 1n,
-              "period": undefined,
               "token": "0x20c0000000000000000000000000000000000000",
             },
           ],
           "scopes": "any",
         },
+      ]
+    `)
+  })
+
+  test('holds no period on a limit without one, so a spread or a key check of the limit reads none', () => {
+    const accessKey = signed({
+      limits: [
+        { limit: 2_500_000n, period: 86_400, token: pathUsd },
+        { limit: 7n, token: reserve },
+      ],
+    })
+
+    const { limits } = Permissions.fromAccessKey(accessKey)
+
+    expect(limits?.map((entry) => Object.keys(entry))).toMatchInlineSnapshot(`
+      [
+        [
+          "limit",
+          "period",
+          "token",
+        ],
+        [
+          "limit",
+          "token",
+        ],
       ]
     `)
   })

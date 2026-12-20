@@ -22,11 +22,13 @@ import { KeyAuthorization, TempoAddress, TxEnvelopeTempo } from 'ox/tempo'
 import {
   createClient,
   custom,
+  decodeFunctionData,
   encodeAbiParameters,
   encodeErrorResult,
   encodeEventTopics,
   encodeFunctionResult,
   http,
+  RpcRequestError,
   type Transport,
   zeroAddress,
 } from 'viem'
@@ -44,7 +46,13 @@ import { device } from '../plugins/device.js'
 import { viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
-import { ChainError, LimitError, MaxAmountRequiredError, mpp } from './index.js'
+import {
+  BalanceError,
+  ChainError,
+  LimitError,
+  MaxAmountRequiredError,
+  mpp,
+} from './index.js'
 
 describe('mpp', () => {
   test.each([
@@ -220,6 +228,69 @@ describe('mpp', () => {
       expect(credentials).toEqual([false])
     },
   )
+
+  test('sends one fill for a charge of an access key that the chain holds revoked, and no fallback reads of the nonce, the fees, or the gas', async () => {
+    const sent: string[] = []
+    // The node refuses each call of the access key, as Tempo's node refuses a revoked one.
+    const transport = custom(
+      {
+        request(request: { method: string }) {
+          if (request.method === 'eth_chainId') return Promise.resolve('0xa5bf')
+          sent.push(request.method)
+          return Promise.reject(
+            Object.assign(
+              new Error(
+                'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+              ),
+              { code: -32003 },
+            ),
+          )
+        },
+      },
+      { retryCount: 0 },
+    )
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'revoked',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: { session: session({ expiry: 86_400 }) },
+      version: 0,
+    })
+    const accounts = instance({
+      fetch: () =>
+        Promise.resolve(
+          new Response(null, {
+            headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+            status: 402,
+          }),
+        ),
+      store,
+      transport,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .fetch('https://mpp.test/paid')
+      .catch((error: unknown) => (error as Error).name)
+
+    expect({ error, sent }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.AccessKeyRequiredError",
+        "sent": [
+          "eth_fillTransaction",
+        ],
+      }
+    `)
+  })
 
   test.each(['fixed', 'instance'] as const)(
     'refuses a request of a session manager of the %s session with Accounts.AccessKeyRequiredError once the chain holds its access key revoked',
@@ -1000,6 +1071,119 @@ describe('mpp', () => {
     await expect(stream[Symbol.asyncIterator]().next()).rejects.toBeInstanceOf(
       ChainError,
     )
+  })
+
+  test('rejects the iteration of a stream with mpp.BalanceError for an automatic top-up whose deposit the node refuses for the balance', async () => {
+    const held = session({ expiry: 3600 })
+    const chainId = 42431
+    const escrow = Tip1034.Precompile.Protocol.tip20ChannelEscrow
+    const token = '0x20c0000000000000000000000000000000000000'
+    const descriptor = {
+      authorizedSigner: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: held.accessKey!.privateKey! }),
+      ),
+      expiringNonceHash: Bytes.toHex(Bytes.random(32)),
+      operator: '0x0000000000000000000000000000000000000000',
+      payee: '0x00000000000000000000000000000000000000aa',
+      payer: held.accessKey!.account,
+      salt: Bytes.toHex(Bytes.random(32)),
+      token,
+    } as const
+    const channelId = Tip1034.Precompile.Channel.computeId({
+      ...descriptor,
+      chainId,
+      escrow,
+    })
+    const channelStore = Tip1034.Client.createChannelStore()
+    await channelStore.set({
+      chainId,
+      channelId,
+      cumulativeAmount: 0n,
+      deposit: 10_000_000n,
+      descriptor,
+      escrow,
+      opened: true,
+      origin: 'https://mpp.test',
+    })
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'stream',
+      realm: 'mpp.test',
+      request: {
+        amount: '1',
+        chainId,
+        currency: token,
+        decimals: 6,
+        recipient: descriptor.payee,
+        sessionProtocol: 'v2',
+        unitType: 'chunk',
+      },
+    })
+    // The endpoint asks for a voucher above the channel's deposit, so the manager tops it up.
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!new Request(input, init).headers.has('authorization'))
+        return new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+          status: 402,
+        })
+      return new Response(
+        Tip1034.Precompile.Protocol.formatNeedVoucherEvent({
+          acceptedCumulative: '0',
+          channelId,
+          deposit: '10000000',
+          requiredCumulative: '20000000',
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      )
+    }) as typeof globalThis.fetch
+    // The node refuses the top-up's fill: the account holds 0.25 of the 10 that it deposits.
+    const methods: string[] = []
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          methods.push(request.method)
+          if (request.method !== 'eth_fillTransaction')
+            throw new Error(`The node does not answer ${request.method}.`)
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [250_000n, 10_000_000n, token],
+                errorName: 'InsufficientBalance',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const manager = instance({ fetch, transport })
+      .mpp({ session: held })
+      .session({ channelStore })
+
+    const stream = await manager.sse('https://mpp.test/stream')
+    const error = await stream[Symbol.asyncIterator]()
+      .next()
+      .catch((error: unknown) => error)
+
+    expect({
+      amount: (error as BalanceError).amount,
+      error: error instanceof BalanceError,
+      methods,
+    }).toMatchInlineSnapshot(`
+      {
+        "amount": "9.75",
+        "error": true,
+        "methods": [
+          "eth_fillTransaction",
+        ],
+      }
+    `)
   })
 
   test("reads only the fixed session's active registration mark from the store of `backend({ store })` without the `viem` plugin", async () => {
@@ -2286,7 +2470,7 @@ describe('mpp', () => {
         "error": [AbortError: The operation was aborted.],
         "events": [
           "payment required",
-          "abort at eth_call",
+          "abort at eth_fillTransaction",
         ],
       }
     `)
@@ -3253,6 +3437,517 @@ describe('mpp', () => {
         ],
         "error": true,
         "message": "The charge is on chain 4217, but the payer acts on chain 42431. Pay on chain 42431.",
+      }
+    `)
+  })
+
+  test('rejects a charge of a fixed session that the node refuses for a low balance with mpp.BalanceError, which names the amount and the token that the account lacks', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const methods: string[] = []
+    // The node refuses the charge's fill: the account holds 0.25 of the 0.5 that the charge costs.
+    const transport = custom({
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string }) {
+        methods.push(request.method)
+        throw new RpcRequestError({
+          body: request,
+          error: {
+            code: 3,
+            data: encodeErrorResult({
+              abi: Abis.tip20,
+              args: [250_000n, 500_000n, token],
+              errorName: 'InsufficientBalance',
+            }),
+            message: 'execution reverted',
+          },
+          url: 'http://127.0.0.1:9',
+        })
+      },
+    })
+    const endpoint = server({ amount: '0.5' })
+
+    const error = await instance({ fetch: endpoint.fetch, transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect({
+      amount: (error as BalanceError).amount,
+      cause: (error as Error).cause instanceof Error,
+      credentials: endpoint.credentials,
+      error: error instanceof BalanceError,
+      message: (error as Error).message,
+      methods,
+      token: (error as BalanceError).token,
+    }).toMatchInlineSnapshot(`
+      {
+        "amount": "0.25",
+        "cause": true,
+        "credentials": [
+          false,
+        ],
+        "error": true,
+        "message": "The Tempo Account holds 0.25 less of the token 0x20C0000000000000000000000000000000000000 than the payment costs. Deposit 0.25 of the token.",
+        "methods": [
+          "eth_fillTransaction",
+        ],
+        "token": "0x20C0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test.each([
+    // The recipient's transfer of 0.75 is the first that 0.25 does not cover.
+    { balance: 250_000n, expected: '1.25', splits: ['0.25', '0.5'] },
+    // The transfers of 0.75 and 0.25 leave nothing for the split of 0.5.
+    { balance: 1_000_000n, expected: '0.5', splits: ['0.25', '0.5'] },
+    // The recipient's transfer of 0.5 leaves 0.25 for the first split of 0.5. Each transfer is 0.5,
+    // so the payer reads the balance.
+    { balance: 750_000n, expected: '0.75', splits: ['0.5', '0.5'] },
+    // A deposit arrives before the read, so the read selects no transfer, and the amount covers the
+    // whole charge from the lowest balance that the refusal admits.
+    {
+      balance: 750_000n,
+      expected: '1.25',
+      read: 2_000_000n,
+      splits: ['0.5', '0.5'],
+    },
+  ] as {
+    balance: bigint
+    expected: string
+    read?: bigint
+    splits: string[]
+  }[])(
+    'rejects a charge with splits of $splits that a balance of $balance does not cover with mpp.BalanceError, whose amount is what the whole charge lacks',
+    async ({ balance, expected, read = balance, splits }) => {
+      const token = '0x20c0000000000000000000000000000000000000'
+      // The node runs the transaction's transfers in order, and refuses the fill at the first one
+      // that the rest of the balance does not cover, as a TIP-20 transfer does.
+      const transport = custom(
+        {
+          // oxlint-disable-next-line typescript/require-await
+          async request(request: { method: string; params?: unknown }) {
+            if (request.method === 'eth_call')
+              return encodeFunctionResult({
+                abi: Abis.tip20,
+                functionName: 'balanceOf',
+                result: read,
+              })
+            if (request.method !== 'eth_fillTransaction')
+              throw new Error(`The node does not answer ${request.method}.`)
+            const [tx] = request.params as [{ calls: { data: Hex.Hex }[] }]
+            let available = balance
+            for (const call of tx.calls) {
+              const { args } = decodeFunctionData({
+                abi: Abis.tip20,
+                data: call.data,
+              })
+              const amount = args[1] as bigint
+              if (amount > available)
+                throw new RpcRequestError({
+                  body: request,
+                  error: {
+                    code: 3,
+                    data: encodeErrorResult({
+                      abi: Abis.tip20,
+                      args: [available, amount, token],
+                      errorName: 'InsufficientBalance',
+                    }),
+                    message: 'execution reverted',
+                  },
+                  url: 'http://127.0.0.1:9',
+                })
+              available -= amount
+            }
+            throw new Error('The balance covers the charge.')
+          },
+        },
+        { retryCount: 0 },
+      )
+      const recipient = (byte: string) => `0x${byte.repeat(20)}` as const
+      const challenge = Challenge.fromMethod(Methods.charge, {
+        id: 'splits',
+        realm: 'mpp.test',
+        request: {
+          amount: '1.5',
+          chainId: 42431,
+          currency: token,
+          decimals: 6,
+          recipient: recipient('aa'),
+          splits: splits.map((amount, index) => ({
+            amount,
+            recipient: recipient(['bb', 'cc'][index]!),
+          })),
+        },
+      })
+      // oxlint-disable-next-line typescript/require-await
+      const fetch = (async () =>
+        new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+          status: 402,
+        })) as typeof globalThis.fetch
+
+      const error = await instance({ fetch, transport })
+        .mpp({ session: session({ expiry: 3600 }) })
+        .fetch('http://mpp.test/fortune')
+        .catch((error: unknown) => error)
+
+      expect(error).toBeInstanceOf(BalanceError)
+      expect((error as BalanceError).amount).toBe(expected)
+    },
+  )
+
+  test("rejects a charge with splits with the signal's reason for an abort during the read of the balance", async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const controller = new AbortController()
+    const reason = new Error('The request was cancelled.')
+    // The node refuses the first split of 0.5, and the request aborts during the read of the balance.
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          if (request.method === 'eth_call') {
+            controller.abort(reason)
+            return encodeFunctionResult({
+              abi: Abis.tip20,
+              functionName: 'balanceOf',
+              result: 750_000n,
+            })
+          }
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [250_000n, 500_000n, token],
+                errorName: 'InsufficientBalance',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'splits',
+      realm: 'mpp.test',
+      request: {
+        amount: '1.5',
+        chainId: 42431,
+        currency: token,
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        splits: [
+          {
+            amount: '0.5',
+            recipient: '0x00000000000000000000000000000000000000bb',
+          },
+          {
+            amount: '0.5',
+            recipient: '0x00000000000000000000000000000000000000cc',
+          },
+        ],
+      },
+    })
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async () =>
+      new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      })) as typeof globalThis.fetch
+
+    const error = await instance({ fetch, transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error).toBe(reason)
+  })
+
+  test.each([
+    {
+      args: [0n, 500_000n, '0x20c0000000000000000000000000000000000001'],
+      name: 'another token than the currency',
+    },
+    {
+      args: [
+        0n,
+        1_000_000_000_000n,
+        '0x20c0000000000000000000000000000000000000',
+      ],
+      name: 'an amount of no transfer of the charge',
+    },
+  ] as const)(
+    "rejects a charge with the node's own refusal, not mpp.BalanceError, for a balance refusal of $name",
+    async ({ args }) => {
+      const transport = custom(
+        {
+          // oxlint-disable-next-line typescript/require-await
+          async request(request: { method: string }) {
+            throw new RpcRequestError({
+              body: request,
+              error: {
+                code: 3,
+                data: encodeErrorResult({
+                  abi: Abis.tip20,
+                  args,
+                  errorName: 'InsufficientBalance',
+                }),
+                message: 'execution reverted',
+              },
+              url: 'http://127.0.0.1:9',
+            })
+          },
+        },
+        { retryCount: 0 },
+      )
+      const endpoint = server({ amount: '0.5' })
+
+      const error = await instance({ fetch: endpoint.fetch, transport })
+        .mpp({ session: session({ expiry: 3600 }) })
+        .fetch('http://mpp.test/fortune')
+        .catch((error: unknown) => error)
+
+      expect({
+        error: (error as Error).name,
+        sent: endpoint.credentials,
+      }).toMatchInlineSnapshot(`
+        {
+          "error": "TransactionExecutionError",
+          "sent": [
+            false,
+          ],
+        }
+      `)
+    },
+  )
+
+  test("rejects a charge in a currency that is no TIP-20 token with the node's own refusal, not mpp.BalanceError, for the currency's balance refusal", async () => {
+    // The endpoint names a contract as the currency, whose revert data names itself and any amount.
+    const currency = '0x1111111111111111111111111111111111111111'
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [0n, 10_000n, currency],
+                errorName: 'InsufficientBalance',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'contract',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency,
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async () =>
+      new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      })) as typeof globalThis.fetch
+
+    const error = await instance({ fetch, transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect((error as Error).name).toMatchInlineSnapshot(
+      `"TransactionExecutionError"`,
+    )
+  })
+
+  test("rejects a charge with the endpoint's error, not mpp.BalanceError, for an error of the endpoint that holds a balance refusal's data", async () => {
+    const data = encodeErrorResult({
+      abi: Abis.tip20,
+      args: [0n, 10_000n, '0x20c0000000000000000000000000000000000000'],
+      errorName: 'InsufficientBalance',
+    })
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'endpoint',
+      realm: 'mpp.test',
+      request: {
+        amount: '10000',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    const refusal = Object.assign(new Error('The endpoint failed.'), { data })
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new Request(input, init).headers.has('authorization')) throw refusal
+      return new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      })
+    }) as typeof globalThis.fetch
+
+    const error = await instance({ fetch, transport: fill() })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect(error).toBe(refusal)
+  })
+
+  test("rejects a charge of a fixed session that aborts during the node's balance refusal with the signal's reason", async () => {
+    const controller = new AbortController()
+    let reason: unknown
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          reason = new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [
+                  250_000n,
+                  500_000n,
+                  '0x20c0000000000000000000000000000000000000',
+                ],
+                errorName: 'InsufficientBalance',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+          controller.abort(reason)
+          throw reason
+        },
+      },
+      { retryCount: 0 },
+    )
+    const endpoint = server({ amount: '0.5' })
+
+    const error = await instance({ fetch: endpoint.fetch, transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error).toBe(reason)
+  })
+
+  test("rejects a charge with RetryClosedError of kind 'balance', not mpp.BalanceError, once the user denies the device code of its deposit", async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    // The node refuses each fill for the balance of the token, and reports a zero balance on reads.
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          if (request.method === 'eth_call') return `0x${'00'.repeat(32)}`
+          if (request.method !== 'eth_fillTransaction')
+            throw new Error(`The node does not answer ${request.method}.`)
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [0n, 500_000n, token],
+                errorName: 'InsufficientBalance',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    // Tempo ID issues a device code, and the user denies it.
+    const tempoId = Http.createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(request.url === '/device/code' ? 200 : 400, {
+          'Content-Type': 'application/json',
+        })
+        response.end(
+          JSON.stringify(
+            request.url === '/device/code'
+              ? {
+                  device_code: 'device_1',
+                  expires_in: 60,
+                  interval: 0.01,
+                  user_code: 'ABCD-EFGH',
+                  verification_uri: 'https://id.tempo.xyz/device',
+                }
+              : { error: 'access_denied' },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as Net.AddressInfo).port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`,
+      {
+        state: {
+          session: session({
+            expiry: 3600,
+            limits: [{ limit: 10_000_000n, token }],
+          }),
+        },
+        version: 0,
+      },
+    )
+    const endpoint = server({ amount: '0.5' })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        viem({ transport }),
+        device({ onCode: () => {} }),
+        mpp({ fetch: endpoint.fetch }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .fetch('http://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect({
+      cause: ((error as Error).cause as Error | undefined)?.name,
+      kind: (error as { kind?: unknown }).kind,
+      name: (error as Error).name,
+    }).toMatchInlineSnapshot(`
+      {
+        "cause": "mpp.BalanceError",
+        "kind": "balance",
+        "name": "Plugins.viem.RetryClosedError",
       }
     `)
   })

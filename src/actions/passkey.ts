@@ -12,7 +12,7 @@ import {
   Registration,
   type Types,
 } from 'ox/webauthn'
-import { type Config, RequestError } from '../Accounts.js'
+import { type Config, RequestError, SupersededError } from '../Accounts.js'
 import type { Authorization } from '../internal/Authorization.js'
 import type * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
@@ -157,10 +157,13 @@ export function prepare<
         assertion,
         getFn: signInOptions.getFn,
         prepared,
+        superseded: signInOptions.superseded,
         // The session's user can change between the handle's options and its sign-in.
         user: 'user' in signInOptions ? signInOptions.user : options.user,
       }).catch((error: unknown) => {
-        pending ??= ahead()
+        // A superseded sign-in, such as one that a sign-out overtook, ends the handle's use, so the
+        // handle requests no options that only a later sign-in could use.
+        if (!(error instanceof SupersededError)) pending ??= ahead()
         throw error
       })) as signIn.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
     },
@@ -257,7 +260,7 @@ export declare namespace prepare {
    * The options of the handle's `signIn`. `user`, if present, replaces the handle's `user`, since
    * the session's user can change after the handle prepared.
    */
-  type SignInOptions = Pick<signIn.Options, 'getFn' | 'user'>
+  type SignInOptions = Pick<signIn.Options, 'getFn' | 'superseded' | 'user'>
 }
 
 /**
@@ -279,7 +282,8 @@ export declare namespace prepare {
  * passkey is stored.
  *
  * A user who holds 10 passkeys throws `passkey_limit`, and a page that the relying party does not
- * cover throws `passkey_not_permitted`.
+ * cover throws `passkey_not_permitted`. With `sessionId`, a browser whose Tempo ID session is another,
+ * such as after a sign-in in another tab, throws `session_changed` before any prompt.
  *
  * @example
  * ```ts
@@ -337,6 +341,7 @@ export async function register<
           Api.answered(auth, unregisteredOptions),
           {
             authorize: headless?.authorize,
+            sessionId: options.sessionId,
           },
         )
   const deserialized = Registration.deserializeOptions(prepared.options)
@@ -473,8 +478,11 @@ export async function register<
   const authorization = await Headless.revoking(auth, {
     body: signed,
     fn: () => {
+      // An account that is no address is a fault of the response, which `Address.isEqual` would
+      // throw as its own error.
       if (
         !signed.account ||
+        !Address.validate(signed.account, { strict: false }) ||
         !Address.isEqual(signed.account, registered.address)
       )
         throw new RequestError({
@@ -634,6 +642,13 @@ export declare namespace register {
      * registration with `accessKey` requests its own.
      */
     registration?: Registration | undefined
+    /**
+     * The ID of the Tempo ID session that signed the app in, the `sid` of its access token. If the
+     * browser's Tempo ID session is another, the options request throws `session_changed`, so the
+     * passkey never belongs to another user. Absent, the passkey belongs to the user of the browser's
+     * session. Requested options only.
+     */
+    sessionId?: string | undefined
   } & (Options.WithAccessKey<accessKey> | Options.WithoutAccessKey)
 
   namespace Options {
@@ -767,6 +782,7 @@ export async function signIn<
     assertion,
     getFn: options.getFn,
     prepared,
+    superseded: options.superseded,
     user: options.user,
   })) as signIn.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
 }
@@ -780,6 +796,13 @@ export declare namespace signIn {
      * the page's origin, so Tempo ID refuses an Android facet origin.
      */
     getFn?: Authentication.sign.Options['getFn'] | undefined
+    /**
+     * Returns whether a later change, such as a sign-out, superseded the sign-in. If it returns
+     * `true` after the passkey verified, the call throws `Accounts.SupersededError` before the
+     * next prompt or `POST /v1/authorize`, and sends no more requests. Absent, nothing supersedes
+     * the sign-in.
+     */
+    superseded?: Headless.complete.Options['superseded']
   }
 
   /** The next action of a wallet.tempo passkey without an email: an emailed code links it. */
@@ -1181,7 +1204,7 @@ async function sign(
 
 /** Sends the assertion, and returns the authorization, or the email step of a passkey without one. */
 async function verify(auth: Config, options: verify.Options) {
-  const { assertion, getFn, prepared, user } = options
+  const { assertion, getFn, prepared, superseded, user } = options
   // The access key's chain, else the instance's, selects the account's view.
   const chain = prepared.request.accessKey?.chainId ?? prepared.request.chainId
   // Tempo ID issues the tokens during the request, so their lifetime counts from its start.
@@ -1219,6 +1242,7 @@ async function verify(auth: Config, options: verify.Options) {
     // A prepared sign-in takes its ceremony at `signIn`, so the passkey step runs the same one.
     request: getFn ? { ...prepared.request, getFn } : prepared.request,
     sentAt,
+    superseded,
     user,
   })
   // A response without the accounts, as from a server that predates them or where
@@ -1245,6 +1269,8 @@ declare namespace verify {
     getFn?: Authentication.sign.Options['getFn'] | undefined
     /** The options that the assertion signed. */
     prepared: Prepared
+    /** Returns whether a later change superseded the sign-in, as `signIn.Options` describes it. */
+    superseded?: Headless.complete.Options['superseded']
     /** The user of the app's session at the sign-in, as `prepare.Options` describes it. */
     user?: Headless.complete.Options['user']
   }

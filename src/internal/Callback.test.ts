@@ -451,6 +451,68 @@ describe('Callback.error', () => {
 
     expect(error).toMatchInlineSnapshot(`undefined`)
   })
+
+  test("returns the `reason` of Tempo ID's refusals for an organization, which a callback carries as `access_denied`, and none for the user's denial", () => {
+    const descriptions = [
+      'Organization app access required: org_7Hq2LmN9pR4sT6vW8xY0zA1b holds no access to app_1. Ask a Tempo ID admin to grant the organization access.',
+      'Organization app access required: app_1 signs in only for an organization that holds access to it, and the sign-in has none. Name the organization in `organization`.',
+      'Organization membership required: the signed-in user is not a member of org_7Hq2LmN9pR4sT6vW8xY0zA1b. Sign in with a member account, or ask an organization admin for an invitation.',
+      'SSO required: org_7Hq2LmN9pR4sT6vW8xY0zA1b requires sign-in through its SSO provider. Sign in through the organization SSO provider.',
+      undefined,
+    ]
+
+    const errors = descriptions.map((description) => {
+      const url = new URL('https://app.example/callback')
+      url.searchParams.set('error', 'access_denied')
+      if (description) url.searchParams.set('error_description', description)
+      url.searchParams.set('state', 's')
+      return Callback.error(url, {
+        redirectUri: 'https://app.example/callback',
+      })
+    })
+
+    expect(
+      errors.map((error) => [
+        error?.reason,
+        error?.field,
+        error?.meta?.organization,
+        Callback.denied(error),
+      ]),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "organization_app_access_required",
+          "organization",
+          "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+          false,
+        ],
+        [
+          "organization_app_access_required",
+          "organization",
+          undefined,
+          false,
+        ],
+        [
+          "organization_membership_required",
+          "organization",
+          "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+          false,
+        ],
+        [
+          "sso_required",
+          "organization",
+          "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+          false,
+        ],
+        [
+          undefined,
+          undefined,
+          undefined,
+          true,
+        ],
+      ]
+    `)
+  })
 })
 
 describe('Callback.received', () => {

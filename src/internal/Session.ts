@@ -35,6 +35,15 @@ export type ChangeOptions = {
    */
   chainId?: number | undefined
   /**
+   * Whether the change is a sign-in to a new session that follows the sign-outs here that run as it
+   * starts, such as a switch of accounts in one click handler. It applies to sign-outs without
+   * `everywhere`. Their emptying of the session then overtakes no such change. The follow ends,
+   * and those sign-outs overtake the change as without it, once a sign-out joins them or starts
+   * here, or a message of another tab's sign-in or sign-out arrives while they run. Defaults to
+   * `false`.
+   */
+  followsSignOut?: boolean | undefined
+  /**
    * The lock hold of an enclosing `exclusive` run. When present, `commit` defers `onSignIn` hooks
    * until after the lock releases so hooks that call other instances sharing the lock do not
    * deadlock waiting for it.
@@ -197,6 +206,11 @@ type Message = {
   refused?: boolean | undefined
   /** Whether a sign-out saved the session, which other tabs count as a sign-out. */
   signOut: boolean
+  /**
+   * Whether an update of the sender's session saved it, such as a refresh, which signs no one in or
+   * out. Absent from tabs of earlier versions.
+   */
+  update?: boolean | undefined
 }
 
 /** How a change failed. */
@@ -418,6 +432,20 @@ export function create(options: create.Options): create.ReturnType {
       logout: message?.logout === true,
       signOut: message?.signOut === true,
     }
+    // A sign-out here skips the adoption of the message, and reads the store again itself. The
+    // message still ends the follow of the sign-ins that started during that sign-out.
+    if (
+      actor?.getSnapshot().context.signingOut &&
+      machines.interrupts({
+        connected,
+        connects: post !== undefined,
+        everywhere: options.everywhere,
+        local: store?.local,
+        logout: options.logout,
+        update: message?.update === true && !options.signOut,
+      })
+    )
+      actor.send({ type: 'signOut.interrupt' })
     // Another tab's logout revokes the tokens of this tab's restore, as this tab's own does. Its end
     // or its refusal follows in a later message.
     if (options.logout) actor?.send({ type: 'logout.remote_end' })
@@ -489,10 +517,14 @@ export function create(options: create.Options): create.ReturnType {
                   args.event.type === 'signOut.empty')
                   ? args.event.logout
                   : undefined
+              const update =
+                args.event.type === 'set' &&
+                args.event.update === true &&
+                !!args.context.session
               writes
                 ?.save(name, args.context.session, args.context.grant.id)
                 .then(() => {
-                  broadcast({ at: Date.now(), everywhere, id, signOut })
+                  broadcast({ at: Date.now(), everywhere, id, signOut, update })
                 })
                 .catch(() => undefined)
             },
@@ -661,6 +693,7 @@ export function create(options: create.Options): create.ReturnType {
       renewing?: Session.Any | undefined
       saved?: boolean | undefined
       signIn?: boolean
+      update?: boolean | undefined
     } = {},
   ) {
     actor?.send({
@@ -670,6 +703,7 @@ export function create(options: create.Options): create.ReturnType {
       session,
       signIn: options.signIn,
       type: 'set',
+      update: options.update,
     })
   }
 
@@ -2457,6 +2491,7 @@ export function create(options: create.Options): create.ReturnType {
           excused: remoteEnds.filter(
             (end) => end.at < startedAt && end.signOuts > started.signOuts,
           ).length,
+          followsSignOut: options.followsSignOut,
           restore: options.restore,
           started,
           update: options.update,
@@ -2909,6 +2944,7 @@ export function create(options: create.Options): create.ReturnType {
                 : undefined,
             saved: !!options.update && !!options.stored && !writes?.failed(),
             signIn,
+            update: !!options.update,
           })
           if (signIn) signedIn = Date.now()
           // Tempo ID issued the tokens before the commit, so only a logout from now on ends them.
@@ -4957,9 +4993,14 @@ export namespace machines {
         const { signingOut } = args.context
         if (!signingOut || signingOut.pending < 1) return {}
         return {
+          cleared: args.context.cleared + 1,
           signingOut: { ...signingOut, pending: signingOut.pending - 1 },
         }
       }),
+      /** Counts a message of another context that arrived during a sign-out here. */
+      interrupt: assign((args) => ({
+        interrupts: args.context.interrupts + 1,
+      })),
       /** Counts a sign-out that shares the one in progress. It ends the expired session too. */
       join: assign((args) => ({
         renewing: undefined,
@@ -5120,6 +5161,7 @@ export namespace machines {
                 started: logouts.started + 1,
               }
             : logouts,
+          interrupts: args.context.interrupts + 1,
           marked: !everywhere,
           signingOut: {
             everywhere,
@@ -5228,11 +5270,13 @@ export namespace machines {
       adopted: false,
       authorizations: 0,
       checked: undefined,
+      cleared: 0,
       deferred: false,
       delegations: 0,
       exclusives: 0,
       expired: undefined,
       grant: { id: undefined, source: 'adopted', version: 0 },
+      interrupts: 0,
       lapsed: undefined,
       loaded: false,
       logouts: {
@@ -5322,6 +5366,7 @@ export namespace machines {
       // A sign-in that followed the sign-out holds the Tempo ID session, so the mark stays clear.
       'signOut.reject': { actions: 'reject', guard: 'sessionless' },
       'signOut.remote': { actions: ['signOut', 'remote'], target: '.settling' },
+      'signOut.interrupt': { actions: 'interrupt' },
       'signOut.start': { actions: 'start' },
     },
     states: {
@@ -5366,6 +5411,11 @@ export namespace machines {
        */
       checked: number | undefined
       /**
+       * The number of this instance's sign-out runs that emptied the session. Each also counts in
+       * `signOuts`, which a join and another tab's sign-out count too.
+       */
+      cleared: number
+      /**
        * Whether a subscription deferred its initial load while a read was in progress before
        * `load`. Cleared once the session loads or the last read settles.
        */
@@ -5404,6 +5454,12 @@ export namespace machines {
         /** The session version that issued or adopted this grant. A rollback restores the earlier grant and its version. */
         version: number
       }
+      /**
+       * The number of events that end the follow of the sign-ins that started during a sign-out
+       * here: each run of a sign-out that starts here, and each message of another context's sign-in
+       * or sign-out that arrives while one runs.
+       */
+      interrupts: number
       /**
        * The saved session that a status subscription's load found expired. The instance never held
        * it with a valid access key, so `session.subscribe` listeners never receive it. Another
@@ -5674,6 +5730,8 @@ export namespace machines {
           signIn?: boolean | undefined
           /** A change set the session. */
           type: 'set'
+          /** Whether the change updates the session's tokens or account, such as a refresh. */
+          update?: boolean | undefined
         }
       | {
           /** A run of `onSignIn` hooks settled. */
@@ -5728,6 +5786,13 @@ export namespace machines {
            * it. The instance empties the session without a write.
            */
           type: 'signOut.remote'
+        }
+      | {
+          /**
+           * A message of another context's sign-in or sign-out arrived while a sign-out of this
+           * instance ran, which skipped its adoption.
+           */
+          type: 'signOut.interrupt'
         }
       | {
           /** Whether the run ends the Tempo ID session too. */
@@ -6778,24 +6843,82 @@ export namespace machines {
   }
 
   /**
+   * Returns whether another context's message of a sign-in or a sign-out, which arrives while a
+   * sign-out runs here, ends the follow of the sign-ins that started during that sign-out, as
+   * {@link overtaken} describes. Another tab's message on a store of each tab's own with a
+   * `connect`, such as `Store.memory`, changes this tab's session only when it ends the Tempo ID
+   * session, so only such a message of it does. An update of another context's session, such as a
+   * refresh, signs no one in or out, so its message does not.
+   */
+  export function interrupts(
+    options: machines.interrupts.Options,
+  ): machines.interrupts.ReturnType {
+    const { connected, connects, everywhere, local, logout, update } = options
+    if (everywhere || logout) return true
+    if (update) return false
+    return local !== true || connects !== true || connected === true
+  }
+
+  export declare namespace interrupts {
+    type Options = {
+      /** Whether the message came through the store's `connect`, from an instance on the same store. */
+      connected: boolean | undefined
+      /**
+       * Whether the store's `connect` carries the messages of the other instances on the store, so a
+       * message that came without it came from another store.
+       */
+      connects: boolean | undefined
+      /** Whether the other context's sign-out ends the Tempo ID session too. */
+      everywhere: boolean | undefined
+      /** Whether the store holds only this tab's values, as `Store.memory` does. */
+      local: boolean | undefined
+      /** Whether the message reports the end of the other context's logout. */
+      logout: boolean | undefined
+      /** Whether an update of the other context's session saved it, such as a refresh. */
+      update?: boolean | undefined
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
    * Returns whether a change that overtakes another one completed since that one started:
    *
    * - An update, such as a refresh, yields to any change.
    * - A restore yields to a sign-in. It reads the Tempo ID session that a sign-out ends, so it also
    *   yields when a sign-out ran as it started, or runs now.
-   * - Every change yields to a sign-out, except a sign-in to the end of another tab's logout that
-   *   started before it, which the sign-in follows.
+   * - Every change yields to a sign-out, with two exceptions, which the sign-in follows. A sign-in
+   *   follows the end of another tab's logout that started before it. A change with
+   *   `followsSignOut` follows the runs without a logout here that ran as it started, until a
+   *   sign-out joins them or starts here, or a message of another context arrives while they run.
    */
   export function overtaken(
     options: machines.overtaken.Options,
   ): machines.overtaken.ReturnType {
-    const { current, excused, restore, started, update } = options
+    const { current, excused, followsSignOut, restore, started, update } =
+      options
     if (update) return current.version !== started.version
     if (restore && current.signIns !== started.signIns) return true
     if (restore && current.signingOut) return true
     if (restore && started.signingOut) return true
-    const signOuts = current.signOuts - started.signOuts
-    return signOuts > (restore ? 0 : excused)
+    if (restore) return current.signOuts !== started.signOuts
+    // A sign-out without a logout keeps the Tempo ID session, so a sign-in that starts while it runs,
+    // such as a switch of accounts in one click handler, follows it. A logout can end the Tempo ID
+    // session that the sign-in sets, so a sign-in that starts during one still yields to it. The runs
+    // empty the session in the order that they started, once each, so the first emptying runs since
+    // the start are those that ran then. A join counts in `signOuts` only, so it is never followed.
+    // A later run, or another context's message that those runs skip, ends the follow, so the change
+    // yields to them as without it.
+    const followed =
+      followsSignOut &&
+      started.logouts.running === 0 &&
+      current.interrupts === started.interrupts
+        ? Math.min(
+            current.cleared - started.cleared,
+            started.signingOut?.pending ?? 0,
+          )
+        : 0
+    return current.signOuts - started.signOuts > excused + followed
   }
 
   export declare namespace overtaken {
@@ -6807,6 +6930,8 @@ export namespace machines {
        * started before the change. A sign-in follows such a logout, so those overtake no sign-in.
        */
       excused: number
+      /** Whether the change follows this instance's sign-outs, as {@link ChangeOptions} describes. */
+      followsSignOut?: boolean | undefined
       /** Whether the change restores the browser's Tempo ID session, as {@link ChangeOptions} describes. */
       restore?: boolean | undefined
       /** The instance's context when the change started. */

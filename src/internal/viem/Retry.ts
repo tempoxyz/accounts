@@ -109,8 +109,11 @@ type Sent = {
  */
 export const fees = Value.from(FeeAllowance.amount, 6)
 
-/** The prefix of every TIP-20 token's address. */
-const tip20Prefix = '0x20c000000000000000000000'
+/**
+ * The prefix of every TIP-20 token's address. No contract runs at such an address, so only the
+ * token's own code reverts there.
+ */
+export const tip20Prefix = '0x20c000000000000000000000'
 
 /** The requests whose refusal means that the node took no transaction. */
 const sends = new Set([
@@ -1075,9 +1078,10 @@ export declare namespace accepts {
 
 /**
  * Returns whether the refusal of a retry's sign-in on a page is the user's denial, which closes the
- * retry with `RetryClosedError`. Tempo ID refuses a user who is not a member of the sign-in's
- * organization with the same `access_denied` and no `reason`, so a retry that names an
- * organization keeps the refusal. A refusal with `signedIn` ends the session, so it keeps its error.
+ * retry with `RetryClosedError`. A callback names a refusal of Tempo ID for the sign-in's
+ * organization only in its description, which another release of Tempo ID can word otherwise. So a
+ * retry that names an organization keeps each refusal. A refusal with `signedIn` ends the session,
+ * so it keeps its error.
  *
  * @example
  * ```ts

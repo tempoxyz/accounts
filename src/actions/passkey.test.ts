@@ -181,6 +181,59 @@ describe('register', () => {
     `)
   })
 
+  test("names `sessionId` in the options request, and throws Tempo ID's session_changed before any prompt", async () => {
+    const bodies: unknown[] = []
+    const ceremonies: string[] = []
+    const auth = {
+      chainId: 42431,
+      clientId: 'example',
+      fetch: ((_input: RequestInfo | URL, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body)))
+        return Promise.resolve(
+          Response.json(
+            {
+              error: 'invalid_request',
+              error_description:
+                'Changed session: the signed-in account differs from the one that this page showed. Reload the page, and check the account before the decision.',
+              field: 'session_id',
+              reason: 'session_changed',
+            },
+            { status: 409 },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      redirectUri: 'https://app.example.com/',
+      scope: 'openid email offline_access',
+      url: 'https://id.example.com',
+    } as Config
+
+    const error = (await Passkey.register(auth, {
+      createFn: (() => {
+        ceremonies.push('create')
+        return Promise.reject(new Error('Unexpected ceremony.'))
+      }) as never,
+      sessionId: 'session_1',
+    }).catch((error: unknown) => error)) as RequestError
+
+    expect({
+      bodies,
+      ceremonies,
+      reason: error.reason,
+      status: error.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "bodies": [
+          {
+            "session_id": "session_1",
+          },
+        ],
+        "ceremonies": [],
+        "reason": "session_changed",
+        "status": 409,
+      }
+    `)
+  })
+
   test("returns the refusal of the challenge's tokens without an access token or a lifetime as challengeError, and revokes their refresh token", async () => {
     const { accessKey, auth, createFn, getFn, idToken, owner } = await setup()
     const requests: string[] = []
@@ -246,6 +299,58 @@ describe('register', () => {
     expect(revoked).toMatchInlineSnapshot(`
       [
         "challenge-refresh-token",
+      ]
+    `)
+  })
+
+  test('refuses an account in the verify response that is no address with server_error, and revokes its refresh token', async () => {
+    const { accessKey, auth, createFn, getFn } = await setup()
+    const revoked: string[] = []
+    // Answers the verify request as a proxy could, with an authorization whose account is no
+    // address.
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { pathname } = new URL(String(input))
+      if (pathname === '/oauth2/revoke') {
+        revoked.push(new URLSearchParams(String(init?.body)).get('token')!)
+        return new Response(null)
+      }
+      const response = await auth.fetch!(input, init)
+      if (pathname !== '/v1/account/passkey/verify') return response
+      const body = await response.json()
+      return Response.json({
+        ...body,
+        authorization: { ...body.authorization, account: 'invalid' },
+      })
+    }) as typeof globalThis.fetch
+
+    const result = await Passkey.register(
+      { ...auth, fetch },
+      {
+        accessKey: { account: accessKey, expiry: 0 },
+        createFn: createFn as never,
+        getFn: getFn as never,
+      },
+    ).then(
+      () => undefined,
+      (error: RequestError) => ({
+        code: error.code,
+        message: error.message,
+        name: error.name,
+        status: error.status,
+      }),
+    )
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "message": "Account mismatch: Tempo ID signed the access key for another account than the new passkey. The passkey is registered, so sign in with it.",
+        "name": "Accounts.RequestError",
+        "status": 200,
+      }
+    `)
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-token",
       ]
     `)
   })

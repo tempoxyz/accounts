@@ -576,6 +576,49 @@ describe('machines.session', () => {
       `)
     })
 
+    test('counts the runs that emptied the session apart from joins, and the starts of runs and the messages that arrived during them apart from both', () => {
+      const actor = createActor(machines.session).start()
+      const counts = () => {
+        const { cleared, interrupts, signOuts } = actor.getSnapshot().context
+        return { cleared, interrupts, signOuts }
+      }
+
+      actor.send({ session: renewed, signIn: true, type: 'set' })
+      actor.send({ everywhere: false, type: 'signOut.start' })
+      const started = counts()
+      actor.send({ everywhere: false, type: 'signOut.join' })
+      const joined = counts()
+      actor.send({ type: 'signOut.interrupt' })
+      const interrupted = counts()
+      actor.send({ type: 'signOut' })
+      const emptied = counts()
+
+      expect({ emptied, interrupted, joined, started }).toMatchInlineSnapshot(`
+        {
+          "emptied": {
+            "cleared": 1,
+            "interrupts": 2,
+            "signOuts": 2,
+          },
+          "interrupted": {
+            "cleared": 0,
+            "interrupts": 2,
+            "signOuts": 1,
+          },
+          "joined": {
+            "cleared": 0,
+            "interrupts": 1,
+            "signOuts": 1,
+          },
+          "started": {
+            "cleared": 0,
+            "interrupts": 1,
+            "signOuts": 0,
+          },
+        }
+      `)
+    })
+
     test('records a sign-out in progress from its first run to its last, with the latest scope and the logouts that run', () => {
       const actor = createActor(machines.session).start()
 
@@ -1721,6 +1764,56 @@ describe('machines.session', () => {
       })
   })
 
+  describe('interrupts', () => {
+    const cases = [
+      ['a sign-in or a sign-out on a shared store', {}, true],
+      [
+        'an update, such as a refresh, on a shared store',
+        { update: true },
+        false,
+      ],
+      [
+        "a sign-in or a sign-out on a local store, through the store's connect",
+        { connected: true, connects: true, local: true },
+        true,
+      ],
+      [
+        "a sign-in or a sign-out without everywhere on another tab's local store",
+        { connects: true, local: true },
+        false,
+      ],
+      [
+        "a sign-out with everywhere on another tab's local store",
+        { connects: true, everywhere: true, local: true },
+        true,
+      ],
+      [
+        "the end of a logout on another tab's local store",
+        { connects: true, local: true, logout: true },
+        true,
+      ],
+      [
+        'a sign-in or a sign-out on a local store without connect, such as from an instance in the same page',
+        { local: true },
+        true,
+      ],
+    ] as const
+
+    for (const [name, options, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.interrupts({
+          connected: undefined,
+          connects: undefined,
+          everywhere: undefined,
+          local: undefined,
+          logout: undefined,
+          ...options,
+        })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   describe('overtaken', () => {
     const cases = [
       ['an update, after any change', { update: true }, { version: 1 }, true],
@@ -1749,6 +1842,67 @@ describe('machines.session', () => {
       ],
       ['a sign-in, after a sign-out', {}, { signOuts: 1 }, true],
       [
+        'a sign-in that follows a sign-out without a logout that ran as it started, after that sign-out',
+        {
+          followsSignOut: true,
+          started: { everywhere: false, pending: 1, runs: 1 },
+        },
+        { cleared: 1, signOuts: 1 },
+        false,
+      ],
+      [
+        'a sign-in that follows a sign-out without a logout that ran as it started, after that sign-out and a later one',
+        {
+          followsSignOut: true,
+          started: { everywhere: false, pending: 1, runs: 1 },
+        },
+        { cleared: 2, signOuts: 2 },
+        true,
+      ],
+      [
+        'a sign-in that follows a sign-out without a logout that ran as it started, after a join of that sign-out',
+        {
+          followsSignOut: true,
+          started: { everywhere: false, pending: 1, runs: 1 },
+        },
+        { signOuts: 1 },
+        true,
+      ],
+      [
+        'a sign-in that follows a sign-out without a logout that ran as it started, after that sign-out and a join of it',
+        {
+          followsSignOut: true,
+          started: { everywhere: false, pending: 1, runs: 1 },
+        },
+        { cleared: 1, signOuts: 2 },
+        true,
+      ],
+      [
+        "a sign-in that follows a sign-out without a logout that ran as it started, after that sign-out and the start of another, or another context's message during it",
+        {
+          followsSignOut: true,
+          started: { everywhere: false, pending: 1, runs: 1 },
+        },
+        { cleared: 1, interrupts: 1, signOuts: 1 },
+        true,
+      ],
+      [
+        'a change that started while a sign-out without a logout ran, after that sign-out',
+        { started: { everywhere: false, pending: 1, runs: 1 } },
+        { cleared: 1, signOuts: 1 },
+        true,
+      ],
+      [
+        'a sign-in that follows a logout that ran as it started, after that sign-out',
+        {
+          followsSignOut: true,
+          logouts: 1,
+          started: { everywhere: true, pending: 1, runs: 1 },
+        },
+        { cleared: 1, signOuts: 1 },
+        true,
+      ],
+      [
         "a sign-in, after the end of another tab's logout that started before it",
         { excused: 1 },
         { signOuts: 1 },
@@ -1770,13 +1924,20 @@ describe('machines.session', () => {
 
     for (const [name, change, current, expected] of cases)
       test(`returns ${expected} for ${name}`, () => {
+        const initial = context()
         const started = context({
+          logouts: {
+            ...initial.logouts,
+            running: 'logouts' in change ? change.logouts : 0,
+          },
           signingOut: 'started' in change ? change.started : undefined,
         })
 
         const result = machines.overtaken({
           current: context(current),
           excused: 'excused' in change ? change.excused : 0,
+          followsSignOut:
+            'followsSignOut' in change ? change.followsSignOut : undefined,
           restore: 'restore' in change ? change.restore : undefined,
           started,
           update: 'update' in change ? change.update : undefined,
@@ -3839,6 +4000,9 @@ describe('machines.session', () => {
       { marked: false, type: 'signOut.remote' },
       { marked: true, type: 'signOut.remote' },
     ],
+    // The runner sends it only while a sign-out of this instance runs.
+    'signOut.interrupt': (snapshot) =>
+      snapshot.context.signingOut ? [{ type: 'signOut.interrupt' }] : [],
     // At most two runs overlap, so the traversal is finite.
     'signOut.start': (snapshot) =>
       (snapshot.context.signingOut?.runs ?? 0) < 2
@@ -3907,6 +4071,7 @@ describe('machines.session', () => {
             ...events.signOut(snapshot),
             ...events['signOut.empty'](snapshot),
             ...events['signOut.finish'](snapshot),
+            ...events['signOut.interrupt'](snapshot),
             ...events['signOut.join'](snapshot),
             ...events['signOut.reject'](snapshot),
             ...events['signOut.remote'](snapshot),
@@ -4142,6 +4307,353 @@ describe('create', () => {
     await expect.poll(() => a.get()?.address).toBe('0xb')
 
     expect(restore.overtaken()).toMatchInlineSnapshot(`true`)
+  })
+
+  test('commits a sign-in that started while a sign-out without a logout ran', async () => {
+    const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
+    const session = (token: string) =>
+      Session.from({
+        accessToken: `access-${token}`,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${token}`,
+        user,
+      })
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.memory(),
+    })
+    await instance.change().commit(session('held'))
+
+    // A switch of accounts in one click handler: the sign-in starts before the sign-out settles.
+    const signOut = instance.signOut()
+    const signIn = instance.change({ followsSignOut: true, signIn: true })
+    await signOut
+    const overtaken = signIn.overtaken()
+    const result = await signIn.commit(session('next')).then(
+      () => 'committed',
+      (error: Error) => error.name,
+    )
+
+    expect({
+      overtaken,
+      result,
+      session: instance.get()?.refreshToken,
+      status: instance.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "overtaken": false,
+        "result": "committed",
+        "session": "refresh-next",
+        "status": "signedIn",
+      }
+    `)
+  })
+
+  describe('a sign-in that started while a sign-out without a logout ran', () => {
+    const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
+    const session = (token: string) =>
+      Session.from({
+        accessToken: `access-${token}`,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${token}`,
+        user,
+      })
+    /**
+     * Returns a store over `backing`. Each `hold` holds the next read of the session that no earlier
+     * `hold` holds, until the function that it returns runs.
+     */
+    const holding = (backing: Store.Store) => {
+      const gates: PromiseWithResolvers<void>[] = []
+      let waiting = 0
+      return {
+        hold() {
+          const gate = Promise.withResolvers<void>()
+          gates.push(gate)
+          return () => gate.resolve()
+        },
+        store: {
+          ...backing,
+          async getItem(key: string) {
+            const gate = key === 'tempo-id:session' ? gates.shift() : undefined
+            if (gate) {
+              waiting++
+              await gate.promise
+              waiting--
+            }
+            return backing.getItem(key)
+          },
+        } satisfies Store.Store,
+        /** The number of reads that wait now. */
+        waiting: () => waiting,
+      }
+    }
+    const options = {
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+    }
+
+    test('yields to a sign-out that joins that one before it empties the session', async () => {
+      const backing = Store.memory()
+      const store = holding(backing)
+      const instance = create({ ...options, store: store.store })
+      await instance.change().commit(session('held'))
+
+      // The first sign-out waits for its read of the store, so the second joins it before it empties
+      // the session.
+      const release = store.hold()
+      const first = instance.signOut()
+      const signIn = instance.change({ followsSignOut: true, signIn: true })
+      const second = instance.signOut()
+      const overtaken = signIn.overtaken()
+      const result = signIn.commit(session('next')).then(
+        () => 'committed',
+        (error: Error) => error.name,
+      )
+      release()
+      await Promise.all([first, second])
+
+      expect({
+        overtaken,
+        result: await result,
+        signedOut: await instance.signedOut(),
+        status: instance.status.get().status,
+        stored: await backing.getItem('tempo-id:session:signed-out'),
+      }).toMatchInlineSnapshot(`
+        {
+          "overtaken": true,
+          "result": "Accounts.SupersededError",
+          "signedOut": true,
+          "status": "signedOut",
+          "stored": true,
+        }
+      `)
+    })
+
+    test('yields to that sign-out without `followsSignOut`', async () => {
+      const instance = create({ ...options, store: Store.memory() })
+      await instance.change().commit(session('held'))
+
+      const signOut = instance.signOut()
+      const change = instance.change()
+      await signOut
+      const overtaken = change.overtaken()
+      const result = await change.commit(session('next')).then(
+        () => 'committed',
+        (error: Error) => error.name,
+      )
+
+      expect({
+        overtaken,
+        result,
+        session: instance.get()?.refreshToken,
+        status: instance.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "overtaken": true,
+          "result": "Accounts.SupersededError",
+          "session": undefined,
+          "status": "signedOut",
+        }
+      `)
+    })
+
+    test("yields to another instance's sign-out that arrives before that one empties the session", async () => {
+      const backing = Store.memory()
+      const store = holding(backing)
+      const a = create({ ...options, store: store.store })
+      const b = create({ ...options, store: backing })
+      await a.change().commit(session('held'))
+      await b.load()
+
+      const release = store.hold()
+      const signOut = a.signOut()
+      const signIn = a.change({ followsSignOut: true, signIn: true })
+      await expect.poll(() => store.waiting()).toBe(1)
+      await b.signOut()
+      // The start of the sign-out here counted one, and the message of the other one counts one.
+      await expect.poll(() => a.actor!.getSnapshot().context.interrupts).toBe(2)
+      release()
+      await signOut
+      const overtaken = signIn.overtaken()
+      const result = await signIn.commit(session('next')).then(
+        () => 'committed',
+        (error: Error) => error.name,
+      )
+
+      expect({
+        overtaken,
+        result,
+        session: a.get()?.refreshToken,
+        status: a.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "overtaken": true,
+          "result": "Accounts.SupersededError",
+          "session": undefined,
+          "status": "signedOut",
+        }
+      `)
+    })
+
+    test("yields to another instance's sign-in that saves before that one empties the session", async () => {
+      const backing = Store.memory()
+      const store = holding(backing)
+      const a = create({ ...options, store: store.store })
+      const c = create({ ...options, store: backing })
+      await a.change().commit(session('held'))
+      await c.load()
+
+      const release = store.hold()
+      const signOut = a.signOut()
+      const signIn = a.change({ followsSignOut: true, signIn: true })
+      await expect.poll(() => store.waiting()).toBe(1)
+      await c.change({ signIn: true }).commit(session('later'))
+      // The start of the sign-out here counted one, and the message of the sign-in counts one.
+      await expect.poll(() => a.actor!.getSnapshot().context.interrupts).toBe(2)
+      release()
+      await signOut
+      const overtaken = signIn.overtaken()
+      const result = await signIn.commit(session('next')).then(
+        () => 'committed',
+        (error: Error) => error.name,
+      )
+
+      expect({
+        overtaken,
+        result,
+        session: a.get()?.refreshToken,
+      }).toMatchInlineSnapshot(`
+        {
+          "overtaken": true,
+          "result": "Accounts.SupersededError",
+          "session": undefined,
+        }
+      `)
+    })
+
+    test("follows that one at another instance's refresh that saves before that one empties the session", async () => {
+      const backing = Store.memory()
+      const store = holding(backing)
+      const a = create({ ...options, store: store.store })
+      const c = create({ ...options, store: backing })
+      await a.change().commit(session('held'))
+      await c.load()
+      const messages: unknown[] = []
+      backing.connect!('tempo-id:session', (message) => {
+        messages.push(message)
+      })
+
+      const release = store.hold()
+      const signOut = a.signOut()
+      const signIn = a.change({ followsSignOut: true, signIn: true })
+      await expect.poll(() => store.waiting()).toBe(1)
+      await c.change({ update: true }).commit(session('held-refreshed'))
+      // The message of the refresh reached the instances on the store.
+      await expect.poll(() => messages.length).toBe(1)
+      const interrupts = a.actor!.getSnapshot().context.interrupts
+      release()
+      await signOut
+      const overtaken = signIn.overtaken()
+      const result = await signIn.commit(session('next')).then(
+        () => 'committed',
+        (error: Error) => error.name,
+      )
+
+      expect({
+        interrupts,
+        overtaken,
+        result,
+        session: a.get()?.refreshToken,
+        status: a.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "interrupts": 1,
+          "overtaken": false,
+          "result": "committed",
+          "session": "refresh-next",
+          "status": "signedIn",
+        }
+      `)
+    })
+
+    test("yields to another instance's sign-out that arrives after that one empties the session, before it ends", async () => {
+      const backing = Store.memory()
+      const store = holding(backing)
+      const a = create({ ...options, store: store.store })
+      const b = create({ ...options, store: backing })
+      await a.change().commit(session('held'))
+      await b.load()
+
+      // The sign-out here empties the session, and then waits for its read of the store under the
+      // lock.
+      store.hold()()
+      const release = store.hold()
+      const signOut = a.signOut()
+      const signIn = a.change({ followsSignOut: true, signIn: true })
+      await expect.poll(() => a.status.get().status).toBe('signedOut')
+      await expect.poll(() => store.waiting()).toBe(1)
+      const signingOut = b.signOut()
+      await expect.poll(() => a.actor!.getSnapshot().context.interrupts).toBe(2)
+      release()
+      await Promise.all([signOut, signingOut])
+      const result = await signIn.commit(session('next')).then(
+        () => 'committed',
+        (error: Error) => error.name,
+      )
+
+      expect({
+        result,
+        session: a.get()?.refreshToken,
+        status: a.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "result": "Accounts.SupersededError",
+          "session": undefined,
+          "status": "signedOut",
+        }
+      `)
+    })
+
+    test('yields to a sign-out that starts here after it, before that one empties the session', async () => {
+      const backing = Store.memory()
+      const store = holding(backing)
+      const instance = create({ ...options, store: store.store })
+      await instance.change().commit(session('held'))
+
+      const first = instance.signOut()
+      const signIn = instance.change({ followsSignOut: true, signIn: true })
+      await first
+      // The later sign-out waits for its read of the store, so it has not emptied the session yet.
+      const release = store.hold()
+      const second = instance.signOut({ everywhere: true })
+      await expect.poll(() => store.waiting()).toBe(1)
+      const overtaken = signIn.overtaken()
+      const result = await signIn.commit(session('next')).then(
+        () => 'committed',
+        (error: Error) => error.name,
+      )
+      release()
+      await second
+
+      expect({
+        overtaken,
+        result,
+        session: instance.get()?.refreshToken,
+        status: instance.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "overtaken": true,
+          "result": "Accounts.SupersededError",
+          "session": undefined,
+          "status": "signedOut",
+        }
+      `)
+    })
   })
 
   test("applies another instance's sign-out at once while a revocation of a discarded session holds the lock", async () => {

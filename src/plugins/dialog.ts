@@ -92,6 +92,11 @@ export function dialog<const options extends dialog.Options = {}>(
 export type Handoff = {
   /** Pre-resolved access key for `signIn`, avoiding re-running an `accessKey` callback. */
   accessKey?: { value: ReturnType<typeof SignIn.accessKey> } | undefined
+  /**
+   * The change of `signIn` that started at the wrapper's call, so a sign-out that starts while the
+   * chunk loads overtakes the sign-in, as after a call of the loaded plugin.
+   */
+  change?: ReturnType<Plugin.Context['session']['change']> | undefined
   /** Popup opened synchronously in the user gesture while the default dialog chunk loaded. */
   reserved?: PopupWindow.Reserved | undefined
 }
@@ -354,10 +359,15 @@ export function create<const options extends dialog.Options = {}>(
 
         // Without `backend`, the parameters are the page's own.
         const page: dialog.signIn.WithPage = parameters
-        const change = context.session.change({ signIn: true })
-        // The sign-in registers before its first await, so a sign-out here or in another tab closes
-        // its dialog once that sign-out completes, before the user approves a sign-in that the commit
-        // would discard.
+        const change =
+          handoff?.change ??
+          context.session.change({
+            followsSignOut: true,
+            signIn: true,
+          })
+        // The sign-in registers before its first await, so a sign-out here or in another tab that
+        // overtakes it closes its dialog once that sign-out completes, before the user approves a
+        // sign-in that the commit would discard.
         const controller = new AbortController()
         const entry: Entry = {
           controller,
@@ -787,8 +797,12 @@ export function create<const options extends dialog.Options = {}>(
          *   this sign-in was pending. A sign-out here or in another tab rejects the sign-in once
          *   the sign-out completes, even when the store holds no session. On a store of each tab's
          *   own with a `connect`, such as `Store.memory`, only a sign-out with `everywhere` in
-         *   another tab does. It
-         *   closes the dialog or its popup. A sign-in in another tab, or another sign-in of the instance, that sets a
+         *   another tab does. It closes the dialog or its popup. A sign-out without `everywhere`
+         *   that ran here as the sign-in started rejects nothing, so `signOut()` and then
+         *   `dialog.signIn()` in one click handler switch the account. It still rejects once another
+         *   sign-out starts here, or another tab signs in or out, while that sign-out runs. A
+         *   sign-in in another tab, or
+         *   another sign-in of the instance, that sets a
          *   session while the dialog waits for the user closes the dialog too, and the instance
          *   keeps that session. A page that sends `Cross-Origin-Opener-Policy: same-origin` cannot
          *   close the popup, but the instance redeems no approval from it.
@@ -1377,7 +1391,8 @@ export declare namespace dialog {
       /**
        * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
        * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
-       * `openid` scope. A user who is not a member fails with `access_denied` and no `reason`.
+       * `openid` scope. A user who is not a member fails with `access_denied` and the reason
+       * `organization_membership_required`.
        *
        * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
        * `organization_membership_required`.

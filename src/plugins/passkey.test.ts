@@ -9,6 +9,7 @@ import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { P256, PublicKey, Secp256k1 } from 'ox'
+import { Authentication } from 'ox/webauthn'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
@@ -964,7 +965,7 @@ describe('passkey', () => {
     `)
   })
 
-  test('signIn that starts while a signOut runs sends no options request, and throws SupersededError once the sign-out settles', async () => {
+  test('signIn that starts while a signOut without `everywhere` runs sends its options request once the sign-out empties the session', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({
       chain: 42431,
@@ -980,11 +981,12 @@ describe('passkey', () => {
       url: 'http://127.0.0.1:9',
     })
 
-    // The sign-out empties the session after the sign-in starts, so it overtakes the sign-in.
+    // The sign-out started first and keeps the Tempo ID session, so the sign-in follows it. Tempo
+    // ID is unreachable, so the options request fails.
     const signingOut = accounts.signOut()
     const error = await accounts.passkey
       .signIn({ accessKey: false })
-      .catch((error: unknown) => error)
+      .catch((error: Error) => error.name)
     await signingOut
 
     expect({
@@ -993,8 +995,10 @@ describe('passkey', () => {
       session: await accounts.session.get(),
     }).toMatchInlineSnapshot(`
       {
-        "error": [Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.],
-        "requests": [],
+        "error": "Accounts.RequestError",
+        "requests": [
+          "/v1/auth/passkey/options",
+        ],
         "session": undefined,
       }
     `)
@@ -1200,6 +1204,99 @@ describe('passkey', () => {
     `)
   })
 
+  test("prepare's signIn throws SupersededError, and sends no assertion, for a handle of the signed-in user that a signOut without everywhere in the same handler runs beside", async () => {
+    const allows: unknown[] = []
+    const paths: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input)
+        paths.push(url.pathname)
+        if (url.pathname !== '/v1/auth/passkey/options')
+          return fetch(input, init)
+        allows.push(
+          (JSON.parse(String(init?.body)) as { allow?: unknown }).allow ?? null,
+        )
+        return Response.json({
+          options: Authentication.serializeOptions(
+            Authentication.getOptions({
+              challenge: '0x01',
+              rpId: 'example.com',
+            }),
+          ),
+        })
+      },
+      plugins: [
+        passkey({
+          // The user confirms a passkey that the options offer, once the sign-out emptied the
+          // session during the prompt.
+          getFn: async () => {
+            await expect
+              .poll(() => accounts.session.status.get().status)
+              .toBe('signedOut')
+            return {
+              authenticatorAttachment: 'platform',
+              id: 'Y3JlZGVudGlhbC0x',
+              rawId: new TextEncoder().encode('credential-1').buffer,
+              response: {
+                authenticatorData: new TextEncoder().encode('data').buffer,
+                clientDataJSON: new TextEncoder().encode(
+                  '{"type":"webauthn.get","challenge":"AQ"}',
+                ).buffer,
+                signature: new Uint8Array([
+                  0x30,
+                  0x44,
+                  0x02,
+                  0x20,
+                  ...new Uint8Array(32).fill(0x11),
+                  0x02,
+                  0x20,
+                  ...new Uint8Array(32).fill(0x22),
+                ]).buffer,
+              },
+              type: 'public-key',
+            } as never
+          },
+        }),
+        committer(),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.test.commit()
+    // The options of the signed-in user name only that user's passkeys.
+    const prepared = accounts.passkey.prepare({
+      accessKey: false,
+      available: true,
+    })
+    await expect.poll(() => allows.length).toBe(1)
+
+    // Nothing answers the revocation, so the sign-out rejects once it emptied the session.
+    const signingOut = accounts.signOut().catch((error: Error) => error.name)
+    const error = await prepared.signIn().catch((error: Error) => error.name)
+    await signingOut
+
+    expect({
+      allows,
+      error,
+      paths,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "allows": [
+          null,
+        ],
+        "error": "Accounts.SupersededError",
+        "paths": [
+          "/v1/auth/passkey/options",
+          "/oauth2/revoke",
+        ],
+        "session": undefined,
+      }
+    `)
+  })
+
   test('register and signIn throw expiry_passed, and send no request, for an access key whose expiry in Unix seconds has passed', async () => {
     const paths: string[] = []
     const accounts = Accounts.create({
@@ -1303,7 +1400,82 @@ describe('passkey', () => {
     `)
   })
 
-  test('register without an access key checks the sign-out of another instance without reading its chain', async () => {
+  test("register names the stored session's `sid` in the options request, also at a call right after create, and for an expired session, also once a read moved it to renewal", async () => {
+    const bodies: unknown[] = []
+    const store = Store.memory()
+    const token = (sid: string) =>
+      [{ alg: 'none' }, { sid }]
+        .map((part) => Buffer.from(JSON.stringify(part)).toString('base64url'))
+        .concat('signature')
+        .join('.')
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          const { pathname } = new URL(
+            input instanceof Request ? input.url : input,
+          )
+          if (pathname === '/v1/account/passkey/options')
+            bodies.push(JSON.parse(String(init?.body)))
+          return fetch(input, init)
+        },
+        plugins: [
+          passkey(),
+          // Commits a session, as the sign-in of another instance, such as another tab, does.
+          Plugin.from({
+            actions: (context) => ({
+              commit: (options: { expiresAt: number; sid: string }) =>
+                context.session.change().commit(
+                  Session.from({
+                    accessToken: token(options.sid),
+                    expiresAt: options.expiresAt,
+                    user: { email: 'user@example.com', id: 'user_1' },
+                  }),
+                ),
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+
+    await create().test.commit({
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      sid: 'session_1',
+    })
+    await create()
+      .passkey.register()
+      .catch(() => undefined)
+    await create().test.commit({
+      expiresAt: Date.now() - 1000,
+      sid: 'session_2',
+    })
+    await create()
+      .passkey.register()
+      .catch(() => undefined)
+    // A read of the session moves the expired session to renewal before the registration.
+    const renewing = create()
+    await renewing.session.get()
+    await renewing.passkey.register().catch(() => undefined)
+
+    expect(bodies).toMatchInlineSnapshot(`
+      [
+        {
+          "session_id": "session_1",
+        },
+        {
+          "session_id": "session_2",
+        },
+        {
+          "session_id": "session_2",
+        },
+      ]
+    `)
+  })
+
+  test('register without an access key checks the sign-out of another instance beside its read of the stored session', async () => {
     const memory = Store.memory()
     const reads: string[] = []
     const store = Store.from({
@@ -1333,6 +1505,8 @@ describe('passkey', () => {
     )
     expect(reads).toMatchInlineSnapshot(`
       [
+        "//app.example.com",42431]",
+        "chain",
         "signed-out",
         "logout",
       ]
@@ -2486,6 +2660,214 @@ describe('passkey', () => {
         ],
         "held": "user_1",
       }
+    `)
+  })
+
+  /**
+   * Signs in with an access key of a passkey-owned account, through `passkey.signIn` or a handle
+   * of `passkey.prepare`, and signs out at `when`. Tempo ID answers the verification with
+   * `result`: the passkey step that signs the access key, or a sign-in without an authorization,
+   * whose `POST /v1/authorize` returns the step. Returns the sign-in's error, the session after
+   * it, and the prompts and requests in their order.
+   */
+  async function overtaken(options: {
+    prepared: boolean
+    result: 'signed_in' | 'step'
+    when: 'during the passkey step' | 'during the verification'
+  }) {
+    const { prepared, result, when } = options
+    const log: string[] = []
+    const gate = Promise.withResolvers<void>()
+    const reached = Promise.withResolvers<void>()
+    const serialized = Authentication.serializeOptions(
+      Authentication.getOptions({ challenge: '0x01', rpId: 'example.com' }),
+    )
+    const step = { next: { options: serialized, type: 'webAuthn' } }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: async (input, init) => {
+        const { pathname } = new URL(
+          input instanceof Request ? input.url : input,
+        )
+        log.push(`${init?.method ?? 'GET'} ${pathname}`)
+        if (pathname === '/v1/auth/passkey/options')
+          return Response.json({ options: serialized })
+        if (pathname === '/v1/auth/passkey/verify') {
+          // The sign-out completes before the response of the verification arrives.
+          if (when === 'during the verification') {
+            reached.resolve()
+            await gate.promise
+          }
+          return Response.json({
+            result:
+              result === 'step'
+                ? { authorization: step, type: 'authorization' }
+                : { type: 'signed_in' },
+            user: { id: 'user_1' },
+          })
+        }
+        if (pathname === '/v1/authorize') return Response.json(step)
+        // The revocation of the sign-out succeeds.
+        return new Response(null, { status: 200 })
+      },
+      plugins: [
+        passkey({
+          getFn: async () => {
+            log.push('prompt')
+            // The second prompt is the passkey step, which signs the access key.
+            if (
+              when === 'during the passkey step' &&
+              log.filter((entry) => entry === 'prompt').length === 2
+            ) {
+              reached.resolve()
+              await gate.promise
+            }
+            return {
+              authenticatorAttachment: 'platform',
+              id: 'Y3JlZGVudGlhbC0x',
+              rawId: new TextEncoder().encode('credential-1').buffer,
+              response: {
+                authenticatorData: new TextEncoder().encode('data').buffer,
+                clientDataJSON: new TextEncoder().encode(
+                  '{"type":"webauthn.get","challenge":"AQ"}',
+                ).buffer,
+                signature: new Uint8Array([
+                  0x30,
+                  0x44,
+                  0x02,
+                  0x20,
+                  ...new Uint8Array(32).fill(0x11),
+                  0x02,
+                  0x20,
+                  ...new Uint8Array(32).fill(0x22),
+                ]).buffer,
+              },
+              type: 'public-key',
+            } as never
+          },
+        }),
+        committer(),
+      ],
+      store: Store.memory(),
+      url: 'https://id.example.com',
+    })
+    await accounts.test.commit()
+    const accessKey = { expiry: '1h' } as const
+    const handle = prepared
+      ? accounts.passkey.prepare({ accessKey, available: true })
+      : undefined
+
+    const signingIn = (
+      handle ? handle.signIn() : accounts.passkey.signIn({ accessKey })
+    ).catch((error: Error) => error.name)
+    await reached.promise
+    await accounts.signOut()
+    log.push('signedOut')
+    gate.resolve()
+    const error = await signingIn
+
+    return { error, log, session: await accounts.session.get() }
+  }
+
+  test("signIn throws SupersededError, and sends no POST /v1/authorize, for a passkey-owned account's sign-in that a signOut overtakes before or during the passkey step, also for a verification that returns no authorization", async () => {
+    const results = []
+    for (const [result, when] of [
+      ['step', 'during the verification'],
+      ['step', 'during the passkey step'],
+      ['signed_in', 'during the verification'],
+    ] as const)
+      results.push(await overtaken({ prepared: false, result, when }))
+
+    // Nothing follows the sign-out: no prompt of the passkey step, no authorization request.
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "prompt",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+      ]
+    `)
+  })
+
+  test("prepare's signIn throws SupersededError, and sends no POST /v1/authorize and no options request, for a passkey-owned account's sign-in that a signOut overtakes before or during the passkey step, also for a verification that returns no authorization", async () => {
+    const results = []
+    for (const [result, when] of [
+      ['step', 'during the verification'],
+      ['step', 'during the passkey step'],
+      ['signed_in', 'during the verification'],
+    ] as const)
+      results.push(await overtaken({ prepared: true, result, when }))
+
+    // Nothing follows the sign-out: no prompt of the passkey step, no authorization request, and
+    // no options request for the handle's next sign-in.
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "prompt",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+        {
+          "error": "Accounts.SupersededError",
+          "log": [
+            "POST /v1/auth/passkey/options",
+            "prompt",
+            "POST /v1/auth/passkey/verify",
+            "POST /oauth2/revoke",
+            "signedOut",
+          ],
+          "session": undefined,
+        },
+      ]
     `)
   })
 })

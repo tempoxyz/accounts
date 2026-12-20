@@ -232,8 +232,11 @@ export declare namespace relay {
       authorize?: RelayHandler.create.Authorize | undefined
       /**
        * The public URL of the route, which each DPoP proof names, or a function of the request
-       * that returns it. Set it behind a proxy that terminates TLS, where `request.url` is the
-       * internal URL. Not with `verify: false`. Defaults to `request.url`.
+       * that returns it. A public origin, such as `https://app.example`, takes the path and query
+       * of `request.url`, as in the `tokens` plugin. If a proxy maps a public route at the root to
+       * another path, pass a function that returns the route's URL. Set it behind a proxy that
+       * terminates TLS, where `request.url` is the internal URL. Not with `verify: false`.
+       * Defaults to `request.url`.
        */
       url?: string | ((request: Request) => string) | undefined
       /**
