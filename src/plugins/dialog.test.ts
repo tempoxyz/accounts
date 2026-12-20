@@ -263,6 +263,29 @@ describe('dialog.session', () => {
         }
       `)
     })
+
+    test(`returns \`null\` in a plugin's \`restore\` hook of a third-party app, which renews nothing, with the ${instance} plugin`, async () => {
+      let read: (() => Promise<unknown>) | undefined
+      const reads: unknown[] = []
+      const { accounts, requests } = await create({
+        clientId: `https://third-party-${instance}.example`,
+        instance,
+        restore: async () => void reads.push(await read?.()),
+      })
+      read = () => accounts.dialog.session()
+
+      const session = await accounts.session.get({ reauthorize: true })
+
+      expect({ reads, requests, session }).toMatchInlineSnapshot(`
+        {
+          "reads": [
+            null,
+          ],
+          "requests": [],
+          "session": undefined,
+        }
+      `)
+    })
   }
 })
 

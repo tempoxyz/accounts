@@ -423,8 +423,13 @@ export function plugin(): Dialog {
           // renews it, so the page shows no sign-in. A renewal in progress holds the expired
           // session in `renewing`, and `session.get` waits for it.
           const expired = context.session.get() ?? context.session.renewing()
+          // Where `session.get` authorizes nothing, its `restore` hooks run outside an authorization,
+          // so a call in one would wait for itself, and the call renews nothing either.
           const renews =
-            expired !== undefined && Session.tempoId(expired) && !nested
+            expired !== undefined &&
+            Session.tempoId(expired) &&
+            !nested &&
+            Api.reauthorizes(context.config)
           const stored =
             renews && instance
               ? await instance.session

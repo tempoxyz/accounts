@@ -666,8 +666,13 @@ export function create<const options extends dialog.Options = {}>(
             // `renewing`, and `session.get` then waits for that renewal.
             const expired = context.session.get() ?? context.session.renewing()
             const instance = instances.get(context.config)
+            // Where `session.get` authorizes nothing, its `restore` hooks run outside an authorization,
+            // so a call in one would wait for itself, and the call renews nothing either.
             const renews =
-              expired !== undefined && Session.tempoId(expired) && !nested
+              expired !== undefined &&
+              Session.tempoId(expired) &&
+              !nested &&
+              Api.reauthorizes(context.config)
             const stored =
               renews && instance
                 ? await instance.session

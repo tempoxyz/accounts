@@ -17,7 +17,9 @@ import type * as Accounts from '../Accounts.js'
 import { RequestError } from '../Accounts.js'
 import type * as AccessKey from './AccessKey.js'
 import type { Authorization } from './Authorization.js'
+import * as Callback from './Callback.js'
 import * as Claim from './Claim.js'
+import * as ClientId from './ClientId.js'
 import * as Dpop from './Dpop.js'
 import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
@@ -897,6 +899,22 @@ export function page(): string | undefined {
   } catch {
     return undefined
   }
+}
+
+/**
+ * Returns whether `session.get` with `reauthorize: true` authorizes the browser's Tempo ID session
+ * for `config`: a first-party app on a page, or outside a page with a web `redirectUri`.
+ */
+export function reauthorizes(
+  config: Pick<Accounts.Config, 'clientId' | 'redirectUri'>,
+): boolean {
+  // A third-party app signs in only on an approval page.
+  if (ClientId.thirdParty(config.clientId)) return false
+  if (page() !== undefined) return true
+  // Outside a page, only a redirect URI with a web origin can serve as the redirect URI.
+  return (
+    config.redirectUri !== undefined && !Callback.native(config.redirectUri)
+  )
 }
 
 /**
