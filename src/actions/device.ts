@@ -234,33 +234,36 @@ export async function authorize<
           })
     if (signal?.aborted) throw aborted()
 
-    let failure: unknown
-    while (remaining() > 0) {
-      if (signal?.aborted) throw aborted()
-      // A wait never outlasts the code, so a doubled interval ends at its expiry. An abort ends the
-      // wait at once, so no poll follows it.
-      await new Promise<void>((resolve, reject) => {
+    /** Resolves after `delay` milliseconds, or rejects at once when `signal` aborts. */
+    const sleep = (delay: number) =>
+      new Promise<void>((resolve, reject) => {
         const abort = () => {
           clearTimeout(timer)
           reject(aborted())
         }
-        const elapsed = performance.now() - polled
         const timer = setTimeout(
           () => {
             signal?.removeEventListener('abort', abort)
             resolve()
           },
-          Math.max(
-            0,
-            Math.min(
-              interval * backoff * 1000 - elapsed,
-              remaining(),
-              2 ** 31 - 1,
-            ),
-          ),
+          Math.min(delay, 2 ** 31 - 1),
         )
         signal?.addEventListener('abort', abort, { once: true })
       })
+    /** Milliseconds until the next poll: one interval after the last poll, within the code's life. */
+    const due = () =>
+      Math.min(
+        interval * backoff * 1000 - (performance.now() - polled),
+        remaining(),
+      )
+
+    let failure: unknown
+    while (remaining() > 0) {
+      if (signal?.aborted) throw aborted()
+      // A wait never outlasts the code, so a doubled interval ends at its expiry. An abort ends the
+      // wait at once, so no poll follows it. Another wait of the grant may poll, or raise the
+      // interval, during the sleep, so the wait reads the due time again after it.
+      for (let delay = due(); delay > 0; delay = due()) await sleep(delay)
       // No poll follows the expiry, since none redeems the code. So `cause` keeps the failure of the
       // last poll.
       if (remaining() <= 0) break
@@ -303,6 +306,10 @@ export async function authorize<
         .catch((error: unknown) => {
           // A failure after an approval keeps its error, so the caller still empties the session.
           if (error instanceof RequestError && error.signedIn) throw error
+          // A rate limit, a server error, or a request without a response doubles the wait until a
+          // poll is answered, since the code stays valid. A later wait keeps it, also after an abort.
+          // A poll that the code's expiry ended doubles nothing, since the wait ends.
+          if (transient(error) && !expiry.signal.aborted) backoff *= 2
           if (signal?.aborted) throw aborted()
           // A refusal keeps its error, also at the code's expiry. An expiry after the handover names
           // its receipt, as the wait's own expiry does.
@@ -313,12 +320,8 @@ export async function authorize<
           )
             throw expired(error)
           if (!transient(error)) throw error
+          // At the code's expiry, the wait ends with `expired_token`, whose cause is this failure.
           failure = error
-          // The code expired while the poll waited, so the wait ends with `expired_token`.
-          if (expiry.signal.aborted) return undefined
-          // A rate limit, a server error, or a request without a response doubles the wait until a
-          // poll is answered, since the code stays valid.
-          backoff *= 2
           return undefined
         })
         .finally(() => {
@@ -327,15 +330,17 @@ export async function authorize<
         })
       if (result?.status === 'approved')
         return withLifetime(result.authorization)
+      // An answer resets the backoff, and a `slow_down` raises the interval, also for a wait that
+      // aborted, so a later wait keeps them.
+      if (result) backoff = 1
+      if (result?.status === 'pending' && result.slowDown) interval += 5
       if (signal?.aborted) throw aborted()
       if (!result) continue
-      backoff = 1
       if (result.status === 'claim_pending') {
         if (claimed) await submit(claimed, result.claim, { aborted, signal })
         if (signal?.aborted) throw aborted()
         continue
       }
-      if (result.slowDown) interval += 5
     }
     throw expired(failure)
   }

@@ -305,7 +305,7 @@ describe('Actions.device.authorize.wait', () => {
     expect(
       ((await second) as Accounts.RequestError).code,
     ).toMatchInlineSnapshot(`"access_denied"`)
-    // A timer may fire a few milliseconds early, so the bound keeps 20 milliseconds of slack.
+    // The fetch records each poll just after the wait marks it, so the bound keeps a margin.
     expect(polls[1]! - polls[0]! >= 180).toMatchInlineSnapshot(`true`)
   })
 
@@ -344,8 +344,100 @@ describe('Actions.device.authorize.wait', () => {
 
     expect(first.name).toMatchInlineSnapshot(`"AbortError"`)
     expect(second.code).toMatchInlineSnapshot(`"access_denied"`)
-    // A timer may fire a few milliseconds early, so the bound keeps 20 milliseconds of slack.
+    // The fetch records each poll just after the wait marks it, so the bound keeps a margin.
     expect(polls[1]! - polls[0]! >= 380).toMatchInlineSnapshot(`true`)
+  })
+
+  test.each([
+    { answer: { error: 'server_error' }, delay: 400, status: 503 },
+    { answer: { error: 'slow_down' }, delay: 5_200, status: 400 },
+  ])(
+    'keeps the wait that a poll in flight sets, $answer.error, for a wait that follows its aborted wait',
+    async ({ answer, delay, status }) => {
+      // Tempo ID holds the first poll open until the first wait aborts.
+      const polls: number[] = []
+      let release: (() => void) | undefined
+      const instance = Accounts.from({
+        clientId: 'cli:acme-example',
+        fetch: (input) => {
+          if (new URL(String(input)).pathname === '/device/code')
+            return Promise.resolve(Response.json(code))
+          polls.push(performance.now())
+          if (polls.length === 1)
+            return new Promise<Response>((resolve) => {
+              release = () => resolve(Response.json(answer, { status }))
+            })
+          return Promise.resolve(
+            Response.json({ error: 'access_denied' }, { status: 400 }),
+          )
+        },
+        url: 'https://id.tempo.xyz',
+      })
+      const device = await DeviceActions.authorize(instance, {
+        accessKey: undefined,
+      })
+      const controller = new AbortController()
+      const pending = device
+        .wait({ signal: controller.signal })
+        .catch((error: unknown) => error)
+      await expect.poll(() => polls.length).toBe(1)
+
+      controller.abort()
+      const released = performance.now()
+      release!()
+      const first = (await pending) as Error
+      const second = (await device
+        .wait()
+        .catch((error: unknown) => error)) as Accounts.RequestError
+
+      expect(first.name).toMatchInlineSnapshot(`"AbortError"`)
+      expect(second.code).toMatchInlineSnapshot(`"access_denied"`)
+      // The bound keeps a margin for the time between the release and the answer.
+      expect(polls[1]! - released >= delay - 20).toMatchInlineSnapshot(`true`)
+    },
+    10_000,
+  )
+
+  test('reads the due time again after its sleep, for a wait whose sleep overlaps the failed poll of another wait', async () => {
+    // Tempo ID holds the first poll open until the second wait sleeps, then answers it with a server
+    // error, which doubles the interval.
+    const polls: number[] = []
+    let release: (() => void) | undefined
+    const instance = Accounts.from({
+      clientId: 'cli:acme-example',
+      fetch: (input) => {
+        if (new URL(String(input)).pathname === '/device/code')
+          return Promise.resolve(Response.json(code))
+        polls.push(performance.now())
+        if (polls.length === 1)
+          return new Promise<Response>((resolve) => {
+            release = () =>
+              resolve(Response.json({ error: 'server_error' }, { status: 503 }))
+          })
+        return Promise.resolve(
+          Response.json({ error: 'access_denied' }, { status: 400 }),
+        )
+      },
+      url: 'https://id.tempo.xyz',
+    })
+    const device = await DeviceActions.authorize(instance, {
+      accessKey: undefined,
+    })
+    const first = device.wait().catch((error: unknown) => error)
+    await expect.poll(() => polls.length).toBe(1)
+
+    const second = device.wait().catch((error: unknown) => error)
+    const released = performance.now()
+    release!()
+
+    expect(((await first) as Accounts.RequestError).code).toMatchInlineSnapshot(
+      `"access_denied"`,
+    )
+    expect(
+      ((await second) as Accounts.RequestError).code,
+    ).toMatchInlineSnapshot(`"access_denied"`)
+    // The bound keeps a margin for the time between the release and the answer.
+    expect(polls[1]! - released >= 380).toMatchInlineSnapshot(`true`)
   })
 
   test('names no transaction in `expired_token` after a handover that Tempo ID recovered without one', async () => {
