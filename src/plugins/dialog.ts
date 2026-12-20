@@ -124,6 +124,8 @@ export function create<const options extends dialog.Options = {}>(
     Plugin.Context['config'],
     machines.backend.Actor
   >()
+  // Each instance, by its configuration, whose `session.get` renews an expired session in `session`.
+  const instances = new WeakMap<Plugin.Context['config'], Accounts.Accounts>()
 
   /** Returns the machine of the instance's sign-ins and `session` reads through `backend`. */
   function backendOf(
@@ -631,6 +633,10 @@ export function create<const options extends dialog.Options = {}>(
          * or for 10 seconds after it settles, since a sign-out or a sign-in through the app's own
          * routes changes the session that it read. Each later call, and a call after a sign-in started, reads it again. Without
          * `backend`, it is the instance's stored Tempo ID session, or `null`, also for a `local` plugin's session.
+         * If the access key of the stored session expired, the call renews the session as
+         * `accounts.session.get({ reauthorize: true })` does, and returns the renewed session. A
+         * first-party page so shows no sign-in to a returning user. A third-party app renews
+         * nothing, and a failed renewal returns `null`.
          * @throws {Accounts.RequestError} With `backend`, for a failed read, such as a 503
          *   `temporarily_unavailable`, or a `server_error` for a session without its method or account.
          * @throws {DOMException} With the name `AbortError`, if a sign-in is in progress at the call
@@ -645,7 +651,20 @@ export function create<const options extends dialog.Options = {}>(
         session: (async () => {
           if (backend === undefined) {
             // The dialog shows a Tempo ID session, not a `local` plugin's or a guest session beside it.
-            const stored = await context.session.load()
+            const live = await context.session.load({ expired: 'keep' })
+            if (live) return Session.tempoId(live) ? live : null
+            // A returning user's access key can expire between two visits. `session.get` renews it
+            // from the browser's Tempo ID session, as `useSession` does at a mount, so the page
+            // shows no sign-in. It authorizes nothing where it may not, such as for a third-party
+            // app. A failed renewal shows a sign-in, as the expired session does without one.
+            const expired = context.session.get()
+            const instance = instances.get(context.config)
+            const stored =
+              expired && Session.tempoId(expired) && instance
+                ? await instance.session
+                    .get({ reauthorize: true })
+                    .catch(() => context.session.load())
+                : await context.session.load()
             return stored && Session.tempoId(stored) ? stored : null
           }
           const coordinator = backendOf(context, { backend })
@@ -954,7 +973,8 @@ export function create<const options extends dialog.Options = {}>(
     },
     // The plugin adds no member. It follows the status of the context's session, whose subscriptions
     // load no session, so the page's own read decides the first status.
-    extend(_instance: Accounts.Accounts, context: Plugin.Context) {
+    extend(instance: Accounts.Accounts, context: Plugin.Context) {
+      instances.set(context.config, instance)
       // The instance can be created outside a browser, such as on a server that renders the page.
       if (!preloads()) return {}
       const load = () => {
