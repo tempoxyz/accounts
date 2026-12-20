@@ -1000,14 +1000,19 @@ export function redirect(options: redirect.Options = {}) {
           // The memo starts empty at each launch, and a refresh of the restored session runs the
           // hook. A local store's `update`, such as the device's secure store, reads the email and
           // writes only another one, so the refresh writes nothing. If the read fails, such as for an
-          // entry that holds no JSON, `setItem` replaces the entry.
+          // entry that holds no JSON, `setItem` replaces the entry. A sign-out that started during
+          // the read queued its removal behind it, so the email is then not written again.
           if (store?.local && store.update)
             await store
               .update(hintKey(context.config), () => ({
                 result: undefined,
                 value: email,
               }))
-              .catch(() => store.setItem(hintKey(context.config), email))
+              .catch(() =>
+                kept()
+                  ? store.setItem(hintKey(context.config), email)
+                  : undefined,
+              )
           else await store?.setItem(hintKey(context.config), email)
           if (kept()) {
             hinted.set(context.config, email)
