@@ -827,21 +827,19 @@ describe('tempoId', () => {
         }),
       )
     }) as typeof globalThis.fetch
-    // After the account read, `account.get` reads the stored chain to save the account, then the
-    // connector reads it. The sign-out runs during the read at `index`.
-    const run = async (options: { index: number; selection: number }) => {
-      const { index, selection } = options
+    // After the account read, the connector reads the stored chain to save the account. The
+    // sign-out runs during that read.
+    const run = async (options: { selection: number }) => {
+      const { selection } = options
       const memory = Store.memory()
-      // Holds each read of the stored chain from the sign-in on, up to the read at `index`, until
-      // the test releases it.
+      // Holds the first read of the stored chain from the sign-in on, until the test releases it.
       let gated = false
       const held: (() => void)[] = []
       const store = Store.from({
         ...memory,
         async getItem(key) {
           const value = await memory.getItem(key)
-          if (!gated || key !== `${name}:chain` || held.length > index)
-            return value
+          if (!gated || key !== `${name}:chain` || held.length > 0) return value
           await new Promise<void>((resolve) => held.push(resolve))
           return value
         },
@@ -890,15 +888,11 @@ describe('tempoId', () => {
           user: { email: 'user@example.com', id: 'user_1' },
         }),
       )
-      for (let count = 0; count < index; count++) {
-        await expect.poll(() => held.length).toBe(count + 1)
-        held[count]!()
-      }
-      await expect.poll(() => held.length).toBe(index + 1)
+      await expect.poll(() => held.length).toBe(1)
       // The sign-out empties the session at once, and waits for the lock that the read holds.
       const signedOut = instance.signOut()
       await expect.poll(() => context!.session.get()).toBeUndefined()
-      held[index]!()
+      held[0]!()
       await signedOut
 
       return {
@@ -910,10 +904,10 @@ describe('tempoId', () => {
       }
     }
 
-    // A stored selection of another chain leaves the save to the connector, which keeps the
-    // account in memory. A stored selection of the read's chain lets `account.get` save it.
-    const other = await run({ index: 1, selection: tempoModerato.id })
-    const same = await run({ index: 0, selection: tempo.id })
+    // A stored selection of another chain keeps the account in memory. A stored selection of the
+    // read's chain saves it.
+    const other = await run({ selection: tempoModerato.id })
+    const same = await run({ selection: tempo.id })
 
     expect({ other, same }).toMatchInlineSnapshot(`
       {
@@ -4489,6 +4483,64 @@ describe('tempoId', () => {
             "0x000000000000000000000000000000000000dEaD",
             "0x000000000000000000000000000000000000dEaD",
           ],
+          "requests": [
+            "GET /v1/account Bearer access-token-0",
+          ],
+        }
+      `)
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('saves the Tempo Account that `reconnect` reads in one hold of a shared store', async () => {
+    const requests: string[] = []
+    const server = await serve((request, response) => {
+      recordRequest(requests, request)
+      return writeTempoAccount(response)
+    })
+    try {
+      const memory = Store.memory()
+      await saveSession(memory, { url: server.url })
+      // A store that processes share, such as `Store.redis`, whose lock each hold of the session takes.
+      const holds: string[] = []
+      const store = Store.from({
+        ...memory,
+        local: false,
+        lock(name, fn, options) {
+          holds.push(name)
+          return memory.lock!(name, fn, options)
+        },
+      })
+      const config = createConfig({
+        chains: [tempoLocalnet],
+        connectors: [tempoId({ clientId: 'client_1', store, url: server.url })],
+        transports: {
+          [tempoLocalnet.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+        },
+      })
+
+      await reconnect(config)
+      await expect
+        .poll(async () =>
+          Boolean(
+            (
+              (await memory.getItem(sessionKey(server.url))) as {
+                state: { session: Session.Any }
+              }
+            ).state.session.account,
+          ),
+        )
+        .toBe(true)
+      // Web Locks grant in order, so each hold that the reconnect queued ran before this one.
+      await navigator.locks.request(
+        `${sessionKey(server.url)}:exclusive`,
+        () => {},
+      )
+
+      expect({ holds: holds.length, requests }).toMatchInlineSnapshot(`
+        {
+          "holds": 1,
           "requests": [
             "GET /v1/account Bearer access-token-0",
           ],
