@@ -93,22 +93,22 @@ export function create(queues = new Map<string, Queue>()): create.ReturnType {
       next.wake?.()
       const state = next.lease?.getSnapshot()
       if (!state || machines.duration(state) >= queue.longest) return
-      if (state.context.lease < queue.longest) wakeFollowers()
+      if (state.context.lease < queue.longest) wakeWaiters(queue)
       else {
         // A live successor claims its turn in the microtask scheduled by wake(). If it
         // did not resume, let the followers observe the shorter handoff deadline.
         queueMicrotask(() => {
-          if (next.lease?.getSnapshot().matches('granted')) wakeFollowers()
+          if (next.lease?.getSnapshot().matches('granted')) wakeWaiters(queue)
         })
       }
-
-      function wakeFollowers() {
-        // Only a request that resumes and waits again needs another notification.
-        queue.longest = 0
-        for (const pending of queue.waiters) pending.wake?.()
-        queue.waiters.clear()
-      }
     }
+  }
+
+  function wakeWaiters(queue: Queue) {
+    // Only a request that resumes and waits again needs another notification.
+    queue.longest = 0
+    for (const pending of queue.waiters) pending.wake?.()
+    queue.waiters.clear()
   }
 
   return async function lock(name, fn, options) {
@@ -156,10 +156,17 @@ export function create(queues = new Map<string, Queue>()): create.ReturnType {
               lease,
               type: 'lease.renewed',
             })
+            if (turn.lease.getSnapshot().context.expiresAt >= before) return
             // The next call armed its timer for the earlier deadline, so a shorter one wakes it. A
-            // later call waits for the handoff to it, and the sweep retires an owner that expired.
-            if (turn.lease.getSnapshot().context.expiresAt < before)
-              turn.next?.wake?.()
+            // live call arms a new timer in the microtask scheduled by wake(). If it did not
+            // resume, let the later calls observe the shorter deadline.
+            const next = turn.next
+            const wake = next?.wake
+            if (!wake) return
+            wake()
+            queueMicrotask(() => {
+              if (next.wake === wake) wakeWaiters(queue)
+            })
           })
         }
         // A Worker's time is sampled per request. No waiter arms a timer beyond the full lease.

@@ -290,6 +290,51 @@ describe('create', () => {
     `)
   })
 
+  test('wakes the later calls when the next call does not resume after its owner shortens the lease', async () => {
+    const queues: NonNullable<Parameters<typeof Lock.create>[0]> = new Map()
+    const lock = Lock.create(queues)
+    const end = Promise.withResolvers<void>()
+    const calls: string[] = []
+    const first = lock(
+      'key',
+      async (_, renew) => {
+        await expect.poll(() => queues.get('key')?.waiters.size).toBe(2)
+        // The next call no longer resumes, such as a Worker request that its client dropped.
+        const next = queues.get('key')!.head!.next!
+        const resume = next.wake!
+        next.wake = () => {}
+        renew(0)
+        await end.promise
+        next.wake = resume
+        resume()
+        calls.push('first ended')
+      },
+      { lease: 60_000 },
+    )
+    const second = lock('key', () => Promise.resolve(calls.push('second')), {
+      lease: 60_000,
+    })
+    // The sweep of expired leases runs each second, later than this wait ends.
+    const third = lock('key', () => Promise.resolve(calls.push('third')), {
+      signal: AbortSignal.timeout(500),
+    })
+
+    try {
+      await third
+    } finally {
+      end.resolve()
+      await Promise.all([first, second])
+    }
+
+    expect(calls).toMatchInlineSnapshot(`
+      [
+        "third",
+        "first ended",
+        "second",
+      ]
+    `)
+  })
+
   test('rejects without a wait for a signal that already aborted', async () => {
     const lock = Lock.create()
     const controller = new AbortController()
