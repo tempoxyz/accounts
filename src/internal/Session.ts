@@ -1109,6 +1109,14 @@ export function create(options: create.Options): create.ReturnType {
     const first = joined ? undefined : hydrated
     await writes.flush().catch(() => undefined)
     const started = context().version
+    // Another context's refresh rotates the held refresh token into the session that it saved. The
+    // rotations, read beside the session, show that the drop revokes nothing, so the adoption takes
+    // no lock and reads nothing more. A sign-out drops no token, and an instance without a refresh
+    // token has none to drop.
+    const listed =
+      !options.signOut && !options.logout && context().session?.refreshToken
+        ? rotations.read()
+        : undefined
     const [read, loaded, marked] = await Promise.all([
       first && started === 0
         ? first
@@ -1216,7 +1224,7 @@ export function create(options: create.Options): create.ReturnType {
       type: 'adopt',
     })
     // A session that the first read set came from the store too, so its drop revokes it as before.
-    revokeDropped(current, { since })
+    revokeDropped(current, { read: listed, since })
     return machines.signsIn({ current: hidden ? undefined : held, session })
       ? () => runSignIn(session!)
       : undefined
@@ -1568,7 +1576,10 @@ export function create(options: create.Options): create.ReturnType {
     const session = context().session
     if (!session) return
     if (refreshToken === session.refreshToken) return
-    if (!read) return void revokeReplaced(current, since)
+    // A pending rotation names no successor, which matches a session without a refresh token, and its
+    // refresh can withdraw it unsent. So a drop for such a session reads the rotations under the lock.
+    if (!read || !session.refreshToken)
+      return void revokeReplaced(current, since)
     // Another context rotated the dropped token into the adopted session, so `revokeReplaced`
     // revokes nothing. The instance holds that session now, and a later drop of it revokes it.
     // A failed read reads them under the lock.
