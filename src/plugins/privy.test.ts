@@ -4,7 +4,7 @@
  * @module
  */
 import { Base64 } from 'ox'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, expectTypeOf, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Store from '../Store.js'
 import { privy } from './index.js'
@@ -37,6 +37,10 @@ const exchanged = {
 }
 
 describe('privy.signIn', () => {
+  test('takes no chain, since the exchange runs on the chain that the sign-in starts on', () => {
+    expectTypeOf<privy.signIn.Parameters>().not.toHaveProperty('chainId')
+  })
+
   test('sends no exchange after a sign-out that started first, and throws SupersededError', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({

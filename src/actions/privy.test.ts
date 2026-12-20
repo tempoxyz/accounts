@@ -112,6 +112,36 @@ describe('signIn', () => {
     `)
   })
 
+  test('returns the account that the request names, and none when the response does not list it, for a response that names no account', async () => {
+    const listed = setup({
+      responses: [tokens({ tempo: [tempo(other), tempo(passkeyAccount)] })],
+    })
+    const unlisted = setup({ responses: [tokens({ tempo: [tempo(other)] })] })
+
+    const [named, missing] = await Promise.all([
+      Privy.signIn(listed.auth, {
+        account: passkeyAccount,
+        identityToken: idToken,
+        skipUpgrade: true,
+      }),
+      Privy.signIn(unlisted.auth, {
+        account: passkeyAccount,
+        identityToken: idToken,
+        skipUpgrade: true,
+      }),
+    ])
+
+    expect({
+      missing: missing.account?.address,
+      named: named.account?.address,
+    }).toMatchInlineSnapshot(`
+      {
+        "missing": undefined,
+        "named": "0x00000000000000000000000000000000000000dd",
+      }
+    `)
+  })
+
   test('returns no account for a response whose list of accounts is no array, and keeps its tokens', async () => {
     const { auth, requests } = setup({
       responses: [tokens({ tempo: { address: wallet } })],

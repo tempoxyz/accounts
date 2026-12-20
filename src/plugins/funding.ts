@@ -234,9 +234,7 @@ export function funding(options: funding.Options = {}) {
                 ? (parameters.address ?? resolve(chainId))
                 : parameters.address,
               amount: parameters.amount,
-              // The page opens on the chain that the account's read names, also after a switch
-              // during the read.
-              chainId,
+              chainId: parameters.chainId,
               currency: parameters.currency,
               mode: parameters.mode ?? options.mode,
               redirectUri: parameters.redirectUri ?? options.redirectUri,
@@ -313,7 +311,7 @@ export function funding(options: funding.Options = {}) {
           await FundingActions.preload(context.config, {
             address,
             amount: parameters.amount,
-            chainId,
+            chainId: parameters.chainId,
             currency: parameters.currency,
             redirectUri,
             token: parameters.token,

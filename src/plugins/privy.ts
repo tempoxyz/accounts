@@ -141,7 +141,11 @@ export function privy() {
 
 export declare namespace privy {
   namespace signIn {
-    type Parameters = Omit<PrivyActions.signIn.Options, 'accessKey'> & {
+    // The exchange runs on the chain that the sign-in starts on, so the plugin takes no `chainId`.
+    type Parameters = Omit<
+      PrivyActions.signIn.Options,
+      'accessKey' | 'chainId'
+    > & {
       /**
        * What the access key may do, a function that returns it, or `false` for none. Absent, the
        * instance's `accessKey` applies. Needs `wallet`.

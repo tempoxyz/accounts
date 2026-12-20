@@ -269,6 +269,7 @@ export async function signIn(
         })
       const tokens = Api.tokens(body)
       const account = toAccount(body, {
+        account: options.account,
         getFn: options.getFn ?? auth.getFn,
       })
       if (resolved)
@@ -423,11 +424,11 @@ declare namespace approve {
 }
 
 /**
- * Returns the Tempo Account of the exchange's response: the account that it names, else its first
- * account. A response that names an account it does not list returns none, since its first account
- * is another one. An account that the client cannot rebuild, or a malformed list, returns none, so
- * the sign-in still sets its session, as every other sign-in does. A passkey account that the
- * wallet joined signs through `getFn`.
+ * Returns the Tempo Account of the exchange's response: the account that it names, else the
+ * account that the request names, else its first account. A named account that the response does
+ * not list returns none, since its first account is another one. An account that the client cannot
+ * rebuild, or a malformed list, returns none, so the sign-in still sets its session, as every other
+ * sign-in does. A passkey account that the wallet joined signs through `getFn`.
  */
 function toAccount(
   body: Api.TokenResponse,
@@ -435,7 +436,8 @@ function toAccount(
 ): TempoAccount | undefined {
   const { getFn } = options
   if (!Array.isArray(body.tempo)) return undefined
-  const named = typeof body.account === 'string' ? body.account : undefined
+  const named =
+    typeof body.account === 'string' ? body.account : options.account
   const listed = named
     ? body.tempo.find(
         (entry) =>
@@ -453,6 +455,8 @@ function toAccount(
 
 declare namespace toAccount {
   type Options = {
+    /** The account that the request names. Absent, the response's first account applies. */
+    account?: `0x${string}` | undefined
     /** Runs the ceremony of a passkey owner of the account. */
     getFn?: Config['getFn'] | undefined
   }
