@@ -3324,12 +3324,15 @@ describe('mpp', () => {
 
   test.each([
     // The recipient's transfer of 0.75 is the first that 0.25 does not cover.
-    { balance: 250_000n, expected: '1.25' },
+    { balance: 250_000n, expected: '1.25', splits: ['0.25', '0.5'] },
     // The transfers of 0.75 and 0.25 leave nothing for the split of 0.5.
-    { balance: 1_000_000n, expected: '0.5' },
+    { balance: 1_000_000n, expected: '0.5', splits: ['0.25', '0.5'] },
+    // The recipient's transfer of 0.5 leaves 0.25 for the first split of 0.5. Each transfer is 0.5,
+    // so the payer reads the balance.
+    { balance: 750_000n, expected: '0.75', splits: ['0.5', '0.5'] },
   ])(
-    'rejects a charge with splits that a balance of $balance does not cover with mpp.BalanceError, whose amount is what the whole charge lacks',
-    async ({ balance, expected }) => {
+    'rejects a charge with splits of $splits that a balance of $balance does not cover with mpp.BalanceError, whose amount is what the whole charge lacks',
+    async ({ balance, expected, splits }) => {
       const token = '0x20c0000000000000000000000000000000000000'
       // The node runs the transaction's transfers in order, and refuses the fill at the first one
       // that the rest of the balance does not cover, as a TIP-20 transfer does.
@@ -3337,6 +3340,12 @@ describe('mpp', () => {
         {
           // oxlint-disable-next-line typescript/require-await
           async request(request: { method: string; params?: unknown }) {
+            if (request.method === 'eth_call')
+              return encodeFunctionResult({
+                abi: Abis.tip20,
+                functionName: 'balanceOf',
+                result: balance,
+              })
             if (request.method !== 'eth_fillTransaction')
               throw new Error(`The node does not answer ${request.method}.`)
             const [tx] = request.params as [{ calls: { data: Hex.Hex }[] }]
@@ -3378,10 +3387,10 @@ describe('mpp', () => {
           currency: token,
           decimals: 6,
           recipient: recipient('aa'),
-          splits: [
-            { amount: '0.25', recipient: recipient('bb') },
-            { amount: '0.5', recipient: recipient('cc') },
-          ],
+          splits: splits.map((amount, index) => ({
+            amount,
+            recipient: recipient(['bb', 'cc'][index]!),
+          })),
         },
       })
       // oxlint-disable-next-line typescript/require-await
