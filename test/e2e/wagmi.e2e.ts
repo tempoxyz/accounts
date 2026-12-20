@@ -272,10 +272,10 @@ test.describe('wagmi', () => {
         await expect(
           page.getByRole('button', { name: 'Disconnect' }),
         ).toBeEnabled()
-        // The browser logs the revocation that failed offline.
-        expect(errors.splice(0)).toEqual([
-          expect.stringContaining('ERR_INTERNET_DISCONNECTED'),
-        ])
+        // The browser logs each load that failed offline, such as the revocation.
+        expect(new Set(errors.splice(0))).toEqual(
+          new Set(['Failed to load resource: net::ERR_INTERNET_DISCONNECTED']),
+        )
         await capture('disconnection offline')
       })
 
@@ -316,31 +316,30 @@ test.describe('wagmi', () => {
         await capture('disconnection offline')
       })
 
-      await test.step('disconnects in another tab', async () => {
-        const tab = await context.newPage()
-        await tab.goto(Web.url({ path: Apps.web.paths.wagmi }))
-        await expect(status(tab)).toHaveText('connected')
+      const second =
+        await test.step('connects another account in another tab', async () => {
+          const tab = await context.newPage()
+          await tab.goto(Web.url({ path: Apps.web.paths.wagmi }))
+          // The failed disconnection ended the stored session, which only the example's wagmi holds.
+          await expect(status(tab)).toHaveText('disconnected')
 
-        const disconnected = await Playwright.run(tab, { name: 'Disconnect' })
+          await Playwright.start(tab, { name: 'Connect' })
+          await Playwright.signIn(await Playwright.dialog(tab), {
+            code,
+            email: other,
+          })
+          const connected = await Playwright.outcome(tab, { name: 'Connect' })
 
-        expect(disconnected.state).toBe('fulfilled')
-        await expect(
-          page.getByRole('button', { name: 'Connect with Tempo' }),
-        ).toBeVisible()
-        await capture('disconnected in the other tab', tab)
-      })
-
-      await test.step('connects another account, and shows no error of the last one', async () => {
-        await page.getByRole('button', { name: 'Connect with Tempo' }).click()
-        await Playwright.signIn(await Playwright.dialog(page), {
-          code,
-          email: other,
+          expect(connected.state).toBe('fulfilled')
+          await capture('connected in the other tab', tab)
+          const address: `0x${string}` = connected.value.accounts[0]
+          return address
         })
 
-        await expect(page.getByText(/^Tempo Account 0x/)).toBeVisible()
-        await expect(page.getByText(`Tempo Account ${account}`)).toHaveCount(0)
+      await test.step('shows the other account, and no error of the last one', async () => {
+        await expect(page.getByText(`Tempo Account ${second}`)).toBeVisible()
         await expect(page.getByText(unanswered)).toHaveCount(0)
-        await capture('connected another account')
+        await capture('other account')
       })
     })
 
