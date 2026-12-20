@@ -12,6 +12,7 @@ import {
 } from 'xstate'
 import * as Broadcast from '../internal/Broadcast.js'
 import * as Clock from '../internal/Clock.js'
+import * as Lock from '../internal/Lock.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import type * as Store from '../Store.js'
 
@@ -23,8 +24,10 @@ import type * as Store from '../Store.js'
  * that share the database take each value once. `lock` holds the key `<key>:lock` with a lease of
  * 30 seconds, set to a token of the hold with `SET` and `NX`, renews the lease each 10 seconds
  * while the hold runs, until the lease ends 120 seconds after the hold starts, and releases it with
- * an `EVAL` that deletes only that token. A crashed holder's lock expires within 30 seconds, and a
- * hung holder's at about 120 seconds. `update` reads with `GET` and writes with an `EVAL` that sets
+ * an `EVAL` that deletes only that token. The holds of a key on the returned store wait in memory, so
+ * each sends one `SET`, and only a hold that waits for another process sends one each 10
+ * milliseconds. A crashed holder's lock expires within 30 seconds, and a hung holder's at about 120
+ * seconds. `update` reads with `GET` and writes with an `EVAL` that sets
  * the key only if it still holds the value read and no `lock` holds the key, and reads again otherwise. On
  * Redis Cluster, where the key and its lock occupy two hash slots, `update` writes under `lock`,
  * with the same `EVAL` on the key alone, so a holder whose lease expired overwrites no later write.
@@ -96,9 +99,25 @@ export function create(client: create.Client): Store.Store {
     return typeof value === 'string' ? StoreValue.parse(value) : undefined
   }
 
+  // The holds of a key on this store wait in memory, so each takes the lock in Redis with one
+  // attempt, and only a hold that waits for another process polls. The lease frees the queue at `holdLimit`,
+  // as the lock in Redis frees at the end of its last renewal.
+  const queue = Lock.create()
+
+  function lock<result>(
+    key: string,
+    fn: () => Promise<result>,
+    options?: Store.lock.Options,
+  ) {
+    return queue(key, () => hold(key, fn, options), {
+      lease: holdLimit,
+      signal: options?.signal,
+    })
+  }
+
   // Each replica holds its own client, so a lock in memory orders no other replica's writes, such
   // as two sign-ins of one `sid` that rewrite its logout index at once.
-  async function lock<result>(
+  async function hold<result>(
     key: string,
     fn: () => Promise<result>,
     options?: Store.lock.Options,
