@@ -47,12 +47,14 @@ export function passkey(options: passkey.Options = {}) {
     actions: (context) => {
       const { config } = context
       const getFn = options.getFn ?? config.getFn
-      // The read that runs, with the Tempo ID and the app that it reads, which concurrent calls of
-      // `available` and `prepare` for the same `url` and `clientId` share. A settled read clears it,
-      // so a later call reads the realms again.
-      let reading:
-        | { key: string; promise: Promise<boolean>; startedAt: number }
-        | undefined
+      // The reads that run, by the Tempo ID and the app that each reads. Concurrent calls of
+      // `available` and `prepare` for the same `url` and `clientId` share one, also after a call
+      // for another `url` or `clientId` between them. A settled read clears its entry, so a later
+      // call reads the realms again.
+      const reading = new Map<
+        string,
+        { promise: Promise<boolean>; startedAt: number }
+      >()
       // The last read that returned `true`, with the Tempo ID and the app that it read. The page's
       // origin stays, so a later call for the same `url` and `clientId`, such as the prepared sign-in
       // of the form after a sign-out, sends no read before its options, also after a switch to another
@@ -71,24 +73,21 @@ export function passkey(options: passkey.Options = {}) {
         // sends its own request, and a stalled read holds no later call. A read of another `url` or
         // `clientId` answers for another app, so the call sends its own request.
         const startedAt = Date.now()
-        if (
-          reading?.key === key &&
-          startedAt - reading.startedAt < sharedReadLifetime
-        )
-          return reading.promise
+        const pending = reading.get(key)
+        if (pending && startedAt - pending.startedAt < sharedReadLifetime)
+          return pending.promise
 
         const entry = {
-          key,
           promise: import('../actions/passkey.js').then((PasskeyActions) =>
             PasskeyActions.available({ ...config, clientId, url }),
           ),
           startedAt,
         }
-        reading = entry
+        reading.set(key, entry)
         // The read resolves to `false` for any failure, also a `fetch` that throws at once. The cleanup
-        // clears the entry once the read settles.
+        // clears the entry once the read settles, unless a later read of the same key replaced it.
         const clear = () => {
-          if (reading === entry) reading = undefined
+          if (reading.get(key) === entry) reading.delete(key)
         }
         void entry.promise.then((passkeys) => {
           if (passkeys) confirmed = { key, promise: entry.promise }
