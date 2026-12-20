@@ -1303,6 +1303,54 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: a hold whose lock in Redis is gone at a renewal lets the next hold of the key on the store take the lock', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    const store = Redis.create({
+      sendCommand: (args) => client.call(...(args as [string, ...string[]])),
+    })
+    const calls: string[] = []
+    const end = Promise.withResolvers<void>()
+
+    // Redis drops the lock of a hold whose `fn` stays pending, such as at an eviction.
+    const first = store.lock!('key', async () => {
+      await client.del('key:lock')
+      await end.promise
+      calls.push('first ended')
+    })
+    // The first renewal, after 10 seconds, finds the lock gone, before the lease of 30 seconds ends.
+    const second = await (async () => {
+      try {
+        return await store.lock!(
+          'key',
+          () => Promise.resolve(calls.push('second')),
+          { signal: AbortSignal.timeout(20_000) },
+        )
+      } finally {
+        end.resolve()
+        await first
+        client.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({ calls, second }).toMatchInlineSnapshot(`
+      {
+        "calls": [
+          "second",
+          "first ended",
+        ],
+        "second": 1,
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a process whose hold never settles exits once nothing else keeps it alive', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)

@@ -180,13 +180,15 @@ export function create(client: create.Client): Store.Store {
             const at = performance.now()
             const left = Math.min(lease, deadline - Date.now())
             if (left <= 0) return
-            // Only a renewal that Redis confirms during the hold renews the turn in memory, so the
-            // holds of the key on this store wait no longer than other processes. A client can
-            // return the integer reply as a string or a `bigint`.
+            // Only a renewal that Redis confirms during the hold renews the turn in memory, and one
+            // that finds the lock gone ends it, so the holds of the key on this store wait no
+            // longer than other processes. A client can return the integer reply as a string or
+            // a `bigint`.
             void send(['EVAL', renew, '1', name, token, String(left)]).then(
               (reply) => {
-                if (String(reply) !== '1') return
                 if (renewal.getSnapshot().status === 'done') return
+                if (String(reply) === '0') return options.renew(0)
+                if (String(reply) !== '1') return
                 expiry = at + left
                 options.renew(expiry - performance.now())
               },
