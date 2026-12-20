@@ -116,7 +116,7 @@ export function redirect(request: Request, options: redirect.Options = {}) {
   // proves the browser itself, so it opens a step that waits, such as a wallet upgrade, before the
   // page loads.
   const returnTo = options.returnTo ?? request.url
-  const location = url({ returnTo, url: options.url })
+  const location = url({ chain: options.chain, returnTo, url: options.url })
   // The page's own state cookie marks the sign-in that the page started, as the page's call clears
   // the signed-out mark. So the page's restore authorizes past an earlier sign-out of the app, and
   // a stale return without a hint cookie renders the page instead of a loop. Only the page's own
@@ -146,6 +146,12 @@ export function redirect(request: Request, options: redirect.Options = {}) {
 
 export declare namespace redirect {
   type Options = {
+    /**
+     * The name of the chain that the sign-in creates an account on, such as `testnet`, which the
+     * page uses. Tempo ID offers a root account on that chain the upgrade to a configurable account.
+     * Defaults to none.
+     */
+    chain?: string | undefined
     /**
      * The absolute URL that Tempo ID returns to after the sign-in, on an enabled first-party app's
      * origin. Defaults to the request's URL.
@@ -231,12 +237,19 @@ export function states(cookie: string) {
  */
 export function url(options: url.Options) {
   const value = new URL('/i/session/handoff', options.url ?? defaultUrl)
+  if (options.chain) value.searchParams.set('chain', options.chain)
   value.searchParams.set('return_to', options.returnTo)
   return value.href
 }
 
 export declare namespace url {
   type Options = {
+    /**
+     * The name of the chain that the sign-in creates an account on, such as `testnet`, which the
+     * page uses. Tempo ID offers a root account on that chain the upgrade to a configurable account.
+     * Defaults to none.
+     */
+    chain?: string | undefined
     /** The absolute URL that Tempo ID returns to after the sign-in, on an enabled first-party app's origin. */
     returnTo: string
     /** Tempo ID's URL, as `url` of `Accounts.create` names it. Defaults to `https://id.tempo.xyz`. */
@@ -247,7 +260,8 @@ export declare namespace url {
 /**
  * Returns `value` if it names the site proxy's sign-in page of a handoff that a logout started: an
  * `https` or `http` URL of a `/login` page with `handoff`, whose `return_to` is on `origin`.
- * Returns `undefined` for any other value, such as a `javascript:` URL.
+ * With `chain`, the returned URL names that chain. Returns `undefined` for any other value, such as
+ * a `javascript:` URL.
  */
 export function signInUrl(
   value: string | undefined,
@@ -268,11 +282,18 @@ export function signInUrl(
     return undefined
   const returnTo = parse(url.searchParams.get('return_to') ?? '')
   if (returnTo?.origin !== options.origin) return undefined
+
+  if (options.chain) url.searchParams.set('chain', options.chain)
   return url.href
 }
 
 export declare namespace signInUrl {
   type Options = {
+    /**
+     * The name of the chain that the sign-in creates an account on, such as `testnet`. It replaces
+     * the chain that `value` names. Without it, the URL keeps the chain of `value`, if any.
+     */
+    chain?: string | undefined
     /** The origin of the page that the sign-in returns to. */
     origin: string
   }
