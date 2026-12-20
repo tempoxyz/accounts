@@ -116,7 +116,8 @@ export async function dpop(options: dpop.Options = {}) {
     if (store.private && store.lock) {
       // A stored DPoP key never changes, so a later run, such as each run of a CLI, reads it
       // without the lock. Only a call that finds no DPoP key takes the lock, and reads again there.
-      const restored = await read(store)
+      // A read that throws before it returns a promise takes the lock too, whose `load` reads again.
+      const restored = await read(store).catch((): typeof failed => failed)
       if (restored !== failed && restored) return restored
       return await store.lock(`${key}:exclusive`, load).catch(() => load())
     }
@@ -152,15 +153,14 @@ export declare namespace dpop {
 
 /**
  * Resolves with the DPoP key that `store` holds, or `undefined` if its entry holds none. Only a
- * `private` store keeps a DPoP key as a JWK pair. Resolves with `failed` if the store refuses the
- * read, also with a `getItem` that throws before it returns a promise.
+ * `private` store keeps a DPoP key as a JWK pair. Resolves with `failed` if the store rejects the
+ * read. Rejects if `getItem` throws before it returns a promise, so the lock's `catch` runs `load`
+ * again.
  */
 async function read(
   store: Store,
 ): Promise<Dpop.Dpop | typeof failed | undefined> {
-  const stored = await (async () => await store.getItem(key))().catch(
-    () => failed,
-  )
+  const stored = await store.getItem(key).catch(() => failed)
   if (stored === failed) return failed
   if (await valid(stored)) return Dpop.from(stored as Dpop.Dpop)
   if (!store.private) return undefined

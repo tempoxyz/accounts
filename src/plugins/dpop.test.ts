@@ -247,6 +247,33 @@ describe('dpop', () => {
     }
   })
 
+  test('returns the stored DPoP key when the first read under Web Locks throws before it returns a promise', async () => {
+    const store = Store.memory()
+    // The first read throws synchronously, such as an adapter whose client is not ready yet.
+    let reads = 0
+    const unready = Store.from({
+      ...store,
+      getItem(key) {
+        reads += 1
+        if (reads === 1) throw new Error('The client is not ready.')
+        return store.getItem(key)
+      },
+    })
+
+    const first = keyOf(await dpop({ store }))
+    const second = keyOf(await dpop({ store: unready }))
+
+    expect({
+      reads,
+      same: Dpop.thumbprint(second) === Dpop.thumbprint(first),
+    }).toMatchInlineSnapshot(`
+      {
+        "reads": 2,
+        "same": true,
+      }
+    `)
+  })
+
   test('returns one DPoP key for concurrent first calls on one store', async () => {
     const store = Store.memory()
 
