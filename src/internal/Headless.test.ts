@@ -8,9 +8,11 @@ import { Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
-import { RequestError } from '../Accounts.js'
+import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
+import * as Dpop from './Dpop.js'
 import * as Headless from './Headless.js'
+import { request } from './Request.js'
 
 const ownerKey =
   '0x0123456789012345678901234567890123456789012345678901234567890123'
@@ -196,6 +198,45 @@ describe('lifetime', () => {
       {
         "expiry": 3600,
         "seconds": true,
+      }
+    `)
+  })
+})
+
+describe('post', () => {
+  test('throws SupersededError, and sends no request, for a sign-in that a change supersedes while the proof of the redemption is signed', async () => {
+    const key = await Dpop.create()
+    const requests: string[] = []
+    let signedOut = false
+    const auth = {
+      clientId: 'example',
+      // The sign-out completes once the proof of the redemption starts.
+      dpop: {
+        ...key,
+        get jwk() {
+          signedOut = true
+          return key.jwk
+        },
+      },
+      fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return Promise.resolve(Response.json({}))
+      },
+      redirectUri: 'https://app.example.com/',
+      url: 'https://id.example.com',
+    } as Config
+
+    const error = await Headless.post(auth, {
+      json: request(auth, {}),
+      superseded: () => signedOut,
+    }).catch((error: Error) => error.name)
+
+    expect({ error, requests }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.SupersededError",
+        "requests": [],
       }
     `)
   })

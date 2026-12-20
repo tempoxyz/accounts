@@ -400,11 +400,13 @@ export async function post(
   options: post.Options,
 ): Promise<post.ReturnType> {
   const { getFn, json, passkey = true, signStep = sign, superseded } = options
-  if (superseded?.()) throw new SupersededError()
   const sentAt = Date.now()
+  // The states of the page's handoffs take the session that a handoff's finish kept pending.
+  const headers = { ...(await redemption(auth)), ...Login.header(auth.url) }
+  // A change during the proof of the redemption also sends no request.
+  if (superseded?.()) throw new SupersededError()
   const response = await Api.post(auth, '/v1/authorize', {
-    // The states of the page's handoffs take the session that a handoff's finish kept pending.
-    headers: { ...(await redemption(auth)), ...Login.header(auth.url) },
+    headers,
     json: {
       ...json,
       ...(passkey && steps(json, { getFn }) ? { passkey: true } : {}),
