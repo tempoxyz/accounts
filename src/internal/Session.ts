@@ -206,6 +206,11 @@ type Message = {
   refused?: boolean | undefined
   /** Whether a sign-out saved the session, which other tabs count as a sign-out. */
   signOut: boolean
+  /**
+   * Whether an update of the sender's session saved it, such as a refresh, which signs no one in or
+   * out. Absent from tabs of earlier versions.
+   */
+  update?: boolean | undefined
 }
 
 /** How a change failed. */
@@ -437,6 +442,7 @@ export function create(options: create.Options): create.ReturnType {
         everywhere: options.everywhere,
         local: store?.local,
         logout: options.logout,
+        update: message?.update === true && !options.signOut,
       })
     )
       actor.send({ type: 'signOut.interrupt' })
@@ -511,10 +517,14 @@ export function create(options: create.Options): create.ReturnType {
                   args.event.type === 'signOut.empty')
                   ? args.event.logout
                   : undefined
+              const update =
+                args.event.type === 'set' &&
+                args.event.update === true &&
+                !!args.context.session
               writes
                 ?.save(name, args.context.session, args.context.grant.id)
                 .then(() => {
-                  broadcast({ at: Date.now(), everywhere, id, signOut })
+                  broadcast({ at: Date.now(), everywhere, id, signOut, update })
                 })
                 .catch(() => undefined)
             },
@@ -683,6 +693,7 @@ export function create(options: create.Options): create.ReturnType {
       renewing?: Session.Any | undefined
       saved?: boolean | undefined
       signIn?: boolean
+      update?: boolean | undefined
     } = {},
   ) {
     actor?.send({
@@ -692,6 +703,7 @@ export function create(options: create.Options): create.ReturnType {
       session,
       signIn: options.signIn,
       type: 'set',
+      update: options.update,
     })
   }
 
@@ -2932,6 +2944,7 @@ export function create(options: create.Options): create.ReturnType {
                 : undefined,
             saved: !!options.update && !!options.stored && !writes?.failed(),
             signIn,
+            update: !!options.update,
           })
           if (signIn) signedIn = Date.now()
           // Tempo ID issued the tokens before the commit, so only a logout from now on ends them.
@@ -5717,6 +5730,8 @@ export namespace machines {
           signIn?: boolean | undefined
           /** A change set the session. */
           type: 'set'
+          /** Whether the change updates the session's tokens or account, such as a refresh. */
+          update?: boolean | undefined
         }
       | {
           /** A run of `onSignIn` hooks settled. */
@@ -6832,13 +6847,15 @@ export namespace machines {
    * sign-out runs here, ends the follow of the sign-ins that started during that sign-out, as
    * {@link overtaken} describes. Another tab's message on a store of each tab's own with a
    * `connect`, such as `Store.memory`, changes this tab's session only when it ends the Tempo ID
-   * session, so only such a message of it does.
+   * session, so only such a message of it does. An update of another context's session, such as a
+   * refresh, signs no one in or out, so its message does not.
    */
   export function interrupts(
     options: machines.interrupts.Options,
   ): machines.interrupts.ReturnType {
-    const { connected, connects, everywhere, local, logout } = options
+    const { connected, connects, everywhere, local, logout, update } = options
     if (everywhere || logout) return true
+    if (update) return false
     return local !== true || connects !== true || connected === true
   }
 
@@ -6857,6 +6874,8 @@ export namespace machines {
       local: boolean | undefined
       /** Whether the message reports the end of the other context's logout. */
       logout: boolean | undefined
+      /** Whether an update of the other context's session saved it, such as a refresh. */
+      update?: boolean | undefined
     }
 
     type ReturnType = boolean

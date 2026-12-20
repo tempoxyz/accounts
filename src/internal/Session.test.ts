@@ -1768,6 +1768,11 @@ describe('machines.session', () => {
     const cases = [
       ['a sign-in or a sign-out on a shared store', {}, true],
       [
+        'an update, such as a refresh, on a shared store',
+        { update: true },
+        false,
+      ],
+      [
         "a sign-in or a sign-out on a local store, through the store's connect",
         { connected: true, connects: true, local: true },
         true,
@@ -4527,6 +4532,51 @@ describe('create', () => {
           "overtaken": true,
           "result": "Accounts.SupersededError",
           "session": undefined,
+        }
+      `)
+    })
+
+    test("follows that one at another instance's refresh that saves before that one empties the session", async () => {
+      const backing = Store.memory()
+      const store = holding(backing)
+      const a = create({ ...options, store: store.store })
+      const c = create({ ...options, store: backing })
+      await a.change().commit(session('held'))
+      await c.load()
+      const messages: unknown[] = []
+      backing.connect!('tempo-id:session', (message) => {
+        messages.push(message)
+      })
+
+      const release = store.hold()
+      const signOut = a.signOut()
+      const signIn = a.change({ followsSignOut: true, signIn: true })
+      await expect.poll(() => store.waiting()).toBe(1)
+      await c.change({ update: true }).commit(session('held-refreshed'))
+      // The message of the refresh reached the instances on the store.
+      await expect.poll(() => messages.length).toBe(1)
+      const interrupts = a.actor!.getSnapshot().context.interrupts
+      release()
+      await signOut
+      const overtaken = signIn.overtaken()
+      const result = await signIn.commit(session('next')).then(
+        () => 'committed',
+        (error: Error) => error.name,
+      )
+
+      expect({
+        interrupts,
+        overtaken,
+        result,
+        session: a.get()?.refreshToken,
+        status: a.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "interrupts": 1,
+          "overtaken": false,
+          "result": "committed",
+          "session": "refresh-next",
+          "status": "signedIn",
         }
       `)
     })
