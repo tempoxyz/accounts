@@ -371,6 +371,53 @@ describe('email', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('signIn sends its request on the stored chain when a chain listener throws at the load of the stored selection', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify(['http://127.0.0.1:9', 'tempo-example-web', 42431])}:chain`,
+      4217,
+    )
+    const requests: string[] = []
+    // Records each request, which then fails with a network error.
+    const record = (async (input, init) => {
+      requests.push(new URL(String(input)).pathname)
+      return fetch(input, init)
+    }) satisfies typeof fetch
+    // The listener's error reports as an uncaught exception.
+    const uncaught: unknown[] = []
+    const report = (error: unknown) => uncaught.push(error)
+    process.on('uncaughtException', report)
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: record,
+      plugins: [email()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    accounts.chain.subscribe(() => {
+      throw new Error('Listener failed.')
+    })
+
+    const error = await accounts.email
+      .signIn({ code: '123456', email: 'user@example.com' })
+      .catch((error: unknown) => error)
+    process.off('uncaughtException', report)
+
+    expect(error).toBeInstanceOf(Accounts.RequestError)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "/v1/auth/code/verify",
+      ]
+    `)
+    expect(accounts.chain.get()).toMatchInlineSnapshot(`4217`)
+    expect(uncaught).toMatchInlineSnapshot(`
+      [
+        [Error: Listener failed.],
+      ]
+    `)
+  })
+
   test("signIn reads a code in full-width or Arabic-Indic digits, as a keyboard of the user's script types it, as its ASCII digits, on a page and on a backend", async () => {
     const codes: unknown[] = []
     // Records the code of each sign-in request, which then fails with a network error.

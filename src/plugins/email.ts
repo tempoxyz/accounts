@@ -333,11 +333,10 @@ export function email(options: email.Options = {}) {
          *   otherwise. The code stays valid.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending.
-         * @throws {Error} Without client authentication, before any request, with the store's
-         *   error, when the read of the store fails, such as for a database that does not respond.
-         *   The store also holds the session, so its save would fail after Tempo ID spent the code.
-         *   The code stays valid. A stored chain selection that throws `Store.InvalidValueError`
-         *   keeps the configured chain instead.
+         * @throws {Error} Without client authentication, with the store's error, when the store's
+         *   read fails. The call throws before any request, since the session's save would fail
+         *   too, so the code stays valid. A stored chain selection that throws
+         *   `Store.InvalidValueError` keeps the configured chain.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request, so the code stays valid.
@@ -356,8 +355,8 @@ export function email(options: email.Options = {}) {
         ): Promise<email.signIn.ReturnType> {
           if (!backend) EmailCode.firstParty(config)
           // The request names the instance's chain, so the stored selection loads first. On a page,
-          // the store also holds the session, so after a failed read its save fails too, and the
-          // sign-in rejects before the request spends the code. An entry that holds no valid value
+          // the store also holds the session, so after a failed read its save fails too. The sign-in
+          // then rejects before the request spends the code. An entry that holds no valid value
           // fails its own read only, and keeps the chain. The change starts at the call, so a
           // sign-out after it overtakes it.
           const reading = context.chain.load().then(

@@ -952,6 +952,9 @@ export type Accounts<
      * waits for it too, and a page starts it at creation. `subscribe` calls `listener` at each
      * change, and returns the function that unsubscribes.
      *
+     * An error of a listener at the load of the stored selection rejects no call. It reports as an
+     * uncaught exception.
+     *
      * @example
      * ```ts
      * import { Accounts } from 'accounts'
