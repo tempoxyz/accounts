@@ -636,8 +636,8 @@ export function create<const options extends dialog.Options = {}>(
          * If the access key of the stored session expired, the call renews the session as
          * `accounts.session.get({ reauthorize: true })` does, and returns the renewed session. A
          * first-party page so shows no sign-in to a returning user. A third-party app renews
-         * nothing, and a failed renewal returns `null`. A call in a callback inside an
-         * authorization, such as a plugin's `restore` hook, renews nothing either.
+         * nothing, and a failed renewal returns `null`. A call that starts while a callback inside
+         * an authorization runs, such as a plugin's `restore` hook, renews nothing either.
          * @throws {Accounts.RequestError} With `backend`, for a failed read, such as a 503
          *   `temporarily_unavailable`, or a `server_error` for a session without its method or account.
          * @throws {DOMException} With the name `AbortError`, if a sign-in is in progress at the call
@@ -651,6 +651,10 @@ export function create<const options extends dialog.Options = {}>(
          */
         session: (async () => {
           if (backend === undefined) {
+            // A call that starts while a callback inside an authorization runs, such as a plugin's
+            // `restore` hook, can run in that callback, which the renewal waits for. A call that
+            // starts before it cannot, so only such a call waits for the renewal.
+            const nested = context.session.delegating?.() === true
             // The dialog shows a Tempo ID session, not a `local` plugin's or a guest session beside it.
             const live = await context.session.load({ expired: 'keep' })
             if (live) return Session.tempoId(live) ? live : null
@@ -662,12 +666,8 @@ export function create<const options extends dialog.Options = {}>(
             // `renewing`, and `session.get` then waits for that renewal.
             const expired = context.session.get() ?? context.session.renewing()
             const instance = instances.get(context.config)
-            // A callback inside an authorization, such as a plugin's `restore` hook, renews
-            // nothing, since the renewal waits for that authorization, which waits for the callback.
             const renews =
-              expired !== undefined &&
-              Session.tempoId(expired) &&
-              !context.session.delegating?.()
+              expired !== undefined && Session.tempoId(expired) && !nested
             const stored =
               renews && instance
                 ? await instance.session

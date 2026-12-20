@@ -413,18 +413,18 @@ export function plugin(): Dialog {
         // dialog shows a Tempo ID session, not a `local` plugin's or a guest session beside it, as
         // the loaded plugin does.
         session: async () => {
+          // A call that starts while a callback inside an authorization runs, such as a plugin's
+          // `restore` hook, can run in that callback, which the renewal waits for. A call that
+          // starts before it cannot, so only such a call waits for the renewal.
+          const nested = context.session.delegating?.() === true
           const live = await context.session.load({ expired: 'keep' })
           if (live) return Session.tempoId(live) ? live : null
           // An expired access key renews from the browser's Tempo ID session, as the loaded plugin
           // renews it, so the page shows no sign-in. A renewal in progress holds the expired
           // session in `renewing`, and `session.get` waits for it.
           const expired = context.session.get() ?? context.session.renewing()
-          // A callback inside an authorization, such as a plugin's `restore` hook, renews
-          // nothing, since the renewal waits for that authorization, which waits for the callback.
           const renews =
-            expired !== undefined &&
-            Session.tempoId(expired) &&
-            !context.session.delegating?.()
+            expired !== undefined && Session.tempoId(expired) && !nested
           const stored =
             renews && instance
               ? await instance.session

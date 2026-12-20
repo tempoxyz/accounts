@@ -210,6 +210,35 @@ describe('dialog.session', () => {
       expect(session?.accessToken).toMatchInlineSnapshot(`"access-renewed"`)
     })
 
+    test(`returns the renewed session to a call that starts before a pending \`restore\` hook of another call's renewal, with the ${instance} plugin`, async () => {
+      const gate = Promise.withResolvers<void>()
+      const entered = Promise.withResolvers<void>()
+      const { accounts } = await create({
+        clientId: `tempo-dialog-hook-${instance}`,
+        instance,
+        restore: async () => {
+          entered.resolve()
+          await gate.promise
+        },
+      })
+
+      // The renewal runs its hooks after the call starts, and the call's read of the store ends
+      // while the hook waits.
+      const renewal = accounts.session.get({ reauthorize: true })
+      const read = accounts.dialog.session()
+      await entered.promise
+      gate.resolve()
+      const sessions = await Promise.all([renewal, read])
+
+      expect(sessions.map((session) => session?.accessToken))
+        .toMatchInlineSnapshot(`
+          [
+            "access-renewed",
+            "access-renewed",
+          ]
+        `)
+    })
+
     test(`returns \`null\` in a plugin's \`restore\` hook, which the renewal around it waits for, with the ${instance} plugin`, async () => {
       let read: (() => Promise<unknown>) | undefined
       const reads: unknown[] = []
