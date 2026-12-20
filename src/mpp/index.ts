@@ -63,11 +63,16 @@ import * as Session from '../Session.js'
 import type * as Store from '../Store.js'
 
 /**
- * The Tempo Account holds less of a subscription's token than its first period costs, so no dialog
- * opens. On a page, the payer shows the deposit page first, then sends the request again, whose
- * subscription opens the dialog. Only a subscription whose request already sent a credential of
- * another payment, which cannot send again after the deposit page, rejects with this error. Outside
- * a page, and with `retry` or its `balance` off, the payer reads no balance, and never throws it.
+ * The Tempo Account holds less of a token than a payment costs.
+ *
+ * A charge throws it for the node's refusal of its transaction for the balance, with the refusal as
+ * `cause`. It throws it only where no deposit page or device code resolves the refusal, such as on a
+ * backend.
+ *
+ * A subscription throws it for the balance that the payer reads before the dialog. It throws it only
+ * for a request that already sent a credential of another payment. That request cannot send again
+ * after the deposit page. On a page, the payer shows the deposit page first, then sends the request
+ * again.
  */
 export class BalanceError extends Error {
   override readonly name = 'mpp.BalanceError'
@@ -78,7 +83,8 @@ export class BalanceError extends Error {
 
   constructor(options: BalanceError.Options) {
     super(
-      `The Tempo Account holds ${options.amount} less of the token ${options.token} than the subscription's first period costs. Deposit ${options.amount} of the token, then subscribe again.`,
+      `The Tempo Account holds ${options.amount} less of the token ${options.token} than the payment costs. Deposit ${options.amount} of the token.`,
+      options.cause === undefined ? undefined : { cause: options.cause },
     )
     this.amount = options.amount
     this.token = options.token
@@ -87,8 +93,13 @@ export class BalanceError extends Error {
 
 export declare namespace BalanceError {
   type Options = {
-    /** The amount that the account lacks, in the units of the token. */
+    /**
+     * The amount that the account lacks, in the units of the token. For a charge with splits, the
+     * amount that the whole charge lacks.
+     */
     amount: string
+    /** The node's refusal of the charge. Absent for a subscription's balance read. */
+    cause?: unknown
     /** The token's address. */
     token: Address.Address
   }
@@ -360,6 +371,19 @@ type Challenged = {
   signal: AbortSignal | undefined
 }
 
+/** A charge that the payer signs, which `charged` reads from its challenge. */
+type Charged = {
+  /** The charge's whole amount, in the token's base units. */
+  amount: bigint
+  /** The charge's currency. */
+  token: Address.Address
+  /**
+   * The amount of each transfer, in the order of the transaction's calls: the recipient's, then
+   * each split's.
+   */
+  transfers: readonly bigint[]
+}
+
 /** The turn of one request of a payer, which `viem.Registrations['turn']` returns. */
 type Turn = {
   /**
@@ -368,8 +392,10 @@ type Turn = {
    * such as another amount, receives a new credential.
    */
   challenges?: Map<string, Challenged> | undefined
-  /** The amount and token of the latest charge that the access key pays. Absent before one. */
-  charge?: { amount: bigint; token: Address.Address } | undefined
+  /**
+   * The amount, token, and transfers of the latest charge that the payer signs. Absent before one.
+   */
+  charge?: Charged | undefined
   /** The latest credential that the request sent. Absent before its signature. */
   credential?: string | undefined
   /**
@@ -853,11 +879,14 @@ export function mpp(options: mpp.Options = {}) {
           },
           {
             classify: (error) => {
-              // A spent limit that the chain refused carries the chain's error, which a page retries.
+              // A spent limit or a balance that the chain refused carries the chain's error, which a
+              // page retries.
               const failure =
                 shortfall(error) ??
                 retry.classify(
-                  error instanceof LimitError && error.cause !== undefined
+                  (error instanceof BalanceError ||
+                    error instanceof LimitError) &&
+                    error.cause !== undefined
                     ? error.cause
                     : error,
                 )
@@ -1237,6 +1266,7 @@ export function mpp(options: mpp.Options = {}) {
             account: undefined,
             address: overrides.account,
             chainId,
+            classify: retry.classify,
             fees: [],
             fetch,
             getClient,
@@ -1282,6 +1312,7 @@ export function mpp(options: mpp.Options = {}) {
             account,
             address: account.address,
             chainId: instance.config.chainId,
+            classify: retry.classify,
             fees: [],
             fetch,
             getClient,
@@ -1330,6 +1361,7 @@ export function mpp(options: mpp.Options = {}) {
             account: undefined,
             address: undefined,
             chainId,
+            classify: retry.classify,
             fees: [],
             fetch: fetch_identity,
             getClient,
@@ -1507,6 +1539,7 @@ export function mpp(options: mpp.Options = {}) {
               account,
               address: account.address,
               chainId,
+              classify: retry.classify,
               fees,
               fetch: fetch_identity,
               getClient: getClient_payer,
@@ -1549,6 +1582,7 @@ export function mpp(options: mpp.Options = {}) {
             account,
             address: account.address,
             chainId,
+            classify: retry.classify,
             fees,
             fetch: fetch_identity,
             getClient: getClient_payer,
@@ -2115,7 +2149,7 @@ export declare namespace mpp {
      * on an instance whose `device` plugin has `onCode`, through a device code, as the viem
      * plugin's `retry` describes. A request whose body
      * is a stream, or a `Request` whose body the app read, cannot send again, so its failure
-     * rejects as it is.
+     * rejects without a screen, such as with `BalanceError` for a low balance.
      *
      * Each kind shows the screen of the viem plugin's `retry`. A payment and a transaction that
      * fail for one reason share one screen. A charge and a session's deposit retry only when the
@@ -2348,8 +2382,12 @@ export declare namespace mpp {
      * @throws {MaxAmountInvalidError} For a `maxAmount` that is no decimal amount of 0 or more.
      * @throws {MaxAmountPrecisionError} For a `maxAmount` of more than 6 decimals.
      * @throws {MaxAmountRequiredError} For a charge of a guest session without `maxAmount`.
-     * @throws {BalanceError} For a subscription whose first period the Tempo Account cannot pay,
-     *   when the request cannot send again after the deposit page.
+     * @throws {BalanceError} For a charge whose transaction the node refuses for the balance of its
+     *   currency, with the refusal as `cause`, where no deposit page or device code resolves it,
+     *   such as on a backend. A refusal that names no amount, such as of the fee token, and a charge
+     *   that can swap receive the chain's own error. In `pull` mode, the endpoint's response holds
+     *   a refusal of its broadcast. For a subscription whose first period the Tempo Account cannot
+     *   pay, when the request cannot send again after the deposit page.
      * @throws {ChainError} For a subscription challenge on another chain than the payer's, before
      *   the dialog opens, and for a 402 response whose every Tempo charge is on another chain than
      *   the payer's, before the access key signs.
@@ -2449,6 +2487,10 @@ export declare namespace mpp {
      * @throws {Accounts.AccessKeyRequiredError} For a request, stream, or top-up that the chain
      *   refuses, since it holds the access key revoked, with the chain's refusal as `cause`, as
      *   for `fetch`.
+     * @throws {BalanceError} For a request, stream, or top-up whose deposit the node refuses for
+     *   the balance, with the refusal as `cause`, as for `fetch`. A stream of `sse` throws it
+     *   from its iterator for an automatic top-up. For an automatic top-up of `ws`, mppx closes
+     *   the WebSocket instead.
      * @throws {ChainError} For a session challenge on another chain than the payer's, except during `close()`.
      * @throws {RangeError} If `allowedChainIds` excludes the payer's chain.
      * @throws {TypeError} If every session offer names a malformed chain ID.
@@ -2899,6 +2941,11 @@ function create(options: {
   address: Address.Address | undefined
   autoSwap: mpp.AutoSwap | undefined
   chainId: number
+  /**
+   * Returns the failure of the node's refusal of a send, which the viem plugin's retry marks, or
+   * `undefined` for any other error.
+   */
+  classify: (error: unknown) => Retry.Failure | undefined
   clientId: string | undefined
   /**
    * The limits of the access key that pay only network fees, as `FeeAllowance.of` returns them. A
@@ -2960,6 +3007,7 @@ function create(options: {
     address,
     autoSwap,
     chainId,
+    classify,
     clientId,
     fees,
     fetch,
@@ -3305,12 +3353,13 @@ function create(options: {
       challenges.set(key, request)
       requests.set(payload.createCredential, request)
     }
-    if (!keyed || !call) return undefined
+    if (!call) return undefined
     const { intent, request } = payload.challenge
     if (intent !== 'charge' || BigInt(String(request.amount ?? 0)) === 0n)
       return undefined
+    // A guest session's root account reads the charge too, for a refusal of its balance.
     call.charge = charged(payload.challenge)
-    if (call.end) return undefined
+    if (!keyed || call.end) return undefined
     call.end = await turn(
       {
         accessKey: keyed.accessKeyAddress,
@@ -3510,11 +3559,13 @@ function create(options: {
   }
 
   /**
-   * Returns the amount and token of a charge that the access key pays from its currency. Returns
-   * `undefined` for another challenge, and for a charge that can swap, which spends another token
-   * whose limit the chain refuses, so the chain's error stands.
+   * Returns the amount, token, and transfers of a charge that the payer pays from its currency.
+   * Returns `undefined` for another challenge, and for a charge that can swap, which spends another
+   * token whose limit or balance the chain refuses, so the chain's error stands.
    */
-  function charged(challenge: Parameters<typeof check>[0]) {
+  function charged(
+    challenge: Parameters<typeof check>[0],
+  ): Charged | undefined {
     const { intent, request } = challenge
     if (intent !== 'charge') return undefined
     const swaps =
@@ -3526,11 +3577,23 @@ function create(options: {
       )?.machineTokenEnabled === true
     if (swaps) return undefined
     try {
+      const amount = BigInt(String(request.amount ?? 0))
+      // mppx sends the recipient's transfer first, for the amount that the splits leave, then the
+      // transfer of each split.
+      const splits = (
+        (
+          request.methodDetails as
+            | { splits?: readonly { amount?: unknown }[] | undefined }
+            | undefined
+        )?.splits ?? []
+      ).map((split) => BigInt(String(split.amount)))
+      const rest = splits.reduce((sum, split) => sum - split, amount)
       return {
-        amount: BigInt(String(request.amount ?? 0)),
+        amount,
         token: TempoAddress.resolve(
           String(request.currency) as TempoAddress.Address,
         ),
+        transfers: [rest, ...splits],
       }
     } catch {
       return undefined
@@ -3627,6 +3690,87 @@ function create(options: {
     return limited
   }
 
+  /**
+   * Returns {@link BalanceError} for the node's refusal of `charge` for a balance of its currency
+   * below its transfers, with the refusal as `cause`. Returns `undefined` for any other error, such
+   * as an error of the endpoint, a refusal of another token or the fee token, or one without amounts.
+   *
+   * The node names only the first transfer that the balance does not cover, with the balance before
+   * it. The transfers before it spent part of the balance, so the amount counts them.
+   *
+   * If several transfers have the refused amount, the refused one is unknown, so one read of the
+   * balance selects it. If the read selects none, such as after a failed read or a change of the
+   * balance, the first one gives the largest amount, which covers the whole charge. An abort of
+   * `options.signal` during the read rejects with its reason.
+   */
+  async function insufficient(
+    error: unknown,
+    options: {
+      charge: Charged | undefined
+      /** The signal of the charge's request. Absent for a request without one. */
+      signal?: AbortSignal | undefined
+    },
+  ) {
+    const { charge, signal } = options
+    // Only the node's refusal, which the transport marks, names the balance. An error of the
+    // endpoint, such as an MCP tool's, can hold the same revert data.
+    if (!charge || !(error instanceof Error)) return undefined
+    if (classify(error)?.kind !== 'balance') return undefined
+
+    // `InsufficientBalance(available, required, token)`. The endpoint names the currency, so only a
+    // TIP-20 token's refusal of a transfer of the charge counts. Another contract's revert data is
+    // its own.
+    if (!charge.token.toLowerCase().startsWith(Retry.tip20Prefix))
+      return undefined
+    const decoded = ExecutionError.from(error)
+    if (decoded.errorName !== 'InsufficientBalance') return undefined
+    const [available, required, token] = decoded.args ?? []
+    if (typeof available !== 'bigint' || typeof required !== 'bigint')
+      return undefined
+    if (
+      typeof token !== 'string' ||
+      !Address.validate(token, { strict: false }) ||
+      !Address.isEqual(token, charge.token)
+    )
+      return undefined
+    // The balance before the charge, for each transfer that the node can have refused: the balance
+    // at the refusal, and the transfers before it. One pass keeps the sum of the transfers before.
+    const balances: bigint[] = []
+    let before = available
+    for (const transfer of charge.transfers) {
+      if (transfer === required) balances.push(before)
+      before += transfer
+    }
+    // The Tempo Account whose balance pays the charge.
+    const owner = account?.address ?? address
+    const [first] = balances
+    if (first === undefined || available >= required || !owner) return undefined
+
+    const read =
+      balances.length === 1
+        ? undefined
+        : await Retry.abortable(
+            Actions.token
+              .getBalance(getClient({ chainId }), {
+                account: owner,
+                // A TIP-20 token holds 6 decimals, so the read asks for none.
+                decimals: 6,
+                token: charge.token,
+              })
+              .then((result) => result.amount)
+              .catch(() => undefined),
+            { signal },
+          )
+    const balance = balances.find((entry) => entry === read) ?? first
+    const amount = charge.amount - balance
+    if (amount <= 0n) return undefined
+    return new BalanceError({
+      amount: formatUnits(amount, 6),
+      cause: error,
+      token: token as Address.Address,
+    })
+  }
+
   const created: mpp.Payer = {
     async fetch(input, request) {
       // No charge makes a malformed `maxAmount` valid, so the payer refuses it before any request.
@@ -3648,6 +3792,11 @@ function create(options: {
           throw (
             elsewhere(call) ??
             (await spent(error, { charge: call.charge, mark: marks })) ??
+            (await insufficient(error, {
+              charge: call.charge,
+              // Only a request that sent no credential rejects with the reason of its abort.
+              signal: call.sent ? undefined : signal,
+            })) ??
             refusal(error)
           )
         })
@@ -3746,6 +3895,7 @@ function create(options: {
               if (signal?.aborted) throw Retry.aborted(signal)
               throw (
                 (await spent(error, { charge: current, mark: false })) ??
+                (await insufficient(error, { charge: current, signal })) ??
                 refusal(error)
               )
             })
@@ -3815,7 +3965,9 @@ function create(options: {
           },
         )
       }
-      // mppx exposes chain-policy failures as plain errors; preserve all other failures.
+      // mppx exposes chain-policy failures as plain errors; preserve all other failures. The node's
+      // refusal of a channel's deposit for the balance names what the account lacks, since the
+      // deposit is one transfer. Only the node's refusal, which the transport marks, counts.
       const refused = (error: unknown): never => {
         const requested =
           error instanceof Error &&
@@ -3825,6 +3977,13 @@ function create(options: {
             chainId,
             intent: 'session',
             requested: Number(requested),
+          })
+        const failure = classify(error)
+        if (failure?.kind === 'balance' && failure.amount && failure.token)
+          throw new BalanceError({
+            amount: failure.amount,
+            cause: error,
+            token: failure.token,
           })
         throw error
       }
@@ -4064,14 +4223,16 @@ function resendable(input: RequestInfo | URL, init?: { body?: unknown }) {
 }
 
 /**
- * Returns the balance failure of {@link BalanceError} in `error` or its causes, which names the
- * amount and token that the deposit page asks for. Returns `undefined` without it.
+ * Returns the balance failure of a subscription's {@link BalanceError} in `error` or its causes,
+ * which names the amount and token that the deposit page asks for. Returns `undefined` without it.
+ * A charge's error holds the node's refusal as `cause`, which the retry reads itself, so an error
+ * of another payer, such as the payer of the `fetch` option, opens no deposit page of this one.
  */
 function shortfall(error: unknown): Retry.Failure | undefined {
   const seen = new Set<unknown>()
   let current = error
   while (current && typeof current === 'object' && !seen.has(current)) {
-    if (current instanceof BalanceError)
+    if (current instanceof BalanceError && current.cause === undefined)
       return { amount: current.amount, kind: 'balance', token: current.token }
     seen.add(current)
     current = (current as { cause?: unknown }).cause

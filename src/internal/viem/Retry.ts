@@ -109,8 +109,11 @@ type Sent = {
  */
 export const fees = Value.from(FeeAllowance.amount, 6)
 
-/** The prefix of every TIP-20 token's address. */
-const tip20Prefix = '0x20c000000000000000000000'
+/**
+ * The prefix of every TIP-20 token's address. No contract runs at such an address, so only the
+ * token's own code reverts there.
+ */
+export const tip20Prefix = '0x20c000000000000000000000'
 
 /** The requests whose refusal means that the node took no transaction. */
 const sends = new Set([
