@@ -156,10 +156,14 @@ export function funding(options: funding.Options = {}) {
             ...(named ? { preferred: named } : {}),
           })
           if (!account) throw new SignedOutError()
+          // A sign-out, or another user's sign-in, during the read ends the call, since the account
+          // is the earlier session's.
+          const current = context.session.get()
+          if (!current || Session.subject(current) !== Session.subject(session))
+            throw new SignedOutError()
           // An unlink during the read can remove the account that the read returns, so the call
           // reads the account again for the session that the unlink left.
-          const current = context.session.get()
-          if (current && unlinksOf(current) !== unlinks) return await load()
+          if (unlinksOf(current) !== unlinks) return await load()
           // The deposit page names the instance's chain when it opens, so a switch during the read
           // reads the account on the new chain.
           if (chainId === undefined && context.config.chainId !== chain)
@@ -215,7 +219,8 @@ export function funding(options: funding.Options = {}) {
          *   session's account on the instance's chain, and without an access key on the call's
          *   chain. Sign in with an access key on the chain, or pass `address`.
          * @throws {SignedOutError} When the instance holds no session, or the read of the session's
-         *   account returns none. Sign the user in first.
+         *   account returns none, or a sign-out or another user's sign-in completes during the read.
+         *   Sign the user in first.
          * @throws {Actions.funding.BlockedError} When the browser blocks the popup, such as for a
          *   call outside a user gesture, or after an `await` in the click handler.
          * @throws {Actions.funding.OriginError} In `frame` or `popup` mode, before the page opens,
