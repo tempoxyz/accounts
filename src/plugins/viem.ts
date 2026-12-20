@@ -828,7 +828,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           if (!earlier) break
           const left = earlier.expiresAt - Date.now()
           if (left <= 0) break
-          signal?.throwIfAborted()
+          if (signal?.aborted) throw Retry.aborted(signal)
           await new Promise<void>((resolve, reject) => {
             const done = () => {
               clearTimeout(timer)
@@ -837,14 +837,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             }
             const abort = () => {
               clearTimeout(timer)
-              reject(signal?.reason)
+              reject(Retry.aborted(signal!))
             }
             const timer = setTimeout(done, left)
             signal?.addEventListener('abort', abort, { once: true })
             void earlier.ended.then(done)
           })
         }
-        signal?.throwIfAborted()
+        if (signal?.aborted) throw Retry.aborted(signal)
         let end = () => {}
         const current: Turn = {
           ended: new Promise<void>((resolve) => {
@@ -927,7 +927,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `machines.hold` describes, and at most {@link turnLimit}.
        */
       async function hold(name: string, signal?: AbortSignal) {
-        signal?.throwIfAborted()
+        if (signal?.aborted) throw Retry.aborted(signal)
         // Two instances on one store, such as two runs of a CLI on `Store.file`, replicas on
         // `Store.redis`, or the instances of a server's requests on one `Store.memory`, hold no
         // actor in common. The node accepts both fills that carry the authorization before either
@@ -956,10 +956,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // no process alive, so the timeout of the wait does, and the hold expires before it ends.
         const wait = { ...(signal && { signal }), timeout: turnLimit }
         while (!machines.free(actor.getSnapshot()))
-          await waitFor(actor, machines.free, wait).catch(() =>
-            signal?.throwIfAborted(),
-          )
-        signal?.throwIfAborted()
+          await waitFor(actor, machines.free, wait).catch(() => {
+            if (signal?.aborted) throw Retry.aborted(signal)
+          })
+        if (signal?.aborted) throw Retry.aborted(signal)
         // The transaction that held the registration registered the access key, so the fill
         // carries no authorization, and takes no hold.
         if (registeredHere.has(name)) return undefined
@@ -985,10 +985,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const ready = (snapshot: machines.hold.Snapshot) =>
           !snapshot.matches('locking') || snapshot.context.holds !== holds
         while (!ready(actor.getSnapshot()))
-          await waitFor(actor, ready, wait).catch(() =>
-            signal?.throwIfAborted(),
-          )
-        signal?.throwIfAborted()
+          await waitFor(actor, ready, wait).catch(() => {
+            if (signal?.aborted) throw Retry.aborted(signal)
+          })
+        if (signal?.aborted) throw Retry.aborted(signal)
         return {
           hold: holds,
           settle: (type: 'fill.done' | 'fill.refused') =>
@@ -1297,7 +1297,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   url: '',
                 })
               }
-              if (carried) signal?.throwIfAborted()
+              if (carried && signal?.aborted) throw Retry.aborted(signal)
               const result = await instance
                 .request(args, options)
                 // The node holds a sent transaction once the send settles, so a later fill reads the
@@ -1358,7 +1358,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   throw error
                 })
               if (held) {
-                signal?.throwIfAborted()
+                if (signal?.aborted) throw Retry.aborted(signal)
                 const key = nonceName(
                   carried!,
                   (result as { tx?: Nonced } | undefined)?.tx ?? {},
@@ -2445,7 +2445,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // sign-in waits for no round trip. One without an answer is sent again at the next sign-out.
           if (revoke && renewed)
             context.session.discard(SignIn.toSession(renewed))
-          if (action === 'abort') throw signal?.reason
+          if (action === 'abort') throw Retry.aborted(signal!)
           if (action === 'supersede') {
             if (renewed) await end(renewed)
             else await renewal?.check().catch(() => undefined)
@@ -3805,7 +3805,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       ): Promise<{ transaction: `0x${string}` } | undefined> {
         const { account, again, raises, sponsored, transfer } = options
         const { chainId, memo, session, signal, to } = payment
-        signal?.throwIfAborted()
+        if (signal?.aborted) throw Retry.aborted(signal)
         // The session that the transfer starts with, whose user and account send it.
         const started = context.session.get()
         // A fixed session's client signs for one request, and a signal ends the deposit page of one
