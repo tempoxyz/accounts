@@ -138,6 +138,11 @@ function Steps() {
         </DemoButton>
       </DemoStep>
       <DemoStep
+        detail={
+          disconnect.error && (
+            <span role="alert">{message(disconnect.error)}</span>
+          )
+        }
         label="Disconnect, which signs the user out."
         number={3}
         state={send.data ? 'active' : 'idle'}

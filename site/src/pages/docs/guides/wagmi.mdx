@@ -215,7 +215,7 @@ export function App() {
 
 ### Disconnect
 
-`disconnect.mutate` signs the user out of the app with <SourceLink name="signOut" path="src/Accounts.ts">`accounts.signOut`</SourceLink>. If the instance already signed out, the connector emits no second disconnect event for its own config. If several configs reuse one connector object, cleanup can emit again for a listener that may belong to another config.
+`disconnect.mutate` signs the user out of the app with <SourceLink name="signOut" path="src/Accounts.ts">`accounts.signOut`</SourceLink>. If the revocation receives no answer, such as offline, the mutation fails and wagmi stays connected. Show `disconnect.error`, so the user disconnects again. If the instance already signed out, the connector emits no second disconnect event for its own config. If several configs reuse one connector object, cleanup can emit again for a listener that may belong to another config.
 
 ```tsx [Disconnect.tsx]
 import { useDisconnect } from 'wagmi'
@@ -224,12 +224,16 @@ export function Disconnect() {
   const disconnect = useDisconnect()
 
   return (
-    <button
-      onClick={() => disconnect.mutate()} // [!code hl]
-      type="button"
-    >
-      Disconnect
-    </button>
+    <>
+      <button
+        disabled={disconnect.isPending}
+        onClick={() => disconnect.mutate()} // [!code hl]
+        type="button"
+      >
+        Disconnect
+      </button>
+      <p role="status">{disconnect.error?.message}</p>
+    </>
   )
 }
 ```

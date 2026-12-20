@@ -52,9 +52,15 @@ export function App() {
           ? `Sent in ${send.data.receipt.transactionHash}.`
           : send.error?.message}
       </p>
-      <button onClick={() => disconnect.mutate()} type="button">
+      <button
+        disabled={disconnect.isPending}
+        onClick={() => disconnect.mutate()}
+        type="button"
+      >
         Disconnect
       </button>
+      {/* A revocation without an answer, such as offline, keeps wagmi connected, so the user retries. */}
+      <p role="status">{disconnect.error?.message}</p>
     </main>
   )
 }

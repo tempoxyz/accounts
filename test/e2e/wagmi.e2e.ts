@@ -245,6 +245,48 @@ test.describe('wagmi', () => {
       })
     })
 
+    test('shows the error of a disconnection without an answer in the wagmi example, and disconnects at the retry', async ({
+      capture,
+      code,
+      email,
+      errors,
+      page,
+    }) => {
+      const account = await connect(page, { capture, code, email, fund: false })
+      const revoke = `${TempoId.url}/oauth2/revoke`
+
+      await test.step('shows the error of the disconnection, and stays connected', async () => {
+        await page.goto(Web.url({ example: '1', path: Apps.web.paths.wagmi }))
+        await expect(page.getByText(`Tempo Account ${account}`)).toBeVisible()
+        await page.route(revoke, (route) => route.abort('internetdisconnected'))
+
+        await page.getByRole('button', { name: 'Disconnect' }).click()
+
+        await expect(
+          page.getByText(
+            'The revocation received no response. Check the connection, and sign out again.',
+          ),
+        ).toBeVisible()
+        await expect(page.getByText(`Tempo Account ${account}`)).toBeVisible()
+        // The browser logs the aborted revocation.
+        expect(errors.splice(0)).toEqual([
+          expect.stringContaining('ERR_INTERNET_DISCONNECTED'),
+        ])
+        await capture('disconnection without an answer')
+      })
+
+      await test.step('disconnects at the retry', async () => {
+        await page.unroute(revoke)
+
+        await page.getByRole('button', { name: 'Disconnect' }).click()
+
+        await expect(
+          page.getByRole('button', { name: 'Connect with Tempo' }),
+        ).toBeVisible()
+        await capture('disconnected at the retry')
+      })
+    })
+
     test('connects again after a reload with no sign-in, and ends the session at a disconnection', async ({
       capture,
       code,
