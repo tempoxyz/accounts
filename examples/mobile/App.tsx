@@ -5,7 +5,7 @@
  */
 import { expo } from 'accounts/expo'
 import { Accounts } from 'accounts/lite'
-import { viem } from 'accounts/plugins'
+import { viem } from 'accounts/plugins/viem'
 import { react } from 'accounts/react'
 import * as React from 'react'
 import { Button, SafeAreaView, Text } from 'react-native'

@@ -52,6 +52,16 @@ import { device } from './device.js'
 import { machines, viem } from './viem.js'
 
 describe('viem', () => {
+  test('exports no key of its settings, which `accounts/plugins/viem` would publish with each export of the module', async () => {
+    const module = await import('./viem.js')
+
+    const keys = Object.entries(module)
+      .filter(([, value]) => typeof value === 'symbol')
+      .map(([key]) => key)
+
+    expect(keys).toMatchInlineSnapshot(`[]`)
+  })
+
   test('rejects a transaction with AccountChangedError when the session changes to another account during its fill', async () => {
     const store = Store.memory()
     const owners = {

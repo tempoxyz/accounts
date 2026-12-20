@@ -69,7 +69,7 @@ The [`mobile`](https://github.com/tempoxyz/accounts/tree/main/examples/mobile) e
 
 <SourceLink name="expo" path="src/plugins/expo.ts">`expo`</SourceLink> returns two plugins. The first sets the instance's store to the secure store, and its <SourceLink name="expo.redirectUri" path="src/plugins/expo.ts">`redirectUri`</SourceLink> on the app's scheme. The second is the <SourceLink name="redirect" path="src/plugins/redirect.ts">`redirect`</SourceLink> plugin, whose sign-in opens the sheet.
 
-Metro puts each dynamic import in the one bundle of the app. The default plugins of the root entry would add about 400 kB of minified code, so the snippet imports from the lite entry.
+Metro puts each dynamic import in the one bundle of the app. The default plugins of the root entry would add about 400 kB of minified code, so the snippet imports from the lite entry. Metro also bundles each plugin that `accounts/plugins` exports, so an app imports each plugin from its own entry, such as `accounts/plugins/viem`.
 
 ```ts [tempo.config.ts]
 import { expo } from 'accounts/expo'
@@ -258,7 +258,7 @@ React Native's default `fetch` can follow redirects even with `redirect: 'manual
 
 ```ts
 import { Accounts } from 'accounts/lite'
-import { passkey } from 'accounts/plugins'
+import { passkey } from 'accounts/plugins/passkey'
 import { attest, getFn, store, transport } from './ios.js'
 
 const accounts = Accounts.create({
@@ -506,7 +506,7 @@ An app without Expo passes <SourceLink name="redirect" path="src/plugins/redirec
 
 ```ts [tempo.config.ts]
 import { Accounts, Store } from 'accounts/lite'
-import { redirect } from 'accounts/plugins'
+import { redirect } from 'accounts/plugins/redirect'
 import { keychain, openAuthSession } from './native.js'
 
 export const accounts = Accounts.create({

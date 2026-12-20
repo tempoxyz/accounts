@@ -359,12 +359,15 @@ describe('examples/mobile', () => {
 
   test('bundles none of the default plugins of the root entry, since Metro holds each dynamic import in the one bundle of the app', async () => {
     // Metro bundles an app in one file, with the `react-native` condition, and loads no chunk on
-    // demand, so a module that a dynamic import reaches adds to each launch.
+    // demand, so a module that a dynamic import reaches adds to each launch. Metro removes no unused
+    // export and reads no `sideEffects`, so each module that an import reaches adds to the bundle,
+    // also each plugin that an entry re-exports.
     const { metafile } = await Esbuild.build({
       bundle: true,
       conditions: ['src', 'react-native'],
       entryPoints: [Path.join(root, 'App.tsx')],
       format: 'esm',
+      ignoreAnnotations: true,
       jsx: 'automatic',
       logLevel: 'silent',
       metafile: true,
@@ -383,10 +386,11 @@ describe('examples/mobile', () => {
             ),
         },
       ],
+      treeShaking: false,
       write: false,
     })
 
-    // A module that tree-shaking drops holds no bytes of the output.
+    // A module that the bundle reaches holds bytes of the output.
     const modules = Object.values(metafile.outputs)
       .flatMap((output) =>
         Object.entries(output.inputs)
@@ -403,6 +407,79 @@ describe('examples/mobile', () => {
 
     expect(modules).toMatchInlineSnapshot(`[]`)
   }, 20_000)
+
+  test("installs `crypto.getRandomValues` before each plugin's own entry loads, which an app can import before any other entry", async () => {
+    // React Native holds no `crypto` until `react-native-get-random-values` installs it, and
+    // `@noble/hashes` reads `globalThis.crypto` once, as it loads. So each entry that Metro reads
+    // through the `react-native` condition installs it before it loads `ox`.
+    const manifest = JSON.parse(
+      Fs.readFileSync(Path.join(examples, '../package.json'), 'utf8'),
+    ) as { exports: Record<string, unknown> }
+    const entries = Object.keys(manifest.exports).filter((entry) =>
+      /^\.\/plugins\/[a-z]+$/.test(entry),
+    )
+
+    const failures: Record<string, string> = {}
+    for (const entry of entries) {
+      // Metro reads the `react-native` condition and no `node` one, so `@noble/hashes` reads
+      // `globalThis.crypto` in place of `node:crypto`.
+      const output = await Esbuild.build({
+        bundle: true,
+        conditions: ['react-native'],
+        external: ['node:*'],
+        format: 'esm',
+        ignoreAnnotations: true,
+        logLevel: 'silent',
+        mainFields: ['react-native', 'module', 'main'],
+        platform: 'neutral',
+        plugins: [
+          {
+            name: 'device',
+            setup(build) {
+              build.onResolve(
+                { filter: /^react-native-get-random-values$/ },
+                (args) => ({ namespace: 'device', path: args.path }),
+              )
+              build.onLoad({ filter: /.*/, namespace: 'device' }, () => ({
+                contents:
+                  "import { webcrypto } from 'node:crypto'\nglobalThis.crypto = { getRandomValues: (array) => webcrypto.getRandomValues(array) }",
+                loader: 'js',
+              }))
+            },
+          },
+        ],
+        stdin: {
+          contents: [
+            `import 'accounts/${entry.slice(2)}'`,
+            "import { Secp256k1 } from 'ox'",
+            'Secp256k1.randomPrivateKey()',
+          ].join('\n'),
+          loader: 'ts',
+          resolveDir: Path.join(examples, '..'),
+        },
+        treeShaking: false,
+        write: false,
+      })
+
+      // React Native's global scope, which holds no `crypto`.
+      const result = ChildProcess.spawnSync(
+        process.execPath,
+        ['--input-type=module'],
+        {
+          encoding: 'utf8',
+          input: `delete globalThis.crypto\n${output.outputFiles[0]!.text}`,
+          timeout: 10_000,
+        },
+      )
+      if (result.error) throw result.error
+      if (result.status !== 0)
+        failures[entry] =
+          /Error: (.*)/.exec(result.stderr)?.[1] ?? result.stderr
+    }
+
+    expect(entries.length).toBe(13)
+    expect(failures).toMatchInlineSnapshot(`{}`)
+  }, 120_000)
 })
 
 describe('examples/wagmi', () => {

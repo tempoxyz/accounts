@@ -9,8 +9,9 @@ import type * as Accounts from '../Accounts.js'
 import * as AccessToken from '../AccessToken.js'
 import type * as Handler from '../internal/Handler.js'
 import * as RelayHandler from '../internal/handlers/Relay.js'
+import { settings } from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
-import { settings, viem } from './viem.js'
+import { viem } from './viem.js'
 
 /**
  * Returns the plugin of the app's relay route, which adds `accounts.relay`: a handler of the Fetch

@@ -56,8 +56,9 @@ import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
 import * as Signer from '../internal/Signer.js'
 import type * as SignIn from '../internal/SignIn.js'
+import { pluginOptions, settings } from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
-import { pluginOptions, settings, viem } from '../plugins/viem.js'
+import { viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
 
 /**
