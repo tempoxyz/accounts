@@ -508,7 +508,13 @@ describe('BackendSessions.create', () => {
       ),
     )
     const now = Date.now()
+    await own!.issue({
+      challenge: { expiresAt: now + 600_000, message: 'message' },
+      id: 'session_1',
+    })
+    await own!.take({ id: 'session_1' })
     const { id } = await own!.save({
+      id: 'session_1',
       session: {
         address: '0x0000000000000000000000000000000000000001',
         chainId: 42431,
@@ -759,6 +765,98 @@ describe('BackendSessions.create', () => {
         ],
       }
     `)
+  })
+
+  test('stores a SIWE session only after the take of its challenge in the same process, before the challenge expires', async () => {
+    const store = Store.memory()
+    const config = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    }).config
+    // The second instance has operations of its own, as another process or a new Durable Object has.
+    const [own, other] = [
+      BackendSessions.create(config, { store }),
+      BackendSessions.create(config, { store }),
+    ]
+    const ids = ['session_1', 'session_2', 'session_3']
+    const now = Date.now()
+    const expiresAt = {
+      session_1: now + 600_000,
+      session_2: now + 600_000,
+      session_3: now + 200,
+    }
+    const session = {
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 42431,
+      expiresAt: now + 3_600_000,
+      issuedAt: now,
+      message: 'message',
+      method: 'siwe',
+    } as const
+    await Promise.all(
+      ids.map((id) =>
+        own!.issue({
+          challenge: {
+            expiresAt: expiresAt[id as keyof typeof expiresAt],
+            message: 'message',
+          },
+          id,
+        }),
+      ),
+    )
+    await Promise.all(ids.map((id) => own!.take({ id })))
+    await expect.poll(() => Date.now() > expiresAt.session_3).toBe(true)
+
+    // The other process saves the first sign-in. The second saves in time, and the third after its challenge expired.
+    const saves = await Promise.all(
+      [other!, own!, own!].map((sessions, index) =>
+        sessions.save({ id: ids[index]!, session }).then(
+          (saved) => saved.id,
+          (error: Error) => error.name,
+        ),
+      ),
+    )
+
+    expect(saves).toMatchInlineSnapshot(`
+      [
+        "Accounts.PendingNotFoundError",
+        "session_2",
+        "Accounts.PendingNotFoundError",
+      ]
+    `)
+  })
+
+  test('stores a Tempo ID session under an ID whose SIWE sign-in an end ended', async () => {
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        url: 'http://127.0.0.1:9',
+      }).config,
+      { store: Store.memory() },
+    )
+    await sessions.issue({
+      challenge: { expiresAt: Date.now() + 600_000, message: 'message' },
+      id: 'session_1',
+    })
+    await sessions.take({ id: 'session_1' })
+    await sessions.end({ id: 'session_1' })
+
+    const saved = await sessions
+      .save({
+        id: 'session_1',
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      })
+      .then(
+        (saved) => saved.id,
+        (error: Error) => error.name,
+      )
+
+    expect(saved).toMatchInlineSnapshot(`"session_1"`)
   })
 })
 

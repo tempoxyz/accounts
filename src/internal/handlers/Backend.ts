@@ -1296,8 +1296,8 @@ export function create(options: create.Options): create.ReturnType {
    * no callback or SIWE verification of a sign-in that started before the sign-out signs the browser
    * in again.
    *
-   * If a revocation or the store fails for any session that the route ends, the route answers 503
-   * `temporarily_unavailable`. It deletes the cookies anyway.
+   * If a revocation or the store fails for any session or SIWE challenge that the route ends, the
+   * route answers 503 `temporarily_unavailable`. It deletes the cookies anyway.
    */
   async function logout(request: Request) {
     const cookie = BackendCookie.get(request, {
@@ -1373,6 +1373,15 @@ export function create(options: create.Options): create.ReturnType {
         return false
       }
     }
+    // A custom adapter's synchronous throw fails the take as a rejection does, so the cookies go.
+    const take = async (session: string) => {
+      try {
+        await operations.take({ id: session })
+        return true
+      } catch {
+        return false
+      }
+    }
     const ended = await Promise.all([
       ...Array.from(ids, close),
       // The end of the challenge's ID follows its take, also where each reaches the store in its own
@@ -1381,10 +1390,7 @@ export function create(options: create.Options): create.ReturnType {
       ...(challenge
         ? [
             (async () => {
-              const taken = await operations.take({ id: challenge }).then(
-                () => true,
-                () => false,
-              )
+              const taken = await take(challenge)
               return (await close(challenge)) && taken
             })(),
           ]

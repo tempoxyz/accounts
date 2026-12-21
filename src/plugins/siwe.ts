@@ -650,10 +650,11 @@ function server(options: siwe.Options) {
          * Spends the challenge first, so it verifies once, also when a check fails. The session
          * lasts `lifetime`. It does not end the session that the browser held before, which
          * `POST /auth/siwe/verify` does. An `end` of `id` after `complete` spends the challenge,
-         * such as at `POST /auth/logout`, ends the sign-in, so it stores no session.
+         * such as at `POST /auth/logout`, ends the sign-in, so it stores no session. The `end` must
+         * reach the process of `complete`, as the session affinity of `backend` provides.
          * @throws {InvalidError} For a sign-in that does not verify, with the `reason` `challenge`,
          *   `message`, or `signer`. With the `reason` `challenge` also for a sign-in that an `end`
-         *   of `id` ended.
+         *   of `id` ended, or whose challenge expired before the save of its session.
          *
          * @example
          * ```ts

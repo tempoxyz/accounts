@@ -2667,6 +2667,163 @@ describe('fetch with siwe', () => {
     `)
   })
 
+  test('POST /logout answers 503, and deletes the cookies, when the read of the SIWE challenge that its take joins fails', async () => {
+    const joined = Promise.withResolvers<void>()
+    const read = Promise.withResolvers<void>()
+    const reading = Promise.withResolvers<void>()
+    const memory = Store.memory()
+    // The store refuses the read of each challenge, once `read` resolves.
+    const store = Store.from({
+      ...memory,
+      async takeItem(key) {
+        if (!key.startsWith('tempo-id:challenge:')) return memory.takeItem!(key)
+        reading.resolve()
+        await read.promise
+        throw new Error('Refused read.')
+      },
+    })
+    let takes = 0
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: origin,
+      handler: { basePath: '/accounts' },
+      plugins: [
+        backend({
+          sessions: () => {
+            const sessions = BackendSessions.create(
+              Accounts.from({ clientId: origin, url: 'http://127.0.0.1:9' }),
+              { store },
+            )
+            // The second take, the sign-out's, resolves `joined` once it joined the first.
+            return {
+              ...sessions,
+              take(options) {
+                const taken = sessions.take(options)
+                if (takes++ === 1) joined.resolve()
+                return taken
+              },
+            }
+          },
+        }),
+        siwe(),
+        viem({ transport: transport() }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const account = privateKeyToAccount(generatePrivateKey())
+    const challenge = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/siwe/challenge`, {
+        headers: { origin },
+        method: 'POST',
+      }),
+    )
+    const { message } = (await challenge.json()) as { message: string }
+
+    const verifying = accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/siwe/verify`, {
+        body: JSON.stringify({
+          address: account.address,
+          message,
+          signature: await account.signMessage({ message }),
+        }),
+        headers: { cookie: cookies(challenge), origin },
+        method: 'POST',
+      }),
+    )
+    await reading.promise
+    const logout = accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/logout`, {
+        headers: { cookie: cookies(challenge), origin },
+        method: 'POST',
+      }),
+    )
+    await joined.promise
+    read.resolve()
+    // The verification's own take fails too, and its route throws the store's error.
+    const [signedOut, verify] = await Promise.all([
+      logout,
+      verifying.then(
+        (response) => response.status,
+        (error: Error) => error.message,
+      ),
+    ])
+
+    expect({
+      cookies: signedOut.headers.getSetCookie(),
+      logout: signedOut.status,
+      verify,
+    }).toMatchInlineSnapshot(`
+      {
+        "cookies": [
+          "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+          "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
+          "__Host-tempo-id.siwe=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        ],
+        "logout": 503,
+        "verify": "Refused read.",
+      }
+    `)
+  })
+
+  test('POST /logout answers 503, and deletes the cookies, when the take of a custom sessions adapter throws synchronously', async () => {
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: origin,
+      handler: { basePath: '/accounts' },
+      plugins: [
+        backend({
+          sessions: () => {
+            const sessions = BackendSessions.create(
+              Accounts.from({ clientId: origin, url: 'http://127.0.0.1:9' }),
+              { store: Store.memory() },
+            )
+            // The take throws before it returns a promise.
+            return {
+              ...sessions,
+              take() {
+                throw new Error('Refused read.')
+              },
+            }
+          },
+        }),
+        siwe(),
+        viem({ transport: transport() }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const challenge = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/siwe/challenge`, {
+        headers: { origin },
+        method: 'POST',
+      }),
+    )
+
+    const logout = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/logout`, {
+        headers: { cookie: cookies(challenge), origin },
+        method: 'POST',
+      }),
+    )
+
+    expect({
+      body: await logout.json(),
+      cookies: logout.headers.getSetCookie(),
+      status: logout.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "body": {
+          "error": "temporarily_unavailable",
+        },
+        "cookies": [
+          "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+          "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
+          "__Host-tempo-id.siwe=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        ],
+        "status": 503,
+      }
+    `)
+  })
+
   test('POST /siwe/verify sets the session cookie until the session expires, so the browser keeps it after a restart', async () => {
     const accounts = siweInstance()
     const account = privateKeyToAccount(generatePrivateKey())
