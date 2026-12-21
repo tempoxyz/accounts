@@ -2914,4 +2914,107 @@ describe('passkey', () => {
       ]
     `)
   })
+
+  test('signIn throws AbortError, and sends no request, while a passkey prompt of the instance runs, such as at a second click, and runs once an abort ends an autofill prompt', async () => {
+    const log: string[] = []
+    // The browser runs one ceremony at a time, and refuses another while one runs.
+    let close: (() => void) | undefined
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        const { pathname } = new URL(
+          input instanceof Request ? input.url : input,
+        )
+        log.push(`${init?.method ?? 'GET'} ${pathname}`)
+        return Promise.resolve(
+          Response.json({
+            options: Authentication.serializeOptions(
+              Authentication.getOptions({
+                challenge: '0x01',
+                rpId: 'example.com',
+              }),
+            ),
+          }),
+        )
+      },
+      plugins: [
+        passkey({
+          getFn: async (parameters) => {
+            log.push('prompt')
+            if (close)
+              throw new DOMException(
+                'A request is already pending.',
+                'OperationError',
+              )
+            const { signal } = parameters as { signal?: AbortSignal }
+            await new Promise<void>((resolve) => {
+              close = resolve
+              signal?.addEventListener('abort', () => resolve(), {
+                once: true,
+              })
+            })
+            close = undefined
+            throw new DOMException(
+              'The user closed the prompt.',
+              'NotAllowedError',
+            )
+          },
+        }),
+      ],
+      store: Store.memory(),
+      url: 'https://id.example.com',
+    })
+    const settled = (promise: Promise<unknown>) =>
+      promise.then(
+        () => 'signedIn',
+        (error: Error) => `${error.name}: ${error.message}`,
+      )
+
+    const prompts = () => log.filter((entry) => entry === 'prompt').length
+
+    const first = settled(accounts.passkey.signIn({ accessKey: false }))
+    await expect.poll(prompts).toBe(1)
+    const second = await settled(accounts.passkey.signIn({ accessKey: false }))
+    close!()
+    await first
+    // The autofill sign-in waits for the user's input, so the button aborts it before its own.
+    const controller = new AbortController()
+    const autofill = settled(
+      accounts.passkey.signIn({
+        accessKey: false,
+        mediation: 'conditional',
+        signal: controller.signal,
+      }),
+    )
+    const shown = prompts()
+    await expect.poll(prompts).toBe(shown + 1)
+    controller.abort()
+    const button = settled(accounts.passkey.signIn({ accessKey: false }))
+    await expect.poll(prompts).toBe(shown + 2)
+    close!()
+
+    expect({
+      autofill: await autofill,
+      button: await button,
+      first: await first,
+      log,
+      second,
+    }).toMatchInlineSnapshot(`
+      {
+        "autofill": "AbortError: This operation was aborted",
+        "button": "AbortError: The user closed the passkey prompt.",
+        "first": "AbortError: The user closed the passkey prompt.",
+        "log": [
+          "POST /v1/auth/passkey/options",
+          "prompt",
+          "POST /v1/auth/passkey/options",
+          "prompt",
+          "POST /v1/auth/passkey/options",
+          "prompt",
+        ],
+        "second": "AbortError: Another passkey prompt is pending on the page. Complete or close it, then try again.",
+      }
+    `)
+  })
 })

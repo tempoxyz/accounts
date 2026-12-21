@@ -67,6 +67,10 @@ export function passkey(options: passkey.Options = {}) {
       // `url` or `clientId` and back. Only a `true` for another key replaces it. `false` also follows
       // a failed read, so each later call reads again.
       let confirmed: { key: string; promise: Promise<boolean> } | undefined
+      // The ceremony of the instance's prompt that runs, other than an autofill one. The browser runs
+      // one ceremony at a time, so `signIn` throws before its options request while it runs. An
+      // abort of the prompt clears it at once, so a sign-in right after the abort runs.
+      let prompting: object | undefined
 
       // Returns the read of `GET /v1/realms` that returned `true`, the read that runs, or starts one.
       function read(): Promise<boolean> {
@@ -112,11 +116,15 @@ export function passkey(options: passkey.Options = {}) {
       // signatures, which no later sign-out refuses.
       function ceremony(
         change: ReturnType<Plugin.Context['session']['change']>,
-        signal?: AbortSignal,
+        options: {
+          mediation?: passkey.signIn.Parameters['mediation']
+          signal?: AbortSignal | undefined
+        } = {},
       ): {
         getFn: NonNullable<passkey.Options['getFn']>
         settle: () => void
       } {
+        const { mediation, signal } = options
         let call: 'account' | 'assertion' | 'signIn' = 'assertion'
         const run: NonNullable<passkey.Options['getFn']> = async (
           parameters,
@@ -132,23 +140,37 @@ export function passkey(options: passkey.Options = {}) {
             throw new Error('The sign-in was aborted.')
           const request =
             checked && signal ? { ...parameters, signal } : parameters
-          const pending = getFn
-            ? getFn(request)
-            : navigator.credentials.get(request as never)
+          // An autofill prompt waits for the user's input, and the browser cancels it for another.
+          if (checked && mediation !== 'conditional') prompting = run
+          // The executor turns a `getFn` that throws at once into a rejection, so `finally` clears
+          // `prompting`.
+          const pending = new Promise((resolve) =>
+            resolve(
+              getFn
+                ? getFn(request)
+                : navigator.credentials.get(request as never),
+            ),
+          )
           // A `getFn` can ignore `signal`, so the abort ends the ceremony itself, and an assertion
           // that arrives after the abort is never sent.
           let abort: (() => void) | undefined
-          const credential = await (checked && signal
-            ? Promise.race([
-                pending,
-                new Promise<never>((_, reject) => {
-                  abort = () => reject(new Error('The sign-in was aborted.'))
-                  signal.addEventListener('abort', abort, { once: true })
-                }),
-              ]).finally(() => {
-                if (abort) signal.removeEventListener('abort', abort)
-              })
-            : pending)
+          const credential = await (
+            checked && signal
+              ? Promise.race([
+                  pending,
+                  new Promise<never>((_, reject) => {
+                    abort = () => {
+                      if (prompting === run) prompting = undefined
+                      reject(new Error('The sign-in was aborted.'))
+                    }
+                    signal.addEventListener('abort', abort, { once: true })
+                  }),
+                ])
+              : pending
+          ).finally(() => {
+            if (abort) signal?.removeEventListener('abort', abort)
+            if (prompting === run) prompting = undefined
+          })
           if (checked && signal?.aborted)
             throw new Error('The sign-in was aborted.')
           if (signingIn && change.overtaken())
@@ -642,7 +664,9 @@ export function passkey(options: passkey.Options = {}) {
                   // The realms read of the handle answered already, so the new options need none.
                   prepared = request(prepared.available, next)
                 const handle = await prepared.handle
-                const signing = ceremony(change)
+                const signing = ceremony(change, {
+                  mediation: parameters.mediation,
+                })
                 let call: 'account' | 'assertion' = 'assertion'
                 const result = await handle
                   .signIn({
@@ -749,7 +773,8 @@ export function passkey(options: passkey.Options = {}) {
          *   that cause.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out, or when another passkey prompt of the page is pending, such as at a
-         *   second click. That prompt continues. The session does not change. This also applies to
+         *   second click. That prompt continues. The session does not change. While a prompt of
+         *   the instance runs, other than an autofill one, the call sends no request. This also applies to
          *   the prompt that signs the access key with the passkey of the sign-in, unless the
          *   session holds another user.
          * @throws {Error} With the reason of `signal`, or an `AbortError` where the signal has no
@@ -796,6 +821,14 @@ export function passkey(options: passkey.Options = {}) {
                   name: 'AbortError',
                 })
           if (signal?.aborted) throw reason()
+          // The browser would refuse the prompt after the options request, so the call sends none.
+          if (prompting)
+            throw Object.assign(
+              new Error(
+                'Another passkey prompt is pending on the page. Complete or close it, then try again.',
+              ),
+              { name: 'AbortError' },
+            )
           // The request names the instance's chain, so the stored selection loads first. The store
           // also holds the session, so after a failed read its save fails too, and the sign-in
           // rejects before the passkey prompt. An entry that holds no valid value fails its own read
@@ -888,7 +921,10 @@ export function passkey(options: passkey.Options = {}) {
                 },
               }
             : config
-          const signing = ceremony(change, signal)
+          const signing = ceremony(change, {
+            mediation: parameters.mediation,
+            signal,
+          })
           const result = await PasskeyActions.signIn(requestConfig, {
             accessKey: SignIn.accessKey(context, parameters.accessKey, {
               account: parameters.account,
