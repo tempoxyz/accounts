@@ -4,6 +4,7 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Base64 } from 'ox'
@@ -11,6 +12,7 @@ import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
+import * as WorkersKv from '../stores/WorkersKv.js'
 import * as BackendSessions from './BackendSessions.js'
 
 describe('BackendSessions.create', () => {
@@ -848,6 +850,100 @@ describe('BackendSessions.create', () => {
         "Accounts.PendingNotFoundError",
         "session_3",
       ]
+    `)
+  })
+
+  test('writes each key of a SIWE sign-in once on Workers KV, which refuses a second write of a key within a second, also for a challenge that an earlier release issued', async () => {
+    const miniflare = new Miniflare(
+      convertV4MiniflareOptions({
+        kvNamespaces: ['STORE'],
+        modules: true,
+        script: 'export default { fetch: () => new Response() }',
+      }),
+    )
+    onTestFinished(() => miniflare.dispose())
+    const kv: WorkersKv.create.Namespace =
+      await miniflare.getKVNamespace('STORE')
+    const writes: string[] = []
+    // Each step runs within a second, as a verification right after its challenge, so the namespace
+    // refuses any second write of a key, as KV does.
+    const store = WorkersKv.create({
+      async delete(key) {
+        writes.push(`delete ${key}`)
+        await kv.delete(key)
+      },
+      getWithMetadata: <metadata>(key: string, type: 'text') =>
+        kv.getWithMetadata<metadata>(key, type),
+      async put(key, value, options) {
+        if (writes.includes(`put ${key}`))
+          throw new Error('KV PUT failed: 429 Too Many Requests')
+        writes.push(`put ${key}`)
+        await kv.put(key, value, options)
+      },
+    })
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        url: 'http://127.0.0.1:9',
+      }).config,
+      { store },
+    )
+    const ids = ['session_1', 'session_2']
+    const now = Date.now()
+    const challenge = { expiresAt: now + 600_000, message: 'message' }
+    const session = {
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 42431,
+      expiresAt: now + 3_600_000,
+      issuedAt: now,
+      message: 'message',
+      method: 'siwe',
+    } as const
+    // This release issues the first challenge, and an earlier release the second.
+    await Promise.all([
+      sessions.issue({ challenge, id: 'session_1' }),
+      store.setItem('tempo-id:challenge:session_2', challenge, {
+        expiresAt: challenge.expiresAt,
+      }),
+    ])
+
+    await Promise.all(ids.map((id) => sessions.take({ id })))
+    const saves = await Promise.all(
+      ids.map((id) =>
+        sessions.save({ id, session }).then(
+          (saved) => saved.id,
+          (error: Error) => error.message,
+        ),
+      ),
+    )
+
+    expect({
+      saves,
+      stored: await Promise.all(
+        ids.map(async (id) => (await sessions.get({ id }))?.method),
+      ),
+      writes: writes.toSorted(),
+    }).toMatchInlineSnapshot(`
+      {
+        "saves": [
+          "session_1",
+          "session_2",
+        ],
+        "stored": [
+          "siwe",
+          "siwe",
+        ],
+        "writes": [
+          "delete tempo-id:challenge:session_1",
+          "delete tempo-id:challenge:session_2",
+          "put tempo-id:challenge:session_1",
+          "put tempo-id:challenge:session_2",
+          "put tempo-id:session:session_1",
+          "put tempo-id:session:session_2",
+          "put tempo-id:siwe:session_1",
+          "put tempo-id:siwe:session_2",
+        ],
+      }
     `)
   })
 
