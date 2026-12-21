@@ -35,8 +35,9 @@ import * as Session from '../Session.js'
  * flag at the start of `signOut`, in the instance's `store`. The next `signIn` requests
  * `prompt=login`, so Tempo ID shows its sign-in page before it returns to the app. A sign-in
  * without a sign-out before it reuses the browser's session. Each sign-out writes a flag of its own.
- * A sign-out without `everywhere` of an instance without the plugin on the same `store` marks the
- * session, and the next `signIn` requests `prompt=login` too, without the stored email.
+ * A sign-out of an instance without the plugin on the same `store` marks the session, also one
+ * with `everywhere` outside a page or a browser worker. The next `signIn` then requests
+ * `prompt=login` too, without the stored email.
  * A sign-in removes the flag only in one atomic step: with the store's `update`, or in IndexedDB,
  * the default store in a browser. On any other store, it keeps the flag and stores the flag that it
  * answered, so a later sign-in sends `prompt=login` only for a flag that no sign-in answered. Each sign-in sends the email of the
@@ -389,7 +390,8 @@ export function redirect(options: redirect.Options = {}) {
          *
          * With `guest: true`, the request adds `guest=offer`. A return with `guest=1`, after the
          * user selects "Continue as guest", sets a guest session in place of a redemption: with
-         * `open` in the call, else on the callback's page.
+         * `open` in the call, else on the callback's page. A guest session starts no Tempo ID
+         * session, so the flag and the signed-out mark of a sign-out stay.
          * @throws {Accounts.RedirectUriRequiredError} Before any navigation, outside a browser, such
          *   as in React Native, when the instance names no `redirectUri`. Pass it to `Accounts.create`.
          * @throws {Accounts.RequestError} For a refused sign-in:

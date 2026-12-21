@@ -1725,7 +1725,12 @@ export type Accounts<
      * sign-in of the instance that commits before the logout starts, such as during the
      * revocation, holds the Tempo ID session, so the sign-out sends no logout. The
      * store holds a signed-out mark of the logout until its answer, so a reload of the page during
-     * the logout authorizes nothing. A logout that ends the Tempo ID session then clears the mark.
+     * the logout authorizes nothing. On a page or in a browser worker, a logout that ends the Tempo
+     * ID session then clears the mark. Elsewhere, the mark stays until the next sign-in, since a
+     * system browser keeps its Tempo ID session. A guest session starts no Tempo ID session, so it
+     * keeps the mark. A sign-in of another context during the logout clears it too. If that sign-in
+     * commits before the mark lands, only a store with `update` clears it, once the store holds the
+     * sign-in's session at the logout's end. Otherwise, the mark stays until the next sign-in.
      * After a reload during the logout, the mark stays until the next sign-in, since the page
      * cannot know whether the logout ended the Tempo ID session. The instance's other tabs empty
      * their session at once, also a tab whose store is local, such as `Store.memory`, which then
