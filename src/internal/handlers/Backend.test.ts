@@ -2382,7 +2382,7 @@ describe('fetch with siwe', () => {
     `)
   })
 
-  test('POST /logout deletes the SIWE cookie and spends its challenge, so a verification that arrives after the sign-out signs nobody in', async () => {
+  test('POST /logout deletes the SIWE cookie and ends its sign-in, so a verification that arrives after the sign-out signs nobody in', async () => {
     const accounts = siweInstance()
     const account = privateKeyToAccount(generatePrivateKey())
     const challenge = await accounts.handler.fetch(
@@ -2546,180 +2546,33 @@ describe('fetch with siwe', () => {
     `)
   })
 
-  test('POST /logout ends a SIWE sign-in whose verification takes the challenge while the take of the sign-out waits', async () => {
-    /**
-     * Returns the sign-out and the session of a verification that runs while the take of the
-     * sign-out waits, as a Durable Object RPC can. At `join`, that take joins the verification's
-     * read of the challenge. At `late`, it starts after the verification stored its session.
-     */
-    async function run(order: 'join' | 'late') {
-      const asked = Promise.withResolvers<void>()
-      const called = Promise.withResolvers<void>()
-      const held = Promise.withResolvers<void>()
-      const read = Promise.withResolvers<void>()
-      const reading = Promise.withResolvers<void>()
-      const memory = Store.memory()
-      // At `join`, the first read of a challenge, the verification's, waits for `read`.
-      let reads = 0
-      const store = Store.from({
-        ...memory,
-        async takeItem(key) {
-          if (
-            order === 'join' &&
-            key.startsWith('tempo-id:challenge:') &&
-            reads++ === 0
-          ) {
-            reading.resolve()
-            await read.promise
-          }
-          return memory.takeItem!(key)
+  test('POST /logout on another process that shares the store ends a SIWE sign-in during its verification', async () => {
+    const entered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const store = Store.memory()
+    // Each instance holds operations of its own, as a replica without session affinity does.
+    const [own, other] = [
+      siweInstance({
+        read: async () => {
+          entered.resolve()
+          await gate.promise
         },
-      })
-      let takes = 0
-      const accounts = Accounts.create({
-        chain: 4217,
-        clientId: origin,
-        handler: { basePath: '/accounts' },
-        plugins: [
-          backend({
-            sessions: () => {
-              const sessions = BackendSessions.create(
-                Accounts.from({ clientId: origin, url: 'http://127.0.0.1:9' }),
-                { store },
-              )
-              // The first take, the sign-out's, reaches the sessions only once `held` resolves.
-              return {
-                ...sessions,
-                async take(options) {
-                  if (takes++ > 0) return sessions.take(options)
-                  asked.resolve()
-                  await held.promise
-                  const taken = sessions.take(options)
-                  called.resolve()
-                  return taken
-                },
-              }
-            },
-          }),
-          siwe(),
-          viem({ transport: transport() }),
-        ],
-        url: 'http://127.0.0.1:9',
-      })
-      const account = privateKeyToAccount(generatePrivateKey())
-      const challenge = await accounts.handler.fetch(
-        new Request(`${origin}/accounts/auth/siwe/challenge`, {
-          headers: { origin },
-          method: 'POST',
-        }),
-      )
-      const { message } = (await challenge.json()) as { message: string }
-      const id = cookies(challenge).match(/__Host-tempo-id\.siwe=([^;]+)/)![1]!
-
-      const logout = accounts.handler.fetch(
-        new Request(`${origin}/accounts/auth/logout`, {
-          headers: { cookie: cookies(challenge), origin },
-          method: 'POST',
-        }),
-      )
-      await asked.promise
-      const verifying = accounts.handler.fetch(
-        new Request(`${origin}/accounts/auth/siwe/verify`, {
-          body: JSON.stringify({
-            address: account.address,
-            message,
-            signature: await account.signMessage({ message }),
-          }),
-          headers: { cookie: cookies(challenge), origin },
-          method: 'POST',
-        }),
-      )
-      if (order === 'join') {
-        await reading.promise
-        held.resolve()
-        await called.promise
-        read.resolve()
-      } else {
-        await verifying
-        held.resolve()
-      }
-      await verifying
-
-      return {
-        logout: (await logout).status,
-        session: await accounts.backend.get({ id }),
-      }
-    }
-
-    const results = await Promise.all([run('join'), run('late')])
-
-    expect(results).toMatchInlineSnapshot(`
-      [
-        {
-          "logout": 204,
-          "session": undefined,
-        },
-        {
-          "logout": 204,
-          "session": undefined,
-        },
-      ]
-    `)
-  })
-
-  test('POST /logout answers 503, and deletes the cookies, when the read of the SIWE challenge that its take joins fails', async () => {
-    const joined = Promise.withResolvers<void>()
-    const read = Promise.withResolvers<void>()
-    const reading = Promise.withResolvers<void>()
-    const memory = Store.memory()
-    // The store refuses the read of each challenge, once `read` resolves.
-    const store = Store.from({
-      ...memory,
-      async takeItem(key) {
-        if (!key.startsWith('tempo-id:challenge:')) return memory.takeItem!(key)
-        reading.resolve()
-        await read.promise
-        throw new Error('Refused read.')
-      },
-    })
-    let takes = 0
-    const accounts = Accounts.create({
-      chain: 4217,
-      clientId: origin,
-      handler: { basePath: '/accounts' },
-      plugins: [
-        backend({
-          sessions: () => {
-            const sessions = BackendSessions.create(
-              Accounts.from({ clientId: origin, url: 'http://127.0.0.1:9' }),
-              { store },
-            )
-            // The second take, the sign-out's, resolves `joined` once it joined the first.
-            return {
-              ...sessions,
-              take(options) {
-                const taken = sessions.take(options)
-                if (takes++ === 1) joined.resolve()
-                return taken
-              },
-            }
-          },
-        }),
-        siwe(),
-        viem({ transport: transport() }),
-      ],
-      url: 'http://127.0.0.1:9',
-    })
+        store,
+      }),
+      siweInstance({ store }),
+    ]
     const account = privateKeyToAccount(generatePrivateKey())
-    const challenge = await accounts.handler.fetch(
+    const challenge = await own.handler.fetch(
       new Request(`${origin}/accounts/auth/siwe/challenge`, {
         headers: { origin },
         method: 'POST',
       }),
     )
     const { message } = (await challenge.json()) as { message: string }
+    const id = cookies(challenge).match(/__Host-tempo-id\.siwe=([^;]+)/)![1]!
 
-    const verifying = accounts.handler.fetch(
+    // The verification spent the challenge, and waits for the chain while the other process signs out.
+    const verifying = own.handler.fetch(
       new Request(`${origin}/accounts/auth/siwe/verify`, {
         body: JSON.stringify({
           address: account.address,
@@ -2730,42 +2583,75 @@ describe('fetch with siwe', () => {
         method: 'POST',
       }),
     )
-    await reading.promise
-    const logout = accounts.handler.fetch(
+    await entered.promise
+    const logout = await other.handler.fetch(
       new Request(`${origin}/accounts/auth/logout`, {
         headers: { cookie: cookies(challenge), origin },
         method: 'POST',
       }),
     )
-    await joined.promise
-    read.resolve()
-    // The verification's own take fails too, and its route throws the store's error.
-    const [signedOut, verify] = await Promise.all([
-      logout,
-      verifying.then(
-        (response) => response.status,
-        (error: Error) => error.message,
-      ),
-    ])
+    gate.resolve()
+    const verify = await verifying
 
     expect({
-      cookies: signedOut.headers.getSetCookie(),
-      logout: signedOut.status,
-      verify,
+      logout: logout.status,
+      session: await own.backend.get({ id }),
+      verify: verify.status,
     }).toMatchInlineSnapshot(`
       {
+        "logout": 204,
+        "session": undefined,
+        "verify": 400,
+      }
+    `)
+  })
+
+  test('POST /logout answers 503, and deletes the cookies, when the store fails to delete the SIWE sign-in', async () => {
+    const memory = Store.memory()
+    // The store refuses the deletion of each session's entry.
+    const store = Store.from({
+      ...memory,
+      removeItem(key) {
+        if (key.startsWith('tempo-id:session:'))
+          return Promise.reject(new Error('Refused delete.'))
+        return memory.removeItem(key)
+      },
+    })
+    const accounts = siweInstance({ store })
+    const challenge = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/siwe/challenge`, {
+        headers: { origin },
+        method: 'POST',
+      }),
+    )
+
+    const logout = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/logout`, {
+        headers: { cookie: cookies(challenge), origin },
+        method: 'POST',
+      }),
+    )
+
+    expect({
+      body: await logout.json(),
+      cookies: logout.headers.getSetCookie(),
+      status: logout.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "body": {
+          "error": "temporarily_unavailable",
+        },
         "cookies": [
           "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
           "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
           "__Host-tempo-id.siwe=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         ],
-        "logout": 503,
-        "verify": "Refused read.",
+        "status": 503,
       }
     `)
   })
 
-  test('POST /logout answers 503, and deletes the cookies, when the take of a custom sessions adapter throws synchronously', async () => {
+  test('POST /logout answers 503, and deletes the cookies, when the end of a custom sessions adapter throws synchronously', async () => {
     const accounts = Accounts.create({
       chain: 4217,
       clientId: origin,
@@ -2777,11 +2663,11 @@ describe('fetch with siwe', () => {
               Accounts.from({ clientId: origin, url: 'http://127.0.0.1:9' }),
               { store: Store.memory() },
             )
-            // The take throws before it returns a promise.
+            // The end throws before it returns a promise.
             return {
               ...sessions,
-              take() {
-                throw new Error('Refused read.')
+              end() {
+                throw new Error('Refused delete.')
               },
             }
           },
@@ -4751,17 +4637,24 @@ function tokenInstance(
 /**
  * Returns an instance with the `siwe` plugin, whose routes sit under `/auth`, at a Tempo ID URL
  * where nothing listens, on the chain of `transport`. Each account signs with a secp256k1 key.
- * The chain answers each read of a config commitment once `options.read` resolves.
+ * The chain answers each read of a config commitment once `options.read` resolves. The sessions
+ * live in `options.store`, which defaults to a new `Store.memory()`.
  */
-function siweInstance(options: Parameters<typeof transport>[0] = {}) {
+function siweInstance(
+  options: {
+    read?: (() => Promise<void>) | undefined
+    store?: Store.Store | undefined
+  } = {},
+) {
+  const { read, store = Store.memory() } = options
   return Accounts.create({
     chain: 4217,
     clientId: origin,
     handler: { basePath: '/accounts' },
     plugins: [
-      backend({ store: Store.memory() }),
+      backend({ store }),
       siwe(),
-      viem({ transport: transport(options) }),
+      viem({ transport: transport({ read }) }),
     ],
     url: 'http://127.0.0.1:9',
   })

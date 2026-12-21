@@ -716,75 +716,14 @@ describe('BackendSessions.create', () => {
     `)
   })
 
-  test('keeps no sign-in of a take that returns no challenge, or of a value that is no session ID', async () => {
-    const memory = Store.memory()
-    // The store refuses the read of one challenge.
-    const store = Store.from({
-      ...memory,
-      takeItem(key) {
-        if (key === 'tempo-id:challenge:session_3')
-          return Promise.reject(new Error('Refused read.'))
-        return memory.takeItem!(key)
-      },
-    })
-    const operations = BackendSessions.operations()
-    const sessions = BackendSessions.create(
-      Accounts.create({
-        clientId: 'https://app.example.com',
-        url: 'http://127.0.0.1:9',
-      }).config,
-      { operations, store },
-    )
-    await sessions.issue({
-      challenge: { expiresAt: Date.now() + 600_000, message: 'message' },
-      id: 'session_1',
-    })
-
-    const taken = await Promise.all(
-      ['session_1', 'session_2', 'session_3', 'no session ID'].map((id) =>
-        sessions.take({ id }).then(
-          (challenge) => challenge?.message,
-          (error: Error) => error.message,
-        ),
-      ),
-    )
-
-    expect({
-      signIns: [...operations.signIns.keys()],
-      taken,
-    }).toMatchInlineSnapshot(`
-      {
-        "signIns": [
-          "session_1",
-        ],
-        "taken": [
-          "message",
-          undefined,
-          "Refused read.",
-          undefined,
-        ],
-      }
-    `)
-  })
-
-  test('stores a SIWE session only after the take of its challenge in the same process, before the challenge expires', async () => {
-    const store = Store.memory()
+  test('stores a SIWE session that another process saves after the take of its challenge, and none that an end of another process or its expiry ended, also on a store without `update`', async () => {
     const config = Accounts.create({
       clientId: 'https://app.example.com',
       url: 'http://127.0.0.1:9',
     }).config
-    // The second instance has operations of its own, as another process or a new Durable Object has.
-    const [own, other] = [
-      BackendSessions.create(config, { store }),
-      BackendSessions.create(config, { store }),
-    ]
-    const ids = ['session_1', 'session_2', 'session_3']
+    const ids = ['session_1', 'session_2', 'session_3', 'session_4']
     const now = Date.now()
-    const expiresAt = {
-      session_1: now + 600_000,
-      session_2: now + 600_000,
-      session_3: now + 200,
-    }
+    const expiresAt = [now + 600_000, now + 600_000, now + 600_000, now + 200]
     const session = {
       address: '0x0000000000000000000000000000000000000001',
       chainId: 42431,
@@ -793,24 +732,110 @@ describe('BackendSessions.create', () => {
       message: 'message',
       method: 'siwe',
     } as const
+    /**
+     * Returns the outcome of each save on `store`. The two instances hold operations of their own,
+     * as two processes or a new Durable Object do.
+     */
+    async function run(store: Store.Store) {
+      const [own, other] = [
+        BackendSessions.create(config, { store }),
+        BackendSessions.create(config, { store }),
+      ]
+      await Promise.all(
+        ids.map((id, index) =>
+          own.issue({
+            challenge: { expiresAt: expiresAt[index]!, message: 'message' },
+            id,
+          }),
+        ),
+      )
+      await Promise.all(ids.map((id) => own.take({ id })))
+      // The other process ends the second sign-in, and reads the ID of the third.
+      await other.end({ id: 'session_2' })
+      const read = await other.get({ id: 'session_3' })
+      await expect.poll(() => Date.now() > expiresAt[3]!).toBe(true)
+
+      // The other process saves the first sign-in, and this one the rest.
+      const saves = await Promise.all(
+        [other, own, own, own].map((sessions, index) =>
+          sessions.save({ id: ids[index]!, session }).then(
+            (saved) => saved.id,
+            (error: Error) => error.name,
+          ),
+        ),
+      )
+      return { read: read?.method ?? null, saves }
+    }
+    const { update: _, ...memory } = Store.memory()
+
+    const results = await Promise.all([
+      run(Store.memory()),
+      run(Store.from(memory)),
+    ])
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "read": null,
+          "saves": [
+            "session_1",
+            "Accounts.PendingNotFoundError",
+            "session_3",
+            "Accounts.PendingNotFoundError",
+          ],
+        },
+        {
+          "read": null,
+          "saves": [
+            "session_1",
+            "Accounts.PendingNotFoundError",
+            "session_3",
+            "Accounts.PendingNotFoundError",
+          ],
+        },
+      ]
+    `)
+  })
+
+  test('stores the SIWE session of a challenge that an earlier release issued, and none whose challenge an earlier release took', async () => {
+    const store = Store.memory()
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        url: 'http://127.0.0.1:9',
+      }).config,
+      { store },
+    )
+    const ids = ['session_1', 'session_2', 'session_3']
+    const now = Date.now()
+    const challenge = { expiresAt: now + 600_000, message: 'message' }
+    const session = {
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 42431,
+      expiresAt: now + 3_600_000,
+      issuedAt: now,
+      message: 'message',
+      method: 'siwe',
+    } as const
+    // An earlier release issued the first two challenges, without their sign-ins.
     await Promise.all(
-      ids.map((id) =>
-        own!.issue({
-          challenge: {
-            expiresAt: expiresAt[id as keyof typeof expiresAt],
-            message: 'message',
-          },
-          id,
+      ['session_1', 'session_2'].map((id) =>
+        store.setItem(`tempo-id:challenge:${id}`, challenge, {
+          expiresAt: challenge.expiresAt,
         }),
       ),
     )
-    await Promise.all(ids.map((id) => own!.take({ id })))
-    await expect.poll(() => Date.now() > expiresAt.session_3).toBe(true)
+    await sessions.issue({ challenge, id: 'session_3' })
+    // This release takes the first challenge, and an earlier release the others.
+    await Promise.all([
+      sessions.take({ id: 'session_1' }),
+      store.takeItem!('tempo-id:challenge:session_2'),
+      store.takeItem!('tempo-id:challenge:session_3'),
+    ])
 
-    // The other process saves the first sign-in. The second saves in time, and the third after its challenge expired.
     const saves = await Promise.all(
-      [other!, own!, own!].map((sessions, index) =>
-        sessions.save({ id: ids[index]!, session }).then(
+      ids.map((id) =>
+        sessions.save({ id, session }).then(
           (saved) => saved.id,
           (error: Error) => error.name,
         ),
@@ -819,9 +844,9 @@ describe('BackendSessions.create', () => {
 
     expect(saves).toMatchInlineSnapshot(`
       [
+        "session_1",
         "Accounts.PendingNotFoundError",
-        "session_2",
-        "Accounts.PendingNotFoundError",
+        "session_3",
       ]
     `)
   })

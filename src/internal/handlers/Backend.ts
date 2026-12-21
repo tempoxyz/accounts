@@ -1296,8 +1296,8 @@ export function create(options: create.Options): create.ReturnType {
    * no callback or SIWE verification of a sign-in that started before the sign-out signs the browser
    * in again.
    *
-   * If a revocation or the store fails for any session or SIWE challenge that the route ends, the
-   * route answers 503 `temporarily_unavailable`. It deletes the cookies anyway.
+   * If a revocation or the store fails for any session or sign-in that the route ends, the route
+   * answers 503 `temporarily_unavailable`. It deletes the cookies anyway.
    */
   async function logout(request: Request) {
     const cookie = BackendCookie.get(request, {
@@ -1345,8 +1345,8 @@ export function create(options: create.Options): create.ReturnType {
     if (entries.length > 0)
       for (const cookie of pendingCookies(request, { entries: [], scope }))
         headers.append('set-cookie', cookie)
-    // A SIWE sign-in in progress ends too. The route spends its challenge, so a verification after
-    // the sign-out finds none, and the end of its ID stops a verification during the sign-out.
+    // A SIWE sign-in in progress ends too. The end of its ID deletes the sign-in, so a verification
+    // during or after the sign-out stores no session, also on another process that shares the store.
     const challenge = BackendCookie.get(request, {
       name: BackendCookie.names.siwe,
       scope,
@@ -1362,40 +1362,18 @@ export function create(options: create.Options): create.ReturnType {
     // A concurrent callback can leave the legacy pending cookie with the session's own ID.
     const ids = new Set(entries.map((entry) => entry.id))
     if (id) ids.add(id)
-    // A verification that the sign-out overtook stores its session under the challenge's ID, which
-    // ends after the take of the challenge.
-    if (challenge) ids.delete(challenge)
-    const close = async (session: string) => {
-      try {
-        await backend.end({ id: session })
-        return true
-      } catch {
-        return false
-      }
-    }
-    // A custom adapter's synchronous throw fails the take as a rejection does, so the cookies go.
-    const take = async (session: string) => {
-      try {
-        await operations.take({ id: session })
-        return true
-      } catch {
-        return false
-      }
-    }
-    const ended = await Promise.all([
-      ...Array.from(ids, close),
-      // The end of the challenge's ID follows its take, also where each reaches the store in its own
-      // call, such as a Durable Object RPC. A verification that took the challenge before then stored
-      // its session, which the end deletes, or the end marks its sign-in ended.
-      ...(challenge
-        ? [
-            (async () => {
-              const taken = await take(challenge)
-              return (await close(challenge)) && taken
-            })(),
-          ]
-        : []),
-    ])
+    if (challenge) ids.add(challenge)
+    // A custom adapter's synchronous throw fails the end as a rejection does, so the cookies go.
+    const ended = await Promise.all(
+      Array.from(ids, async (session) => {
+        try {
+          await backend.end({ id: session })
+          return true
+        } catch {
+          return false
+        }
+      }),
+    )
     if (ended.includes(false))
       return Response.json(
         { error: 'temporarily_unavailable' },
