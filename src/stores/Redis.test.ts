@@ -1342,6 +1342,91 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: instances on two stores of one client wait for the refresh lock in memory, so each takes it with one attempt', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const ioredis = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    // Each attempt to take a lock, a `SET` with `NX`.
+    let attempts = 0
+    const client = {
+      sendCommand: (args: string[]) => {
+        if (args[0] === 'SET' && args.includes('NX')) attempts++
+        return ioredis.call(...(args as [string, ...string[]]))
+      },
+    }
+    // `fetch` records each request, and answers the refresh with new tokens after 300 milliseconds.
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      async fetch(input, init) {
+        const token = new URLSearchParams(String(init?.body)).get(
+          'refresh_token',
+        )
+        requests.push(`${new URL(String(input)).pathname} ${token}`)
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        return Response.json({
+          access_token: 'access-token-1',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-1',
+          token_type: 'Bearer',
+        })
+      },
+      url: 'http://127.0.0.1:9',
+    })
+    // Three instances, each on its own store of the client, such as a store that each request of
+    // one process creates.
+    const instances = Array.from({ length: 3 }, () =>
+      BackendSessions.create(accounts.config, {
+        shared: true,
+        store: Redis.create(client),
+      }),
+    )
+    const { id } = await instances[0]!.save({
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() - 1000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    const sessions = await (async () => {
+      try {
+        return await Promise.all(
+          instances.map((instance) => instance.get({ id })),
+        )
+      } finally {
+        ioredis.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({
+      accessTokens: sessions.map((session) =>
+        session?.method === 'tempo-id' ? session.accessToken : undefined,
+      ),
+      attempts,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessTokens": [
+          "access-token-1",
+          "access-token-1",
+          "access-token-1",
+        ],
+        "attempts": 3,
+        "requests": [
+          "/oauth2/token refresh-token",
+        ],
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a hold whose attempt gets no answer keeps the other holds of the key on the store waiting for at most a second', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
