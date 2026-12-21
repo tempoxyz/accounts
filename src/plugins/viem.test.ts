@@ -1164,6 +1164,110 @@ describe('viem', () => {
     )
   })
 
+  test('raises the limit of a short-lived access key for at most 10 minutes, not the default day, at the retry of a spent limit', async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const token = Tokens.ousd(4217).address
+    // The sign-in requested an access key of 2 minutes, of which 1 minute is left.
+    const accessKey = {
+      ...createAccessKey({
+        chainId: 4217,
+        expiry: 60,
+        limits: [{ limit: 10_000_000n, token }],
+        owner,
+      }),
+      lifetime: 120,
+    }
+    const requested: (number | undefined)[] = []
+    const tempoId = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        const encoded = new URLSearchParams(body).get('key_authorization')
+        const authorization = encoded
+          ? (JSON.parse(Base64.toString(encoded)) as { expiry?: number })
+          : undefined
+        requested.push(authorization?.expiry)
+        response.writeHead(400, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ error: 'invalid_request' }))
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url =
+      'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+    await store.setItem(
+      'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 4217]),
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          // The node refuses each transaction for the access key's spent limit.
+          transport: custom({
+            request(args) {
+              if (args.method === 'eth_chainId')
+                return Promise.resolve('0x1079')
+              return Promise.reject(
+                Object.assign(
+                  new Error(
+                    'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                  ),
+                  { code: 3, data: '0x8a9e71ea' },
+                ),
+              )
+            },
+          }),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const before = Math.floor(Date.now() / 1000)
+    await accounts
+      .pay({
+        amount: '20',
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: 'ousd',
+      })
+      .catch(() => undefined)
+    const after = Math.floor(Date.now() / 1000)
+
+    // The new access key lives at most 10 minutes, the time that the approval can take.
+    expect(
+      requested.map((expiry) =>
+        expiry === undefined
+          ? 'none'
+          : expiry >= before + 600 && expiry <= after + 600
+            ? 'now + 10 minutes'
+            : expiry - before,
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        "now + 10 minutes",
+      ]
+    `)
+  })
+
   test('pay rejects with AccessKeyRequiredError outside a page for an access key that the chain holds expired or does not hold, as for a revoked one', async () => {
     const owner = Secp256k1.randomPrivateKey()
     const token = Tokens.ousd(4217).address

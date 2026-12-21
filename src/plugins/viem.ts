@@ -2185,8 +2185,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * always shows, also for an expired access key. The new access key keeps the old one's
        * expiry while it is more than {@link approvalTime} ahead. Otherwise it takes the instance's
        * `accessKey` expiry.
-       * Without one, it takes the old one's lifetime from now, as a renewal does, or else the
-       * expiry that Tempo ID fills. A sign-in that returns another user or account sets no
+       * Without one, it takes the old one's lifetime from now, as a renewal does, and at least
+       * {@link approvalTime}, or else the expiry that Tempo ID fills. A sign-in that returns another user or account sets no
        * session, and rejects.
        */
       async function fix(
@@ -2324,12 +2324,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // the same lifetime, as `authorize` does, so the new access key lives no longer than the first.
           // A duration counts from the request, which a popup's Continue prompt can delay, so the
           // request starts no earlier than now. A lifetime within `approvalTime` can end while the
-          // screen waits, so Tempo ID fills the expiry in its place.
-          if (previous.lifetime && previous.lifetime > approvalTime)
+          // screen waits, so the request names `approvalTime` in its place. An expiry that the request
+          // leaves out takes the default of a day or Tempo ID's, which can exceed the first by far.
+          if (previous.lifetime) {
+            const seconds = Math.max(previous.lifetime, approvalTime)
             return {
-              expiry: `${previous.lifetime}s` as Permissions.Duration,
-              kept: Math.floor(Date.now() / 1000) + previous.lifetime,
+              expiry: `${seconds}s` as Permissions.Duration,
+              kept: Math.floor(Date.now() / 1000) + seconds,
             }
+          }
           return { expiry: undefined, kept: undefined }
         })()
         // On a chain without an access key, the instance's `accessKey` names the tokens by symbol,
@@ -4229,9 +4232,9 @@ export declare namespace viem {
      * access key that expires sooner counts as expired. An expired access key's replacement takes
      * the expiry of the instance's `accessKey`. Without it, the replacement
      * takes the expired access key's lifetime, counted from the retry's request, as
-     * `accounts.authorize` renews it, so it lives no longer than the first. An access key without a
-     * lifetime, such as one that never expires, or with a lifetime of 10 minutes or less, takes the
-     * expiry that Tempo ID fills. A sign-in
+     * `accounts.authorize` renews it, so it lives no longer than the first. A lifetime of 10 minutes
+     * or less counts as 10 minutes, so the approval can end before the expiry. An access key without
+     * a lifetime, such as one that never expires, takes the expiry that Tempo ID fills. A sign-in
      * that returns another user or Tempo Account sets no session, and the call rejects with
      * {@link RetryAccountError}.
      */
