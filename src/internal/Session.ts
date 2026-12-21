@@ -382,13 +382,14 @@ export function create(options: create.Options): create.ReturnType {
   // The lock in memory of `exclusive` without Web Locks, for a store with a `lock` of its own. It
   // orders the runs of the instance first, and holds a run alone if the store's lock rejects.
   const fallback = store?.lock ? Lock.create() : undefined
-  // A browser's tabs share the store, so each saved change tells the instance's other tabs, which
-  // read the store again. Another tab's sign-out then empties this one's session at once, and its
-  // access key stops signing.
+  // A browser's tabs and workers share the store, so each saved change tells the instance's other
+  // tabs and workers, which read the store again. Another tab's sign-out then empties this one's
+  // session at once, and its access key stops signing. A worker has no `document`, and the default
+  // store, IndexedDB, has no `connect`, so a worker hears a sign-out only through the channel.
   const channel =
     enabled &&
     writes &&
-    typeof document !== 'undefined' &&
+    (typeof document !== 'undefined' || 'WorkerGlobalScope' in globalThis) &&
     typeof BroadcastChannel !== 'undefined'
       ? new BroadcastChannel(`${name}:session`)
       : undefined
