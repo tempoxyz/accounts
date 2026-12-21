@@ -36,7 +36,6 @@ import * as Handler from './internal/Handler.js'
 import type { Dpop } from './internal/Dpop.js'
 import * as Api from './internal/Api.js'
 import * as BackendCookie from './internal/BackendCookie.js'
-import * as Callback from './internal/Callback.js'
 import * as Chains from './internal/Chains.js'
 import * as ClientId from './internal/ClientId.js'
 import * as CliStore from './internal/CliStore.js'
@@ -2497,6 +2496,7 @@ export function create<
     session: {
       authorize: session.authorize,
       change: session.change,
+      delegating: session.delegating,
       discard: session.discard,
       emptied: session.emptied,
       ended: session.ended,
@@ -4177,10 +4177,7 @@ export function create<
             // runs no authorization, so the status shows no `pending` that no request follows.
             const unauthorized =
               typeof reauthorize !== 'function' &&
-              (ClientId.thirdParty(context.config.clientId) ||
-                (Api.page() === undefined &&
-                  (context.config.redirectUri === undefined ||
-                    Callback.native(context.config.redirectUri))))
+              !Api.reauthorizes(context.config)
             // An authorization that runs now, such as `accounts.authorize` beside a sign-in, sets
             // the session that the read returns, so a read without a session waits for it, in place
             // of a second authorization.

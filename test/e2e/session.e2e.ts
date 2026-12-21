@@ -1,7 +1,8 @@
 /**
  * Tests the session that a sign-in on the dialog page of the web test app saves: its restore at a
  * page load, its refresh, the refusals that end it, its tokens' use, its sign-out, and its sync
- * between the tabs of a browser. `useSession` shows each status that a page renders.
+ * between the tabs of a browser. `useSession` shows each status that a page renders, and `dialog.session`
+ * returns the session that a page without `react` shows.
  * @module
  */
 import type { BrowserContext, Page } from '@playwright/test'
@@ -1272,4 +1273,47 @@ test.describe('useSession', () => {
       await capture('restored')
     })
   })
+})
+
+test.describe('dialog.session', () => {
+  for (const [variant, query] of [
+    ['dialog()', ''],
+    ['the default dialog', 'default=1&'],
+  ] as const)
+    test(`renews a session whose access key expired at \`dialog.session\`, with no frame of a sign-in, with ${variant}`, async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
+      await page.goto(`${url}?${query}expiry=15s`)
+      const before = await enter(page, { code, email })
+
+      await test.step('waits for the expiry of the access key', async () => {
+        await expect
+          .poll(() => Date.now() / 1000 > before.key.expiry, {
+            timeout: 30_000,
+          })
+          .toBe(true)
+        await capture('expired')
+      })
+
+      await test.step('returns the renewed session from `dialog.session` at the next page load, with no frame', async () => {
+        const requests = record(page)
+        await page.goto(`${Apps.web.url}/restore/?${query}restore=dialog`)
+
+        await expect(page.locator('#session')).toHaveText(email)
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        // The revocation of the expired session's refresh token runs beside the renewal, in no
+        // order, and the page holds no request in flight once the preload's decision ran.
+        await expect.poll(() => requests).toContain('POST /oauth2/revoke')
+        await page.waitForLoadState('networkidle')
+        expect(requests.toSorted()).toEqual([
+          'POST /oauth2/revoke',
+          'POST /v1/authorize',
+        ])
+        await capture('renewed')
+      })
+    })
 })
