@@ -75,8 +75,9 @@ jobs:
           path: ${{ runner.temp }}/packs/
           retention-days: 1
 
-  # Publishes the pack, and runs no code of the commit. It alone holds an OIDC token that npm
-  # trusts, since npm trusts `main.yml` only in `npm-release`, which admits only `main`.
+  # Publishes the pack. Of the commit's code, it runs only `scripts/release.ts`, and installs and
+  # builds nothing. It alone holds an OIDC token that npm trusts, since npm trusts `main.yml` only
+  # in `npm-release`, which admits only `main`.
   publish:
     name: Publish
     environment: npm-release
@@ -110,6 +111,16 @@ jobs:
             echo "Skipped the rerun of \`$GITHUB_SHA\`, which is not the current commit of main." >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # `scripts/release.ts` checks the pack. It loads only Node.js built-ins and the pacote of npm, so
+      # it needs no install.
+      - name: Clone release script
+        if: steps.current.outputs.publish == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release.ts
+          sparse-checkout-cone-mode: false
+
       - name: Set up Node
         if: steps.current.outputs.publish == 'true'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -129,15 +140,9 @@ jobs:
           VERSION: ${{ needs.pack.outputs.version }}
         run: |
           pack="$RUNNER_TEMP/packs/accounts-$VERSION.tgz"
-          # The pack comes from the commit's code, so its manifest must name this package and version
-          # before it publishes.
-          manifest="$(tar -xOzf "$pack" package/package.json)"
-          # The backticks are a JavaScript template literal, which the shell must not expand.
-          # shellcheck disable=SC2016
-          if [ "$(echo "$manifest" | node -p 'const pkg = JSON.parse(require("fs").readFileSync(0)); `${pkg.name}@${pkg.version}`')" != "accounts@$VERSION" ]; then
-            echo "::error::$pack does not hold accounts@$VERSION."
-            exit 1
-          fi
+          # The pack comes from the commit's code and its build tools, so its manifest must name this
+          # package and version, and hold no `publishConfig`, before it publishes.
+          node scripts/release.ts verify "$pack"
           # A rerun keeps the commit, whose version can already be published. `npm view` prints
           # nothing for a version that does not exist.
           if [ -n "$(npm view "accounts@$VERSION" version 2> /dev/null)" ]; then
