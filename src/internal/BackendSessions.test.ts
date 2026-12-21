@@ -649,6 +649,66 @@ describe('BackendSessions.create', () => {
       ]
     `)
   })
+  test('stores no SIWE session that an end of its ID ended after the take of its challenge, and keeps one that an end with a `sid` met', async () => {
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        url: 'http://127.0.0.1:9',
+      }).config,
+      { store: Store.memory() },
+    )
+    const ids = ['session_1', 'session_2']
+    const now = Date.now()
+    const session = {
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 42431,
+      expiresAt: now + 3_600_000,
+      issuedAt: now,
+      message: 'message',
+      method: 'siwe',
+    } as const
+    await Promise.all(
+      ids.map((id) =>
+        sessions.issue({
+          challenge: { expiresAt: now + 600_000, message: 'message' },
+          id,
+        }),
+      ),
+    )
+    await Promise.all(ids.map((id) => sessions.take({ id })))
+
+    // A sign-out ends the first sign-in during its verification. A logout token of another `sid` meets the second.
+    await Promise.all([
+      sessions.end({ id: 'session_1' }),
+      sessions.end({ id: 'session_2', revoke: false, sid: 'sid_1' }),
+    ])
+    const saves = await Promise.all(
+      ids.map((id) =>
+        sessions.save({ id, session }).then(
+          (saved) => saved.id,
+          (error: Error) => error.name,
+        ),
+      ),
+    )
+
+    expect({
+      saves,
+      stored: await Promise.all(
+        ids.map(async (id) => (await sessions.get({ id }))?.method),
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "saves": [
+          "Accounts.PendingNotFoundError",
+          "session_2",
+        ],
+        "stored": [
+          undefined,
+          "siwe",
+        ],
+      }
+    `)
+  })
 })
 
 describe('BackendSessions.issuedAt', () => {

@@ -162,7 +162,7 @@ const relayScript = `(() => {
  * | `POST /login` | Starts a sign-in in the dialog, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and returns `{ url }` |
  * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo`. A silent sign-in of the user of the cookie's session keeps that session, and ends the new one. Answers 503 `temporarily_unavailable`, and keeps the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
  * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB, and 503 `temporarily_unavailable`, keeping the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
- * | `POST /logout` | Ends the session and each sign-in in progress, deletes their cookies, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
+ * | `POST /logout` | Ends the session and each sign-in in progress, also a SIWE sign-in, deletes their cookies, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
  * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended. If the session store fails, answers 503 `temporarily_unavailable` and keeps the cookie |
  * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` for 10 minutes, and returns `{ message }` |
  * | `POST /siwe`, `POST /siwe/verify` | With `siwe`, verifies `{ address, message, signature }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method } }` |
@@ -1292,8 +1292,9 @@ export function create(options: create.Options): create.ReturnType {
    * the plugin's `origin`. A request with both the cookie and a bearer token ends the cookie's
    * session, and needs the app's own origin.
    *
-   * The route also ends each sign-in in progress, and deletes its cookie. Thus no callback of a
-   * sign-in that started before the sign-out signs the browser in again.
+   * The route also ends each sign-in in progress, also a SIWE sign-in, and deletes its cookie. Thus
+   * no callback or SIWE verification of a sign-in that started before the sign-out signs the browser
+   * in again.
    *
    * If a revocation or the store fails for any session that the route ends, the route answers 503
    * `temporarily_unavailable`. It deletes the cookies anyway.
@@ -1344,14 +1345,27 @@ export function create(options: create.Options): create.ReturnType {
     if (entries.length > 0)
       for (const cookie of pendingCookies(request, { entries: [], scope }))
         headers.append('set-cookie', cookie)
+    // A SIWE sign-in in progress ends too. The route spends its challenge, so a verification after
+    // the sign-out finds none, and the end of its ID stops a verification during the sign-out.
+    const challenge = BackendCookie.get(request, {
+      name: BackendCookie.names.siwe,
+      scope,
+    })
+    if (challenge)
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({ name: BackendCookie.names.siwe, scope }),
+      )
     // The cookies go either way. A failed revocation, store, or Durable Object call keeps a session
     // in the store until it expires, and the 503 reports it, also for the session of a sign-in that
     // a callback the sign-out overtook stored.
     // A concurrent callback can leave the legacy pending cookie with the session's own ID.
     const ids = new Set(entries.map((entry) => entry.id))
     if (id) ids.add(id)
-    const ended = await Promise.all(
-      Array.from(ids, async (session) => {
+    // A verification that the sign-out overtook stores its session under the challenge's ID.
+    if (challenge) ids.add(challenge)
+    const ended = await Promise.all([
+      ...Array.from(ids, async (session) => {
         try {
           await backend.end({ id: session })
           return true
@@ -1359,7 +1373,15 @@ export function create(options: create.Options): create.ReturnType {
           return false
         }
       }),
-    )
+      ...(challenge
+        ? [
+            operations.take({ id: challenge }).then(
+              () => true,
+              () => false,
+            ),
+          ]
+        : []),
+    ])
     if (ended.includes(false))
       return Response.json(
         { error: 'temporarily_unavailable' },

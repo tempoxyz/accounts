@@ -124,6 +124,10 @@ export function operations() {
   // Refresh tokens that `end` revoked but whose session the store kept, as during an outage. A retry
   // of `end` or a refresh sends none of them again, and a later deletion releases each.
   const revoked = new Set<string>()
+  // The SIWE sign-ins between the `take` of their challenge and the `save` of their session, by
+  // session ID, with when each `take` started. An `end` between them marks the sign-in `ended`, so
+  // its `save` stores no session after a sign-out. An entry lasts as long as a sign-in can.
+  const signIns = new Map<string, { ended: boolean; takenAt: number }>()
   // The `take` call in progress for each challenge's key, so a concurrent `take` finds it spent.
   const taking = new Map<string, Promise<Challenge | undefined>>()
   // The last write in progress to the index of each `sid`: a `link`, `close`, or `unlink`. Each
@@ -140,6 +144,7 @@ export function operations() {
     refreshes,
     revoked,
     saving,
+    signIns,
     spent,
     taking,
     unknown,
@@ -186,6 +191,7 @@ export function create(
     refreshes,
     revoked,
     saving,
+    signIns,
     spent,
     taking,
     unknown,
@@ -839,6 +845,11 @@ export function create(
     },
     end_unlink(options) {
       const { id } = options
+      // A SIWE sign-in that spent its challenge before the end stores no session after it. An end
+      // with a `sid` or `issuedAt` guard keeps a later session, so it keeps the sign-in too.
+      const signIn = signIns.get(id)
+      if (signIn && options.sid === undefined && options.issuedAt === undefined)
+        signIns.set(id, { ...signIn, ended: true })
       const run = (): Promise<end.ReturnType> => {
         // Concurrent calls share one revocation, since a second revocation of a refresh token revokes
         // every refresh token of the app for the user. Only a call of the same `sid` guard shares it,
@@ -1074,6 +1085,10 @@ export function create(
     async save(options) {
       const id = options.id ?? Base64.fromBytes(Bytes.random(32), base64url)
       checkId(id)
+      // An end after the `take` of a SIWE sign-in's challenge ended the sign-in, such as a sign-out.
+      const signIn = signIns.get(id)
+      signIns.delete(id)
+      if (signIn?.ended) throw new PendingNotFoundError()
 
       // An end that started earlier finishes first. Each takes the other's promise before its first
       // await, so a save and an end never wait for each other.
@@ -1129,6 +1144,13 @@ export function create(
           .get(key)!
           .catch(() => undefined)
           .then(() => undefined)
+      // A sign-in's `save` follows the `take` of its challenge. The entry starts before the first
+      // await, so an `end` during the read marks it too, and a later `take` keeps that mark.
+      const now = Date.now()
+      for (const [id, entry] of signIns)
+        if (entry.takenAt + pendingLifetime <= now) signIns.delete(id)
+      if (options.name === undefined && !signIns.has(options.id))
+        signIns.set(options.id, { ended: false, takenAt: now })
       const taken = (async () => {
         // The challenge is spent before any check, so a failed check spends it too. A store with
         // `takeItem` spends it in one step, so processes that share the store take it once.
@@ -1233,7 +1255,8 @@ export declare namespace create {
      * `Accounts.RequestError` and keeps the session if the revocation fails. With `revoke: false`,
      * deletes the session without a request. Without `sid`, then drops the session's ID from the
      * index of its `sid` if `store` has `lock` or `update`. A failed write of the index keeps the
-     * entry, and the end resolves.
+     * entry, and the end resolves. Without `sid` and `issuedAt`, also ends a SIWE sign-in under `id`
+     * that spent its challenge, so its `save` stores no session.
      */
     end: (options: end.Options) => Promise<void>
     /**
@@ -1285,7 +1308,8 @@ export declare namespace create {
      * Stores a session from a sign-in without a redirect, such as an emailed code on the backend, or
      * a SIWE sign-in, under `id` or a new session ID, and returns the ID. Throws
      * `Accounts.RequestError` with `invalid_request` and the `field` `id`, and stores nothing, for an
-     * `id` that is no session ID.
+     * `id` that is no session ID. Throws {@link PendingNotFoundError}, and stores nothing, for a SIWE
+     * sign-in that an `end` of `id` ended after the `take` of its challenge in this process.
      */
     save: (options: save.Options) => Promise<save.ReturnType>
     /**
@@ -1297,7 +1321,8 @@ export declare namespace create {
     start: (options?: start.Options) => Promise<start.ReturnType>
     /**
      * Deletes the challenge that `issue` stored, and returns it. Returns `undefined` if the challenge
-     * never existed, expired, or another call took it, also a concurrent one.
+     * never existed, expired, or another call took it, also a concurrent one. The take of a sign-in's
+     * challenge starts the sign-in that its `save` completes, and that an `end` of `id` ends.
      */
     take: (options: take.Options) => Promise<Challenge | undefined>
     /**
