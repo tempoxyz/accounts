@@ -9,7 +9,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Accounts } from 'accounts'
 import { wagmi } from 'accounts/wagmi'
-import { parseUnits } from 'viem'
+import { parseUnits, UserRejectedRequestError } from 'viem'
 import { Addresses } from 'viem/tempo'
 import {
   useConnect,
@@ -69,7 +69,9 @@ function Steps() {
 
   const connectDetail = (() => {
     if (connected) return `Connected as ${connection.address}.`
-    if (connect.error) return <span role="alert">{message(connect.error)}</span>
+    // A closed dialog or a denial is the user's choice, so the demo shows no error.
+    if (connect.error && !(connect.error instanceof UserRejectedRequestError))
+      return <span role="alert">{message(connect.error)}</span>
     return undefined
   })()
   const sendDetail = (() => {
