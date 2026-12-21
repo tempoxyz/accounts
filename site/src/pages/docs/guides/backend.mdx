@@ -365,6 +365,8 @@ With `mode: 'silent'`, <SourceLink name="authenticate" path="src/Accounts.ts">`h
 
 Tempo ID sets the `tempo-id-signed-in` cookie on its own parent domain, such as `tempo.xyz`, while the browser holds a session. Only with it does the call redirect, with `prompt=none`. An app on another site passes `hint: false`, and each browser is then checked once an hour.
 
+If the cookie names an ended session, `signedOut` holds <SourceLink name="authenticate.ReturnType" path="src/internal/handlers/Backend.ts">`headers`</SourceLink> that delete it. Append them to the page, so the next load reads no session.
+
 :::code-group
 
 ```ts [server.ts]
@@ -385,7 +387,9 @@ app.get('/', async (c) => {
   // [!code hl:end]
   if (result.type === 'session' && result.session.method === 'tempo-id')
     return c.html(html`<p>Signed in as ${result.session.user.email}</p>`)
-  return c.html(html`<a href="/api/auth/login?returnTo=/">Sign in</a>`)
+  return c.html(html`<a href="/api/auth/login?returnTo=/">Sign in</a>`, {
+    headers: result.headers,
+  })
 })
 
 export default app

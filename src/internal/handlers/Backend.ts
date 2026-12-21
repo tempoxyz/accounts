@@ -384,6 +384,9 @@ export function create(options: create.Options): create.ReturnType {
         })
       : undefined
     const page = `${url.pathname}${url.search}`
+    /** Returns the `Set-Cookie` value that deletes the session cookie. */
+    const ended = () =>
+      BackendCookie.serialize({ name: BackendCookie.names.session, scope })
     // A session of another organization, or of none, is no member's session, so the request signs in
     // for `organization` as a browser without a session does, and the new session replaces it.
     const member =
@@ -543,8 +546,15 @@ export function create(options: create.Options): create.ReturnType {
     // reads the cookie's session. A session of another organization ends first, and the request
     // repeats at its own path without its cookie, so the route never reads a refused session.
     const leaveSignedOut = async (): Promise<authenticate.ReturnType> => {
-      if (!id || read === undefined || read instanceof RequestError || member)
-        return { type: 'signedOut' }
+      if (!id) return { type: 'signedOut' }
+      // A cookie of an ended session names nothing, so the page deletes it, and its next request
+      // reads no session.
+      if (read === undefined)
+        return {
+          headers: new Headers({ 'set-cookie': ended() }),
+          type: 'signedOut',
+        }
+      if (read instanceof RequestError || member) return { type: 'signedOut' }
       await backend.end({ id }).catch(() => undefined)
       // A 307 repeats the request with its method and body, such as a bearer POST. A relative path
       // stays on the origin that the browser sees, also behind a proxy. `/.` keeps a `//` path on it.
@@ -604,7 +614,10 @@ export function create(options: create.Options): create.ReturnType {
     // reads it with `session.get(request)`.
     if (!navigation(request) && request.headers.has('authorization'))
       return leaveSignedOut()
-    if (!navigation(request))
+    if (!navigation(request)) {
+      const headers = new Headers({ 'cache-control': 'no-store' })
+      // A cookie of an ended session names nothing, so the response deletes it.
+      if (id && read === undefined) headers.set('set-cookie', ended())
       return {
         response: Response.json(
           {
@@ -612,10 +625,11 @@ export function create(options: create.Options): create.ReturnType {
             error_description:
               'Missing session: the request names no session of the app. Sign in, then send the request again.',
           },
-          { headers: { 'cache-control': 'no-store' }, status: 401 },
+          { headers, status: 401 },
         ),
         type: 'response',
       }
+    }
     // A page that requires a session never renders without one, so a refused sign-in receives a
     // page of its own, which starts no new sign-in and so never loops.
     if (failed) return { response: retry(url), type: 'response' }
@@ -1664,6 +1678,11 @@ export declare namespace authenticate {
         type: 'response'
       }
     | {
+        /**
+         * The `Set-Cookie` value that deletes the cookie of an ended session, so the next request
+         * reads no session. Append it to the page's response. Absent without such a cookie.
+         */
+        headers?: Headers | undefined
         /** The page renders without a session. */
         type: 'signedOut'
       }

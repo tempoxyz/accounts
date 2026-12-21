@@ -3148,6 +3148,73 @@ describe('authenticate', () => {
     `)
   })
 
+  test('deletes the cookie of an ended session on a silent page, so the next load reads no session', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      ...memory,
+      getItem: (key) => (reads.push(key), memory.getItem(key)),
+    })
+    const accounts = instance({ store })
+    const { id } = await accounts.backend.save({ session: session() })
+    await accounts.backend.end({ id, revoke: false })
+    reads.length = 0
+    const cookie = `__Host-tempo-id.sid=${id}`
+    const load = (cookie: string) =>
+      accounts.handler.authenticate(
+        new Request(page, { headers: { ...navigate, cookie } }),
+        { mode: 'silent' },
+      )
+
+    const first = await load(cookie)
+    const headers = first.type === 'signedOut' ? first.headers : undefined
+    // The browser keeps the cookie, unless the first response deletes it.
+    const jar = cookies(
+      new Response(null, { headers: { 'set-cookie': cookie } }),
+      new Response(null, { headers: headers ?? {} }),
+    )
+    const second = await load(jar)
+
+    expect({
+      first: first.type,
+      reads: reads.filter((key) => key.startsWith('tempo-id:session:')).length,
+      second: second.type,
+      setCookie: headers?.getSetCookie(),
+    }).toMatchInlineSnapshot(`
+      {
+        "first": "signedOut",
+        "reads": 1,
+        "second": "signedOut",
+        "setCookie": [
+          "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        ],
+      }
+    `)
+  })
+
+  test('answers a fetch with the cookie of an ended session with 401, and deletes the cookie', async () => {
+    const accounts = instance()
+    const { id } = await accounts.backend.save({ session: session() })
+    await accounts.backend.end({ id, revoke: false })
+
+    const result = await accounts.handler.authenticate(
+      new Request(page, { headers: { cookie: `__Host-tempo-id.sid=${id}` } }),
+    )
+    const response = result.type === 'response' ? result.response : undefined
+
+    expect({
+      setCookie: response?.headers.getSetCookie(),
+      status: response?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "setCookie": [
+          "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        ],
+        "status": 401,
+      }
+    `)
+  })
+
   test('redirects a navigation without a session to Tempo ID, with no access key and no prompt, back to the page', async () => {
     const accounts = instance({ accessKey: { expiry: 3600 } })
 
