@@ -390,7 +390,8 @@ export function redirect(options: redirect.Options = {}) {
          *
          * With `guest: true`, the request adds `guest=offer`. A return with `guest=1`, after the
          * user selects "Continue as guest", sets a guest session in place of a redemption: with
-         * `open` in the call, else on the callback's page.
+         * `open` in the call, else on the callback's page. A guest session starts no Tempo ID
+         * session, so the flag and the signed-out mark of a sign-out stay.
          * @throws {Accounts.RedirectUriRequiredError} Before any navigation, outside a browser, such
          *   as in React Native, when the instance names no `redirectUri`. Pass it to `Accounts.create`.
          * @throws {Accounts.RequestError} For a refused sign-in:

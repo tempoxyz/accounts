@@ -2170,9 +2170,15 @@ export function create(options: create.Options): create.ReturnType {
    * {@link markLogout} stays. Another context's sign-in deletes both marks at its commit, and that
    * write can land before the writes of {@link markLogout}. The logout emptied the session, and a
    * failed erase rejects it. So a session in the store is a sign-in's that committed since, whose
-   * state wins, and the signed-out mark clears. It clears only while it holds `id`, in the
+   * state wins, and the signed-out mark clears. A guest session starts no Tempo ID session, and its
+   * commit keeps the mark, so the mark stays. It clears only while it holds `id`, in the
    * conditional write of the store's `update`, so the mark of a newer sign-out stays. A store
    * without `update` keeps the mark until the next sign-in. A failed read or write fails nothing.
+   *
+   * The sign-in's deletion of the mark and its save of the session are two writes. If the deletion
+   * lands before {@link markLogout} writes the mark, and the save lands after the read here, the mark
+   * stays beside the session until the next sign-in. A later sign-in of the `redirect` plugin then
+   * requests `prompt=login`.
    */
   async function unmarkLogout(id: string) {
     const key = `${name}:signed-out`
@@ -2187,7 +2193,7 @@ export function create(options: create.Options): create.ReturnType {
       await Promise.all([
         // Another logout that started since holds the mark of its own, and ends it itself.
         logout === id ? store?.removeItem(`${key}:logout`) : undefined,
-        session
+        session && !Session.guest(session)
           ? store?.update?.(key, (value) => ({
               result: undefined,
               value: value === id ? undefined : value,
@@ -2987,8 +2993,11 @@ export function create(options: create.Options): create.ReturnType {
           const issued = context()
           // The mark clears beside the save, and before any later sign-out sets it, so a sign-out
           // that starts during the save keeps its mark. The instance holds the session already.
+          // A guest session starts no Tempo ID session, so the mark of a sign-out stays, and the next
+          // sign-in still requests `prompt=login`.
           const clears =
             !!session &&
+            !Session.guest(session) &&
             !options.update &&
             machines.clears({ current: context(), started })
           if (clears) actor.send({ type: 'change.commit' })
@@ -4924,7 +4933,10 @@ export namespace machines {
         checked: undefined,
         authorizations: args.context.authorizations + 1,
       })),
-      /** Clears the signed-out mark after a change committed a session that is no update. */
+      /**
+       * Clears the signed-out mark after a change committed a session that is no update and no guest
+       * session.
+       */
       commit: assign({ marked: false }),
       /** Counts an authorization's `before` that started. */
       preflight: assign((args) => ({
@@ -5645,7 +5657,10 @@ export namespace machines {
           type: 'authorize.start'
         }
       | {
-          /** A change that is no update committed a session, which clears the signed-out mark. */
+          /**
+           * A change that is no update committed a session that is no guest session, which clears the
+           * signed-out mark.
+           */
           type: 'change.commit'
         }
       | {

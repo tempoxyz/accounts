@@ -18024,6 +18024,8 @@ describe('signOut', () => {
     afterRead?:
       | ((other: { signOut: () => Promise<unknown> }) => Promise<unknown>)
       | undefined
+    /** The session that the other process commits. Defaults to a session of Tempo ID. */
+    commit?: Session.Any | undefined
     /** The keys of the sign-out's marks whose writes land after the other process's sign-in. */
     held: readonly string[]
     /** Whether the store has `update`. */
@@ -18074,6 +18076,7 @@ describe('signOut', () => {
           requests.push(new URL(new Request(input, init).url).pathname)
           return Promise.resolve(Response.json({}))
         },
+        guest: true,
         plugins: [
           Plugin.from({
             actions: (context) => ({
@@ -18101,7 +18104,7 @@ describe('signOut', () => {
     await expect
       .poll(() => [held.length, requests.length])
       .toEqual([options.held.length, 2])
-    await other.test.commit(session())
+    await other.test.commit(options.commit ?? session())
     if (options.afterRead) gate = 'armed'
     for (const release of held) release()
     if (options.afterRead) {
@@ -18172,6 +18175,32 @@ describe('signOut', () => {
       {
         "logout": null,
         "marked": null,
+        "requests": [
+          "/oauth2/revoke",
+          "/v1/auth/logout",
+        ],
+        "signedIn": true,
+      }
+    `)
+  })
+
+  test('keeps the signed-out mark of a logout with `everywhere` outside a browser after a guest session of another process during it', async () => {
+    const result = await signOutDuringSignIn({
+      commit: Session.from({
+        address: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        kind: 'guest',
+        publicKey: '0x04',
+        revision: 1,
+      }),
+      // The signed-out mark lands before the guest session, and the logout reads the guest session.
+      held: [':signed-out:logout'],
+      update: true,
+    })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "logout": null,
+        "marked": "logout",
         "requests": [
           "/oauth2/revoke",
           "/v1/auth/logout",
