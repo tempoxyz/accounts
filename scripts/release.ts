@@ -24,10 +24,14 @@
  * `node scripts/release.ts resolve` writes the version to `GITHUB_OUTPUT` and the notes to
  * `.tmp/release/notes.md`, or writes no version when the commit does not release.
  *
+ * `node scripts/release.ts verify <pack>` fails unless the pack holds `accounts@$VERSION` with no
+ * `publishConfig`, so Publish passes to npm only the configuration of its own job.
+ *
  * @module
  */
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
+import * as Module from 'node:module'
 
 /** A commit since the last release. */
 type Commit = { message: string; sha: string }
@@ -254,6 +258,49 @@ export function resolve(
   return { notes: notes(commits), version }
 }
 
+/** Options for {@link verify}. */
+export type VerifyOptions = {
+  /** The path of the pack, a gzipped tarball that `pnpm pack` wrote. */
+  pack: string
+  /** The version that the pack must hold. */
+  version: string
+}
+
+/**
+ * Checks the manifest of `pack` before npm publishes it. A `publishConfig` can set any npm
+ * configuration for the publish, such as its proxy or registry, so the pack must hold none.
+ *
+ * It reads the manifest through the pacote of the npm on `PATH`, as `npm publish` does. pacote
+ * removes the first directory of each entry, and a later entry of a path replaces an earlier one.
+ *
+ * @throws {Error} If the manifest is not `accounts@<version>`, or holds a `publishConfig`.
+ */
+export async function verify(options: VerifyOptions): Promise<void> {
+  const { pack, version } = options
+  const pacote = Module.createRequire(
+    `${run('npm', ['root', '--global'])}/npm/`,
+  )('pacote') as {
+    manifest: (
+      spec: string,
+      options: { fullMetadata: boolean; fullReadJson: boolean },
+    ) => Promise<{ name: string; publishConfig?: unknown; version: string }>
+  }
+
+  // The options are those of `npm publish`.
+  const manifest = await pacote.manifest(pack, {
+    fullMetadata: true,
+    fullReadJson: true,
+  })
+
+  const id = `${manifest.name}@${manifest.version}`
+  if (id !== `accounts@${version}`)
+    throw new Error(`The pack holds ${id}, not accounts@${version}.`)
+  if (Object.hasOwn(manifest, 'publishConfig'))
+    throw new Error(
+      'The pack holds a publishConfig, which npm reads as its configuration. Remove publishConfig from package.json.',
+    )
+}
+
 function main() {
   const sha = process.env.GITHUB_SHA!
   const output = (line: string) =>
@@ -349,5 +396,10 @@ function log(base: string | undefined, sha: string, cwd?: string): Commit[] {
 
 if (import.meta.main) {
   if (process.argv[2] === 'resolve') main()
-  else throw new Error('Usage: node scripts/release.ts resolve')
+  else if (process.argv[2] === 'verify' && process.argv[3])
+    await verify({ pack: process.argv[3], version: process.env.VERSION! })
+  else
+    throw new Error(
+      'Usage: node scripts/release.ts resolve | node scripts/release.ts verify <pack>',
+    )
 }
