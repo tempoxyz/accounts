@@ -19,6 +19,10 @@ import * as Web from '../Web.js'
 /** The message that the page's "Sign a message" control signs. */
 const message = 'Sign in to the wagmi page'
 
+/** The message of the error of a revocation without an answer, which the wagmi example shows. */
+const unanswered =
+  'The revocation received no response. Check the connection, and sign out again.'
+
 /**
  * Connects wagmi on the wagmi page with a sign-in of `email` through the dialog, and funds the
  * Tempo Account, as the first step of a test. Returns the Tempo Account that wagmi shows.
@@ -242,6 +246,105 @@ test.describe('wagmi', () => {
           ),
         ).toBe(0)
         await capture('restored example')
+      })
+    })
+
+    test('shows the error of a disconnection offline in the wagmi example, and disconnects at the retry', async ({
+      capture,
+      code,
+      context,
+      email,
+      errors,
+      page,
+    }) => {
+      const account = await connect(page, { capture, code, email, fund: false })
+
+      await test.step('shows the error of the disconnection, and stays connected', async () => {
+        await page.goto(Web.url({ example: '1', path: Apps.web.paths.wagmi }))
+        await expect(page.getByText(`Tempo Account ${account}`)).toBeVisible()
+        // The browser's offline event pauses a mutation of TanStack Query's default network mode.
+        await context.setOffline(true)
+
+        await page.getByRole('button', { name: 'Disconnect' }).click()
+
+        await expect(page.getByText(unanswered)).toBeVisible()
+        await expect(page.getByText(`Tempo Account ${account}`)).toBeVisible()
+        await expect(
+          page.getByRole('button', { name: 'Disconnect' }),
+        ).toBeEnabled()
+        // The browser logs each load that failed offline, such as the revocation.
+        expect(new Set(errors.splice(0))).toEqual(
+          new Set(['Failed to load resource: net::ERR_INTERNET_DISCONNECTED']),
+        )
+        await capture('disconnection offline')
+      })
+
+      await test.step('disconnects at the retry', async () => {
+        await context.setOffline(false)
+
+        await page.getByRole('button', { name: 'Disconnect' }).click()
+
+        await expect(
+          page.getByRole('button', { name: 'Connect with Tempo' }),
+        ).toBeVisible()
+        await capture('disconnected at the retry')
+      })
+    })
+
+    test('drops the error of a failed disconnection in the wagmi example at a connection of another account', async ({
+      capture,
+      code,
+      context,
+      email,
+      errors,
+      page,
+    }) => {
+      const account = await connect(page, { capture, code, email, fund: false })
+      const other = `accounts-test+${crypto.randomUUID()}@example.org`
+
+      await test.step('shows the error of a disconnection offline', async () => {
+        await page.goto(Web.url({ example: '1', path: Apps.web.paths.wagmi }))
+        await expect(page.getByText(`Tempo Account ${account}`)).toBeVisible()
+        await context.setOffline(true)
+
+        await page.getByRole('button', { name: 'Disconnect' }).click()
+
+        await expect(page.getByText(unanswered)).toBeVisible()
+        await context.setOffline(false)
+        // The browser logs each load that failed offline, such as the revocation.
+        expect(new Set(errors.splice(0))).toEqual(
+          new Set(['Failed to load resource: net::ERR_INTERNET_DISCONNECTED']),
+        )
+        await capture('disconnection offline')
+      })
+
+      const second =
+        await test.step('connects another account in another tab', async () => {
+          const tab = await context.newPage()
+          await tab.goto(Web.url({ path: Apps.web.paths.wagmi }))
+          // The failed disconnection ended the stored session, which only the example's wagmi holds.
+          await expect(status(tab)).toHaveText('disconnected')
+          // Tempo ID shows its sign-in form only to a browser without its session, and the app holds no
+          // cookie.
+          await context.clearCookies()
+
+          await Playwright.start(tab, { name: 'Connect' })
+          await Playwright.signIn(await Playwright.dialog(tab), {
+            code,
+            email: other,
+          })
+          const connected = await Playwright.outcome(tab, { name: 'Connect' })
+
+          expect(connected.state).toBe('fulfilled')
+          await capture('connected in the other tab', tab)
+          const address: `0x${string}` = connected.value.accounts[0]
+          return address
+        })
+
+      await test.step('shows the other account, and no error of the last one', async () => {
+        await expect(page.getByText(`Tempo Account ${second}`)).toBeVisible()
+        await expect(page.getByText(unanswered)).toHaveCount(0)
+        await capture('other account')
       })
     })
 

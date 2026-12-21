@@ -1,4 +1,5 @@
 /** The controls of the wagmi example. @module */
+import { useEffect } from 'react'
 import { parseUnits } from 'viem'
 import { Addresses } from 'viem/tempo'
 import { useConnect, useConnection, useConnectors, useDisconnect } from 'wagmi'
@@ -9,8 +10,13 @@ export function App() {
   const connection = useConnection()
   const [connector] = useConnectors()
   const connect = useConnect()
-  const disconnect = useDisconnect()
+  // The sign-out also runs offline, so it fails with an error, not a silent pause.
+  const disconnect = useDisconnect({ mutation: { networkMode: 'always' } })
   const send = Hooks.token.useTransferSync()
+  const { reset } = disconnect
+
+  // Another tab can connect another account with no disconnect, so a new address drops the last error.
+  useEffect(() => reset(), [connection.address, reset])
 
   if (connection.status === 'reconnecting') return null
   if (connection.status !== 'connected')
@@ -52,9 +58,15 @@ export function App() {
           ? `Sent in ${send.data.receipt.transactionHash}.`
           : send.error?.message}
       </p>
-      <button onClick={() => disconnect.mutate()} type="button">
+      <button
+        disabled={disconnect.isPending}
+        onClick={() => disconnect.mutate()}
+        type="button"
+      >
         Disconnect
       </button>
+      {/* A revocation without an answer, such as offline, keeps wagmi connected, so the user retries. */}
+      <p role="status">{disconnect.error?.message}</p>
     </main>
   )
 }
