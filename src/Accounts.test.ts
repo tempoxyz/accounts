@@ -16794,6 +16794,74 @@ describe('signOut', () => {
       ]
     `)
   })
+  test('ends the session of an instance in a worker at a sign-out of another context on its store', async () => {
+    // Each instance stands for a browser worker on the origin's store, which has no `connect`, as
+    // IndexedDB. A worker has no `document`, so only the channel tells it of the other's sign-out.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          'globalThis.WorkerGlobalScope = class {}',
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const memory = Store.memory()',
+          'const store = Store.from({',
+          '  getItem: (key) => memory.getItem(key),',
+          '  removeItem: (key) => memory.removeItem(key),',
+          '  setItem: (key, value) => memory.setItem(key, value),',
+          '})',
+          'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\', {',
+          "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          'const fetch = async () => new Response(null, { status: 200 })',
+          'const create = async () => {',
+          "  const accounts = Accounts.create({ chain: 1337, clientId: 'tempo-wallet', fetch, store, url: 'http://127.0.0.1:9' })",
+          '  await accounts.session.get()',
+          '  return accounts',
+          '}',
+          'const a = await create()',
+          'const b = await create()',
+          'const before = b.session.status.get().status',
+          "const signedOut = until(b, (snapshot) => snapshot.matches('signedOut'))",
+          'await a.signOut()',
+          'await signedOut',
+          'console.log(JSON.stringify({ after: b.session.status.get().status, before, session: (await b.session.get()) ?? null }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "after": "signedOut",
+        "before": "signedIn",
+        "session": null,
+      }
+    `)
+  }, 20_000)
   test("ends another tab's session on a local store only once its logout with `everywhere` succeeded", async () => {
     // Each instance stands for a tab with its own `Store.memory`, as on a page, so a tab's sign-out
     // cannot empty the other's session. A logout that Tempo ID refuses revoked no token, so the
