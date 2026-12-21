@@ -2147,22 +2147,42 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * Writes the mark of the logout `id` in progress, under a key of its own, so its end deletes no
-   * signed-out mark that another context writes meanwhile. On a page, the same write deletes the
-   * signed-out mark, since the logout ends the browser's Tempo ID session. Outside a page, it writes
-   * the signed-out mark, since the logout sends no cookie of a system browser, whose Tempo ID
-   * session stays. A failed write fails nothing.
+   * signed-out mark that another context writes meanwhile. In a browser, the same write deletes the
+   * signed-out mark, since the logout sends the browser's cookies and ends its Tempo ID session.
+   * Elsewhere, it writes the signed-out mark, since the logout sends no cookie of a system browser,
+   * whose Tempo ID session stays. A failed write fails nothing.
    */
-  async function markLogout(id: string) {
+  async function markLogout(id: string, options: { browser: boolean }) {
     const key = `${name}:signed-out`
     await Promise.all([
       (async () => store?.setItem(`${key}:logout`, id))().catch(
         () => undefined,
       ),
       (async () =>
-        typeof document === 'undefined'
-          ? store?.setItem(key, true)
-          : store?.removeItem(key))().catch(() => undefined),
+        options.browser
+          ? store?.removeItem(key)
+          : store?.setItem(key, true))().catch(() => undefined),
     ])
+  }
+
+  /**
+   * Deletes the mark of the logout `id` that ended outside a browser, where the signed-out mark of
+   * {@link markLogout} stays. Another context's sign-in deletes both marks at its commit, and that
+   * write can land before the signed-out mark of {@link markLogout}. So, if the mark of the logout
+   * is gone and the store holds a session, which the logout emptied, a newer sign-in committed. Its
+   * state wins, and the signed-out mark clears. A failed read or write fails nothing.
+   */
+  async function unmarkLogout(id: string) {
+    const key = `${name}:signed-out`
+    await (async () => {
+      const logout = await store?.getItem(`${key}:logout`)
+      if (logout === id) return await store?.removeItem(`${key}:logout`)
+      // Another logout that started since holds the mark of its own, and ends it itself.
+      if (typeof logout === 'string') return
+      // A sign-in deleted the mark of the logout. Only then the logout reads the session, so a
+      // logout without a sign-in during it sends no more calls.
+      if (await read()) await store?.removeItem(key)
+    })().catch(() => undefined)
   }
 
   /**
@@ -3464,7 +3484,11 @@ export function create(options: create.Options): create.ReturnType {
       // another context wrote since. React Native's shim provides `getRandomValues` only, which
       // `Bytes.random` needs.
       const logout = everywhere ? Bytes.toHex(Bytes.random(16)) : undefined
-      const marked = logout ? markLogout(logout) : mark(true)
+      // A page or a browser worker sends the browser's cookies with the logout, as `Api.page` and
+      // the session's channel tell it.
+      const browser =
+        typeof document !== 'undefined' || 'WorkerGlobalScope' in globalThis
+      const marked = logout ? markLogout(logout, { browser }) : mark(true)
       const run: Promise<string | undefined> = (async () => {
         await previous?.catch(() => undefined)
         // The run resolves with the sign-in page, so a call that joins it, such as a second click
@@ -3495,9 +3519,10 @@ export function create(options: create.Options): create.ReturnType {
         // The logout ended the Tempo ID session, so its mark clears, unless a sign-out without
         // `everywhere` set the instance's own since. A reload during the logout drops this step,
         // so its mark stays until the next sign-in, since no context knows whether the logout ended
-        // the Tempo ID session. Outside a page, the signed-out mark of `markLogout` stays until the
-        // next sign-in, since a system browser keeps its Tempo ID session.
-        if (logout && !holdsMark()) await unmark(logout)
+        // the Tempo ID session. Outside a browser, the signed-out mark of `markLogout` stays until
+        // the next sign-in, since a system browser keeps its Tempo ID session.
+        if (logout && !holdsMark())
+          await (browser ? unmark(logout) : unmarkLogout(logout))
         return signInUrl
       })().finally(() => {
         // Each run follows the one before it, so the runs finish in the order that they started.

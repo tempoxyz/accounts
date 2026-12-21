@@ -17952,6 +17952,148 @@ describe('signOut', () => {
     `)
   }, 20_000)
 
+  test('drops the signed-out mark after a logout with `everywhere` that Tempo ID answered in a browser worker, as on a page', async () => {
+    // The instance stands for a browser worker. It has no `document`, but its requests send the
+    // browser's cookies, so its logout ends the browser's Tempo ID session, as a page's does.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          'globalThis.WorkerGlobalScope = class {}',
+          'const name = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          'const store = Store.memory()',
+          'await store.setItem(name, {',
+          "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          'const requests = []',
+          '// Tempo ID answers the revocation and the logout.',
+          'const fetch = async (input, init) => {',
+          '  requests.push(new URL(new Request(input, init).url).pathname)',
+          '  return Response.json({})',
+          '}',
+          "const accounts = Accounts.create({ chain: 1337, clientId: 'tempo-wallet', fetch, store, url: 'http://127.0.0.1:9' })",
+          'await accounts.session.get()',
+          'await accounts.signOut({ everywhere: true })',
+          'const [logout, marked] = await Promise.all([store.getItem(`${name}:signed-out:logout`), store.getItem(`${name}:signed-out`)])',
+          'console.log(JSON.stringify({ logout: logout ?? null, marked: marked ?? null, requests }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "logout": null,
+        "marked": null,
+        "requests": [
+          "/oauth2/revoke",
+          "/v1/auth/logout",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('clears the signed-out mark of a logout with `everywhere` outside a browser after a sign-in of another process during it, whose commit lands first', async () => {
+    const key = 'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",42431]'
+    const memory = Store.memory()
+    // Each instance stands for a process on a shared store without `connect`, such as a CLI's. The
+    // sign-out's write of the signed-out mark waits until the other process's sign-in committed,
+    // which deleted the marks before it.
+    const held: (() => void)[] = []
+    const store = Store.from({
+      getItem: (name) => memory.getItem(name),
+      removeItem: (name) => memory.removeItem(name),
+      setItem: async (name, value, options) => {
+        if (name === `${key}:signed-out` && held.length === 0)
+          await new Promise<void>((resolve) => held.push(resolve))
+        return memory.setItem(name, value, options)
+      },
+    })
+    await memory.setItem(key, {
+      state: {
+        session: Session.from({ ...session(), refreshToken: 'refresh-token' }),
+      },
+      version: 0,
+    })
+    const requests: string[] = []
+    /** Returns an instance whose `test.commit` commits a session. */
+    const instance = (store: Store.Store) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'tempo-wallet',
+        // Tempo ID answers the revocation and the logout.
+        fetch: (input, init) => {
+          requests.push(new URL(new Request(input, init).url).pathname)
+          return Promise.resolve(Response.json({}))
+        },
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({
+              async commit(session: Session.Any) {
+                await context.session.change().commit(session)
+              },
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = instance(store)
+    const other = instance(
+      Store.from({
+        getItem: (name) => memory.getItem(name),
+        removeItem: (name) => memory.removeItem(name),
+        setItem: (name, value, options) => memory.setItem(name, value, options),
+      }),
+    )
+    await Promise.all([accounts.session.get(), other.session.get()])
+
+    const signedOut = accounts.signOut({ everywhere: true })
+    await expect.poll(() => [held.length, requests.length]).toEqual([1, 2])
+    await other.test.commit(session())
+    held[0]!()
+    await signedOut
+
+    const [logout, marked, stored] = await Promise.all([
+      memory.getItem(`${key}:signed-out:logout`),
+      memory.getItem(`${key}:signed-out`),
+      other.session.get(),
+    ])
+    expect({
+      logout: logout ?? null,
+      marked: marked ?? null,
+      requests,
+      signedIn: !!stored,
+    }).toMatchInlineSnapshot(`
+      {
+        "logout": null,
+        "marked": null,
+        "requests": [
+          "/oauth2/revoke",
+          "/v1/auth/logout",
+        ],
+        "signedIn": true,
+      }
+    `)
+  })
+
   test("revokes a token that a caller discards while another tab's logout, which Tempo ID refused, holds the lock", async () => {
     // A refused logout revoked no token, so the discard revokes the token once the lock frees.
     const output = await Esbuild.build({

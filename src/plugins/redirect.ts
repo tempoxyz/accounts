@@ -36,8 +36,8 @@ import * as Session from '../Session.js'
  * `prompt=login`, so Tempo ID shows its sign-in page before it returns to the app. A sign-in
  * without a sign-out before it reuses the browser's session. Each sign-out writes a flag of its own.
  * A sign-out of an instance without the plugin on the same `store` marks the session, also one
- * with `everywhere` outside a page. The next `signIn` then requests `prompt=login` too, without
- * the stored email.
+ * with `everywhere` outside a page or a browser worker. The next `signIn` then requests
+ * `prompt=login` too, without the stored email.
  * A sign-in removes the flag only in one atomic step: with the store's `update`, or in IndexedDB,
  * the default store in a browser. On any other store, it keeps the flag and stores the flag that it
  * answered, so a later sign-in sends `prompt=login` only for a flag that no sign-in answered. Each sign-in sends the email of the
