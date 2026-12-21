@@ -52,6 +52,7 @@ import type * as KeySet from './internal/KeySet.js'
 import type * as Payment from './internal/Payment.js'
 import * as PaymentFields from './internal/PaymentFields.js'
 import * as PopupWindow from './internal/PopupWindow.js'
+import * as Presence from './internal/Presence.js'
 import * as ViemSettings from './internal/ViemSettings.js'
 import type { Permissions } from './Permissions.js'
 import * as Plugin from './Plugin.js'
@@ -2242,6 +2243,37 @@ export function create<
       throw error
     }))
 
+  /**
+   * Starts the check of the browser's Tempo ID session for an authorization that sends one, beside
+   * the load of `Core`, so the check waits for no chunk. Only the authorization of a visitor without
+   * a held or renewing session checks. A call with `check`, an instance with `resource`, a page
+   * that reads Tempo ID's hint cookies or holds handoff states, and a third-party app send none.
+   */
+  function checkBeside(
+    parameters: Pick<Core.authorize.Parameters, 'check' | 'hint'>,
+    held: Session.Any | undefined,
+  ) {
+    if (
+      parameters.check !== undefined ||
+      held ||
+      context.session.renewing() ||
+      ClientId.thirdParty(config.clientId) ||
+      [config.resource ?? []].flat().length > 0
+    )
+      return undefined
+    const auth = Api.grantConfig(config)
+    if (
+      Presence.read(auth, { hint: parameters.hint }) !== undefined ||
+      Object.keys(Login.header(auth.url)).length > 0
+    )
+      return undefined
+    const checked = Presence.check(auth)
+    // The authorization reads the result once `Core` loads. A failed load reads none, so the
+    // rejection is handled here too.
+    void checked.catch(() => undefined)
+    return checked
+  }
+
   let accountActions: Promise<typeof import('./actions/account.js')> | undefined
   let loadedAccountActions: typeof import('./actions/account.js') | undefined
   /** Loads `actions/account` on demand. */
@@ -3288,14 +3320,16 @@ export function create<
         // `session.status` observe it at once.
         session.authorize(
           async () => {
-            await context.session.load()
+            const held = await context.session.load()
             const change = context.session.change({ restore: true })
+            const checked = checkBeside(parameters ?? {}, held)
             const Core = await loadCore().catch((error: unknown) =>
               Api.unloaded(error, { noun: 'authorization' }),
             )
             const result = await Core.runAuthorize(context, {
               ...parameters,
               change,
+              checked,
               renew: accessKey_option === undefined && merged.account !== false,
             })
             if (result instanceof RequestError) throw result
@@ -4217,11 +4251,15 @@ export function create<
                 typeof reauthorize === 'object' ? reauthorize : {}
               return async () => {
                 const change = context.session.change({ restore: true })
+                const checked = checkBeside(
+                  authorizeParameters,
+                  context.session.get(),
+                )
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'authorization' }),
                 )
-                // A sign-out or sign-in while `Core` loaded overtakes the restore before any
-                // request, without erasing the sign-out mark.
+                // A sign-out or sign-in while `Core` loaded overtakes the restore before the
+                // authorization's request, without erasing the sign-out mark.
                 if (change.overtaken()) {
                   if (await session.signedOut()) return undefined
                   await change.check()
@@ -4234,6 +4272,7 @@ export function create<
                   passkey: 'skip',
                   ...authorizeParameters,
                   change,
+                  checked,
                   keep,
                   restore: true,
                   renew:

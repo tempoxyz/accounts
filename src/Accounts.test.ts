@@ -784,6 +784,44 @@ describe('account.get', () => {
 })
 
 describe('authorize', () => {
+  test('sends the session check of a visitor without a session beside the load of the authorization, before its first step', async () => {
+    const steps: string[] = []
+    // Nothing listens at the URL, so the session check rejects with `server_error`.
+    const accounts = Accounts.create({
+      // The authorization reads the instance's access key first, once its module loaded.
+      accessKey: () => {
+        steps.push('accessKey')
+        return { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] }
+      },
+      chain: 42431,
+      clientId: 'client_test',
+      fetch: (input, init) => {
+        steps.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      redirectUri: 'https://app.example.com/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const code = await accounts.authorize().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.code,
+    )
+
+    expect({ code, steps }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "steps": [
+          "GET /v1/auth/session",
+          "accessKey",
+        ],
+      }
+    `)
+  })
+
   test('rejects with `rejected`, and sends no request, for a third-party client ID', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({

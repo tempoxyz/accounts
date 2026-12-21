@@ -77,8 +77,8 @@ export async function authorize<
       status: 400,
     })
   // An access key that Tempo ID would refuse throws before the session check, so a visitor without
-  // a session receives the refusal too, and no request goes out. Only the generation of a new access
-  // key waits for the check.
+  // a session receives the refusal too, and no request goes out but a `checked` check that started
+  // before the call. Only the generation of a new access key waits for the check.
   if (accessKey) {
     permissions(auth, { accessKey })
     AccessKey.own(accessKey)
@@ -101,28 +101,12 @@ export async function authorize<
   // Checking the session first avoids a failed request for a visitor without one. The access key
   // generates during the check, so a signed-in user waits for no generation after it. Without the
   // check, the authorization's own `session_required` refusal returns no session.
-  const [session, generated] = await Promise.all([
+  const [signedIn, generated] = await Promise.all([
     (async () => {
       // A page with handoff states sends the authorization alone, which takes a pending session and
       // names its wallet step. A check would take the session and lose the step.
-      if (!check || Object.keys(Login.header(auth.url)).length > 0)
-        return { user: true }
-      // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer
-      // covers the response's body too. A check that it aborts throws as one without a response.
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), Api.sessionTimeout)
-      try {
-        return await Api.json<{ user: unknown }>(
-          await answered.fetch!(new URL('/v1/auth/session', auth.url), {
-            credentials: 'include',
-            // A redirect would send the session cookie's request to another origin.
-            redirect: 'manual',
-            signal: controller.signal,
-          }),
-        )
-      } finally {
-        clearTimeout(timer)
-      }
+      if (!check || Object.keys(Login.header(auth.url)).length > 0) return true
+      return await (options.checked ?? Presence.check(auth))
     })(),
     accessKey
       ? AccessKey.resolve(accessKey).then(
@@ -133,7 +117,7 @@ export async function authorize<
   ])
   // A visitor without a session needs no access key, so after the check a failed generation fails
   // only a sign-in. Without the check, a failed generation throws before any request.
-  if (!session.user) return undefined
+  if (!signedIn) return undefined
   if (generated && 'error' in generated) throw generated.error
   const resolved = generated?.value
   const json = request(auth, {
@@ -299,6 +283,12 @@ export declare namespace authorize {
      * `true`, except on a page that reads Tempo ID's hint cookies (see `hint`).
      */
     check?: boolean | undefined
+    /**
+     * Whether the browser holds a Tempo ID session, from a check of `GET /v1/auth/session` that
+     * started before the call, such as beside the load of the call's module. A call that checks
+     * takes it in place of its own check. Absent, the call sends its own check.
+     */
+    checked?: Promise<boolean> | undefined
     /** Runs the ceremony of the passkey that owns the account. Defaults to `navigator.credentials.get`. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
     /**
