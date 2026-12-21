@@ -2546,6 +2546,127 @@ describe('fetch with siwe', () => {
     `)
   })
 
+  test('POST /logout ends a SIWE sign-in whose verification takes the challenge while the take of the sign-out waits', async () => {
+    /**
+     * Returns the sign-out and the session of a verification that runs while the take of the
+     * sign-out waits, as a Durable Object RPC can. At `join`, that take joins the verification's
+     * read of the challenge. At `late`, it starts after the verification stored its session.
+     */
+    async function run(order: 'join' | 'late') {
+      const asked = Promise.withResolvers<void>()
+      const called = Promise.withResolvers<void>()
+      const held = Promise.withResolvers<void>()
+      const read = Promise.withResolvers<void>()
+      const reading = Promise.withResolvers<void>()
+      const memory = Store.memory()
+      // At `join`, the first read of a challenge, the verification's, waits for `read`.
+      let reads = 0
+      const store = Store.from({
+        ...memory,
+        async takeItem(key) {
+          if (
+            order === 'join' &&
+            key.startsWith('tempo-id:challenge:') &&
+            reads++ === 0
+          ) {
+            reading.resolve()
+            await read.promise
+          }
+          return memory.takeItem!(key)
+        },
+      })
+      let takes = 0
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: origin,
+        handler: { basePath: '/accounts' },
+        plugins: [
+          backend({
+            sessions: () => {
+              const sessions = BackendSessions.create(
+                Accounts.from({ clientId: origin, url: 'http://127.0.0.1:9' }),
+                { store },
+              )
+              // The first take, the sign-out's, reaches the sessions only once `held` resolves.
+              return {
+                ...sessions,
+                async take(options) {
+                  if (takes++ > 0) return sessions.take(options)
+                  asked.resolve()
+                  await held.promise
+                  const taken = sessions.take(options)
+                  called.resolve()
+                  return taken
+                },
+              }
+            },
+          }),
+          siwe(),
+          viem({ transport: transport() }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+      const account = privateKeyToAccount(generatePrivateKey())
+      const challenge = await accounts.handler.fetch(
+        new Request(`${origin}/accounts/auth/siwe/challenge`, {
+          headers: { origin },
+          method: 'POST',
+        }),
+      )
+      const { message } = (await challenge.json()) as { message: string }
+      const id = cookies(challenge).match(/__Host-tempo-id\.siwe=([^;]+)/)![1]!
+
+      const logout = accounts.handler.fetch(
+        new Request(`${origin}/accounts/auth/logout`, {
+          headers: { cookie: cookies(challenge), origin },
+          method: 'POST',
+        }),
+      )
+      await asked.promise
+      const verifying = accounts.handler.fetch(
+        new Request(`${origin}/accounts/auth/siwe/verify`, {
+          body: JSON.stringify({
+            address: account.address,
+            message,
+            signature: await account.signMessage({ message }),
+          }),
+          headers: { cookie: cookies(challenge), origin },
+          method: 'POST',
+        }),
+      )
+      if (order === 'join') {
+        await reading.promise
+        held.resolve()
+        await called.promise
+        read.resolve()
+      } else {
+        await verifying
+        held.resolve()
+      }
+      await verifying
+
+      return {
+        logout: (await logout).status,
+        session: await accounts.backend.get({ id }),
+      }
+    }
+
+    const results = await Promise.all([run('join'), run('late')])
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "logout": 204,
+          "session": undefined,
+        },
+        {
+          "logout": 204,
+          "session": undefined,
+        },
+      ]
+    `)
+  })
+
   test('POST /siwe/verify sets the session cookie until the session expires, so the browser keeps it after a restart', async () => {
     const accounts = siweInstance()
     const account = privateKeyToAccount(generatePrivateKey())

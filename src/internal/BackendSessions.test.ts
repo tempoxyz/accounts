@@ -709,6 +709,57 @@ describe('BackendSessions.create', () => {
       }
     `)
   })
+
+  test('keeps no sign-in of a take that returns no challenge, or of a value that is no session ID', async () => {
+    const memory = Store.memory()
+    // The store refuses the read of one challenge.
+    const store = Store.from({
+      ...memory,
+      takeItem(key) {
+        if (key === 'tempo-id:challenge:session_3')
+          return Promise.reject(new Error('Refused read.'))
+        return memory.takeItem!(key)
+      },
+    })
+    const operations = BackendSessions.operations()
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        url: 'http://127.0.0.1:9',
+      }).config,
+      { operations, store },
+    )
+    await sessions.issue({
+      challenge: { expiresAt: Date.now() + 600_000, message: 'message' },
+      id: 'session_1',
+    })
+
+    const taken = await Promise.all(
+      ['session_1', 'session_2', 'session_3', 'no session ID'].map((id) =>
+        sessions.take({ id }).then(
+          (challenge) => challenge?.message,
+          (error: Error) => error.message,
+        ),
+      ),
+    )
+
+    expect({
+      signIns: [...operations.signIns.keys()],
+      taken,
+    }).toMatchInlineSnapshot(`
+      {
+        "signIns": [
+          "session_1",
+        ],
+        "taken": [
+          "message",
+          undefined,
+          "Refused read.",
+          undefined,
+        ],
+      }
+    `)
+  })
 })
 
 describe('BackendSessions.issuedAt', () => {

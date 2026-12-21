@@ -1362,23 +1362,31 @@ export function create(options: create.Options): create.ReturnType {
     // A concurrent callback can leave the legacy pending cookie with the session's own ID.
     const ids = new Set(entries.map((entry) => entry.id))
     if (id) ids.add(id)
-    // A verification that the sign-out overtook stores its session under the challenge's ID.
-    if (challenge) ids.add(challenge)
+    // A verification that the sign-out overtook stores its session under the challenge's ID, which
+    // ends after the take of the challenge.
+    if (challenge) ids.delete(challenge)
+    const close = async (session: string) => {
+      try {
+        await backend.end({ id: session })
+        return true
+      } catch {
+        return false
+      }
+    }
     const ended = await Promise.all([
-      ...Array.from(ids, async (session) => {
-        try {
-          await backend.end({ id: session })
-          return true
-        } catch {
-          return false
-        }
-      }),
+      ...Array.from(ids, close),
+      // The end of the challenge's ID follows its take, also where each reaches the store in its own
+      // call, such as a Durable Object RPC. A verification that took the challenge before then stored
+      // its session, which the end deletes, or the end marks its sign-in ended.
       ...(challenge
         ? [
-            operations.take({ id: challenge }).then(
-              () => true,
-              () => false,
-            ),
+            (async () => {
+              const taken = await operations.take({ id: challenge }).then(
+                () => true,
+                () => false,
+              )
+              return (await close(challenge)) && taken
+            })(),
           ]
         : []),
     ])

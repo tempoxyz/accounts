@@ -1144,13 +1144,20 @@ export function create(
           .get(key)!
           .catch(() => undefined)
           .then(() => undefined)
-      // A sign-in's `save` follows the `take` of its challenge. The entry starts before the first
-      // await, so an `end` during the read marks it too, and a later `take` keeps that mark.
+      // The entries keep the order of their takes, so the scan stops at the first unexpired entry.
       const now = Date.now()
-      for (const [id, entry] of signIns)
-        if (entry.takenAt + pendingLifetime <= now) signIns.delete(id)
-      if (options.name === undefined && !signIns.has(options.id))
-        signIns.set(options.id, { ended: false, takenAt: now })
+      for (const [id, entry] of signIns) {
+        if (entry.takenAt + pendingLifetime > now) break
+        signIns.delete(id)
+      }
+
+      // A sign-in's `save` follows the `take` of its challenge. The entry starts before the first
+      // await, so an `end` during the read marks it too, and a later `take` keeps that mark. A
+      // value that is no session ID names no challenge of a sign-in, so it starts no entry.
+      const { id } = options
+      const recorded =
+        options.name === undefined && validId(id) && !signIns.has(id)
+      if (recorded) signIns.set(id, { ended: false, takenAt: now })
       const taken = (async () => {
         // The challenge is spent before any check, so a failed check spends it too. A store with
         // `takeItem` spends it in one step, so processes that share the store take it once.
@@ -1162,7 +1169,19 @@ export function create(
         })()) as Challenge | undefined
         if (!challenge) return undefined
         return challenge.expiresAt > Date.now() ? challenge : undefined
-      })().finally(() => taking.delete(key))
+      })()
+        // A take that returns no challenge starts no sign-in, so its entry goes.
+        .then(
+          (challenge) => {
+            if (recorded && !challenge) signIns.delete(id)
+            return challenge
+          },
+          (error: unknown) => {
+            if (recorded) signIns.delete(id)
+            throw error
+          },
+        )
+        .finally(() => taking.delete(key))
       taking.set(key, taken)
       return taken
     },
