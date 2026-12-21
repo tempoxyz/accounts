@@ -6136,6 +6136,70 @@ describe('create', () => {
       .toEqual({ afterExpiry: 'signedOut' })
   }, 30_000)
 
+  test('keeps the signed-out mark after a sign-out with `everywhere` in workerd, whose global holds `WorkerGlobalScope` but whose requests send no cookie of a browser', async () => {
+    const output = await Esbuild.build({
+      bundle: true,
+      conditions: ['workerd', 'worker', 'browser'],
+      external: ['cloudflare:workers'],
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'browser',
+      stdin: {
+        contents: [
+          "import { DurableObject } from 'cloudflare:workers'",
+          "import * as Session from '../Session.ts'",
+          "import * as DurableObjectStore from '../stores/DurableObject.ts'",
+          "import { create } from './Session.ts'",
+          'export class STORE extends DurableObject {',
+          '  store = DurableObjectStore.create(this.ctx.storage)',
+          '  alarm() { return this.store.alarm() }',
+          '  async fetch() {',
+          '    const store = this.store',
+          '    const name = \'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",42431]\'',
+          "    const session = Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3_600_000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } })",
+          '    await store.setItem(name, { state: { session }, version: 0 })',
+          '    const instance = create({ chainId: () => 42431, enabled: true, name, signOut: () => Promise.resolve(), store })',
+          '    await instance.load()',
+          '    await instance.signOut({ everywhere: true })',
+          '    const [logout, marked] = await Promise.all([store.getItem(`${name}:signed-out:logout`), store.getItem(`${name}:signed-out`)])',
+          '    return Response.json({',
+          '      logout: logout ?? null,',
+          "      marked: typeof marked === 'string' ? 'logout' : (marked ?? null),",
+          "      workerGlobalScope: 'WorkerGlobalScope' in globalThis,",
+          '    })',
+          '  }',
+          '}',
+          'export default {',
+          "  fetch: (request, env) => env.STORE.get(env.STORE.idFromName('store')).fetch(request),",
+          '}',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const miniflare = new Miniflare(
+      convertV4MiniflareOptions({
+        compatibilityDate: '2025-01-01',
+        compatibilityFlags: ['nodejs_compat'],
+        durableObjects: { STORE: { className: 'STORE', useSQLite: true } },
+        modules: true,
+        script: output.outputFiles[0]!.text,
+      }),
+    )
+    onTestFinished(() => miniflare.dispose())
+
+    const response = await miniflare.dispatchFetch('http://localhost/')
+
+    expect(await response.json()).toMatchInlineSnapshot(`
+      {
+        "logout": null,
+        "marked": "logout",
+        "workerGlobalScope": true,
+      }
+    `)
+  }, 30_000)
+
   test("reads the rotations beside the session at another instance's refresh, and takes no lock to revoke the rotated refresh token", async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'

@@ -1728,7 +1728,8 @@ export type Accounts<
      * the logout authorizes nothing. On a page or in a browser worker, a logout that ends the Tempo
      * ID session then clears the mark. Elsewhere, the mark stays until the next sign-in, since a
      * system browser keeps its Tempo ID session. A sign-in of another context during the logout
-     * clears it too.
+     * clears it too. If that sign-in commits before the mark lands, only a store with `update`
+     * clears it.
      * After a reload during the logout, the mark stays until the next sign-in, since the page
      * cannot know whether the logout ended the Tempo ID session. The instance's other tabs empty
      * their session at once, also a tab whose store is local, such as `Store.memory`, which then

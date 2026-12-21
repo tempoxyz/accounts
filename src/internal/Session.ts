@@ -2149,8 +2149,8 @@ export function create(options: create.Options): create.ReturnType {
    * Writes the mark of the logout `id` in progress, under a key of its own, so its end deletes no
    * signed-out mark that another context writes meanwhile. In a browser, the same write deletes the
    * signed-out mark, since the logout sends the browser's cookies and ends its Tempo ID session.
-   * Elsewhere, it writes the signed-out mark, since the logout sends no cookie of a system browser,
-   * whose Tempo ID session stays. A failed write fails nothing.
+   * Elsewhere, it writes `id` as the signed-out mark, since the logout sends no cookie of a system
+   * browser, whose Tempo ID session stays. A failed write fails nothing.
    */
   async function markLogout(id: string, options: { browser: boolean }) {
     const key = `${name}:signed-out`
@@ -2161,27 +2161,39 @@ export function create(options: create.Options): create.ReturnType {
       (async () =>
         options.browser
           ? store?.removeItem(key)
-          : store?.setItem(key, true))().catch(() => undefined),
+          : store?.setItem(key, id))().catch(() => undefined),
     ])
   }
 
   /**
    * Deletes the mark of the logout `id` that ended outside a browser, where the signed-out mark of
    * {@link markLogout} stays. Another context's sign-in deletes both marks at its commit, and that
-   * write can land before the signed-out mark of {@link markLogout}. So, if the mark of the logout
-   * is gone and the store holds a session, which the logout emptied, a newer sign-in committed. Its
-   * state wins, and the signed-out mark clears. A failed read or write fails nothing.
+   * write can land before the writes of {@link markLogout}. The logout emptied the session, and a
+   * failed erase rejects it. So a session in the store is a sign-in's that committed since, whose
+   * state wins, and the signed-out mark clears. It clears only while it holds `id`, in the
+   * conditional write of the store's `update`, so the mark of a newer sign-out stays. A store
+   * without `update` keeps the mark until the next sign-in. A failed read or write fails nothing.
    */
   async function unmarkLogout(id: string) {
     const key = `${name}:signed-out`
     await (async () => {
-      const logout = await store?.getItem(`${key}:logout`)
-      if (logout === id) return await store?.removeItem(`${key}:logout`)
-      // Another logout that started since holds the mark of its own, and ends it itself.
-      if (typeof logout === 'string') return
-      // A sign-in deleted the mark of the logout. Only then the logout reads the session, so a
-      // logout without a sign-in during it sends no more calls.
-      if (await read()) await store?.removeItem(key)
+      // The session is read beside the mark of the logout, so the check adds no round trip. It
+      // follows the logout's answer, so it shows a sign-in that saved its session meanwhile. A store
+      // without `update` keeps the mark, so it reads no session.
+      const [logout, session] = await Promise.all([
+        store?.getItem(`${key}:logout`),
+        store?.update ? read() : undefined,
+      ])
+      await Promise.all([
+        // Another logout that started since holds the mark of its own, and ends it itself.
+        logout === id ? store?.removeItem(`${key}:logout`) : undefined,
+        session
+          ? store?.update?.(key, (value) => ({
+              result: undefined,
+              value: value === id ? undefined : value,
+            }))
+          : undefined,
+      ])
     })().catch(() => undefined)
   }
 
@@ -3448,13 +3460,17 @@ export function create(options: create.Options): create.ReturnType {
         await marking
         return context().marked
       }
-      const [stored, logout] = await Promise.all(
+      const marks = await Promise.all(
         [`${name}:signed-out`, `${name}:signed-out:logout`].map((key) =>
-          (async () => store?.getItem(key))().catch(() => undefined),
+          (async () => store?.getItem(key))().then(
+            (value) => value === true || typeof value === 'string',
+            () => false,
+          ),
         ),
       )
-      // A logout in progress marks the store with its ID.
-      return stored === true || typeof logout === 'string'
+      // A logout in progress marks the store with its ID, as does a logout outside a browser after
+      // its end.
+      return marks.includes(true)
     },
     signOut(options = {}) {
       // A sign-out in progress ends the session that this call ends too, unless a change followed
@@ -3484,10 +3500,9 @@ export function create(options: create.Options): create.ReturnType {
       // another context wrote since. React Native's shim provides `getRandomValues` only, which
       // `Bytes.random` needs.
       const logout = everywhere ? Bytes.toHex(Bytes.random(16)) : undefined
-      // A page or a browser worker sends the browser's cookies with the logout, as `Api.page` and
-      // the session's channel tell it.
-      const browser =
-        typeof document !== 'undefined' || 'WorkerGlobalScope' in globalThis
+      // A page or a browser worker sends the browser's cookies with the logout. A server runtime
+      // with `WorkerGlobalScope`, such as workerd, has no `location`, so `Api.page` excludes it.
+      const browser = Api.page() !== undefined
       const marked = logout ? markLogout(logout, { browser }) : mark(true)
       const run: Promise<string | undefined> = (async () => {
         await previous?.catch(() => undefined)
