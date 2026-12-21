@@ -1337,6 +1337,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   }
                   // A refused fill without the authorization can mean that the chain no longer
                   // holds the access key, so its mark goes, and a later fill attaches it again. A
+                  // failure before the node answers, such as a refusal of the relay route or a lost
+                  // connection, shows nothing of the chain, so the mark stays. A
                   // spent limit or a call outside the scopes shows that the chain holds the access
                   // key. The chain checks limits and scopes only for an access key that it holds,
                   // so its mark stays. A revoked access key never registers again, so its mark
@@ -1344,6 +1346,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   // node refuses as `KeyAlreadyExists`, and the retry would not see the revocation.
                   if (
                     fill &&
+                    answered(error) &&
                     !refusedWith(error, { name: 'SpendingLimitExceeded' }) &&
                     !refusedWith(error, { name: 'CallNotAllowed' }) &&
                     !refusedWith(error, { name: 'KeyAlreadyRevoked' })
@@ -4840,6 +4843,26 @@ function refused(error: unknown, options: { refusals: WeakSet<Error> }) {
   )
     if (cause instanceof Error && options.refusals.has(cause)) return true
   return false
+}
+
+/**
+ * Returns whether the node answered the request of `error` with a JSON-RPC error, in `error` or its
+ * causes. The node answers a refused request with the HTTP status 200. A refusal of a route before
+ * the node, such as the relay route's 401, holds another status, also with a JSON-RPC body. A lost
+ * connection holds no JSON-RPC code, and Viem's `UnknownRpcError` holds the code -1. A bundle can
+ * hold two copies of Viem's errors, so the causes are read by shape.
+ */
+function answered(error: unknown) {
+  const causes: { code?: unknown; status?: unknown }[] = []
+  for (
+    let cause: unknown = error;
+    cause;
+    cause = (cause as { cause?: unknown }).cause
+  )
+    causes.push(cause as { code?: unknown; status?: unknown })
+  if (causes.some(({ status }) => typeof status === 'number' && status >= 300))
+    return false
+  return causes.some(({ code }) => typeof code === 'number' && code !== -1)
 }
 
 /**

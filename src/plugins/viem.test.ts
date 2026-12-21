@@ -2804,6 +2804,80 @@ describe('viem', () => {
     expect(pending).toMatchInlineSnapshot(`undefined`)
   })
 
+  test("keeps the registration mark of a fixed session's access key when its fill fails before the node answers, such as at a refusal of the relay route", async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const session = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      accessKey: createAccessKey({ chainId: 4217, owner }),
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const address = KeyAuthorization.fromRpc(
+      session.accessKey!.keyAuthorization,
+    ).address
+    const name = `tempo-id:registered:${JSON.stringify([4217, session.accessKey!.account.toLowerCase(), address.toLowerCase()])}`
+    // A route before the node refuses each request, as the relay route refuses a caller without a
+    // valid access token.
+    const route = Http.createServer((_, response) => {
+      response.writeHead(401, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          error: {
+            code: -32002,
+            data: { reason: 'invalid_token' },
+            message: 'Invalid access token.',
+          },
+          id: null,
+          jsonrpc: '2.0',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => route.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      route.close()
+    })
+    const { port } = route.address() as { port: number }
+    // Each request of a Worker creates its own instance on the shared store.
+    const create = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({ store }),
+          viem({
+            transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
+          }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+    // Viem removes the key authorization once the chain registered the access key, which marks it.
+    await (
+      create().viem({ session }).account as Account.AccessKeyAccount
+    ).keyAuthorizationManager!.remove({
+      accessKey: address,
+      address: session.accessKey!.account,
+      chainId: 4217,
+    })
+    await expect.poll(() => store.getItem(name)).toBeDefined()
+
+    const error = await Actions.token
+      .transferSync(create().viem({ session }), {
+        amount: 1n,
+        to: '0x0000000000000000000000000000000000000001',
+        token: Addresses.ousd,
+      })
+      .catch((error: Error) => error.name)
+    const marked = (await store.getItem(name)) !== undefined
+
+    expect({ error, marked }).toMatchInlineSnapshot(`
+      {
+        "error": "ContractFunctionExecutionError",
+        "marked": true,
+      }
+    `)
+  })
+
   test('deletes the registration mark at a sign-out after a write of it that the store holds in flight', async () => {
     const memory = Store.memory()
     let release = () => {}
