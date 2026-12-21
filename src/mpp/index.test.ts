@@ -1705,6 +1705,184 @@ describe('mpp', () => {
     10_000,
   )
 
+  test.each(['expiry', 'signOut'] as const)(
+    'signs neither the final voucher of `close` nor a voucher that an SSE stream requests during `close` while the stream reads, and signs the final voucher once no read is in progress, after the session ends by %s',
+    async (kind) => {
+      const held = session({ expiry: kind === 'expiry' ? 2 : 3600 })
+      const { challenge, channelId, channelStore } = await channel(
+        held.accessKey!,
+      )
+      // The endpoint records the action of each credential. It streams the body that the test writes,
+      // and holds its response to each credential of `close` until the test releases it.
+      const actions: string[] = []
+      const body =
+        Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>()
+      const released = Promise.withResolvers<void>()
+      const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        if (!request.headers.has('authorization'))
+          return new Response(null, {
+            headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+            status: 402,
+          })
+        const { action } = Credential.fromRequest<{ action: string }>(
+          request,
+        ).payload
+        actions.push(action)
+        if (action === 'close') await released.promise
+        if (request.method === 'POST') return new Response(null)
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start: (controller) => body.resolve(controller),
+          }),
+          { headers: { 'Content-Type': 'text/event-stream' } },
+        )
+      }) as typeof globalThis.fetch
+      const store = Store.memory()
+      const accounts = instance({ fetch, store })
+      const parameters = { channelStore }
+      const manager = await (async () => {
+        if (kind === 'expiry')
+          return accounts.mpp({ session: held }).session(parameters)
+        await store.setItem(name, { state: { session: held }, version: 0 })
+        await accounts.session.get()
+        return accounts.mpp.session(parameters)
+      })()
+      const stream = await manager.sse('https://mpp.test/stream')
+      // The stream reads while the session ends and `close` runs.
+      const read = stream[Symbol.asyncIterator]()
+        .next()
+        .catch((error: unknown) => error)
+
+      if (kind === 'signOut') await accounts.signOut()
+      if (kind === 'expiry')
+        await expect
+          .poll(() => AccessKey.expired(held.accessKey!), { timeout: 4_000 })
+          .toBe(true)
+      const settled: unknown[] = []
+      const closed = manager
+        .close()
+        .catch((error: unknown) => error)
+        .then((result) => settled.push(result))
+      // The `close` settles, or its credential reaches the endpoint, which holds its response.
+      await expect
+        .poll(
+          () => settled.length + actions.filter((a) => a === 'close').length,
+        )
+        .toBe(1)
+      // The endpoint requests a larger voucher, then ends the stream.
+      const controller = await body.promise
+      controller.enqueue(
+        new TextEncoder().encode(
+          Tip1034.Precompile.Protocol.formatNeedVoucherEvent({
+            acceptedCumulative: '1000000',
+            channelId,
+            deposit: '10000000',
+            requiredCumulative: '2000000',
+          }),
+        ),
+      )
+      controller.close()
+      const result = await read
+      released.resolve()
+      await closed
+      // No read of the stream is in progress, so `close` signs its final voucher.
+      const reclosed = await manager.close().catch((error: unknown) => error)
+
+      expect({ actions, closed: settled[0], read: result, reclosed })
+        .toMatchInlineSnapshot(`
+          {
+            "actions": [
+              "voucher",
+              "close",
+            ],
+            "closed": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+            "read": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+            "reclosed": undefined,
+          }
+        `)
+    },
+    10_000,
+  )
+
+  test('signs neither the final voucher of `close` nor a credential for the challenge that a request receives during `close` while the request is in progress, and signs the final voucher once no request is in progress, after a sign-out', async () => {
+    const held = session({ expiry: 3600 })
+    const { challenge, channelStore, next } = await channel(held.accessKey!)
+    // The endpoint records the action of each credential. It holds the second paid request, and its
+    // response to each credential of `close`, until the test releases them.
+    const actions: string[] = []
+    const released = {
+      close: Promise.withResolvers<void>(),
+      request: Promise.withResolvers<void>(),
+    }
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      if (!request.headers.has('authorization'))
+        return new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+          status: 402,
+        })
+      const { action } = Credential.fromRequest<{ action: string }>(
+        request,
+      ).payload
+      actions.push(action)
+      if (action === 'close') await released.close.promise
+      if (actions.length !== 2) return new Response(null)
+      // The endpoint refuses the second paid request with a new challenge.
+      await released.request.promise
+      return new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(next) },
+        status: 402,
+      })
+    }) as typeof globalThis.fetch
+    const store = Store.memory()
+    const accounts = instance({ fetch, store, transport: fill() })
+    await store.setItem(name, { state: { session: held }, version: 0 })
+    await accounts.session.get()
+    const manager = accounts.mpp.session({ channelStore })
+    await manager.fetch('https://mpp.test/content')
+    // The second paid request is in progress while the session ends and `close` runs.
+    const requested = manager
+      .fetch('https://mpp.test/content')
+      .catch((error: unknown) => error)
+    await expect.poll(() => actions.length).toBe(2)
+
+    await accounts.signOut()
+    const settled: unknown[] = []
+    const closed = manager
+      .close()
+      .catch((error: unknown) => error)
+      .then((result) => settled.push(result))
+    // The `close` settles, or its credential reaches the endpoint, which holds its response.
+    await expect
+      .poll(() => settled.length + actions.filter((a) => a === 'close').length)
+      .toBe(1)
+    released.request.resolve()
+    const result = await requested
+    released.close.resolve()
+    await closed
+    // No request is in progress, so `close` signs its final voucher.
+    const reclosed = await manager.close().catch((error: unknown) => error)
+
+    expect({
+      actions,
+      closed: settled[0],
+      reclosed,
+      requested: result instanceof Response ? result.status : result,
+    }).toMatchInlineSnapshot(`
+      {
+        "actions": [
+          "voucher",
+          "voucher",
+          "close",
+        ],
+        "closed": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "reclosed": undefined,
+        "requested": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
   test('registers a `message` listener of a stream once per phase, and removes it, on the WebSocket of a session manager', async () => {
     const held = session({ expiry: 3600 })
     const peer = await stream(held.accessKey!)
@@ -7373,6 +7551,64 @@ async function stream(accessKey: NonNullable<Session.Session['accessKey']>) {
       ),
     url,
   }
+}
+
+/**
+ * Returns a channel store that holds an open channel of `accessKey` to `https://mpp.test`, with a
+ * deposit of 10, and the session challenge of the endpoint, which charges 1 for each unit. `next`
+ * is a challenge of the same request with another ID, as the endpoint issues for a later request.
+ */
+async function channel(accessKey: NonNullable<Session.Session['accessKey']>) {
+  const chainId = 42431
+  const escrow = Tip1034.Precompile.Protocol.tip20ChannelEscrow
+  const token = '0x20c0000000000000000000000000000000000000'
+  const descriptor = {
+    authorizedSigner: Address.fromPublicKey(
+      Secp256k1.getPublicKey({ privateKey: accessKey.privateKey! }),
+    ),
+    expiringNonceHash: Bytes.toHex(Bytes.random(32)),
+    operator: '0x0000000000000000000000000000000000000000',
+    payee: '0x00000000000000000000000000000000000000aa',
+    payer: accessKey.account,
+    salt: Bytes.toHex(Bytes.random(32)),
+    token,
+  } as const
+  const channelId = Tip1034.Precompile.Channel.computeId({
+    ...descriptor,
+    chainId,
+    escrow,
+  })
+  const channelStore = Tip1034.Client.createChannelStore()
+  await channelStore.set({
+    chainId,
+    channelId,
+    cumulativeAmount: 0n,
+    deposit: 10_000_000n,
+    descriptor,
+    escrow,
+    opened: true,
+    origin: 'https://mpp.test',
+  })
+  const request = {
+    amount: '1',
+    chainId,
+    currency: token,
+    decimals: 6,
+    recipient: descriptor.payee,
+    sessionProtocol: 'v2',
+    unitType: 'request',
+  } as const
+  const challenge = Challenge.fromMethod(Methods.session, {
+    id: 'channel',
+    realm: 'mpp.test',
+    request,
+  })
+  const next = Challenge.fromMethod(Methods.session, {
+    id: 'next',
+    realm: 'mpp.test',
+    request,
+  })
+  return { challenge, channelId, channelStore, next }
 }
 
 /** Returns a transport of a node that answers only the fill of each charge's transaction. */
