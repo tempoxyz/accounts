@@ -2260,14 +2260,14 @@ describe('machines.session', () => {
         signOuts,
       }) as machines.session.Context
     const base: machines.abandoned.Options = {
+      commit: { context: context(0), obtained: { ended: 0, remote: 0 } },
       current: context(1),
       emptied: true,
-      started: context(0),
       starts: [],
     }
     const cases: [string, Partial<machines.abandoned.Options>, boolean][] = [
       ['a sign-out since the commit', {}, true],
-      ['no commit', { started: undefined }, false],
+      ['no commit', { commit: undefined }, false],
       [
         'a store that holds a session, or whose read failed',
         { emptied: false },
@@ -2295,6 +2295,41 @@ describe('machines.session', () => {
         true,
       ],
       ["another tab's logout", { current: context(1, { remote: 1 }) }, false],
+      [
+        "another tab's logout that ended before the commit",
+        {
+          commit: {
+            context: context(0, { ended: 1, remote: 1 }),
+            obtained: { ended: 0, remote: 0 },
+          },
+          current: context(1, { ended: 1, remote: 1 }),
+        },
+        false,
+      ],
+      [
+        "another tab's logout that started before the commit",
+        {
+          commit: {
+            context: context(0, { remote: 1 }),
+            obtained: { ended: 0, remote: 0 },
+          },
+          current: context(1, { remote: 1 }),
+          starts: [{ refused: false, remote: 1 }],
+        },
+        false,
+      ],
+      [
+        "another tab's logout that Tempo ID refused before the commit",
+        {
+          commit: {
+            context: context(0, { remote: 1 }),
+            obtained: { ended: 0, remote: 0 },
+          },
+          current: context(1, { remote: 1 }),
+          starts: [{ refused: true, remote: 1 }],
+        },
+        true,
+      ],
     ]
 
     for (const [name, overrides, expected] of cases)
@@ -6449,6 +6484,61 @@ describe('create', () => {
       ])
       expect(await store.getItem('tempo-id:session:unanswered')).toBeUndefined()
     })
+
+  test("revokes no refresh token of a replaced session that another tab's logout ended before the sign-in, when a sign-out empties the store before the revocation reads it", async () => {
+    const revoked: string[] = []
+    const store = Store.memory()
+    const name = 'tempo-id:remote-logout'
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name,
+      signOut: async (session, options) => {
+        if (!session?.refreshToken) return
+        revoked.push(session.refreshToken)
+        await options?.onRevoked?.()
+      },
+      store,
+    })
+    const session = (id: string) =>
+      Session.from({
+        accessToken: `access-${id}`,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${id}`,
+        user: { email: `${id}@example.org`, id },
+      })
+    await instance.change({ signIn: true }).commit(session('user_1'))
+    // The instance holds its lock, so its adoption of the other tab's sign-out waits.
+    let release = () => {}
+    const holding = instance.exclusive(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve
+        }),
+    )
+    const post = store.connect!(name, () => {})
+    const message = { at: Date.now(), id: 'logout' }
+    post({ ...message, everywhere: true, signOut: true })
+    post({ ...message, answered: true, logout: true, signOut: false })
+    // The store delivers each message in a later microtask.
+    await new Promise((resolve) => setTimeout(resolve))
+    expect(instance.get()?.refreshToken).toBe('refresh-user_1')
+    await instance.change({ signIn: true }).commit(session('user_2'))
+
+    const signOut = instance.signOut()
+    await expect
+      .poll(async () => JSON.stringify(await store.getItem(name)))
+      .not.toContain('refresh-user_2')
+    release()
+    await Promise.all([holding, signOut])
+    await instance.exclusive(() => Promise.resolve())
+
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-user_2",
+      ]
+    `)
+  })
 })
 
 describe('toChain', () => {

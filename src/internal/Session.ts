@@ -1665,13 +1665,13 @@ export function create(options: create.Options): create.ReturnType {
   async function revokeReplaced(
     session: Session.Any,
     options: {
+      /** The commit of the sign-in or the restore that replaced the session. */
+      commit?: machines.abandoned.Options['commit']
       /** When the instance obtained the session, in milliseconds since the epoch. */
       since: number
-      /** The context at the commit of the sign-in or the restore that replaced the session. */
-      started?: machines.session.Context | undefined
     },
   ) {
-    const { since, started } = options
+    const { commit, since } = options
     const { refreshToken } = session
     if (!refreshToken) return
     await exclusive(
@@ -1704,9 +1704,9 @@ export function create(options: create.Options): create.ReturnType {
         // session to adopt, and no context keeps the token.
         if (
           !machines.abandoned({
+            commit,
             current: context(),
             emptied: !!record && !stored,
-            started,
             starts: [...remotes.values()],
           }) &&
           !machines.adopts({
@@ -2798,6 +2798,7 @@ export function create(options: create.Options): create.ReturnType {
           const overwriting = signIn ? readRecord() : undefined
           const readAt = Date.now()
           const since = obtained
+          const obtainedAt = { ended: obtainedEnded, remote: obtainedLogouts }
           const kept = moved(session, {
             chainId: chainId(),
             startedChain,
@@ -3061,7 +3062,10 @@ export function create(options: create.Options): create.ReturnType {
           // The revocation runs beside the sign-in or the restore, such as `authorize`, so the change
           // waits for no round trip, and it rejects nothing.
           if (revocable)
-            void revokeReplaced(revocable, { since, started: issued })
+            void revokeReplaced(revocable, {
+              commit: { context: issued, obtained: obtainedAt },
+              since,
+            })
           if (overwriting)
             void overwriting.then(async (record) => {
               const overwritten = machines.overwrites({
@@ -6070,28 +6074,38 @@ export namespace machines {
    * | The store holds a session, or its read failed                 | `false` |
    * | No sign-out started                                           | `false` |
    * | A logout can have revoked the token, as {@link restored} says | `false` |
+   * | One before the commit can have, as {@link covered} says       | `false` |
    * | Otherwise, also while a logout of this instance runs          | `true`  |
    */
   export function abandoned(
     options: machines.abandoned.Options,
   ): machines.abandoned.ReturnType {
-    const { current, emptied, started, starts } = options
-    if (!started) return false
+    const { commit, current, emptied, starts } = options
+    if (!commit) return false
     if (!emptied) return false
+    const { context: started, obtained } = commit
     if (current.signOuts === started.signOuts) return false
-    return machines.restored({ current, started, starts }) !== true
+    if (machines.restored({ current, started, starts })) return false
+    return !machines.covered({ current: current.logouts, obtained, starts })
   }
 
   export declare namespace abandoned {
     type Options = {
+      /** The commit that replaced the session, or `undefined` for another cause. */
+      commit:
+        | {
+            /** The instance's context at the commit. */
+            context: session.Context
+            /** The counts of other tabs' logouts when the instance obtained the replaced session. */
+            obtained: machines.covered.Options['obtained']
+          }
+        | undefined
       /** The instance's context now. */
       current: session.Context
       /** Whether the store was read and holds no session. */
       emptied: boolean
-      /** The instance's context at the commit that replaced the session. */
-      started: session.Context | undefined
-      /** The other tabs' logouts, as {@link restored} reads them. */
-      starts: machines.restored.Options['starts']
+      /** The other tabs' logouts, as {@link restored} and {@link covered} read them. */
+      starts: machines.covered.Options['starts']
     }
 
     type ReturnType = boolean
