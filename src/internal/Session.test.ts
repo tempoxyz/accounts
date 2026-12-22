@@ -2262,6 +2262,7 @@ describe('machines.session', () => {
     const base: machines.abandoned.Options = {
       commit: { context: context(0), obtained: { ended: 0, remote: 0 } },
       current: context(1),
+      disconnected: undefined,
       emptied: true,
       starts: [],
     }
@@ -2328,6 +2329,16 @@ describe('machines.session', () => {
           current: context(1, { remote: 1 }),
           starts: [{ refused: true, remote: 1 }],
         },
+        true,
+      ],
+      [
+        "a disconnection of the session's user since the commit",
+        { disconnected: 1 },
+        false,
+      ],
+      [
+        "a disconnection of the session's user before the commit",
+        { disconnected: 0 },
         true,
       ],
     ]
@@ -6539,6 +6550,56 @@ describe('create', () => {
       ]
     `)
   })
+
+  for (const user of ['user_1', 'user_2'])
+    test(`revokes ${user === 'user_1' ? 'no' : 'the'} refresh token of a session that ${user} replaced before a sign-out for a disconnection of ${user}`, async () => {
+      const revoked: string[] = []
+      const store = Store.memory()
+      const make = () =>
+        create({
+          chainId: () => 1337,
+          enabled: true,
+          name: 'tempo-id:session',
+          signOut: async (session, options) => {
+            if (!session?.refreshToken) return
+            revoked.push(session.refreshToken)
+            await options?.onRevoked?.()
+          },
+          store,
+        })
+      const session = (id: string, refreshToken: string) =>
+        Session.from({
+          accessToken: `access-${refreshToken}`,
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken,
+          user: { email: `${id}@example.org`, id },
+        })
+      const instance = make()
+      await instance
+        .change({ signIn: true })
+        .commit(session('user_1', 'refresh-0'))
+      let release = () => {}
+      const holding = make().exclusive(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve
+          }),
+      )
+      await instance.change({ signIn: true }).commit(session(user, 'refresh-1'))
+
+      // The disconnection revoked each token of the user, as `connection.disconnect` reports.
+      const signOut = instance.signOut({ revoked: 'refresh-1' })
+      await expect
+        .poll(async () =>
+          JSON.stringify(await store.getItem('tempo-id:session')),
+        )
+        .not.toContain('refresh-1')
+      release()
+      await Promise.all([holding, signOut])
+      await instance.exclusive(() => Promise.resolve())
+
+      expect(revoked).toEqual(user === 'user_1' ? [] : ['refresh-0'])
+    })
 })
 
 describe('toChain', () => {
