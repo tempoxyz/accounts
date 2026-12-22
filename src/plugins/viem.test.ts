@@ -1241,6 +1241,100 @@ describe('viem', () => {
     `)
   })
 
+  test('keeps the registration mark of an access key after a payment above the balance, so the next fill attaches no key authorization', async () => {
+    const store = Store.memory()
+    const token = Tokens.ousd(4217).address
+    const fills: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({ store }),
+        viem({
+          // The chain runs the transfer, which reverts for the account's balance.
+          transport: custom(
+            {
+              request(args) {
+                if (args.method === 'eth_chainId')
+                  return Promise.resolve('0x1079')
+                if (args.method === 'eth_fillTransaction') {
+                  const [request] = args.params as [
+                    { keyAuthorization?: unknown },
+                  ]
+                  fills.push(
+                    request.keyAuthorization ? 'authorization' : 'none',
+                  )
+                }
+                return Promise.reject(
+                  Object.assign(
+                    new Error(
+                      'execution reverted: TIP20 token error: InsufficientBalance(InsufficientBalance { available: 0, required: 1000000 })',
+                    ),
+                    {
+                      code: 3,
+                      data: encodeErrorResult({
+                        abi: Abis.tip20,
+                        args: [0n, 1_000_000n, token],
+                        errorName: 'InsufficientBalance',
+                      }),
+                    },
+                  ),
+                )
+              },
+            },
+            { retryCount: 0 },
+          ),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [{ limit: 100_000_000n, token }],
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const address = KeyAuthorization.fromRpc(
+      session.accessKey!.keyAuthorization,
+    ).address
+    const name = `tempo-id:registered:${JSON.stringify([4217, session.accessKey!.account.toLowerCase(), address.toLowerCase()])}`
+    // An earlier transaction registered the access key.
+    await (
+      accounts.viem({ session }).account as Account.AccessKeyAccount
+    ).keyAuthorizationManager!.remove({
+      accessKey: address,
+      address: session.accessKey!.account,
+      chainId: 4217,
+    })
+    await expect.poll(() => store.getItem(name)).toBeDefined()
+    const payment = {
+      amount: '1',
+      session,
+      to: '0x000000000000000000000000000000000000dEaD',
+      token: 'ousd',
+    } as const
+
+    await accounts.pay(payment).catch(() => {})
+    await accounts.pay(payment).catch(() => {})
+
+    expect({
+      fills,
+      marked: (await store.getItem(name)) !== undefined,
+    }).toMatchInlineSnapshot(`
+      {
+        "fills": [
+          "none",
+          "none",
+        ],
+        "marked": true,
+      }
+    `)
+  })
+
   test('pay sends one fill for a registered access key that the chain holds revoked, and no fallback reads of the nonce, the fees, or the gas', async () => {
     const owner = Secp256k1.randomPrivateKey()
     const token = Tokens.ousd(4217).address
