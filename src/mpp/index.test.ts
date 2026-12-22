@@ -2654,6 +2654,145 @@ describe('mpp', () => {
     `)
   })
 
+  test.each(['error', 'result'] as const)(
+    "rejects an MCP tool call whose charge reverts once a concurrent charge spent the access key's limit with mpp.LimitError, after a failure as its %s",
+    async (failure) => {
+      const token = '0x20c0000000000000000000000000000000000000'
+      const fixed = session({
+        expiry: 3600,
+        limits: [{ limit: 5_000_000n, token }],
+      })
+      const accessKey = fixed.accessKey!.keyAuthorization
+        .keyId as Address.Address
+      const requests: string[] = []
+      const transport = custom(
+        {
+          // oxlint-disable-next-line typescript/require-await
+          async request(args: { method: string; params?: unknown }) {
+            const [first] = args.params as [Record<string, unknown>]
+            if (args.method === 'eth_fillTransaction') {
+              requests.push('fill')
+              return {
+                tx: {
+                  ...first,
+                  chainId: '0xa5bf',
+                  gas: '0x30d40',
+                  maxFeePerGas: '0x4a817c800',
+                  maxPriorityFeePerGas: '0x1',
+                  type: '0x76',
+                },
+              }
+            }
+            if (args.method === 'eth_getTransactionReceipt') {
+              requests.push('receipt')
+              return {
+                blockHash: `0x${'11'.repeat(32)}`,
+                blockNumber: '0x1',
+                contractAddress: null,
+                cumulativeGasUsed: '0x1',
+                effectiveGasPrice: '0x1',
+                from: fixed.accessKey!.account,
+                gasUsed: '0x1',
+                logs: [],
+                logsBloom: `0x${'00'.repeat(256)}`,
+                status: '0x0',
+                to: token,
+                transactionHash: (args.params as readonly string[])[0],
+                transactionIndex: '0x0',
+                type: '0x76',
+              }
+            }
+            if (args.method !== 'eth_call')
+              throw new Error(`The node does not answer ${args.method}.`)
+            const { functionName } = decodeFunctionData({
+              abi: Abis.accountKeychain,
+              data: first.data as Hex.Hex,
+            })
+            requests.push(functionName)
+            if (functionName === 'getKey')
+              return encodeFunctionResult({
+                abi: Abis.accountKeychain,
+                functionName,
+                result: {
+                  enforceLimits: true,
+                  expiry: BigInt(fixed.accessKey!.keyAuthorization.expiry!),
+                  isRevoked: false,
+                  keyId: accessKey,
+                  signatureType: 0,
+                },
+              })
+            // A concurrent charge spent 3 of the limit of 5.
+            return encodeFunctionResult({
+              abi: Abis.accountKeychain,
+              functionName: 'getRemainingLimitWithPeriod',
+              result: [2_000_000n, 0n],
+            })
+          },
+        },
+        { retryCount: 0 },
+      )
+      const challenge = Challenge.fromMethod(Methods.charge, {
+        id: 'charge',
+        realm: 'mcp.test',
+        request: {
+          amount: '3',
+          chainId: 42431,
+          currency: token,
+          decimals: 6,
+          recipient: '0x00000000000000000000000000000000000000aa',
+        },
+      })
+      // The tool answers a call without a credential with a charge of 3, and a paid call with the
+      // failure of its broadcast. The MCP SDK's server answers it as a result, and another server
+      // as an error.
+      const client = {
+        callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+          if (params._meta?.['org.paymentauth/credential'] === undefined)
+            return Promise.reject(
+              Object.assign(new Error('Payment Required'), {
+                code: -32042,
+                data: { challenges: [challenge] },
+              }),
+            )
+          requests.push('paid call')
+          const text = 'An internal payment error occurred.'
+          if (failure === 'error')
+            return Promise.reject(
+              Object.assign(new Error(text), { code: -32603 }),
+            )
+          return Promise.resolve({
+            content: [{ text, type: 'text' as const }],
+            isError: true,
+          })
+        },
+      }
+
+      const error = await instance({ transport })
+        .mpp({ session: fixed })
+        .mcp(client)
+        .callTool({ arguments: {}, name: 'fortune' })
+        .catch((error: unknown) => error)
+
+      expect(error).toBeInstanceOf(LimitError)
+      expect({
+        amount: (error as LimitError).amount,
+        limit: (error as LimitError).limit,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "amount": "3",
+          "limit": "2",
+          "requests": [
+            "fill",
+            "paid call",
+            "receipt",
+            "getRemainingLimitWithPeriod",
+          ],
+        }
+      `)
+    },
+  )
+
   test("signs and sends no charge of a request in `push` mode once the request's signal aborts during the charge's preparation", async () => {
     const controller = new AbortController()
     const events: string[] = []

@@ -2435,7 +2435,8 @@ export declare namespace mpp {
      *
      * @throws {Accounts.SignedOutError} As for `fetch`.
      * @throws {Accounts.AccessKeyRequiredError} As for `fetch`.
-     * @throws {LimitError} As for `fetch`.
+     * @throws {LimitError} As for `fetch`, also for a failed paid call whose charge reverted since a
+     *   concurrent charge spent the access key's limit.
      * @throws {MaxAmountError} For a charge that costs more than `maxAmount`.
      * @throws {MaxAmountInvalidError} For a `maxAmount` that is no decimal amount of 0 or more.
      * @throws {MaxAmountPrecisionError} For a `maxAmount` of more than 6 decimals.
@@ -3596,16 +3597,16 @@ function create(options: {
   /**
    * Returns {@link LimitError} for a charge whose transaction landed and reverted since the limit
    * that remains no longer covers it, such as after a concurrent charge of the same access key
-   * spent the limit between the fill and the broadcast. Only a failed response reads the receipt and
-   * the limit, in parallel. Returns `undefined` for a transaction that succeeded or that the chain
-   * holds no receipt of, for another credential, and after a failed read.
+   * spent the limit between the fill and the broadcast. Only a failed response or tool call reads the
+   * receipt and the limit, in parallel. Returns `undefined` for a transaction that succeeded or that
+   * the chain holds no receipt of, for another credential, and after a failed read.
    */
   async function reverted(
-    receipt: Inclusion,
+    receipt: Inclusion | undefined,
     charge: { amount: bigint; token: Address.Address } | undefined,
   ) {
     // Without signed limits, the access key spends any amount, so a revert is not of a limit.
-    if (!keyed || !charge || !limits) return undefined
+    if (!keyed || !receipt || !charge || !limits) return undefined
     const client = getClient({ chainId })
     const [settled, read] = await Promise.all([
       receipt.read(),
@@ -3895,7 +3896,7 @@ function create(options: {
       // A concurrent charge of the access key can spend the limit after this charge's fill, so its
       // transaction lands and reverts, and the endpoint fails. The charge then rejects as one above
       // the limit that remains does before its signature.
-      const limited = receipt && (await reverted(receipt, call.charge))
+      const limited = await reverted(receipt, call.charge)
       if (limited) {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
@@ -3953,6 +3954,9 @@ function create(options: {
             .callTool(params, resultSchema, {
               ...options,
               onPaymentRequired: async (challenge) => {
+                // A server can charge the call again, and an earlier charge's credential is not the
+                // one of this charge.
+                credential = undefined
                 await check(challenge, { signal: options?.signal })
                 current = charged(challenge)
                 return true
@@ -3964,11 +3968,22 @@ function create(options: {
               throw (
                 (await spent(error, { charge: current, mark: false })) ??
                 (await insufficient(error, { charge: current, signal })) ??
+                (credential &&
+                  (await reverted(receiptOf(credential), current))) ??
                 refusal(error)
               )
             })
-          if (credential && result.receipt?.status === 'success')
+          if (!credential) return result
+          if (result.receipt?.status === 'success') {
             record(credential)
+            return result
+          }
+          // The MCP SDK's server answers a failed broadcast as a result. A concurrent charge can
+          // spend the limit after this charge's fill, so its transaction reverts, as for `fetch`.
+          const limited = result.isError
+            ? await reverted(receiptOf(credential), current)
+            : undefined
+          if (limited) throw limited
           return result
         },
       }
