@@ -368,6 +368,41 @@ describe('create', () => {
       }
     `)
   })
+
+  test("behavior: reads the node's refusal of a raw transaction whose fee token balance is below the fee as a balance failure", async () => {
+    const retry = Retry.create()
+    // The node's transaction pool refuses the fee in Ethereum's words, without Tempo's error name.
+    const transport = retry.transport(
+      custom(
+        {
+          request() {
+            return Promise.reject(
+              Object.assign(
+                new Error(
+                  'insufficient funds for gas * price + value: have 0 want 10752',
+                ),
+                { code: -32003 },
+              ),
+            )
+          },
+        },
+        { retryCount: 0 },
+      ),
+    )
+
+    const error = await transport({})
+      .request({ method: 'eth_sendRawTransactionSync', params: ['0x76'] })
+      .catch((error: unknown) => error)
+
+    expect(retry.errorName(error)).toMatchInlineSnapshot(
+      `"InsufficientFeeTokenBalance"`,
+    )
+    expect(retry.classify(error)).toMatchInlineSnapshot(`
+      {
+        "kind": "balance",
+      }
+    `)
+  })
 })
 
 describe('refused', () => {

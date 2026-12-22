@@ -3122,6 +3122,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           if (failure.amount === undefined || !failure.token) throw error
           same()
         }
+        // A deposit to the account funds no fee that a relay or a distinct `feePayer` pays.
+        if (sponsored && Retry.bare(error) === 'InsufficientFeeTokenBalance')
+          throw error
         /** Resolves with the balance of `token` that the deposit's account holds. */
         const read = async (token: `0x${string}`) => {
           const balance = await Actions.token.getBalance(
@@ -4292,8 +4295,9 @@ export declare namespace viem {
         accessKey?: boolean | undefined
         /**
          * A balance below the transaction's need opens the deposit page: the node's
-         * `InsufficientBalance` and `InsufficientFeeTokenBalance`. The page shows in a frame, with
-         * the amount and token that the error names, and the transaction retries on `received`.
+         * `InsufficientBalance` and `InsufficientFeeTokenBalance`, and its `insufficient funds for gas`
+         * of a transaction that pays its own fee. The page shows in a frame, with the amount and
+         * token that the error names, and the transaction retries on `received`.
          *
          * Outside a page, the device grant carries a funding hint: the balance plus the amount that
          * the error names, read in one round. After the approval, Tempo ID's device page opens the

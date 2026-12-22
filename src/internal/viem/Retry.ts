@@ -139,6 +139,9 @@ const kinds = {
   SpendingLimitExceeded: 'limit',
 } as const satisfies Record<string, Kind>
 
+/** The start of the node's refusal of a transaction whose fee token balance is below its fee. */
+const shortfall = 'insufficient funds for gas * price + value'
+
 /**
  * The actions that send no transaction, such as a preflight `estimateGas` or `fillTransaction`,
  * whose refusals reject as they are.
@@ -578,7 +581,8 @@ export declare namespace attempt {
  * Returns the error name of the node's bare refusal in `error` or its causes, or `undefined` for
  * another error, such as a refusal with revert data. The node's transaction pool refuses a raw
  * transaction with the bare name of the error and no revert data, such as `SpendingLimitExceeded`
- * for a fee that the limit of the fee token lacks.
+ * for a fee that the limit of the fee token lacks. It refuses a fee above the balance of the fee
+ * token as Ethereum's `insufficient funds for gas`, which reads as `InsufficientFeeTokenBalance`.
  *
  * @example
  * ```ts
@@ -598,6 +602,7 @@ export function bare(error: unknown): keyof typeof kinds | undefined {
     if (typeof details !== 'string') continue
     const name = details.trim()
     if (Object.hasOwn(kinds, name)) return name as keyof typeof kinds
+    if (name.startsWith(shortfall)) return 'InsufficientFeeTokenBalance'
   }
   return undefined
 }
