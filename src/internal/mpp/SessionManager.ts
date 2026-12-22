@@ -4,6 +4,7 @@
  * @module
  */
 import type { tempo } from 'mppx/client'
+import * as Signal from '../Signal.js'
 
 /** A session manager of mppx. */
 export type Manager = ReturnType<typeof tempo.session.manager>
@@ -47,13 +48,13 @@ export function deferred(
   const waiters = new Set<object>()
   // A request's `init` can clear the signal of its `Request` with `null`, as `fetch` reads it.
   const resolveFor = (signal: AbortSignal | null | undefined) => {
-    if (signal?.aborted) return Promise.reject(aborted(signal))
+    if (signal?.aborted) return Promise.reject(Signal.aborted(signal))
     const waiter = {}
     waiters.add(waiter)
     return new Promise<Manager>((settle, reject) => {
       const abort = () => {
         waiters.delete(waiter)
-        reject(aborted(signal!))
+        reject(Signal.aborted(signal!))
       }
       signal?.addEventListener('abort', abort, { once: true })
       resolve()
@@ -107,15 +108,4 @@ export function signalOf(
 ) {
   if (init?.signal !== undefined) return init.signal ?? undefined
   return input instanceof Request ? input.signal : undefined
-}
-
-/**
- * Returns the reason of an aborted signal, or an `AbortError` for a signal without one, such as
- * the polyfill of React Native.
- */
-function aborted(signal: AbortSignal): unknown {
-  if (signal.reason !== undefined) return signal.reason
-  return Object.assign(new Error('The operation was aborted.'), {
-    name: 'AbortError',
-  })
 }
