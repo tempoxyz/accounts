@@ -2262,7 +2262,7 @@ describe('machines.session', () => {
     const base: machines.abandoned.Options = {
       commit: { context: context(0), obtained: { ended: 0, remote: 0 } },
       current: context(1),
-      disconnected: undefined,
+      disconnected: false,
       emptied: true,
       starts: [],
     }
@@ -2332,14 +2332,9 @@ describe('machines.session', () => {
         true,
       ],
       [
-        "a disconnection of the session's user since the commit",
-        { disconnected: 1 },
+        "a disconnection of the same user's session that replaced it",
+        { disconnected: true },
         false,
-      ],
-      [
-        "a disconnection of the session's user before the commit",
-        { disconnected: 0 },
-        true,
       ],
     ]
 

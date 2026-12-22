@@ -560,9 +560,9 @@ export function create(options: create.Options): create.ReturnType {
   // count of sign-outs with it. A sign-in that started after such a logout follows it, so that
   // sign-out overtakes no such sign-in.
   const remoteEnds: { at: number; signOuts: number }[] = []
-  // The count of sign-outs with each user's latest disconnection here, by subject. A disconnection
-  // revoked every token of its user, so no later revocation repeats it.
-  const disconnections = new Map<string, number>()
+  // The refresh tokens of the sessions that a disconnection here ended. It revoked the user's earlier
+  // tokens too, such as the one that the session's sign-in replaced.
+  const disconnected = new Set<string>()
   let held = actor?.getSnapshot().context.session
   actor?.subscribe((snapshot) => {
     if (snapshot.context.session === held) return
@@ -1669,7 +1669,12 @@ export function create(options: create.Options): create.ReturnType {
     session: Session.Any,
     options: {
       /** The commit of the sign-in or the restore that replaced the session. */
-      commit?: machines.abandoned.Options['commit']
+      commit?:
+        | (NonNullable<machines.abandoned.Options['commit']> & {
+            /** The session that replaced it. */
+            session: Session.Any | undefined
+          })
+        | undefined
       /** When the instance obtained the session, in milliseconds since the epoch. */
       since: number
     },
@@ -1705,12 +1710,15 @@ export function create(options: create.Options): create.ReturnType {
         // adopts the stored session only as `newer` decides. Otherwise it keeps the token, and a
         // revocation of it counts as a reuse at its next refresh. After a sign-out, the store holds no
         // session to adopt, and no context keeps the token.
-        const subject = Session.subject(session)
+        const by = commit?.session
         if (
           !machines.abandoned({
             commit,
             current: context(),
-            disconnected: subject ? disconnections.get(subject) : undefined,
+            disconnected:
+              !!by?.refreshToken &&
+              disconnected.has(by.refreshToken) &&
+              Session.subject(by) === Session.subject(session),
             emptied: !!record && !stored,
             starts: [...remotes.values()],
           }) &&
@@ -3068,7 +3076,7 @@ export function create(options: create.Options): create.ReturnType {
           // waits for no round trip, and it rejects nothing.
           if (revocable)
             void revokeReplaced(revocable, {
-              commit: { context: issued, obtained: obtainedAt },
+              commit: { context: issued, obtained: obtainedAt, session: kept },
               since,
             })
           if (overwriting)
@@ -3524,6 +3532,7 @@ export function create(options: create.Options): create.ReturnType {
       // shares one that keeps it.
       // The machine's `joins` guard decides whether the call joins.
       const everywhere = options.everywhere === true
+      if (options.revoked) disconnected.add(options.revoked)
       if (actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })) {
         actor.send({ everywhere, type: 'signOut.join' })
         // A call during `signOut.start`, such as from a listener, finds no run yet, so it gets no page.
@@ -3682,10 +3691,6 @@ export function create(options: create.Options): create.ReturnType {
     const at = Date.now()
     // The session empties at once, also while a refresh in another tab holds the lock.
     actor?.send({ logout: options.logout, type: 'signOut' })
-    const disconnected =
-      options.revoked && local ? Session.subject(local) : undefined
-    if (actor && disconnected)
-      disconnections.set(disconnected, context().signOuts)
     const ownSignIns = actor ? context().signIns : 0
     const deferredRotated =
       deferredSuccessors.size > 0 ? new Set(rotated.keys()) : undefined
@@ -6084,7 +6089,7 @@ export namespace machines {
    * | No sign-out started                                           | `false` |
    * | A logout can have revoked the token, as {@link restored} says | `false` |
    * | One before the commit can have, as {@link covered} says       | `false` |
-   * | A disconnection of the session's user revoked the token       | `false` |
+   * | A disconnection ended the same user's replacing session       | `false` |
    * | Otherwise, also while a logout of this instance runs          | `true`  |
    */
   export function abandoned(
@@ -6096,9 +6101,8 @@ export namespace machines {
     const { context: started, obtained } = commit
     if (current.signOuts === started.signOuts) return false
     if (machines.restored({ current, started, starts })) return false
-    if (machines.covered({ current: current.logouts, obtained, starts }))
-      return false
-    return disconnected === undefined || disconnected <= started.signOuts
+    if (disconnected) return false
+    return !machines.covered({ current: current.logouts, obtained, starts })
   }
 
   export declare namespace abandoned {
@@ -6114,8 +6118,8 @@ export namespace machines {
         | undefined
       /** The instance's context now. */
       current: session.Context
-      /** The count of sign-outs with the latest disconnection of the session's user, if any. */
-      disconnected: number | undefined
+      /** Whether a disconnection ended the same user's session that replaced the session. */
+      disconnected: boolean
       /** Whether the store was read and holds no session. */
       emptied: boolean
       /** The other tabs' logouts, as {@link restored} and {@link covered} read them. */
