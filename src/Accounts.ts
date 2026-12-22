@@ -762,6 +762,8 @@ export type Accounts<
        *   a response.
        * @throws {RequestError} With `server_error` and status 0, when the read receives no
        *   response, such as offline. `cause` holds the platform's error. Read the account again.
+       * @throws {RequestError} With `server_error` and the HTTP response status, when the response
+       *   holds no list of accounts, such as a page of a proxy at `url`. Check `url`.
        * @throws {RequestError} When Tempo ID refuses the read, with one of these `reason` values,
        *   which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
        *   - `session_required`: The read sends the session cookie, and the browser holds no Tempo
@@ -1048,6 +1050,8 @@ export type Accounts<
        *   `session.refresh` throws it.
        * @throws {RequestError} With `server_error` and status 0, when the read receives no
        *   response, such as offline. `cause` holds the platform's error. Read the connection again.
+       * @throws {RequestError} With `server_error` and the HTTP response status, when the response
+       *   holds no list of access keys, such as a page of a proxy at `url`. Check `url`.
        *
        * @example
        * ```ts
