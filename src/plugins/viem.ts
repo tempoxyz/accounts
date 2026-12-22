@@ -251,8 +251,8 @@ export declare namespace RetryClosedError {
  * restored or refreshed session, then attaches no key authorization that the node refuses. A client
  * of a session, such as `accounts.viem({ session })` on a new instance of a backend, starts the
  * read of the mark in `store`, and its first transaction waits for that read. A fill that the node
- * refuses for a spent limit or a call outside the scopes keeps the mark, since the chain holds the
- * access key. Any other refused fill without the authorization deletes it. If the node refuses
+ * refuses for a spent limit, a call outside the scopes, or a low balance keeps the mark, since the
+ * chain holds the access key. Any other refused fill without the authorization deletes it. If the node refuses
  * such a fill because the chain does not hold the access key, such as after a reset of a local
  * chain, the transaction fills once more with the key authorization, and sends. A sign-out, or a sign-in with another access key,
  * deletes the mark of each access key that leaves the instance's session, since the instance never
