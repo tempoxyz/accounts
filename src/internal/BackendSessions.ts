@@ -530,14 +530,23 @@ export function create(
     Api.checkBound(auth, { accessToken: stored.accessToken })
 
     unknown.add(refreshToken)
+    // Whether a request with the token left, after its client assertion and DPoP proof.
+    let sent = false
+    const request = {
+      refreshToken,
+      sent() {
+        sent = true
+        return undefined
+      },
+    }
     const outcome = await (async () => {
       try {
         // Another process that shares the store can refresh the same token at once. Tempo ID refuses
         // the overlap, and replays the other's tokens to a retry, which `Actions.refresh` sends.
         // Otherwise `refreshes` shares the only refresh of the session, so a refusal is final.
         const tokens = shared
-          ? await Actions.refresh(auth, { refreshToken })
-          : await Api.refresh(auth, { refreshToken })
+          ? await Actions.refresh(auth, request)
+          : await Api.refresh(auth, request)
         return { tokens }
       } catch (error) {
         // A refused refresh token is revoked or expired, so the session ends.
@@ -545,8 +554,9 @@ export function create(
           unknown.delete(refreshToken)
           return { tokens: undefined }
         }
-        // Any other refusal returns before a rotation, so the session stays for the next request.
-        if (error instanceof RequestError && keeps(error)) {
+        // Any other refusal returns before a rotation, and a failed client assertion or DPoP proof
+        // sends no request, so the session stays for the next request.
+        if (!sent || (error instanceof RequestError && keeps(error))) {
           unknown.delete(refreshToken)
           throw error
         }
@@ -1294,7 +1304,8 @@ export declare namespace create {
      * one at a time through it, so they send one refresh. With
      * `shared`, a refresh that Tempo ID refuses with `invalid_grant` goes once more after one second,
      * since another process can refresh the same token at once. A session whose access key
-     * expired ends without a refresh, and returns `undefined`. A refresh
+     * expired ends without a refresh, and returns `undefined`. A refresh whose `clientAssertion`
+     * rejects sends no request, so the call rejects with its error and keeps the session. A refresh
      * without a response, or with a server error, ends the session and throws, since Tempo ID may
      * have rotated the refresh token and a second send would revoke the app's refresh tokens.
      */

@@ -979,6 +979,88 @@ describe('BackendSessions.create', () => {
 
     expect(saved).toMatchInlineSnapshot(`"session_1"`)
   })
+
+  test('keeps a session whose client assertion fails before its refresh reaches Tempo ID', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token-2',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-2',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const stores = {
+      memory: { store: Store.memory() },
+      postgres: {
+        shared: true,
+        store: Store.postgres({
+          query: (text, values) => database.query(text, [...values]),
+        }),
+      },
+    }
+
+    const results: Record<string, unknown> = {}
+    for (const [name, options] of Object.entries(stores)) {
+      // The key service of the app fails for the first assertion, and then recovers.
+      let signed = 0
+      const { config } = Accounts.create({
+        clientAssertion() {
+          signed++
+          return signed === 1
+            ? Promise.reject(new Error('The key service is unavailable.'))
+            : Promise.resolve('assertion')
+        },
+        clientId: 'app',
+        url: `http://127.0.0.1:${port}`,
+      })
+      const sessions = BackendSessions.create(config, options)
+      const { id } = await sessions.save({
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now(),
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      })
+      requests.length = 0
+      const error = await sessions.get({ id }).catch((error: Error) => error)
+      const sent = requests.length
+      const session = await sessions.get({ id })
+      results[name] = {
+        accessToken:
+          session && 'accessToken' in session ? session.accessToken : undefined,
+        error: (error as Error).message,
+        sent,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "memory": {
+          "accessToken": "access-token-2",
+          "error": "The key service is unavailable.",
+          "sent": 0,
+        },
+        "postgres": {
+          "accessToken": "access-token-2",
+          "error": "The key service is unavailable.",
+          "sent": 0,
+        },
+      }
+    `)
+  }, 60_000)
 })
 
 describe('BackendSessions.issuedAt', () => {
