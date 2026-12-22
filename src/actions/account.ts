@@ -32,6 +32,7 @@ import * as ApiAccount from '../internal/ApiAccount.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Callback from '../internal/Callback.js'
 import type * as Claim from '../internal/Claim.js'
+import * as ClientId from '../internal/ClientId.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import * as Payment from '../internal/PaymentFields.js'
 import * as Popup from '../internal/Popup.js'
@@ -445,6 +446,9 @@ export declare namespace disconnectApp {
  * Elsewhere, the account holds its address alone. A redirect throws `redirect_refused`, since the
  * request does not follow it. React Native's `fetch` follows it.
  *
+ * @throws {Accounts.RequestError} With `rejected` and status 400, when `clientId` names a third-party
+ *   app, such as an origin. The call sends no request.
+ *
  * @example
  * ```ts
  * const account = await Actions.account.get(auth, { accessToken, chain: 31318 })
@@ -457,6 +461,16 @@ export async function get(
   options: get.Options = {},
 ): Promise<get.ReturnType> {
   const { chain } = options
+  // Tempo ID refuses the read of a third-party app, and grants its page no CORS for the refusal, which
+  // then reads as a request without a response.
+  if (ClientId.thirdParty(auth.clientId))
+    throw new RequestError({
+      code: 'invalid_request',
+      message:
+        'Account read refused: the client ID names a third-party app, which reads no account from Tempo ID. Sign in with an access key on the chain, and read `session.accessKey.account`.',
+      reason: 'rejected',
+      status: 400,
+    })
   // A request without a response, such as offline, throws `server_error` with status 0.
   const offline = Api.answered(auth, {
     message:

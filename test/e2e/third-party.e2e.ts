@@ -453,23 +453,26 @@ test.describe('third-party app', () => {
     capture,
     code,
     email,
-    errors,
     page,
   }) => {
     await enter(page, { capture, code, email })
 
-    await test.step('rejects `account.get`, whose response the browser blocks', async () => {
+    await test.step('rejects `account.get` before any request', async () => {
+      const sent = requests(page)
       const account = await Playwright.run(page, { name: 'Account' })
 
-      expect(account).toMatchObject({
+      expect(account).toEqual({
         state: 'rejected',
         value: {
+          code: 'invalid_request',
           message:
-            'The account read received no response. Check the connection, and read the account again.',
+            'Account read refused: the client ID names a third-party app, which reads no account from Tempo ID. Sign in with an access key on the chain, and read `session.accessKey.account`.',
           name: 'Accounts.RequestError',
+          reason: 'rejected',
+          status: 400,
         },
       })
-      expect(errors.splice(0)).toEqual(blocked('/v1/account'))
+      expect(sent).toEqual([])
       await capture('no account')
     })
 

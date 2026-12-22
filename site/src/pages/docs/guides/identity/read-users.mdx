@@ -230,6 +230,8 @@ export const accounts = Accounts.create({
 
 <SourceLink name="account" path="src/Session.ts">`session.account`</SourceLink> holds the Tempo Account that Tempo ID selects for the app. A sign-in through a redirect, a dialog, or a device reads none, so <SourceLink name="account.get" path="src/Accounts.ts">`accounts.account.get`</SourceLink> reads it, and saves it in the session.
 
+Tempo ID returns the account only to a first-party app. With a third-party client ID, such as an origin, `accounts.account.get` throws `rejected` and sends no account read. Sign in with an access key, and read <SourceLink name="Session.accessKey" path="src/Session.ts">`session.accessKey.account`</SourceLink>.
+
 :::code-group
 
 ```tsx [Account.tsx]

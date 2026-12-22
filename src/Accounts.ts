@@ -756,6 +756,10 @@ export type Accounts<
        *   page, the read sends the session cookie instead.
        * @throws {SignedOutError} Outside a page, when the session ends during the refresh, such as
        *   at a sign-out in another context. `cause` holds the read's refusal.
+       * @throws {RequestError} With `rejected` and status 400, when the client ID names a third-party
+       *   app, such as an origin. Tempo ID returns the account only to a first-party app, so the call
+       *   sends no account read. Sign in with an access key on the chain, and read
+       *   `session.accessKey.account`.
        * @throws {RequestError} When Tempo ID refuses the session's access token, and the refresh
        *   after it fails without an end of the session, with the refresh's error, as
        *   `session.refresh` throws it, such as `server_error` with status 0 for a refresh without
