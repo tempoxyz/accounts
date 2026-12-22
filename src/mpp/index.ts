@@ -54,6 +54,7 @@ import * as Payer from '../internal/mpp/Payer.js'
 import * as PaymentSession from '../internal/mpp/PaymentSession.js'
 import * as SessionManager from '../internal/mpp/SessionManager.js'
 import { attach, settings } from '../internal/ViemSettings.js'
+import * as Signal from '../internal/Signal.js'
 import * as Retry from '../internal/viem/Retry.js'
 import * as Token from '../internal/viem/Token.js'
 import * as Accounts from '../Accounts.js'
@@ -625,7 +626,7 @@ export function mpp(options: mpp.Options = {}) {
               const { signal } = request!
               // An abort during the read of the response starts no refresh, and the caller gets
               // the response, as from the hook of mppx.
-              const refused = await Retry.abortable(
+              const refused = await Signal.abortable(
                 Api.refusesToken(response),
                 { signal },
               ).catch(() => false)
@@ -634,7 +635,7 @@ export function mpp(options: mpp.Options = {}) {
               // the refresh never rotates the refresh token of a later session, such as of a
               // sign-in of another user.
               if (context.session.get()?.accessToken === refusedToken) {
-                const recovered = await Retry.abortable(
+                const recovered = await Signal.abortable(
                   context.session
                     .recover({ last: true, refusedToken, requestedAt })
                     .then(
@@ -657,7 +658,7 @@ export function mpp(options: mpp.Options = {}) {
                 return response
               if (signal.aborted) {
                 response.body?.cancel().catch(() => {})
-                throw Retry.aborted(signal)
+                throw Signal.aborted(signal)
               }
               adoptionResent.add(request!)
               response.body?.cancel().catch(() => {})
@@ -1061,9 +1062,9 @@ export function mpp(options: mpp.Options = {}) {
         // refresh, as `session.fetch` does. The refresh continues for other calls. An aborted
         // signal starts no read, whose rejection no caller would handle.
         const read = async (signal?: AbortSignal) => {
-          if (signal?.aborted) throw Retry.aborted(signal)
+          if (signal?.aborted) throw Signal.aborted(signal)
           if (ended()) throw new Accounts.SignedOutError()
-          const accessToken = await Retry.abortable(
+          const accessToken = await Signal.abortable(
             instance.session.accessToken(),
             { signal },
           )
@@ -1109,7 +1110,7 @@ export function mpp(options: mpp.Options = {}) {
                 // read. An aborted request goes out in no case. It rejects with the abort's reason
                 // and cancels its body, as `fetch` does, so a streamed body releases its source.
                 if (request.signal.aborted) {
-                  const reason = Retry.aborted(request.signal)
+                  const reason = Signal.aborted(request.signal)
                   request.body?.cancel(reason).catch(() => {})
                   throw reason
                 }
@@ -1177,12 +1178,12 @@ export function mpp(options: mpp.Options = {}) {
               nonces.set(new URL(request.url).origin, nonce)
               // The wrapper sent this request again with a nonce already.
               if (nonceResent.has(request)) return undefined
-              if (request.signal.aborted) throw Retry.aborted(request.signal)
+              if (request.signal.aborted) throw Signal.aborted(request.signal)
               return {}
             }
             // An abort during the read of the response starts no refresh. The hook reads a copy, so
             // it returns no decision, and the caller gets the response and its body, as from fetch.
-            const refused = await Retry.abortable(Api.refusesToken(response), {
+            const refused = await Signal.abortable(Api.refusesToken(response), {
               signal: request.signal,
             }).catch(() => false)
             if (!refused) return undefined
@@ -1201,7 +1202,7 @@ export function mpp(options: mpp.Options = {}) {
             // refresh token no more. The wrapper refreshes once more at a refusal of those tokens.
             if (started.accessToken === sent) {
               const requestedAt = requested.get(request)
-              const recovery = await Retry.abortable(
+              const recovery = await Signal.abortable(
                 (requestedAt === undefined
                   ? instance.session
                       .refresh()
@@ -1220,7 +1221,7 @@ export function mpp(options: mpp.Options = {}) {
             if (!latest.accessToken || latest.accessToken === sent)
               return undefined
             // An aborted request does not go again.
-            if (request.signal.aborted) throw Retry.aborted(request.signal)
+            if (request.signal.aborted) throw Signal.aborted(request.signal)
             return {}
           },
         } satisfies ReturnType<typeof TempoId.Client.prover>
@@ -1325,7 +1326,7 @@ export function mpp(options: mpp.Options = {}) {
             turn: registrations.turn,
             verify: async (options) => {
               if (reads)
-                await Retry.abortable(
+                await Signal.abortable(
                   context.session.reload().catch(() => undefined),
                   { signal: options.signal },
                 )
@@ -1440,7 +1441,7 @@ export function mpp(options: mpp.Options = {}) {
             if (error instanceof Accounts.SignedOutError) throw error
           }
           if (reads)
-            await Retry.abortable(
+            await Signal.abortable(
               context.session.reload().catch(() => undefined),
               { signal: options.signal },
             )
@@ -1653,14 +1654,14 @@ export function mpp(options: mpp.Options = {}) {
        */
       async function load(options: { signal?: AbortSignal | undefined } = {}) {
         const { signal } = options
-        if (signal?.aborted) throw Retry.aborted(signal)
+        if (signal?.aborted) throw Signal.aborted(signal)
         // Other calls share the first read. An abort ends only this request's wait.
-        const empty = await Retry.abortable(PaymentSession.empty(context), {
+        const empty = await Signal.abortable(PaymentSession.empty(context), {
           signal,
         })
         if (empty || context.session.get()) return
         if (messaged(instance.config.store)) return
-        await Retry.abortable(
+        await Signal.abortable(
           context.session.reload({ hooks: true }).catch(() => undefined),
           { signal: options.signal },
         )
@@ -1919,11 +1920,11 @@ export function mpp(options: mpp.Options = {}) {
           // A call that aborts still spends the exemption, so the next call reads the store.
           const exempt = fresh
           fresh = false
-          if (signal?.aborted) throw Retry.aborted(signal)
+          if (signal?.aborted) throw Signal.aborted(signal)
           check()
           if (messaged(instance.config.store)) return
           if (exempt) return
-          await Retry.abortable(
+          await Signal.abortable(
             context.session.reload().catch(() => undefined),
             { signal },
           )
@@ -3244,7 +3245,7 @@ function create(options: {
     const { challenge, signal } = options
     const signing = checked(account, {
       check: () => {
-        if (signal?.aborted) throw Retry.aborted(signal)
+        if (signal?.aborted) throw Signal.aborted(signal)
         if (challenge.expires) Expires.assert(challenge.expires, challenge.id)
       },
     })
@@ -3288,7 +3289,7 @@ function create(options: {
         return { ...operation }
       })()
       // A hook can wait on the user, such as for a confirmation, so an abort rejects at once.
-      await Retry.abortable(
+      await Signal.abortable(
         (async () =>
           hook({
             account: info.account.address,
@@ -3377,7 +3378,7 @@ function create(options: {
       // its transaction, so the request's own account reads the signal and the expiry, as `signer`
       // describes. A retry of the same challenge reuses its credential, as mppx's own credential
       // does, and an abort refuses the reuse too.
-      if (request.signal?.aborted) throw Retry.aborted(request.signal)
+      if (request.signal?.aborted) throw Signal.aborted(request.signal)
       request.credential ??= createCredential({
         account: signer(account, { challenge, signal: request.signal }),
       })
@@ -3817,7 +3818,7 @@ function create(options: {
     const read =
       balances.length === 1
         ? undefined
-        : await Retry.abortable(
+        : await Signal.abortable(
             Actions.token
               .getBalance(getClient({ chainId }), {
                 account: owner,
@@ -3856,7 +3857,7 @@ function create(options: {
           if (!call.sent) call.end?.()
           // Viem wraps the reason of an abort before a signature in its own error.
           const signal = SessionManager.signalOf(input, init)
-          if (signal?.aborted && !call.sent) throw Retry.aborted(signal)
+          if (signal?.aborted && !call.sent) throw Signal.aborted(signal)
           throw (
             elsewhere(call) ??
             (await spent(error, { charge: call.charge, mark: marks })) ??
@@ -3926,7 +3927,7 @@ function create(options: {
                 createCredential: async (
                   parameters: Parameters<typeof method.createCredential>[0],
                 ) => {
-                  if (signal?.aborted) throw Retry.aborted(signal)
+                  if (signal?.aborted) throw Signal.aborted(signal)
                   return (credential = await method.createCredential({
                     ...parameters,
                     context: {
@@ -3960,7 +3961,7 @@ function create(options: {
             })
             .catch(async (error: unknown) => {
               // Viem wraps the reason of an abort before a signature in its own error.
-              if (signal?.aborted) throw Retry.aborted(signal)
+              if (signal?.aborted) throw Signal.aborted(signal)
               throw (
                 (await spent(error, { charge: current, mark: false })) ??
                 (await insufficient(error, { charge: current, signal })) ??

@@ -14,9 +14,7 @@ import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
 import { RequestError } from '../../Accounts.js'
 import * as FeeAllowance from '../FeeAllowance.js'
-import { abortable, aborted } from '../Signal.js'
-
-export { abortable, aborted }
+import * as Signal from '../Signal.js'
 
 /** What a failure needs before its transaction can send again. */
 export type Failure =
@@ -531,7 +529,7 @@ export function attempt<value>(
         // wait, and stops its own send. A fix that resolves after the abort holds a send that never
         // follows, so its hold ends.
         const fixing = fix(failure, error)
-        const nextHeld = await abortable(fixing, { signal }).catch(
+        const nextHeld = await Signal.abortable(fixing, { signal }).catch(
           (reason: unknown) => {
             void fixing.then(
               (late) => endOf(late)?.(),
@@ -542,7 +540,7 @@ export function attempt<value>(
         )
         if (signal?.aborted) {
           endOf(nextHeld)?.()
-          throw aborted(signal)
+          throw Signal.aborted(signal)
         }
         return call(new Set([...tried, failure.kind]), nextHeld)
       })
@@ -1366,7 +1364,7 @@ export function resends(): resends.ReturnType {
     options: resends.CheckOptions = {},
   ): Promise<value> {
     const { signal, timeout } = options
-    if (signal?.aborted) throw aborted(signal)
+    if (signal?.aborted) throw Signal.aborted(signal)
     const key = accessKey.toLowerCase()
     const actor = actorOf(key)
     const id = String(++ids)
@@ -1381,12 +1379,12 @@ export function resends(): resends.ReturnType {
       } catch {
         actor.send({ id, type: 'check.cancel' })
         cleanup(key, actor)
-        if (signal?.aborted) throw aborted(signal)
+        if (signal?.aborted) throw Signal.aborted(signal)
         throw new Error('The check wait ended.')
       }
     }
     const controller = new AbortController()
-    const onAbort = () => controller.abort(aborted(signal!))
+    const onAbort = () => controller.abort(Signal.aborted(signal!))
     signal?.addEventListener('abort', onAbort, { once: true })
     const timer =
       timeout !== undefined
@@ -1400,7 +1398,7 @@ export function resends(): resends.ReturnType {
       const running = fn(controller.signal)
       // Prevent an unhandled rejection if abort or timeout settles the race before `running` rejects.
       void running.catch(() => undefined)
-      return await abortable(running, {
+      return await Signal.abortable(running, {
         signal: controller.signal,
       })
     } finally {
