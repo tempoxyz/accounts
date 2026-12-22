@@ -563,12 +563,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // drops the mark, so the fill runs again with the authorization, once.
               if (args.phase === 'afterFillTransactionError') {
                 // The transport refused the fill of an expired access key before the request, or the
-                // node refused an access key that it holds revoked, which never registers again.
-                // Viem would read the nonce and the fees, then refuse its estimate, so the refusal
-                // ends the preparation.
+                // node refused an access key that it holds revoked, which never registers again, or
+                // expired, such as on a device whose clock is behind the chain's. Viem would read the
+                // nonce and the fees, then refuse its estimate, so the refusal ends the preparation.
                 if (
                   refused(args.error, { refusals }) ||
-                  refusedWith(args.error, { name: 'KeyAlreadyRevoked' })
+                  refusedWith(args.error, { name: 'KeyAlreadyRevoked' }) ||
+                  expired(args.error)
                 )
                   throw args.error
                 return (await fn(request, args)) ?? reattach(request, args)
@@ -1312,12 +1313,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
                 .catch((error: unknown) => {
                   // Viem sends the transaction of a failed fill, unless the node reverted it, or
-                  // refused its authorization as registered. Its signature then takes the hold.
+                  // refused its authorization as registered or expired. Its signature then takes the
+                  // hold.
                   if (
                     held &&
                     !signal?.aborted &&
                     !reverted(error) &&
-                    !refusedWith(error, { name: 'KeyAlreadyExists' })
+                    !refusedWith(error, { name: 'KeyAlreadyExists' }) &&
+                    !expired(error)
                   ) {
                     handOff(carried!, unfilledName(carried!), held.hold)
                     held.settle('fill.done')
@@ -4856,6 +4859,17 @@ function refusedWith(error: unknown, options: refusedWith.Options) {
     if (String((cause as { details?: unknown }).details).includes(options.name))
       return true
   return false
+}
+
+/**
+ * Returns whether the node refused a request for an access key that the chain's clock reads as
+ * expired: `KeyExpired` for a registered one, and `ExpiryInPast` for its authorization.
+ */
+function expired(error: unknown) {
+  return (
+    refusedWith(error, { name: 'KeyExpired' }) ||
+    refusedWith(error, { name: 'ExpiryInPast' })
+  )
 }
 
 /**

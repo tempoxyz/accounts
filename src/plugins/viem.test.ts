@@ -1241,6 +1241,98 @@ describe('viem', () => {
     `)
   })
 
+  test('pay sends one fill for an access key that the chain holds expired and the device reads as live, and no fallback reads of the nonce, the fees, or the gas', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const token = Tokens.ousd(4217).address
+    const payments: Record<string, unknown> = {}
+
+    // The node answers `KeyExpired` for a registered access key, and `ExpiryInPast` for the
+    // authorization of an access key that no transaction registered.
+    for (const [name, message] of Object.entries({
+      ExpiryInPast:
+        'keychain precompile error: Account keychain error: ExpiryInPast(ExpiryInPast)',
+      KeyExpired:
+        'keychain validation failed: AccountKeychainError(KeyExpired(KeyExpired))',
+    })) {
+      const session = Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          limits: [{ limit: 100_000_000n, token }],
+          owner,
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      const sent: string[] = []
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({ store: Store.memory() }),
+          viem({
+            transport: custom(
+              {
+                request(args) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0x1079')
+                  sent.push(args.method)
+                  return Promise.reject(
+                    Object.assign(new Error(message), { code: -32003 }),
+                  )
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+      if (name === 'KeyExpired')
+        await (
+          accounts.viem({ session }).account as Account.AccessKeyAccount
+        ).keyAuthorizationManager!.remove({
+          accessKey: KeyAuthorization.fromRpc(
+            session.accessKey!.keyAuthorization,
+          ).address,
+          address: session.accessKey!.account,
+          chainId: 4217,
+        })
+
+      const error = await accounts
+        .pay({
+          amount: '1',
+          session,
+          to: '0x000000000000000000000000000000000000dEaD',
+          token: 'ousd',
+        })
+        .then(
+          () => undefined,
+          (error: Error) => error.name,
+        )
+      payments[name] = { error, sent }
+    }
+
+    // Viem's error of an expired access key reads its expiry with one call.
+    expect(payments).toMatchInlineSnapshot(`
+      {
+        "ExpiryInPast": {
+          "error": "Accounts.AccessKeyRequiredError",
+          "sent": [
+            "eth_fillTransaction",
+          ],
+        },
+        "KeyExpired": {
+          "error": "Accounts.AccessKeyRequiredError",
+          "sent": [
+            "eth_fillTransaction",
+            "eth_call",
+          ],
+        },
+      }
+    `)
+  })
+
   test('pay sends one fill for a registered access key that the chain holds revoked, and no fallback reads of the nonce, the fees, or the gas', async () => {
     const owner = Secp256k1.randomPrivateKey()
     const token = Tokens.ousd(4217).address
