@@ -1657,17 +1657,31 @@ export function create(options: create.Options): create.ReturnType {
    * Revokes the refresh token of `session`, which a sign-in or a restore replaced, under the lock,
    * unless a refresh rotated it or a context revoked it. It ends no Tempo ID session. A failed
    * revocation leaves the token live.
+   *
+   * `started` is the context at the commit of the sign-in or the restore. A sign-out since then can
+   * empty the store before the revocation reads it, and it revokes only the later session, so the
+   * replaced token still ends here, unless a logout can have revoked it. Outside a browser, a logout
+   * sends no cookie, so it revokes nothing.
    */
-  async function revokeReplaced(session: Session.Any, since: number) {
+  async function revokeReplaced(
+    session: Session.Any,
+    since: number,
+    started?: machines.session.Context,
+  ) {
     const { refreshToken } = session
     if (!refreshToken) return
     await exclusive(
       async () => {
         if (rotated.has(refreshToken)) return
+        let unread = false
         const [digests, entries, stored, earlier] = await Promise.all([
           revoked.read(),
           rotations.read(),
-          read(),
+          read({
+            onError: () => {
+              unread = true
+            },
+          }),
           unanswered.read(),
         ])
         // A refresh in another context, such as another tab, can have rotated the token before the
@@ -1683,8 +1697,22 @@ export function create(options: create.Options): create.ReturnType {
         if (revoked.has(digests, { refreshToken: live })) return
         // Another context can still hold the token, or the successor that it rotated the token to. It
         // adopts the stored session only as `newer` decides. Otherwise it keeps the token, and a
-        // revocation of it counts as a reuse at its next refresh.
+        // revocation of it counts as a reuse at its next refresh. After a sign-out, the store holds no
+        // session to adopt, and no context keeps the token.
+        const current = context()
+        const signedOut =
+          !!started &&
+          !stored &&
+          !unread &&
+          current.signOuts !== started.signOuts &&
+          (Api.page() === undefined ||
+            machines.restored({
+              current,
+              started,
+              starts: [...remotes.values()],
+            }) === false)
         if (
+          !signedOut &&
           !machines.adopts({
             entries,
             held: session,
@@ -3036,7 +3064,7 @@ export function create(options: create.Options): create.ReturnType {
           }
           // The revocation runs beside the sign-in or the restore, such as `authorize`, so the change
           // waits for no round trip, and it rejects nothing.
-          if (revocable) void revokeReplaced(revocable, since)
+          if (revocable) void revokeReplaced(revocable, since, issued)
           if (overwriting)
             void overwriting.then(async (record) => {
               const overwritten = machines.overwrites({

@@ -6324,6 +6324,64 @@ describe('create', () => {
     await expect.poll(() => instance.get()?.user?.id).toBe('user_2')
     await expect.poll(() => revoked).toEqual(['refresh-0'])
   })
+
+  for (const everywhere of [false, true])
+    test(`revokes the refresh token that a sign-in replaced when a sign-out${everywhere ? ' with "everywhere"' : ''} empties the store before the revocation reads it`, async () => {
+      const revoked: string[] = []
+      const store = Store.memory()
+      const make = () =>
+        create({
+          chainId: () => 1337,
+          enabled: true,
+          name: 'tempo-id:session',
+          signOut: async (session, options) => {
+            if (session?.refreshToken) {
+              revoked.push(session.refreshToken)
+              await options?.onRevoked?.()
+            }
+            if (options?.logout) options.onLoggedOut?.()
+          },
+          store,
+        })
+      const session = (id: string) =>
+        Session.from({
+          accessToken: `access-${id}`,
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: `refresh-${id}`,
+          user: { email: `${id}@example.org`, id },
+        })
+      const instance = make()
+      await instance.change({ signIn: true }).commit(session('user_1'))
+      // Another instance holds the lock, such as for a refresh, so the revocation of the replaced
+      // session reads the store only after the sign-out empties it.
+      let release = () => {}
+      const holding = make().exclusive(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve
+          }),
+      )
+      await instance.change({ signIn: true }).commit(session('user_2'))
+
+      const signOut = instance.signOut({ everywhere })
+      await expect
+        .poll(async () =>
+          JSON.stringify(await store.getItem('tempo-id:session')),
+        )
+        .not.toContain('refresh-user_2')
+      release()
+      await Promise.all([holding, signOut])
+      // The revocation of the replaced session runs in the background, so it takes the lock once more.
+      await instance.exclusive(() => Promise.resolve())
+
+      expect([...revoked].sort()).toMatchInlineSnapshot(`
+      [
+        "refresh-user_1",
+        "refresh-user_2",
+      ]
+    `)
+      expect(await store.getItem('tempo-id:session:unanswered')).toBeUndefined()
+    })
 })
 
 describe('toChain', () => {
