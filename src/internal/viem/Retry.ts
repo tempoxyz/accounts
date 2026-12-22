@@ -1131,7 +1131,7 @@ export function headless(options: headless.Options): boolean {
 
 export declare namespace headless {
   type Options = {
-    /** The session's account. Absent for a session that names no owner, such as the dialog's. */
+    /** The session's account on the access key's chain. Absent if the session names no owner there. */
     account: Pick<TempoAccount, 'address' | 'owner'> | undefined
     /** The address of the access key's account. */
     holder: Address.Address | undefined

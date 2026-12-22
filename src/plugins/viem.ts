@@ -2373,11 +2373,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         /** Renews the access key, or signs in on Tempo ID's page, and commits the new session. */
         const renew = async () => {
           // Tempo ID refuses the headless request for an account that only passkeys own, so the retry
-          // sends none, and signs in on the page at once.
+          // sends none, and signs in on the page at once. The session's account is the one on the
+          // instance's chain, and its owners can differ on another chain.
           const headlessly =
             renewal &&
             Retry.headless({
-              account: before.account,
+              account:
+                chainId === context.chain.get() ? before.account : undefined,
               holder: onChain?.account,
             })
           const request = headlessly
