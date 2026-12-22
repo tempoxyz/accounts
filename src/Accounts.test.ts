@@ -123,7 +123,7 @@ describe('account.get', () => {
       [
         {
           "clientId": "https://app.example.com",
-          "message": "Account read refused: the client ID names a third-party app, which reads no account from Tempo ID. Sign in with an access key on the chain, and read \`session.accessKey.account\`.",
+          "message": "Account read refused: the client ID names a third-party app, which reads no account. Sign in with an access key on the chain, and read \`session.accessKey.account\`.",
           "reason": "rejected",
           "requests": [],
           "session": "signedIn",
@@ -131,7 +131,7 @@ describe('account.get', () => {
         },
         {
           "clientId": "app_01JZ8Q4N6T0W3X5Y7Z9A1B2C3D",
-          "message": "Account read refused: the client ID names a third-party app, which reads no account from Tempo ID. Sign in with an access key on the chain, and read \`session.accessKey.account\`.",
+          "message": "Account read refused: the client ID names a third-party app, which reads no account. Sign in with an access key on the chain, and read \`session.accessKey.account\`.",
           "reason": "rejected",
           "requests": [],
           "session": "signedIn",
@@ -139,7 +139,7 @@ describe('account.get', () => {
         },
         {
           "clientId": "cli:acme-deploy",
-          "message": "Account read refused: the client ID names a third-party app, which reads no account from Tempo ID. Sign in with an access key on the chain, and read \`session.accessKey.account\`.",
+          "message": "Account read refused: the client ID names a third-party app, which reads no account. Sign in with an access key on the chain, and read \`session.accessKey.account\`.",
           "reason": "rejected",
           "requests": [],
           "session": "signedIn",

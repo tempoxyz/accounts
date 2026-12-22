@@ -467,7 +467,7 @@ export async function get(
     throw new RequestError({
       code: 'invalid_request',
       message:
-        'Account read refused: the client ID names a third-party app, which reads no account from Tempo ID. Sign in with an access key on the chain, and read `session.accessKey.account`.',
+        'Account read refused: the client ID names a third-party app, which reads no account. Sign in with an access key on the chain, and read `session.accessKey.account`.',
       reason: 'rejected',
       status: 400,
     })
