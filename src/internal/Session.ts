@@ -1638,7 +1638,7 @@ export function create(options: create.Options): create.ReturnType {
     // A pending rotation names no successor, which matches a session without a refresh token, and its
     // refresh can withdraw it unsent. So a drop for such a session reads the rotations under the lock.
     if (!read || !session.refreshToken)
-      return void revokeReplaced(current, since)
+      return void revokeReplaced(current, { since })
     // Another context rotated the dropped token into the adopted session, so `revokeReplaced`
     // revokes nothing. The instance holds that session now, and a later drop of it revokes it.
     // A failed read reads them under the lock.
@@ -1649,7 +1649,7 @@ export function create(options: create.Options): create.ReturnType {
         rotations.successor(entries, refreshToken) === session.refreshToken
       )
         return
-      await revokeReplaced(current, since)
+      await revokeReplaced(current, { since })
     })()
   }
 
@@ -1658,36 +1658,39 @@ export function create(options: create.Options): create.ReturnType {
    * unless a refresh rotated it or a context revoked it. It ends no Tempo ID session. A failed
    * revocation leaves the token live.
    *
-   * `started` is the context at the commit of the sign-in or the restore. A sign-out since then can
-   * empty the store before the revocation reads it, and it revokes only the later session, so the
-   * replaced token still ends here, unless a logout can have revoked it. Outside a browser, a logout
-   * sends no cookie, so it revokes nothing.
+   * A sign-out since the replacement can empty the store before the revocation reads it, and it
+   * revokes only the later session, so the replaced token still ends here, as
+   * `machines.abandoned` decides.
    */
   async function revokeReplaced(
     session: Session.Any,
-    since: number,
-    started?: machines.session.Context,
+    options: {
+      /** When the instance obtained the session, in milliseconds since the epoch. */
+      since: number
+      /** The context at the commit of the sign-in or the restore that replaced the session. */
+      started?: machines.session.Context | undefined
+    },
   ) {
+    const { since, started } = options
     const { refreshToken } = session
     if (!refreshToken) return
     await exclusive(
       async () => {
         if (rotated.has(refreshToken)) return
-        let unread = false
-        const [digests, entries, stored, earlier] = await Promise.all([
+        const [digests, entries, record, earlier] = await Promise.all([
           revoked.read(),
           rotations.read(),
-          read({
-            onError: () => {
-              unread = true
-            },
-          }),
+          // A failed read resolves with undefined, unlike a read of an empty store.
+          (async () => ({
+            session: (await writes?.storage.getItem(name))?.session,
+          }))().catch(() => undefined),
           unanswered.read(),
         ])
         // A refresh in another context, such as another tab, can have rotated the token before the
         // sign-in, so the revocation ends the token that replaced it, unless the store holds it.
         // Without the rotations, another context's rotation of the token is unknown.
         if (!entries) return
+        const stored = record?.session
         const live = rotations.successor(entries, refreshToken)
         if (live === undefined) return
         // A rotation of the token follows the instance's read of it. A full or truncated list that starts
@@ -1699,20 +1702,13 @@ export function create(options: create.Options): create.ReturnType {
         // adopts the stored session only as `newer` decides. Otherwise it keeps the token, and a
         // revocation of it counts as a reuse at its next refresh. After a sign-out, the store holds no
         // session to adopt, and no context keeps the token.
-        const current = context()
-        const signedOut =
-          !!started &&
-          !stored &&
-          !unread &&
-          current.signOuts !== started.signOuts &&
-          (Api.page() === undefined ||
-            machines.restored({
-              current,
-              started,
-              starts: [...remotes.values()],
-            }) === false)
         if (
-          !signedOut &&
+          !machines.abandoned({
+            current: context(),
+            emptied: !!record && !stored,
+            started,
+            starts: [...remotes.values()],
+          }) &&
           !machines.adopts({
             entries,
             held: session,
@@ -1787,7 +1783,7 @@ export function create(options: create.Options): create.ReturnType {
     const { kept, replaced, since } = options
     const refreshToken = overwritten.refreshToken!
     // A session without a refresh token matches an emptied store, so only a session with one yields.
-    if (!kept.refreshToken) return await revokeReplaced(overwritten, since)
+    if (!kept.refreshToken) return await revokeReplaced(overwritten, { since })
     const result = await exclusive(async () => {
       if (rotated.has(refreshToken)) return 'rotated' as const
       const [digests, earlier, entries, loaded, stored] = await Promise.all([
@@ -1866,7 +1862,7 @@ export function create(options: create.Options): create.ReturnType {
       return 'yielded' as const
     }).catch(() => 'kept' as const)
     if (result === 'rotated' || result === 'declined')
-      await revokeReplaced(overwritten, since)
+      await revokeReplaced(overwritten, { since })
   }
 
   /**
@@ -3064,7 +3060,8 @@ export function create(options: create.Options): create.ReturnType {
           }
           // The revocation runs beside the sign-in or the restore, such as `authorize`, so the change
           // waits for no round trip, and it rejects nothing.
-          if (revocable) void revokeReplaced(revocable, since, issued)
+          if (revocable)
+            void revokeReplaced(revocable, { since, started: issued })
           if (overwriting)
             void overwriting.then(async (record) => {
               const overwritten = machines.overwrites({
@@ -3082,7 +3079,7 @@ export function create(options: create.Options): create.ReturnType {
                   replaced,
                   since: readAt,
                 })
-              else await revokeReplaced(overwritten, readAt)
+              else await revokeReplaced(overwritten, { since: readAt })
             })
           if (kept) {
             const queue = options.hold ? deferred.get(options.hold) : undefined
@@ -6057,6 +6054,47 @@ export namespace machines {
        */
       unsaved: Session.Any | undefined
     }
+  }
+
+  /**
+   * Returns whether a sign-out left the refresh token of a replaced session live, with no context
+   * that keeps it, so the replacement's revocation still ends the token. The first row that applies
+   * decides.
+   *
+   * The replacement's revocation holds the lock that a sign-out sends its logout under. So a logout of
+   * this instance that still runs sends its request only after the revocation, or was refused.
+   *
+   * | Since the commit that replaced the session                    | Result  |
+   * | ------------------------------------------------------------- | ------- |
+   * | The caller names no commit                                    | `false` |
+   * | The store holds a session, or its read failed                 | `false` |
+   * | No sign-out started                                           | `false` |
+   * | A logout can have revoked the token, as {@link restored} says | `false` |
+   * | Otherwise, also while a logout of this instance runs          | `true`  |
+   */
+  export function abandoned(
+    options: machines.abandoned.Options,
+  ): machines.abandoned.ReturnType {
+    const { current, emptied, started, starts } = options
+    if (!started) return false
+    if (!emptied) return false
+    if (current.signOuts === started.signOuts) return false
+    return machines.restored({ current, started, starts }) !== true
+  }
+
+  export declare namespace abandoned {
+    type Options = {
+      /** The instance's context now. */
+      current: session.Context
+      /** Whether the store was read and holds no session. */
+      emptied: boolean
+      /** The instance's context at the commit that replaced the session. */
+      started: session.Context | undefined
+      /** The other tabs' logouts, as {@link restored} reads them. */
+      starts: machines.restored.Options['starts']
+    }
+
+    type ReturnType = boolean
   }
 
   /**

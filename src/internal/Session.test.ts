@@ -2242,6 +2242,69 @@ describe('machines.session', () => {
       })
   })
 
+  describe('abandoned', () => {
+    const context = (
+      signOuts: number,
+      logouts: Partial<machines.session.Context['logouts']> = {},
+    ) =>
+      ({
+        logouts: {
+          ended: 0,
+          remote: 0,
+          running: 0,
+          started: 0,
+          succeeded: 0,
+          unknown: 0,
+          ...logouts,
+        },
+        signOuts,
+      }) as machines.session.Context
+    const base: machines.abandoned.Options = {
+      current: context(1),
+      emptied: true,
+      started: context(0),
+      starts: [],
+    }
+    const cases: [string, Partial<machines.abandoned.Options>, boolean][] = [
+      ['a sign-out since the commit', {}, true],
+      ['no commit', { started: undefined }, false],
+      [
+        'a store that holds a session, or whose read failed',
+        { emptied: false },
+        false,
+      ],
+      ['no sign-out since the commit', { current: context(0) }, false],
+      [
+        'a logout that runs',
+        { current: context(1, { running: 1, started: 1 }) },
+        true,
+      ],
+      [
+        'a logout that succeeded',
+        { current: context(1, { started: 1, succeeded: 1 }) },
+        false,
+      ],
+      [
+        'a logout of unknown outcome',
+        { current: context(1, { started: 1, unknown: 1 }) },
+        false,
+      ],
+      [
+        'a logout that Tempo ID refused',
+        { current: context(1, { started: 1 }) },
+        true,
+      ],
+      ["another tab's logout", { current: context(1, { remote: 1 }) }, false],
+    ]
+
+    for (const [name, overrides, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.abandoned({ ...base, ...overrides })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   describe('adopts', () => {
     const held = {
       expiresAt: 1_000,
@@ -6327,7 +6390,7 @@ describe('create', () => {
 
   for (const everywhere of [false, true])
     test(`revokes the refresh token that a sign-in replaced when a sign-out${everywhere ? ' with "everywhere"' : ''} empties the store before the revocation reads it`, async () => {
-      const revoked: string[] = []
+      const requests: string[] = []
       const store = Store.memory()
       const make = () =>
         create({
@@ -6336,10 +6399,14 @@ describe('create', () => {
           name: 'tempo-id:session',
           signOut: async (session, options) => {
             if (session?.refreshToken) {
-              revoked.push(session.refreshToken)
+              requests.push(session.refreshToken)
               await options?.onRevoked?.()
             }
-            if (options?.logout) options.onLoggedOut?.()
+            const { logout } = options ?? {}
+            if (typeof logout === 'function' ? logout() : logout) {
+              requests.push('logout')
+              options?.onLoggedOut?.()
+            }
           },
           store,
         })
@@ -6374,12 +6441,12 @@ describe('create', () => {
       // The revocation of the replaced session runs in the background, so it takes the lock once more.
       await instance.exclusive(() => Promise.resolve())
 
-      expect([...revoked].sort()).toMatchInlineSnapshot(`
-      [
-        "refresh-user_1",
-        "refresh-user_2",
-      ]
-    `)
+      // The logout follows both revocations, since a revocation after it counts as a reuse.
+      expect(requests).toEqual([
+        'refresh-user_1',
+        'refresh-user_2',
+        ...(everywhere ? ['logout'] : []),
+      ])
       expect(await store.getItem('tempo-id:session:unanswered')).toBeUndefined()
     })
 })
