@@ -233,6 +233,7 @@ test.describe('wagmi', () => {
         })
 
         expect(transfer.state).toBe('fulfilled')
+        await capture('sent within the limit')
       })
 
       await test.step('sends 70 and 80 OUSD in one transaction after one approval of a limit of 250', async () => {
