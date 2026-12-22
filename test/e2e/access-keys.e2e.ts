@@ -1296,7 +1296,6 @@ test.describe('access keys', () => {
       capture,
       code,
       email,
-      errors,
       page,
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
@@ -1317,7 +1316,10 @@ test.describe('access keys', () => {
         // The requests that fill, estimate, or send a transaction of the expired access key, which
         // the page knows from its clock, so the node receives none.
         const carried: string[] = []
+        const authorizations: string[] = []
         page.on('request', (request) => {
+          if (request.url() === `${TempoId.url}/v1/authorize`)
+            authorizations.push(request.method())
           if (!request.url().startsWith(Chain.rpcUrl)) return
           const body = request.postDataJSON() as
             | { method?: string; params?: readonly { keyId?: string }[] }
@@ -1325,14 +1327,14 @@ test.describe('access keys', () => {
           if (body?.params?.[0]?.keyId?.toLowerCase() === key.id.toLowerCase())
             carried.push(body.method!)
         })
-        // Tempo ID refuses the renewal with no page, so the approval page opens for the passkey.
+        // Only the passkey signs the access key, so the approval page opens with no other request.
         await Playwright.submit(page, { amount: '1', to: recipient })
         await Playwright.approve(await Playwright.dialog(page))
         const transfer = await Playwright.outcome(page, { name: 'Send OUSD' })
 
         expect(transfer.state).toBe('fulfilled')
         expect(carried).toEqual([])
-        expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
+        expect(authorizations).toEqual([])
         const session = await Playwright.run(page, { name: 'Session' })
         expect(session.value.key.id).not.toBe(key.id)
         expect(
@@ -1346,7 +1348,6 @@ test.describe('access keys', () => {
       capture,
       code,
       email,
-      errors,
       page,
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
@@ -1377,7 +1378,6 @@ test.describe('access keys', () => {
         const transfer = await Playwright.outcome(page, { name: 'Send OUSD' })
 
         expect(transfer.state).toBe('fulfilled')
-        expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
         await expect(page.locator('#history')).toHaveText(
           'pending signedOut signedIn signedOut reauthorizing signedIn',
         )
@@ -1391,7 +1391,6 @@ test.describe('access keys', () => {
       capture,
       code,
       email,
-      errors,
       page,
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
@@ -1433,14 +1432,13 @@ test.describe('access keys', () => {
           if (body?.method?.startsWith('eth_sendRawTransaction'))
             sent.push(body.method)
         })
-        // Tempo ID refuses the renewal with no page, so the approval page opens for the passkey.
+        // Only the passkey signs the access key, so the approval page opens with no other request.
         await Playwright.submit_calls(page, given)
         await Playwright.approve(await Playwright.dialog(page))
         const transfer = await Playwright.outcome(page, { name: 'Send calls' })
 
         expect(transfer.state).toBe('fulfilled')
         expect(sent).toHaveLength(1)
-        expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
         const session = await Playwright.run(page, { name: 'Session' })
         expect(session.value.key.id).not.toBe(key.id)
         expect(
@@ -1454,7 +1452,6 @@ test.describe('access keys', () => {
       capture,
       code,
       email,
-      errors,
       page,
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
@@ -1478,9 +1475,6 @@ test.describe('access keys', () => {
         await expired(key)
         await Playwright.submit(page, { amount: '1', to: recipient })
         const target = await Playwright.dialog(page)
-        // The renewal sends the authorization with no check of the session, so the browser logs
-        // Tempo ID's `session_required` refusal.
-        expect(errors.splice(0)).toEqual([Web.consoleErrors[401]])
         await capture('sign-in')
         await Playwright.signIn(target, { code, email })
 

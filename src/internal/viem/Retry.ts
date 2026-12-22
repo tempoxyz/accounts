@@ -14,6 +14,7 @@ import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
 import { RequestError } from '../../Accounts.js'
 import * as FeeAllowance from '../FeeAllowance.js'
+import type { TempoAccount } from '../TempoAccount.js'
 
 /** What a failure needs before its transaction can send again. */
 export type Failure =
@@ -1103,6 +1104,48 @@ export declare namespace denied {
   type Options = {
     /** The organization ID that the retry's sign-in names. Absent for a session of no organization. */
     organization: string | undefined
+  }
+}
+
+/**
+ * Returns whether a retry requests the renewal of an access key with no screen, before a sign-in on
+ * Tempo ID's page. Only an expired access key renews with no screen. The user approves a raised
+ * limit on the page, and the headless request names no `resource`. Tempo ID refuses the request for
+ * an account whose only owners are passkeys, so the retry shows the sign-in at once.
+ *
+ * @example
+ * ```ts
+ * const requests = Retry.headless({
+ *   account: { address: '0x…', owner: 'webAuthn' },
+ *   expired: true,
+ *   holder: '0x…',
+ *   raised: false,
+ *   resource: false,
+ * })
+ * // false
+ * ```
+ */
+export function headless(options: headless.Options): boolean {
+  const { account, expired, holder, raised, resource } = options
+  if (!expired || raised || resource) return false
+  // An account's address can differ by chain, so the session's account can be another one than the
+  // access key's, and its owner then tells nothing of the access key's account.
+  if (!account || !Address.isEqual(account.address, holder)) return true
+  return account.owner !== 'webAuthn'
+}
+
+export declare namespace headless {
+  type Options = {
+    /** The session's account. Absent for a session that holds none, whose owner is unknown. */
+    account: Pick<TempoAccount, 'address' | 'owner'> | undefined
+    /** Whether the access key expired. */
+    expired: boolean
+    /** The address of the access key's account. */
+    holder: Address.Address
+    /** Whether the new access key raises a limit. */
+    raised: boolean
+    /** Whether the instance or the session names a `resource`. */
+    resource: boolean
   }
 }
 

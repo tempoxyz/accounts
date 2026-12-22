@@ -266,7 +266,8 @@ export declare namespace RetryClosedError {
  * On a page, a transaction of the session's access key that the node refuses for a low balance, a
  * spent limit, or an access key that the chain does not hold shows Tempo ID's screen that fixes it,
  * then sends again, unless `retry` turns it off. An expired access key first renews through the
- * browser's Tempo ID session, with no screen, while the session's status is `reauthorizing`. With
+ * browser's Tempo ID session, with no screen, while the session's status is `reauthorizing`. If only
+ * a passkey signs for the account, the screen shows at once, since the passkey approves there. With
  * that retry, the node receives no transaction of
  * an expired access key that this app holds. Outside a page, a transaction of an access key that
  * this app holds on the client's chain, and that expired, rejects before the node receives it, with
@@ -2354,19 +2355,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               scopes: authorization.scopes ?? 'any',
             }
         // An expired access key renews through the browser's Tempo ID session with no screen, as a
-        // restore at a mount does. A third-party app, a passkey that must sign, another user's
-        // session, or no Tempo ID session falls back to the sign-in on Tempo ID's page. The headless
-        // request names no `resource`, so an instance or a session with one renews on that page too.
-        // The renewal is a restore, so a sign-in or a sign-out that completes first overtakes it. A
-        // raised limit never renews with no screen, since only the user approves a higher limit. Only
-        // a page holds the browser's Tempo ID session.
+        // restore at a mount does. A third-party app, another user's session, or no Tempo ID session
+        // falls back to the sign-in on Tempo ID's page. The renewal is a restore, so a sign-in or a
+        // sign-out that completes first overtakes it. Only a page holds the browser's Tempo ID session.
         const renewal =
           page &&
-          !raise &&
           onChain &&
-          AccessKey_internal.expired(onChain) &&
-          config.resource === undefined &&
-          grant.resource === undefined
+          Retry.headless({
+            account: before.account,
+            expired: AccessKey_internal.expired(onChain),
+            holder: onChain.account,
+            raised: raise !== undefined,
+            resource:
+              config.resource !== undefined || grant.resource !== undefined,
+          })
             ? context.session.change({ restore: true })
             : undefined
         /** Renews the access key, or signs in on Tempo ID's page, and commits the new session. */

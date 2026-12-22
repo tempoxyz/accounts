@@ -1018,6 +1018,54 @@ describe('keeps', () => {
   })
 })
 
+describe('headless', () => {
+  const holder = '0x14791697260E4c9A71f18484C9f997B308e59325'
+  const options = {
+    account: { address: holder, owner: 'server' },
+    expired: true,
+    holder,
+    raised: false,
+    resource: false,
+  } as const
+
+  test.each([
+    ['an account of another owner than a passkey', options, true],
+    ['a session without an account', { ...options, account: undefined }, true],
+    [
+      'an account of passkeys alone',
+      { ...options, account: { address: holder, owner: 'webAuthn' } },
+      false,
+    ],
+    [
+      'an account of passkeys alone in lowercase',
+      {
+        ...options,
+        account: {
+          address: holder.toLowerCase() as typeof holder,
+          owner: 'webAuthn',
+        },
+      },
+      false,
+    ],
+    [
+      'an account of passkeys alone, for an access key of another account',
+      {
+        ...options,
+        account: {
+          address: '0x0000000000000000000000000000000000000001',
+          owner: 'webAuthn',
+        },
+      },
+      true,
+    ],
+    ['a live access key', { ...options, expired: false }, false],
+    ['a raised limit', { ...options, raised: true }, false],
+    ['a resource', { ...options, resource: true }, false],
+  ] as const)('%s returns %o', (_, options, requests) => {
+    expect(Retry.headless(options) === requests).toMatchInlineSnapshot(`true`)
+  })
+})
+
 describe('renewal', () => {
   test('commits a kept renewal', () => {
     expect(
