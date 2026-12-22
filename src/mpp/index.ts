@@ -2433,6 +2433,9 @@ export declare namespace mpp {
      * sends the access token, such as through `accounts.session.fetch`. A refused charge signs in
      * for no new access key, and shows no deposit page, so `retry` does not apply.
      *
+     * Another instance on the same `store` can register the access key during a charge, so the chain
+     * refuses the charge for good. The caller then sends the failed call once more.
+     *
      * @throws {Accounts.SignedOutError} As for `fetch`.
      * @throws {Accounts.AccessKeyRequiredError} As for `fetch`.
      * @throws {LimitError} As for `fetch`.
@@ -3911,6 +3914,8 @@ function create(options: {
         async callTool(params, resultSchema, options) {
           // The credential of the call's payment, whose transaction the receipt reports.
           let credential: string | undefined
+          // The number of credentials that the call sent.
+          let credentials = 0
           // The charge of the call, which a spent limit's refusal names.
           let current: ReturnType<typeof charged>
           // mppx creates the credential without the call's signal, so the call's own account reads
@@ -3927,7 +3932,7 @@ function create(options: {
                   parameters: Parameters<typeof method.createCredential>[0],
                 ) => {
                   if (signal?.aborted) throw Retry.aborted(signal)
-                  return (credential = await method.createCredential({
+                  credential = await method.createCredential({
                     ...parameters,
                     context: {
                       ...parameters.context,
@@ -3936,7 +3941,9 @@ function create(options: {
                         signal,
                       }),
                     },
-                  }))
+                  })
+                  credentials++
+                  return credential
                 },
               })),
               // A tool offers only charges, which the payer's order takes as for `fetch`, so an empty
@@ -3949,8 +3956,8 @@ function create(options: {
                 : {}),
             },
           )
-          const result = await paid
-            .callTool(params, resultSchema, {
+          const send = () =>
+            paid.callTool(params, resultSchema, {
               ...options,
               onPaymentRequired: async (challenge) => {
                 await check(challenge, { signal: options?.signal })
@@ -3958,6 +3965,29 @@ function create(options: {
                 return true
               },
             })
+          // Another instance on the store can register the access key while this charge carries its
+          // key authorization, so the server's broadcast fails. The first transaction never lands
+          // then, so the call sends once more, without the key authorization. Only a call that sent
+          // one credential sends again, as for `fetch`.
+          const resends = async () =>
+            credential !== undefined &&
+            credentials === 1 &&
+            !signal?.aborted &&
+            (await superseded(credential))
+          const result = await send()
+            .then(
+              // The MCP SDK's server answers a failed broadcast as a result.
+              async (result) =>
+                result.isError &&
+                result.receipt?.status !== 'success' &&
+                (await resends())
+                  ? send()
+                  : result,
+              async (error: unknown) => {
+                if (await resends()) return send()
+                throw error
+              },
+            )
             .catch(async (error: unknown) => {
               // Viem wraps the reason of an abort before a signature in its own error.
               if (signal?.aborted) throw Retry.aborted(signal)
