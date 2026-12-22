@@ -4312,8 +4312,9 @@ export declare namespace viem {
          * sign-in, the retry compares the refused amount with its token's whole limit. It takes the
          * amount and token of Viem's `AccessKeySpendingLimitExceededError`, or, without that error,
          * the TIP-20 `transfer` or `transferWithMemo` of a transaction request of one call, such as
-         * one that `transferSync` of `wagmi/tempo` sends, or else the call's own `amount` and
-         * `token`, such as those of `token.transferSync`. For an amount above the whole limit that
+         * one that `transferSync` of `wagmi/tempo` sends, or the sum of a batch whose every call is
+         * such a transfer of one token, or else the call's own `amount` and `token`, such as those of
+         * `token.transferSync`. For an amount above the whole limit that
          * Viem's error or such a transfer names, the new access key's limit of the token is the old
          * limit plus the amount, so the old limit still pays the fees. For a named amount
          * of a `USD` token within 0.1 of the whole limit, which the fees can take, the new limit is

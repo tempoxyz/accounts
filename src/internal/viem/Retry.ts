@@ -608,8 +608,9 @@ export function bare(error: unknown): keyof typeof kinds | undefined {
  * error without both, such as a refusal of the fee payment.
  *
  * Without that error, returns the TIP-20 `transfer` or `transferWithMemo` of `options.parameters`,
- * a transaction request of one call, or `undefined` for another request. Viem adds its error only
- * around an action, so a tree-shakable action, such as `transferSync` of `wagmi/tempo`, reaches the
+ * a transaction request of one call. For a batch whose every call is such a transfer of one token,
+ * returns their sum. Returns `undefined` for another request. Viem adds its error only around an
+ * action, so a tree-shakable action, such as `transferSync` of `wagmi/tempo`, reaches the
  * client's `sendTransactionSync` with its call's `to` and `data`, and a refusal without that error.
  *
  * @example
@@ -656,18 +657,31 @@ export declare namespace refused {
 }
 
 /**
- * Returns the amount and token of the TIP-20 `transfer` or `transferWithMemo` that a transaction
- * request of one call sends, encoded or in its ABI form, or `undefined` for another request. A transfer from another account,
- * such as `transferFrom`, spends none of the access key's limit, so it returns `undefined`.
+ * Returns the token and the amount that a transaction request sends with TIP-20 `transfer` and
+ * `transferWithMemo` calls: the one of its one call, or the sum of a batch whose every call is one
+ * of the same token. Returns `undefined` for another request, such as a batch with another call,
+ * whose spend no sum names.
  */
 function transferred(parameters: unknown): Spend | undefined {
   if (!parameters || typeof parameters !== 'object') return undefined
-  const { calls } = parameters as { calls?: unknown }
-  const call = (() => {
-    if (calls === undefined) return parameters as Call
-    if (!Array.isArray(calls) || calls.length !== 1) return undefined
-    return calls[0] as Call | undefined
-  })()
+  const { calls = [parameters] } = parameters as { calls?: unknown }
+  if (!Array.isArray(calls)) return undefined
+  let total: Spend | undefined
+  for (const call of calls as readonly (Call | undefined)[]) {
+    const spend = transferred_call(call)
+    if (!spend) return undefined
+    if (total && !Address.isEqual(spend.token, total.token)) return undefined
+    total = { amount: (total?.amount ?? 0n) + spend.amount, token: spend.token }
+  }
+  return total
+}
+
+/**
+ * Returns the amount and token of the TIP-20 `transfer` or `transferWithMemo` of `call`, encoded or
+ * in its ABI form, or `undefined` for another call. A transfer from another account, such as
+ * `transferFrom`, spends none of the access key's limit, so it returns `undefined`.
+ */
+function transferred_call(call: Call | undefined): Spend | undefined {
   // A call in its ABI form, such as one of wagmi's `writeContractSync`, names `address` and
   // `args` in place of `to` and `data`.
   const { address, args, data, functionName, to = address } = call ?? {}
