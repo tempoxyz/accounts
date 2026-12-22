@@ -1304,8 +1304,9 @@ export declare namespace create {
      * one at a time through it, so they send one refresh. With
      * `shared`, a refresh that Tempo ID refuses with `invalid_grant` goes once more after one second,
      * since another process can refresh the same token at once. A session whose access key
-     * expired ends without a refresh, and returns `undefined`. A refresh whose `clientAssertion`
-     * rejects sends no request, so the call rejects with its error and keeps the session. A refresh
+     * expired ends without a refresh, and returns `undefined`. If `clientAssertion`
+     * or the DPoP proof fails before the first request, the call rejects with its error and keeps the
+     * session. A refresh
      * without a response, or with a server error, ends the session and throws, since Tempo ID may
      * have rotated the refresh token and a second send would revoke the app's refresh tokens.
      */

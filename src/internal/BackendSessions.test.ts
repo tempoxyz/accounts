@@ -1013,13 +1013,13 @@ describe('BackendSessions.create', () => {
 
     const results: Record<string, unknown> = {}
     for (const [name, options] of Object.entries(stores)) {
-      // The key service of the app fails for the first assertion, and then recovers.
+      // The signer of the app fails for the first assertion, and then recovers.
       let signed = 0
       const { config } = Accounts.create({
         clientAssertion() {
           signed++
           return signed === 1
-            ? Promise.reject(new Error('The key service is unavailable.'))
+            ? Promise.reject(new Error('The signer is unavailable.'))
             : Promise.resolve('assertion')
         },
         clientId: 'app',
@@ -1050,12 +1050,12 @@ describe('BackendSessions.create', () => {
       {
         "memory": {
           "accessToken": "access-token-2",
-          "error": "The key service is unavailable.",
+          "error": "The signer is unavailable.",
           "sent": 0,
         },
         "postgres": {
           "accessToken": "access-token-2",
-          "error": "The key service is unavailable.",
+          "error": "The signer is unavailable.",
           "sent": 0,
         },
       }

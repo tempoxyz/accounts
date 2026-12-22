@@ -528,8 +528,8 @@ export function backend(options: backend.Options) {
          * With a store that has `update`, such as `Store.memory`, expiry of a session without a
          * refresh token keeps a new session that another instance saves under the same ID.
          *
-         * If `clientAssertion` rejects, a read that needs a refresh rejects with its error, sends no
-         * refresh, and keeps the session.
+         * If `clientAssertion` or the DPoP proof fails before the first request of a refresh, the read
+         * rejects with its error, sends no refresh, and keeps the session.
          *
          * With a `store` that has `lock`, such as `Store.file` or `Store.redis`, the instances on
          * the store refresh a session one at a time, so they send one refresh. With `store`, if
