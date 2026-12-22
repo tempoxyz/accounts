@@ -4,13 +4,15 @@
  * Tempo API's URL, so a request that passes the check receives the route's 503.
  * @module
  */
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { Base64, Bytes, Hash, Secp256k1 } from 'ox'
 import { KeyAuthorization, SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
-import { custom } from 'viem'
+import { createClient, custom, http } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { Account, Relay } from 'viem/tempo'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as AccessToken from '../AccessToken.js'
 import * as Accounts from '../Accounts.js'
 import * as Api from '../internal/Api.js'
@@ -147,6 +149,83 @@ describe('relay', () => {
         "message": "Sponsor unavailable: the request to the Tempo API failed. Retry later.",
         "reason": "temporarily_unavailable",
         "status": 503,
+      }
+    `)
+  })
+
+  test("forwards the Tempo API's `Retry-After`, so Viem sends a rate-limited fill again when the limit ends", async () => {
+    const statuses: number[] = []
+    let ends: number | undefined
+    // The API refuses each request until two seconds after the first.
+    const server = Http.createServer((_, response) => {
+      ends ??= performance.now() + 2_000
+      const left = ends - performance.now()
+      const status = left > 0 ? 429 : 200
+      statuses.push(status)
+      response.writeHead(status, {
+        'content-type': 'application/json',
+        ...(left > 0 ? { 'retry-after': String(Math.ceil(left / 1_000)) } : {}),
+        'x-request-id': 'request_1',
+      })
+      response.end(
+        JSON.stringify(
+          left > 0
+            ? { error: { code: 'rate_limit_exceeded' } }
+            : { id: 1, jsonrpc: '2.0', result: { sponsored: true } },
+        ),
+      )
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const accounts = Accounts.create({
+      chain: 'testnet',
+      clientId: 'https://app.example',
+      plugins: [
+        relay({
+          apiKey: 'test',
+          apiUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+          verify: false,
+        }),
+      ],
+      url,
+    })
+    const headers: Record<string, string>[] = []
+    const client = createClient({
+      transport: http('https://app.example/api/relay', {
+        async fetchFn(input, init) {
+          const response = await accounts.relay.fetch(new Request(input, init))
+          headers.push(Object.fromEntries(response.headers))
+          return response
+        },
+      }),
+    })
+
+    const result = await client
+      .request({ method: 'eth_fillTransaction', params: [{}] } as never)
+      .catch((error: Error) => error.name)
+
+    expect({ headers, result, statuses }).toMatchInlineSnapshot(`
+      {
+        "headers": [
+          {
+            "content-type": "application/json",
+            "retry-after": "2",
+          },
+          {
+            "content-type": "application/json",
+          },
+        ],
+        "result": {
+          "sponsored": true,
+        },
+        "statuses": [
+          429,
+          200,
+        ],
       }
     `)
   })
