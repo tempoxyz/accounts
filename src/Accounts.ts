@@ -2568,6 +2568,7 @@ export function create<
       status: session.status,
       stored: session.stored,
       unmark: session.unmark,
+      unread: session.unread,
     },
   }
 
