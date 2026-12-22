@@ -1312,12 +1312,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
                 .catch((error: unknown) => {
                   // Viem sends the transaction of a failed fill, unless the node reverted it, or
-                  // refused its authorization as registered. Its signature then takes the hold.
+                  // refused its authorization as registered or revoked. Its signature then takes the
+                  // hold.
                   if (
                     held &&
                     !signal?.aborted &&
                     !reverted(error) &&
-                    !refusedWith(error, { name: 'KeyAlreadyExists' })
+                    !refusedWith(error, { name: 'KeyAlreadyExists' }) &&
+                    !refusedWith(error, { name: 'KeyAlreadyRevoked' })
                   ) {
                     handOff(carried!, unfilledName(carried!), held.hold)
                     held.settle('fill.done')
