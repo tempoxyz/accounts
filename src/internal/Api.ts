@@ -493,6 +493,17 @@ function challengeError(response: Response, expected: string) {
 }
 
 /**
+ * Returns whether the origin of `url`, the URL of the request, sent the response. A redirect to
+ * another origin drops the proof, so a `DPoP-Nonce` header of that origin names no nonce of the API.
+ * Without `redirected`, a response at another URL is of a `fetch` that sends requests through
+ * another host, so it is the API's.
+ */
+export function answeredBy(response: Response, url: URL): boolean {
+  if (!response.redirected || !response.url) return true
+  return new URL(response.url).origin === url.origin
+}
+
+/**
  * Returns the nonce that the response requires in the next DPoP proof: the `DPoP-Nonce` header of
  * a status 401 with a `DPoP` challenge that names `use_dpop_nonce` (RFC 9449 §9).
  * Permits spaces and tabs around the challenge separator (RFC 9110 §11.2).

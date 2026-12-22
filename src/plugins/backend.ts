@@ -437,9 +437,12 @@ export function backend(options: backend.Options) {
               },
             )
             // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. After the
-            // refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2).
+            // refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2). After a
+            // redirect to another origin, the header names no nonce of the API.
             const next =
-              'dpop' in tokenHeaders ? response.headers.get('dpop-nonce') : null
+              'dpop' in tokenHeaders && Api.answeredBy(response, url)
+                ? response.headers.get('dpop-nonce')
+                : null
             if (next && (nonces.has(url.origin) || Api.dpopNonce(response)))
               nonces.set(url.origin, next)
             return response
@@ -458,7 +461,9 @@ export function backend(options: backend.Options) {
             // The retry proves the nonce of this refusal, since a concurrent request to the API can
             // replace the last nonce of its origin first.
             const nonce =
-              'dpop' in tokenHeaders ? Api.dpopNonce(response) : undefined
+              'dpop' in tokenHeaders && Api.answeredBy(response, url)
+                ? Api.dpopNonce(response)
+                : undefined
             if (nonce === undefined || !Api.resendable(init.body)) return first
             // The request reached the API, so a failed read of the session returns its refusal.
             const proved = await abortable(

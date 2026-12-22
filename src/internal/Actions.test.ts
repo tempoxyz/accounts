@@ -609,6 +609,87 @@ describe('fetch', () => {
     }
   })
 
+  test('keeps the nonce of the API, and sends no request again, when a redirect to another origin names a nonce', async () => {
+    const dpop = await Dpop.create()
+    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt: Dpop.thumbprint(dpop) }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const requests: string[] = []
+    // Two ports of one host are two origins. The other origin has nonces of its own.
+    const other = await listen((request, response) => {
+      requests.push(`other ${request.method} ${request.url}`)
+      response.writeHead(request.url === '/refused' ? 401 : 200, {
+        'dpop-nonce': 'other-nonce',
+        'www-authenticate': 'DPoP error="use_dpop_nonce"',
+      })
+      response.end()
+    })
+    const api = await listen((request, response) => {
+      const proof = String(request.headers.dpop ?? '')
+      const { nonce } = JSON.parse(
+        Base64.toString(proof.split('.')[1] ?? ''),
+      ) as { nonce?: string | undefined }
+      requests.push(`api ${request.method} ${request.url} nonce=${nonce}`)
+      if (nonce !== 'api-nonce')
+        response.writeHead(401, {
+          'dpop-nonce': 'api-nonce',
+          'www-authenticate': 'DPoP error="use_dpop_nonce"',
+        })
+      else if (request.url !== '/me')
+        response.writeHead(307, { location: `${other}${request.url}` })
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'client_test', dpop })
+    const nonces = new Map<string, string>()
+
+    const statuses: number[] = []
+    for (const [method, path] of [
+      ['GET', '/me'],
+      ['GET', '/file'],
+      ['GET', '/me'],
+      ['POST', '/refused'],
+      ['GET', '/me'],
+    ] as const) {
+      const response = await Actions.fetch(auth, {
+        accessToken,
+        init: { method },
+        nonces,
+        url: `${api}${path}`,
+      })
+      statuses.push(response.status)
+    }
+
+    // Only the first request learns the nonce of the API, so it alone goes twice.
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "api GET /me nonce=undefined",
+          "api GET /me nonce=api-nonce",
+          "api GET /file nonce=api-nonce",
+          "other GET /file",
+          "api GET /me nonce=api-nonce",
+          "api POST /refused nonce=api-nonce",
+          "other POST /refused",
+          "api GET /me nonce=api-nonce",
+        ],
+        "statuses": [
+          200,
+          200,
+          200,
+          401,
+          200,
+        ],
+      }
+    `)
+  })
+
   test('sends no nonce to an API that names one in `DPoP-Nonce` without a `use_dpop_nonce` refusal', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.
