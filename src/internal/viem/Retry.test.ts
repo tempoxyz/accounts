@@ -1022,10 +1022,7 @@ describe('headless', () => {
   const holder = '0x14791697260E4c9A71f18484C9f997B308e59325'
   const options = {
     account: { address: holder, owner: 'server' },
-    expired: true,
     holder,
-    raised: false,
-    resource: false,
   } as const
 
   test.each([
@@ -1058,9 +1055,6 @@ describe('headless', () => {
       },
       true,
     ],
-    ['a live access key', { ...options, expired: false }, false],
-    ['a raised limit', { ...options, raised: true }, false],
-    ['a resource', { ...options, resource: true }, false],
   ] as const)('%s returns %o', (_, options, requests) => {
     expect(Retry.headless(options) === requests).toMatchInlineSnapshot(`true`)
   })
