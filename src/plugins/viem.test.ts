@@ -21,6 +21,7 @@ import {
   decodeFunctionData,
   encodeErrorResult,
   encodeEventTopics,
+  encodeFunctionData,
   encodeFunctionResult,
   http,
   multicall3Abi,
@@ -526,6 +527,116 @@ describe('viem', () => {
       {
         "codes": [],
         "error": [Plugins.viem.RetryAccountError: The sign-in for a new access key returned another account. The transaction did not send. Sign in with the same account, then send it again.],
+      }
+    `)
+  })
+
+  test('rejects a retry with SignedOutError at a sign-out while its device grant waits for the approval', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    const tempoId = Http.createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        if (request.url === '/device/code') {
+          response.writeHead(200, { 'Content-Type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              device_code: 'device-code',
+              expires_in: 600,
+              interval: 1,
+              user_code: 'ABCD-EFGH',
+              verification_uri: `${url}/device`,
+            }),
+          )
+          return
+        }
+        if (request.url === '/oauth2/token') {
+          response.writeHead(400, { 'Content-Type': 'application/json' })
+          response.end(JSON.stringify({ error: 'authorization_pending' }))
+          return
+        }
+        response.writeHead(404)
+        response.end()
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`,
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 42431,
+              limits: [{ limit: 10_000_000n, token }],
+              owner: Secp256k1.randomPrivateKey(),
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const codes: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: (code) => void codes.push(code.userCode) }),
+        viem({
+          // The node refuses each transaction for the access key's spent limit.
+          transport: custom({
+            request(args: { method: string }) {
+              if (args.method === 'eth_chainId')
+                return Promise.resolve('0xa5bf')
+              return Promise.reject(
+                Object.assign(
+                  new Error(
+                    'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                  ),
+                  { code: 3, data: '0x8a9e71ea' },
+                ),
+              )
+            },
+          }),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    let error: unknown
+    void accounts.viem
+      .sendTransactionSync({
+        data: encodeFunctionData({
+          abi: Abis.tip20,
+          args: ['0x00000000000000000000000000000000000000b0', 20_000_000n],
+          functionName: 'transfer',
+        }),
+        feeToken: token,
+        to: token,
+      })
+      .catch((reason: unknown) => {
+        error = reason
+      })
+    await expect.poll(() => codes, { timeout: 5_000 }).toEqual(['ABCD-EFGH'])
+    await accounts.signOut()
+
+    await expect.poll(() => error).toBeDefined()
+    expect({ codes, error }).toMatchInlineSnapshot(`
+      {
+        "codes": [
+          "ABCD-EFGH",
+        ],
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
       }
     `)
   })

@@ -350,6 +350,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
   // hook reads it, so `accounts.pay` sends with the access key of the session, or of its fixed
   // `session`, where it can.
   const senders = new WeakMap<Accounts.Config, Sender>()
+  // The waits on the retry screens of each instance, by its configuration. Each entry ends its call
+  // if the call's session ended, which the sign-out hooks run.
+  const waits = new WeakMap<Accounts.Config, Set<() => void>>()
 
   /** Wires `instance`'s session and device hooks for relay auth and off-page retries. */
   function attachInstance(instance: Accounts.Accounts) {
@@ -2482,6 +2485,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   },
                   signal,
                 }).catch((reason: unknown) => {
+                  // An aborted grant received no tokens, so the change ends nothing.
+                  if (signal?.aborted) throw reason
                   // Only the user's denial closes the retry. A refusal of Tempo ID with a `reason`
                   // keeps its error.
                   if (
@@ -2516,6 +2521,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               const Dialog = await import('../internal/DialogActionsLoader.js')
               return await Dialog.signIn(config, {
                 accessKey,
+                // Tokens that Tempo ID issued before the abort still arrive, so the retry revokes
+                // them.
+                cancel: signal,
                 mode: 'iframe',
                 organization: before.user?.organization?.id,
                 ...(grant.resource ? { resource: grant.resource } : {}),
@@ -2531,10 +2539,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       ].join(' '),
                     }
                   : {}),
-                signal,
               }).catch((reason: unknown) => {
+                // An aborted sign-in received no tokens, so the change ends nothing, such as the
+                // Tempo ID session that a sign-out kept.
+                if (signal?.aborted) throw reason
                 if (
-                  !signal?.aborted &&
                   reason instanceof DOMException &&
                   reason.name === 'AbortError'
                 )
@@ -2684,23 +2693,52 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       /**
        * Waits on `actor` until it settles, and resolves once it resolved. The screen serves each call
        * that waits on it, so one call's abort closes it only once no other call waits. A call without
-       * a signal never leaves. Rejects with the screen's error, or with the signal's reason.
+       * a signal leaves only at a sign-out that ends its session. Rejects with the screen's error,
+       * with the signal's reason, or with `SignedOutError` at that sign-out.
        */
       async function join(
         actor: machines.screen.Actor,
-        options: { signal: AbortSignal | undefined },
+        options: {
+          chainId: number
+          signal: AbortSignal | undefined
+          /** The session that the call started with. Absent for a call that no sign-out ends. */
+          state: Session.Any | undefined
+        },
       ) {
-        const { signal } = options
-        const leave = () => actor.send({ type: 'call.leave' })
+        const { chainId, signal, state } = options
+        const entries = waits.get(config) ?? new Set()
+        waits.set(config, entries)
+        let refuse: (() => void) | undefined
+        const signedOut = new Promise<never>((_, reject) => {
+          refuse = () => reject(new SignedOutError())
+        })
+        const detach = () => {
+          if (state) entries.delete(end)
+          signal?.removeEventListener('abort', leave)
+        }
+        const leave = () => {
+          detach()
+          actor.send({ type: 'call.leave' })
+        }
+        const end = () => {
+          if (!state || holds(context.session.get(), state, { chainId })) return
+          // The rejection precedes the close of the screen, so the call reports the sign-out.
+          refuse?.()
+          leave()
+        }
         actor.send({ type: 'call.join' })
+        if (state) entries.add(end)
         signal?.addEventListener('abort', leave, { once: true })
         try {
-          const snapshot = await waitFor(actor, machines.settled)
+          const snapshot = await Promise.race([
+            signedOut,
+            waitFor(actor, machines.settled),
+          ])
           // Each call left a screen that closed for none, this one too.
           if (signal?.aborted) throw Retry.aborted(signal)
           if (!machines.resolved(snapshot)) throw snapshot.context.error
         } finally {
-          signal?.removeEventListener('abort', leave)
+          detach()
         }
       }
 
@@ -3289,7 +3327,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (!shared) resolving.set(actor, screen)
         try {
           try {
-            await join(actor, { signal })
+            await join(actor, { chainId, signal, state: before })
           } finally {
             if (fixes.get(key) === actor) fixes.delete(key)
           }
@@ -3343,7 +3381,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   }),
                 ).start()
           resolved.deposit = deposit
-          await join(deposit, { signal })
+          await join(deposit, { chainId, signal, state: before })
           same()
         }
         // The deposit of its own screen funds the call.
@@ -4140,6 +4178,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       return members as viem.Actions
     },
     hooks: {
+      // Another tab's sign-out runs only this hook.
+      afterSignOut(context) {
+        for (const end of waits.get(context.config) ?? []) end()
+      },
+      // A sign-out that rejects, such as for a revocation without an answer, runs no `afterSignOut`,
+      // but it ends the session too. The wait runs beside the sign-out, so the hooks of later
+      // plugins start at once. It never rejects, since `ended` never rejects.
+      beforeSignOut(context) {
+        void (async () => {
+          await Promise.resolve()
+          await context.session.ended()
+          for (const end of waits.get(context.config) ?? []) end()
+        })()
+      },
       pay: (context, payment) => senders.get(context.config)?.(payment),
     },
     id: 'viem',
@@ -4598,7 +4650,8 @@ export declare namespace viem {
    * @throws {Accounts.SignedOutError} When an action reads the account while the instance holds no
    *   session, and, outside a page, for a transaction of an expired access key that this app holds
    *   on the client's chain. Before the instance reads its saved session, the message names
-   *   `session.get`, which restores it.
+   *   `session.get`, which restores it. Also for a transaction whose retry waits on its screen, or
+   *   on its device grant, when a sign-out ends the session. The screen closes then.
    * @throws {RetryAccountError} For a transaction whose retry signed in for a new access key, when
    *   the sign-in returned another user or Tempo Account.
    * @throws {RetryClosedError} For a transaction whose retry the user ended.
