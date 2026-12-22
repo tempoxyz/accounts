@@ -7,6 +7,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Consumers from 'node:stream/consumers'
 import { Base64 } from 'ox'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
@@ -979,6 +980,116 @@ describe('BackendSessions.create', () => {
 
     expect(saved).toMatchInlineSnapshot(`"session_1"`)
   })
+
+  test('returns the tokens that Tempo ID rotated behind an unanswered refresh, from a resend', async () => {
+    const issuer = await rotating({ unanswered: ['503'] })
+    const sessions = BackendSessions.create(issuer.auth, {
+      store: Store.memory(),
+    })
+    const { id } = await expired(sessions)
+
+    const reads = await Promise.all([
+      sessions.get({ id }),
+      sessions.get({ id }),
+    ])
+
+    expect({
+      reads: reads.map(
+        (session) => session && 'accessToken' in session && session.accessToken,
+      ),
+      sent: issuer.sent,
+      stored: !!(await sessions.get({ id })),
+    }).toMatchInlineSnapshot(`
+      {
+        "reads": [
+          "access-token-2",
+          "access-token-2",
+        ],
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+        ],
+        "stored": true,
+      }
+    `)
+  })
+
+  test('returns the rotated tokens from a resend on a store that replicas share, after a dropped response and a refusal of the overlap', async () => {
+    const issuer = await rotating({ unanswered: ['drop', 'invalid_grant'] })
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const sessions = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store,
+    })
+    const { id } = await expired(sessions)
+
+    const session = await sessions.get({ id })
+
+    expect({
+      accessToken: session && 'accessToken' in session && session.accessToken,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-2",
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+          "refresh-token",
+        ],
+      }
+    `)
+  }, 60_000)
+
+  test('sends the refresh token no second time once another replica ended the session', async () => {
+    const issuer = await rotating({ unanswered: ['503'] })
+    const store = Store.memory()
+    const a = BackendSessions.create(issuer.auth, { shared: true, store })
+    const b = BackendSessions.create(issuer.auth, { shared: true, store })
+    const { id } = await expired(a)
+
+    const reading = a.get({ id })
+    await issuer.received
+    await b.end({ id, revoke: false })
+
+    expect({ read: await reading, sent: issuer.sent }).toMatchInlineSnapshot(`
+      {
+        "read": undefined,
+        "sent": [
+          "refresh-token",
+        ],
+      }
+    `)
+  })
+
+  test('ends the session, and throws the unanswered error, when no resend is answered', async () => {
+    const issuer = await rotating({ unanswered: ['503', 'drop', '503'] })
+    const sessions = BackendSessions.create(issuer.auth, {
+      store: Store.memory(),
+    })
+    const { id } = await expired(sessions)
+
+    const error = await sessions.get({ id }).catch((error: unknown) => error)
+
+    expect({
+      read: await sessions.get({ id }),
+      sent: issuer.sent,
+      status: (error as Accounts.RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "read": undefined,
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+          "refresh-token",
+        ],
+        "status": 503,
+      }
+    `)
+  }, 30_000)
 })
 
 describe('BackendSessions.issuedAt', () => {
@@ -1016,4 +1127,64 @@ function replica(store: Store.Store) {
     url: 'http://127.0.0.1:9',
   })
   return BackendSessions.create(accounts.config, { shared: true, store })
+}
+
+/**
+ * Starts an issuer that rotates `refresh-token` at its first request, and replays the rotated tokens
+ * to each later one. It answers the first requests as `unanswered` lists: `503` as a proxy does,
+ * `drop` with a closed connection, and `invalid_grant` as during an overlap.
+ */
+async function rotating(options: {
+  unanswered: readonly ('503' | 'drop' | 'invalid_grant')[]
+}) {
+  const sent: string[] = []
+  const received = Promise.withResolvers<void>()
+  const server = Http.createServer((request, response) => {
+    void Consumers.text(request).then((body) => {
+      const answer = options.unanswered[sent.length]
+      sent.push(String(new URLSearchParams(body).get('refresh_token')))
+      received.resolve()
+      if (answer === 'drop') {
+        request.socket.destroy()
+        return
+      }
+      const status =
+        answer === '503' ? 503 : answer === 'invalid_grant' ? 400 : 200
+      response.writeHead(status, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify(
+          status === 200
+            ? {
+                access_token: 'access-token-2',
+                expires_in: 3600,
+                refresh_token: 'refresh-token-2',
+                token_type: 'Bearer',
+              }
+            : { error: status === 400 ? 'invalid_grant' : 'server_error' },
+        ),
+      )
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () => new Promise<void>((resolve) => server.close(() => resolve())),
+  )
+  const { port } = server.address() as AddressInfo
+  const auth = Accounts.create({
+    clientId: 'https://app.example.com',
+    url: `http://127.0.0.1:${port}`,
+  }).config
+  return { auth, received: received.promise, sent }
+}
+
+/** Saves a session whose access token expired, with the refresh token `refresh-token`. */
+function expired(sessions: BackendSessions.create.ReturnType) {
+  return sessions.save({
+    session: Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now(),
+      refreshToken: 'refresh-token',
+      user: { email: 'user@example.com', id: 'user_1' },
+    }),
+  })
 }

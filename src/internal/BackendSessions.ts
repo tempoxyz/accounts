@@ -18,6 +18,7 @@ import type { Store } from '../Store.js'
 import * as TempoAccount from './TempoAccount.js'
 import * as Api from './Api.js'
 import * as Callback from './Callback.js'
+import * as InternalSession from './Session.js'
 import { authorizeUrl } from './Request.js'
 import * as Verifier from './Verifier.js'
 
@@ -118,7 +119,7 @@ export function operations() {
   const saving = new Map<string, Promise<unknown>>()
   // One refresh for each session ID, which concurrent reads of that session await.
   const refreshes = new Map<string, Promise<Stored | undefined>>()
-  // Refresh tokens sent without a known outcome. Tempo ID may have rotated each, so a second send
+  // Refresh tokens sent without a known outcome. Tempo ID may have rotated each, so a later refresh
   // can be a reuse, which revokes every refresh token of the app for the user.
   const unknown = new Set<string>()
   // Refresh tokens that `end` revoked but whose session the store kept, as during an outage. A retry
@@ -440,6 +441,62 @@ export function create(
   }
 
   /**
+   * Sends the refresh token of the session `id`, and again after a send without an answer, within the
+   * 30 seconds in which Tempo ID replays the tokens of a rotation. Returns no `tokens` for a refused
+   * refresh token, and `current` once the store holds another session, or none, before a resend.
+   * Throws the error of the unanswered send when no resend is answered.
+   */
+  async function exchange(options: { id: string; refreshToken: string }) {
+    const { id, refreshToken } = options
+    // The start of the first fetch, which can start the replay window.
+    let sentAt: number | undefined
+    let refused = false
+    let unanswered: RequestError | undefined
+    const expired = (at: number) =>
+      sentAt !== undefined && at - sentAt > InternalSession.replayWindow
+
+    for (const delay of resendDelays) {
+      const result = await Api.refresh(auth, {
+        refreshToken,
+        sent() {
+          // A slow client assertion of a resend can pass the window, so the check runs at the fetch.
+          if (unanswered && expired(Date.now())) throw unanswered
+          sentAt ??= Date.now()
+          return undefined
+        },
+      }).then(
+        (tokens) => ({ tokens }),
+        (error: unknown) => ({ error }),
+      )
+      if ('tokens' in result) return result
+
+      const { error } = result
+      if (!(error instanceof RequestError)) throw unanswered ?? error
+      // A server error carries no answer, also with `invalid_grant`.
+      const refusal = keeps(error) && error.code === 'invalid_grant'
+      if (!keeps(error)) unanswered = error
+      // Tempo ID refuses the token while its rotation runs: one of an unanswered send, or one of
+      // another process that shares the store. Without either, a refusal is final.
+      const resend = refusal
+        ? !!unanswered || (shared && !refused)
+        : !!unanswered && transient(error)
+      if (refusal) refused = true
+      if (!resend || delay === undefined || expired(Date.now() + delay)) {
+        if (refusal) return { tokens: undefined }
+        throw unanswered ?? error
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay))
+      // Another process can end or replace the session during the wait, which revokes the token.
+      const current = await read(id)
+      if (refreshTokenOf(current) !== refreshToken) {
+        unknown.delete(refreshToken)
+        return { current }
+      }
+    }
+    throw new Error('Unreachable.')
+  }
+
+  /**
    * Refreshes the session's access token unless it is still valid. It reads the session again, since
    * a read before this refresh started can hold a refresh token that an earlier refresh rotated. A
    * session that still holds `refused`, an access token that an API refused, refreshes while fresh.
@@ -532,26 +589,15 @@ export function create(
     unknown.add(refreshToken)
     const outcome = await (async () => {
       try {
-        // Another process that shares the store can refresh the same token at once. Tempo ID refuses
-        // the overlap, and replays the other's tokens to a retry, which `Actions.refresh` sends.
-        // Otherwise `refreshes` shares the only refresh of the session, so a refusal is final.
-        const tokens = shared
-          ? await Actions.refresh(auth, { refreshToken })
-          : await Api.refresh(auth, { refreshToken })
-        return { tokens }
+        return await exchange({ id, refreshToken })
       } catch (error) {
-        // A refused refresh token is revoked or expired, so the session ends.
-        if (error instanceof RequestError && error.code === 'invalid_grant') {
-          unknown.delete(refreshToken)
-          return { tokens: undefined }
-        }
         // Any other refusal returns before a rotation, so the session stays for the next request.
         if (error instanceof RequestError && keeps(error)) {
           unknown.delete(refreshToken)
           throw error
         }
-        // Without a response, or after a server error, Tempo ID may have rotated the token, so the
-        // session ends without a second send. A session that replaced it during the refresh, such as
+        // Tempo ID answered no send, and may have rotated the token. A send after its replay window
+        // is a reuse, so the session ends. A session that replaced it during the refresh, such as
         // another process's refresh on a shared store, stays, and the read returns it.
         const current = await settle(undefined)
         unknown.delete(refreshToken)
@@ -561,7 +607,11 @@ export function create(
     })()
     if ('current' in outcome) return outcome.current
     const { tokens } = outcome
-    if (!tokens) return settle(undefined)
+    // A refused refresh token is revoked or expired, so the session ends.
+    if (!tokens) {
+      unknown.delete(refreshToken)
+      return settle(undefined)
+    }
 
     const { idToken: _, ...rest } = tokens
     const { renewed: __, ...base } = stored
@@ -1295,8 +1345,9 @@ export declare namespace create {
      * `shared`, a refresh that Tempo ID refuses with `invalid_grant` goes once more after one second,
      * since another process can refresh the same token at once. A session whose access key
      * expired ends without a refresh, and returns `undefined`. A refresh
-     * without a response, or with a server error, ends the session and throws, since Tempo ID may
-     * have rotated the refresh token and a second send would revoke the app's refresh tokens.
+     * without a response, or with a server error, goes again after one and three more seconds, since
+     * Tempo ID replays the tokens of a rotation for 30 seconds. If none is answered, the session ends
+     * and the call throws, since a later send would revoke the app's refresh tokens.
      */
     get: (options: get.Options) => Promise<get.ReturnType>
     /**
@@ -1678,6 +1729,13 @@ const base64url = { pad: false, url: true } as const
 const expiryAttempts = 3
 
 /**
+ * The waits before each resend of a refresh that Tempo ID did not answer, in milliseconds, all within
+ * the 30 seconds in which a rotated token returns the same tokens. The first also precedes the resend
+ * of a refusal on a store that processes share. `undefined` ends the resends.
+ */
+const resendDelays = [1_000, 3_000, undefined] as const
+
+/**
  * A session ID: 1 to 128 characters of URL-safe Base64's alphabet. The name of an instance's own
  * session follows the prefix of {@link sessionKey} too, and starts with `[`. No session ID
  * therefore names an entry of an instance that shares the store. An earlier release stored a
@@ -2022,8 +2080,8 @@ function viewTempoId(stored: StoredTempoId, id: string): BackendSession {
 /**
  * Returns whether a session stays after its refresh throws `error`: a refusal with a 4xx status, or a
  * refused redirect, which sent no refresh token on. Without a response, or after a 5xx status, Tempo
- * ID may have rotated the refresh token, so the refresh ends the session. A session that replaced it
- * during the refresh stays, and the read returns it without an error.
+ * ID may have rotated the refresh token, so the refresh ends the session once its resends fail too.
+ * A session that replaced it during the refresh stays, and the read returns it without an error.
  *
  * @example
  * ```ts
