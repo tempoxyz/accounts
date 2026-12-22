@@ -21,7 +21,6 @@ import {
   decodeFunctionData,
   encodeErrorResult,
   encodeEventTopics,
-  encodeFunctionData,
   encodeFunctionResult,
   http,
   multicall3Abi,
@@ -531,8 +530,9 @@ describe('viem', () => {
     `)
   })
 
-  test('rejects a retry with SignedOutError at a sign-out while its device grant waits for the approval', async () => {
+  test('rejects a retry with SignedOutError at a sign-out while its device grant waits for the approval, before the revocation has an answer', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const
+    const revocations: Http.ServerResponse[] = []
     const tempoId = Http.createServer((request, response) => {
       request.resume()
       request.on('end', () => {
@@ -552,6 +552,10 @@ describe('viem', () => {
         if (request.url === '/oauth2/token') {
           response.writeHead(400, { 'Content-Type': 'application/json' })
           response.end(JSON.stringify({ error: 'authorization_pending' }))
+          return
+        }
+        if (request.url === '/oauth2/revoke') {
+          revocations.push(response)
           return
         }
         response.writeHead(404)
@@ -578,6 +582,7 @@ describe('viem', () => {
             }),
             accessToken: 'access-token',
             expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
             user: { email: 'user@example.com', id: 'user_1' },
           }),
         },
@@ -613,30 +618,26 @@ describe('viem', () => {
     })
     await accounts.session.get()
 
-    let error: unknown
-    void accounts.viem
+    const sent = accounts.viem
       .sendTransactionSync({
-        data: encodeFunctionData({
-          abi: Abis.tip20,
-          args: ['0x00000000000000000000000000000000000000b0', 20_000_000n],
-          functionName: 'transfer',
+        ...Actions.token.transfer.call({
+          amount: 20_000_000n,
+          to: '0x00000000000000000000000000000000000000b0',
+          token,
         }),
         feeToken: token,
-        to: token,
       })
-      .catch((reason: unknown) => {
-        error = reason
-      })
+      .catch((reason: unknown) => reason)
     await expect.poll(() => codes, { timeout: 5_000 }).toEqual(['ABCD-EFGH'])
-    await accounts.signOut()
+    const signedOut = accounts.signOut().catch((reason: unknown) => reason)
+    const transaction = await sent
+    await expect.poll(() => revocations.length).toBe(1)
+    revocations[0]!.destroy()
 
-    await expect.poll(() => error).toBeDefined()
-    expect({ codes, error }).toMatchInlineSnapshot(`
+    expect({ signOut: await signedOut, transaction }).toMatchInlineSnapshot(`
       {
-        "codes": [
-          "ABCD-EFGH",
-        ],
-        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+        "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
       }
     `)
   })

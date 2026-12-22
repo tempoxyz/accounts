@@ -2485,8 +2485,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   },
                   signal,
                 }).catch((reason: unknown) => {
-                  // An aborted grant received no tokens, so the change ends nothing.
-                  if (signal?.aborted) throw reason
+                  // An aborted grant received no tokens, so the change ends nothing, except the
+                  // session that Tempo ID refused.
+                  if (signal?.aborted && !refusedSession(reason)) throw reason
                   // Only the user's denial closes the retry. A refusal of Tempo ID with a `reason`
                   // keeps its error.
                   if (
@@ -2541,8 +2542,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   : {}),
               }).catch((reason: unknown) => {
                 // An aborted sign-in received no tokens, so the change ends nothing, such as the
-                // Tempo ID session that a sign-out kept.
-                if (signal?.aborted) throw reason
+                // Tempo ID session that a sign-out kept, except the session that Tempo ID refused.
+                if (signal?.aborted && !refusedSession(reason)) throw reason
                 if (
                   reason instanceof DOMException &&
                   reason.name === 'AbortError'
@@ -3329,7 +3330,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           try {
             await join(actor, { chainId, signal, state: before })
           } finally {
-            if (fixes.get(key) === actor) fixes.delete(key)
+            // A call that a sign-out ended leaves the screen open for the calls that still wait.
+            if (
+              fixes.get(key) === actor &&
+              machines.settled(actor.getSnapshot())
+            )
+              fixes.delete(key)
           }
           held()
         } catch (reason) {
@@ -4183,12 +4189,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         for (const end of waits.get(context.config) ?? []) end()
       },
       // A sign-out that rejects, such as for a revocation without an answer, runs no `afterSignOut`,
-      // but it ends the session too. The wait runs beside the sign-out, so the hooks of later
-      // plugins start at once. It never rejects, since `ended` never rejects.
+      // but it ends the session too. The call ends once the session emptied, before the revocation's
+      // answer. The wait runs beside the sign-out, so the hooks of later plugins start at once. It
+      // never rejects, since `emptied` never rejects.
       beforeSignOut(context) {
         void (async () => {
           await Promise.resolve()
-          await context.session.ended()
+          await context.session.emptied()
           for (const end of waits.get(context.config) ?? []) end()
         })()
       },
@@ -4893,6 +4900,11 @@ function refused(error: unknown, options: { refusals: WeakSet<Error> }) {
   )
     if (cause instanceof Error && options.refusals.has(cause)) return true
   return false
+}
+
+/** Returns whether `reason` is a refusal of Tempo ID that ends the instance's session. */
+function refusedSession(reason: unknown) {
+  return reason instanceof RequestError && reason.signedIn === true
 }
 
 /**
