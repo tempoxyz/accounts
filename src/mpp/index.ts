@@ -3970,7 +3970,10 @@ function create(options: {
               // Viem wraps the reason of an abort before a signature in its own error.
               if (signal?.aborted) throw Retry.aborted(signal)
               throw (
-                elsewhere({ offers: offersOf(error) }) ??
+                // Once the access key signed a charge, a later charge's chain is not the failure.
+                (credential
+                  ? undefined
+                  : elsewhere({ offers: offersOf(error) })) ??
                 (await spent(error, { charge: current, mark: false })) ??
                 (await insufficient(error, { charge: current, signal })) ??
                 refusal(error)

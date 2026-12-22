@@ -3673,6 +3673,72 @@ describe('mpp', () => {
     },
   )
 
+  test('rejects an MCP tool call whose paid call names another chain with the error of mppx, since the access key signed a charge', async () => {
+    const charge = (chainId: number) =>
+      Challenge.fromMethod(Methods.charge, {
+        id: 'charge',
+        realm: 'mcp.test',
+        request: {
+          amount: '0.01',
+          chainId,
+          currency: '0x20c0000000000000000000000000000000000000',
+          decimals: 6,
+          recipient: '0x00000000000000000000000000000000000000aa',
+        },
+      })
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(args: { method: string; params?: unknown }) {
+          if (args.method !== 'eth_fillTransaction')
+            throw new Error(`The node does not answer ${args.method}.`)
+          const [transaction] = args.params as [Record<string, unknown>]
+          return {
+            tx: {
+              ...transaction,
+              chainId: '0xa5bf',
+              gas: '0x30d40',
+              maxFeePerGas: '0x4a817c800',
+              maxPriorityFeePerGas: '0x1',
+              type: '0x76',
+            },
+          }
+        },
+      },
+      { retryCount: 0 },
+    )
+    // Whether each call carries a credential.
+    const credentials: boolean[] = []
+    const client = {
+      callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+        const paid = params._meta?.['org.paymentauth/credential'] !== undefined
+        credentials.push(paid)
+        return Promise.reject(
+          Object.assign(new Error('Payment Required'), {
+            code: -32042,
+            data: { challenges: [charge(paid ? 4217 : 42431)] },
+          }),
+        )
+      },
+    }
+
+    const error = await instance({ transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .mcp(client)
+      .callTool({ arguments: {}, name: 'fortune' })
+      .catch((error: unknown) => error)
+
+    expect({ credentials, error }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+          true,
+        ],
+        "error": [Error: No compatible payment method. Server offers: tempo.charge. Client has: tempo.charge],
+      }
+    `)
+  })
+
   test('rejects a charge of a fixed session that the node refuses for a low balance with mpp.BalanceError, which names the amount and the token that the account lacks', async () => {
     const token = '0x20c0000000000000000000000000000000000000'
     const methods: string[] = []
