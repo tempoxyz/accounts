@@ -3619,6 +3619,60 @@ describe('mpp', () => {
     `)
   })
 
+  test.each(['error', 'result'] as const)(
+    'rejects an MCP tool call whose only charge names another chain with mpp.ChainError, before the access key signs, for a charge in its %s',
+    async (answer) => {
+      const challenge = Challenge.fromMethod(Methods.charge, {
+        id: 'charge',
+        realm: 'mcp.test',
+        request: {
+          amount: '0.01',
+          chainId: 4217,
+          currency: '0x20c0000000000000000000000000000000000000',
+          decimals: 6,
+          recipient: '0x00000000000000000000000000000000000000aa',
+        },
+      })
+      // Whether each call carries a credential.
+      const credentials: boolean[] = []
+      const client = {
+        callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+          credentials.push(
+            params._meta?.['org.paymentauth/credential'] !== undefined,
+          )
+          const data = { challenges: [challenge] }
+          if (answer === 'error')
+            return Promise.reject(
+              Object.assign(new Error('Payment Required'), {
+                code: -32042,
+                data,
+              }),
+            )
+          return Promise.resolve({
+            _meta: { 'org.paymentauth/payment-required': data },
+            content: [],
+            isError: true,
+          })
+        },
+      }
+
+      const error = await instance()
+        .mpp({ session: session({ expiry: 3600 }) })
+        .mcp(client)
+        .callTool({ arguments: {}, name: 'fortune' })
+        .catch((error: unknown) => error)
+
+      expect({ credentials, error }).toMatchInlineSnapshot(`
+        {
+          "credentials": [
+            false,
+          ],
+          "error": [mpp.ChainError: The charge is on chain 4217, but the payer acts on chain 42431. Pay on chain 42431.],
+        }
+      `)
+    },
+  )
+
   test('rejects a charge of a fixed session that the node refuses for a low balance with mpp.BalanceError, which names the amount and the token that the account lacks', async () => {
     const token = '0x20c0000000000000000000000000000000000000'
     const methods: string[] = []

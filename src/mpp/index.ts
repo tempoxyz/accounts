@@ -16,7 +16,13 @@
  * ```
  * @module
  */
-import { Challenge, Credential, Expires, Receipt } from 'mppx'
+import {
+  Challenge,
+  Credential,
+  Expires,
+  Mcp as PaymentMcp,
+  Receipt,
+} from 'mppx'
 import { Mppx, Transport as MppxTransport, tempo } from 'mppx/client'
 import * as TempoId from 'mppx/extensions/identity/tempo'
 import { McpClient } from 'mppx/mcp/client'
@@ -107,8 +113,8 @@ export declare namespace BalanceError {
 
 /**
  * A challenge names another chain than the payer's, so the payer signs nothing and no dialog opens:
- * a session or subscription challenge on another chain, or a 402 response whose every Tempo charge is on
- * another chain. The payer's chain is the chain of the session's access key, or the instance's
+ * a session or subscription challenge on another chain, or a 402 response or MCP tool whose every Tempo
+ * charge is on another chain. The payer's chain is the chain of the session's access key, or the instance's
  * chain for a named `account`. Without a chain, charge and subscription challenges name Tempo
  * testnet; session challenges use the payer chain.
  */
@@ -2435,6 +2441,8 @@ export declare namespace mpp {
      *
      * @throws {Accounts.SignedOutError} As for `fetch`.
      * @throws {Accounts.AccessKeyRequiredError} As for `fetch`.
+     * @throws {ChainError} For a tool whose every Tempo charge names another chain, before the access
+     *   key signs.
      * @throws {LimitError} As for `fetch`.
      * @throws {MaxAmountError} For a charge that costs more than `maxAmount`.
      * @throws {MaxAmountInvalidError} For a `maxAmount` that is no decimal amount of 0 or more.
@@ -3669,7 +3677,7 @@ function create(options: {
   }
 
   /**
-   * Returns {@link ChainError} for a request whose 402 response offers Tempo charges only on other
+   * Returns {@link ChainError} for a request or tool call that offers Tempo charges only on other
    * chains, so mppx selected no offer. Returns `undefined` for any other request, such as one whose
    * selected subscription failed, so its own error stays.
    */
@@ -3962,6 +3970,7 @@ function create(options: {
               // Viem wraps the reason of an abort before a signature in its own error.
               if (signal?.aborted) throw Retry.aborted(signal)
               throw (
+                elsewhere({ offers: offersOf(error) }) ??
                 (await spent(error, { charge: current, mark: false })) ??
                 (await insufficient(error, { charge: current, signal })) ??
                 refusal(error)
@@ -4108,6 +4117,23 @@ function create(options: {
     },
   }
   return created
+}
+
+/**
+ * Returns the offers of an MCP tool's charge from mppx's error for a charge that no method pays,
+ * whose `cause` is the tool's `-32042` error or result. Returns `undefined` for any other error.
+ */
+function offersOf(error: unknown): readonly Challenge.Challenge[] | undefined {
+  if (!(error instanceof Error)) return undefined
+  const { cause } = error
+  if (McpClient.isPaymentRequiredError(cause)) return cause.data.challenges
+  const { _meta } = (cause ?? {}) as {
+    _meta?: Record<string, unknown> | undefined
+  }
+  const required = _meta?.[PaymentMcp.paymentRequiredMetaKey] as
+    | { challenges?: readonly Challenge.Challenge[] | undefined }
+    | undefined
+  return required?.challenges
 }
 
 /** The receipt read of a charge's transaction, which settles once. */
