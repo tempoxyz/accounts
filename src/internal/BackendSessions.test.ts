@@ -1090,6 +1090,106 @@ describe('BackendSessions.create', () => {
       }
     `)
   }, 30_000)
+
+  test('sends a refused refresh again when the store read before the resend fails', async () => {
+    const issuer = await rotating({ unanswered: ['invalid_grant'] })
+    const memory = Store.memory()
+    let failures = 1
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        // The read between the refusal and the resend.
+        if (issuer.sent.length === 1 && failures-- > 0)
+          throw new Error('The store is unavailable.')
+        return memory.getItem(key)
+      },
+    })
+    const sessions = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store,
+    })
+    const { id } = await expired(sessions)
+
+    const session = await sessions.get({ id }).catch((error: Error) => error)
+
+    expect({
+      accessToken: session && 'accessToken' in session && session.accessToken,
+      failures,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-2",
+        "failures": 0,
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+        ],
+      }
+    `)
+  })
+
+  test('sends no refresh token again after its resends are refused and the store fails to delete the session', async () => {
+    const issuer = await rotating({
+      unanswered: ['503', 'invalid_grant', 'invalid_grant'],
+    })
+    const { update: _, ...memory } = Store.memory()
+    let failures = 1
+    const sessions = BackendSessions.create(issuer.auth, {
+      store: Store.from({
+        ...memory,
+        removeItem(key) {
+          if (issuer.sent.length === 3 && failures-- > 0)
+            throw new Error('The store is unavailable.')
+          return memory.removeItem(key)
+        },
+      }),
+    })
+    const { id } = await expired(sessions)
+
+    const error = await sessions.get({ id }).catch((error: Error) => error)
+    const read = await sessions.get({ id })
+
+    expect({
+      message: (error as Error).message,
+      read,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "message": "The store is unavailable.",
+        "read": undefined,
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+          "refresh-token",
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('ends the session at the deadline of its refresh when a resend stalls', async () => {
+    const issuer = await rotating({ unanswered: ['503', 'stall'] })
+    const sessions = BackendSessions.create(issuer.auth, {
+      store: Store.memory(),
+    })
+    const { id } = await expired(sessions)
+
+    const error = await sessions.get({ id }).catch((error: unknown) => error)
+
+    expect({
+      read: await sessions.get({ id }),
+      sent: issuer.sent,
+      status: (error as Accounts.RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "read": undefined,
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+        ],
+        "status": 0,
+      }
+    `)
+  }, 35_000)
 })
 
 describe('BackendSessions.issuedAt', () => {
@@ -1132,10 +1232,10 @@ function replica(store: Store.Store) {
 /**
  * Starts an issuer that rotates `refresh-token` at its first request, and replays the rotated tokens
  * to each later one. It answers the first requests as `unanswered` lists: `503` as a proxy does,
- * `drop` with a closed connection, and `invalid_grant` as during an overlap.
+ * `drop` with a closed connection, `invalid_grant` as during an overlap, and `stall` never.
  */
 async function rotating(options: {
-  unanswered: readonly ('503' | 'drop' | 'invalid_grant')[]
+  unanswered: readonly ('503' | 'drop' | 'invalid_grant' | 'stall')[]
 }) {
   const sent: string[] = []
   const received = Promise.withResolvers<void>()
@@ -1144,6 +1244,7 @@ async function rotating(options: {
       const answer = options.unanswered[sent.length]
       sent.push(String(new URLSearchParams(body).get('refresh_token')))
       received.resolve()
+      if (answer === 'stall') return
       if (answer === 'drop') {
         request.socket.destroy()
         return
@@ -1167,7 +1268,11 @@ async function rotating(options: {
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   onTestFinished(
-    () => new Promise<void>((resolve) => server.close(() => resolve())),
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      }),
   )
   const { port } = server.address() as AddressInfo
   const auth = Accounts.create({

@@ -448,7 +448,8 @@ export function create(
    */
   async function exchange(options: { id: string; refreshToken: string }) {
     const { id, refreshToken } = options
-    // The start of the first fetch, which can start the replay window.
+    // The start of the first fetch, which can start the replay window. A change of the system's time
+    // never moves it.
     let sentAt: number | undefined
     let refused = false
     let unanswered: RequestError | undefined
@@ -460,9 +461,10 @@ export function create(
         refreshToken,
         sent() {
           // A slow client assertion of a resend can pass the window, so the check runs at the fetch.
-          if (unanswered && expired(Date.now())) throw unanswered
-          sentAt ??= Date.now()
-          return undefined
+          if (unanswered && expired(performance.now())) throw unanswered
+          sentAt ??= performance.now()
+          // Every send waits until one deadline after the first fetch, so a stalled send settles.
+          return sentAt + Api.refreshTimeout - performance.now()
         },
       }).then(
         (tokens) => ({ tokens }),
@@ -481,16 +483,24 @@ export function create(
         ? !!unanswered || (shared && !refused)
         : !!unanswered && transient(error)
       if (refusal) refused = true
-      if (!resend || delay === undefined || expired(Date.now() + delay)) {
+      if (
+        !resend ||
+        delay === undefined ||
+        expired(performance.now() + delay)
+      ) {
         if (refusal) return { tokens: undefined }
         throw unanswered ?? error
       }
       await new Promise((resolve) => setTimeout(resolve, delay))
       // Another process can end or replace the session during the wait, which revokes the token.
-      const current = await read(id)
-      if (refreshTokenOf(current) !== refreshToken) {
+      // A failed read shows no such change, so the resend goes.
+      const stored = await read(id).then(
+        (current) => ({ current }),
+        () => undefined,
+      )
+      if (stored && refreshTokenOf(stored.current) !== refreshToken) {
         unknown.delete(refreshToken)
-        return { current }
+        return stored
       }
     }
     throw new Error('Unreachable.')
@@ -609,8 +619,10 @@ export function create(
     const { tokens } = outcome
     // A refused refresh token is revoked or expired, so the session ends.
     if (!tokens) {
+      // If the deletion fails, `unknown` keeps the token unsent, and the next read deletes the session.
+      const current = await settle(undefined)
       unknown.delete(refreshToken)
-      return settle(undefined)
+      return current
     }
 
     const { idToken: _, ...rest } = tokens
