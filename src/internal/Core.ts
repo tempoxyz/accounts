@@ -65,7 +65,8 @@ export declare namespace authorize {
      * a Tempo ID session sends no refused request. With `false`, the authorization is the only
      * request. Use `false` where the user most likely holds the session, such as after an earlier
      * sign-in in the browser. Defaults to `true` without a held or saved session, except on a page
-     * that reads Tempo ID's hint cookies (see `hint`), else `false`.
+     * that reads Tempo ID's hint cookies (see `hint`), else `false`. Without a held or
+     * saved session, the check starts beside the load of the authorization's module.
      */
     check?: boolean | undefined
     /** Runs the ceremony of a passkey that owns the account, in place of `navigator.credentials.get`. */
@@ -101,6 +102,11 @@ export declare namespace authorize {
      * import overtakes the restore.
      */
     change?: SessionChange | undefined
+    /**
+     * A check of the browser's Tempo ID session that started before the load of `Core`. The
+     * authorization takes it in place of its own check, when it checks.
+     */
+    checked?: Actions.authorize.Options['checked']
     /**
      * Whether a refusal for a missing Tempo ID session keeps the held session, as for the restore
      * over a saved session with a stale handoff state. Defaults to `false`.
@@ -246,6 +252,7 @@ export async function runAuthorize(
             check:
               parameters.check ??
               (renewed === undefined && held === undefined ? undefined : false),
+            checked: parameters.checked,
             getFn: parameters.getFn ?? config.getFn,
             hint: parameters.hint,
             // A renewal keeps the organization of the expired session, unless the call names another

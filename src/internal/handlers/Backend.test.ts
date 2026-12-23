@@ -1573,8 +1573,8 @@ describe('fetch', () => {
         }),
       )
 
-    // Nothing listens at the URL, so the refresh of the expired access token receives no response.
-    // Tempo ID may have rotated the refresh token, so the read ends the session.
+    // Nothing listens at the URL, so the refresh of the expired access token and its resends receive
+    // no response. Tempo ID may have rotated the refresh token, so the read ends the session.
     const response = await read()
 
     expect({
@@ -1597,6 +1597,101 @@ describe('fetch', () => {
     expect(await store.getItem(`tempo-id:session:${id}`)).toMatchInlineSnapshot(
       `undefined`,
     )
+  })
+
+  test('GET /session answers 503 and keeps the cookie, when the client assertion of a refresh rejects with a RequestError', async () => {
+    const store = Store.memory()
+    const accounts = instance({
+      clientAssertion: () =>
+        Promise.reject(
+          new Accounts.RequestError({
+            code: 'server_error',
+            message: 'The signer is unavailable.',
+            status: 503,
+          }),
+        ),
+      store,
+    })
+    const { id } = await accounts.backend.save({
+      session: Session.from({
+        ...session(),
+        expiresAt: 0,
+        refreshToken: 'refresh-token',
+      }),
+    })
+
+    const response = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/session`, {
+        headers: { cookie: `__Host-tempo-id.sid=${id}` },
+      }),
+    )
+
+    expect({
+      body: await response.json(),
+      cookies: response.headers.getSetCookie(),
+      kept: (await store.getItem(`tempo-id:session:${id}`)) !== undefined,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "body": {
+          "error": "temporarily_unavailable",
+        },
+        "cookies": [],
+        "kept": true,
+        "status": 503,
+      }
+    `)
+  })
+
+  test('authenticate answers 503 for a required page, and signed out for a silent one, when the client assertion of a refresh is rate-limited', async () => {
+    const store = Store.memory()
+    const accounts = instance({
+      clientAssertion: () =>
+        Promise.reject(
+          new Accounts.RequestError({
+            code: 'rate_limited',
+            message: 'The signer is rate-limited.',
+            status: 429,
+          }),
+        ),
+      store,
+    })
+    const { id } = await accounts.backend.save({
+      session: Session.from({
+        ...session(),
+        expiresAt: 0,
+        refreshToken: 'refresh-token',
+      }),
+    })
+    const request = () =>
+      new Request(`${origin}/notes`, {
+        headers: { cookie: `__Host-tempo-id.sid=${id}` },
+      })
+
+    const required = await accounts.handler.authenticate(request())
+    const silent = await accounts.handler.authenticate(request(), {
+      mode: 'silent',
+    })
+    const response =
+      required.type === 'response' ? required.response : undefined
+
+    expect({
+      body: await response?.json(),
+      cache: response?.headers.get('cache-control'),
+      kept: (await store.getItem(`tempo-id:session:${id}`)) !== undefined,
+      silent: silent.type,
+      status: response?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "body": {
+          "error": "temporarily_unavailable",
+        },
+        "cache": "no-store",
+        "kept": true,
+        "silent": "signedOut",
+        "status": 503,
+      }
+    `)
   })
 
   test('GET /session returns the session that another process stored on a shared store while the refresh received no response, and keeps the cookie', async () => {
@@ -3429,8 +3524,8 @@ describe('session.get', () => {
       }),
     })
 
-    // Nothing listens at the URL, so the refresh of the expired access token receives no response.
-    // Tempo ID may have rotated the refresh token, so the read ends the session.
+    // Nothing listens at the URL, so the refresh of the expired access token and its resends receive
+    // no response. Tempo ID may have rotated the refresh token, so the read ends the session.
     const read = await accounts.session
       .get(
         new Request(origin, {
@@ -4582,7 +4677,10 @@ function masked(cookie: string) {
  * at a Tempo ID URL where nothing listens.
  */
 function instance(
-  options: Pick<Accounts.create.Options, 'accessKey' | 'clientSecret'> & {
+  options: Pick<
+    Accounts.create.Options,
+    'accessKey' | 'clientAssertion' | 'clientSecret'
+  > & {
     store?: Store.Store | undefined
   } = {},
 ) {

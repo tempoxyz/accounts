@@ -1,6 +1,6 @@
 /** The controls of the wagmi example. @module */
 import { useEffect } from 'react'
-import { parseUnits } from 'viem'
+import { parseUnits, UserRejectedRequestError } from 'viem'
 import { Addresses } from 'viem/tempo'
 import { useConnect, useConnection, useConnectors, useDisconnect } from 'wagmi'
 import { Hooks } from 'wagmi/tempo'
@@ -29,7 +29,12 @@ export function App() {
         >
           Connect with Tempo
         </button>
-        <p role="status">{connect.error?.message}</p>
+        {/* A closed dialog or a denial is the user's choice, so the page shows no error. */}
+        <p role="status">
+          {connect.error instanceof UserRejectedRequestError
+            ? undefined
+            : connect.error?.message}
+        </p>
       </main>
     )
 

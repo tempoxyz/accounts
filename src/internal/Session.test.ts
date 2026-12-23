@@ -1377,28 +1377,6 @@ describe('machines.session', () => {
       })
   })
 
-  describe('loaded', () => {
-    const cases = [
-      ['before the first load', [], false],
-      ['after the load', [{ type: 'load' }], true],
-      [
-        'after a set before the load',
-        [{ session: undefined, type: 'set' }],
-        true,
-      ],
-    ] as const
-
-    for (const [name, events, expected] of cases)
-      test(`returns ${expected} ${name}`, () => {
-        const actor = createActor(machines.session).start()
-        for (const event of events) actor.send(event)
-
-        const result = machines.loaded(actor.getSnapshot())
-
-        expect(result).toBe(expected)
-      })
-  })
-
   describe('visible', () => {
     /** A saved session that time alone expired, without a refresh token to renew it. */
     const lapsed = Session.from({
@@ -6546,8 +6524,41 @@ describe('create', () => {
     `)
   })
 
-  for (const user of ['user_1', 'user_2'])
-    test(`revokes ${user === 'user_1' ? 'no' : 'the'} refresh token of a session that ${user} replaced before a sign-out for a disconnection of ${user}`, async () => {
+  // Each case signs in `users` in turn. A disconnection of `disconnected` then signs out, before a
+  // revocation of a replaced session's refresh token runs.
+  const disconnections: [
+    name: string,
+    options: { disconnected: string; users: string[] },
+    expected: string[],
+  ][] = [
+    [
+      'no refresh token that the same user replaced',
+      { disconnected: 'refresh-1', users: ['user_1', 'user_1'] },
+      [],
+    ],
+    [
+      'the refresh token that another user replaced',
+      { disconnected: 'refresh-1', users: ['user_1', 'user_2'] },
+      ['refresh-0'],
+    ],
+    [
+      'no refresh token that the same user replaced twice',
+      { disconnected: 'refresh-2', users: ['user_1', 'user_1', 'user_1'] },
+      [],
+    ],
+    [
+      'only the refresh token of a sign-in during the disconnection',
+      { disconnected: 'refresh-0', users: ['user_1', 'user_1'] },
+      ['refresh-1'],
+    ],
+    [
+      'each refresh token of two sign-ins during the disconnection',
+      { disconnected: 'refresh-0', users: ['user_1', 'user_1', 'user_1'] },
+      ['refresh-1', 'refresh-2'],
+    ],
+  ]
+  for (const [name, { disconnected, users }, expected] of disconnections)
+    test(`revokes ${name}, at a sign-out for a disconnection`, async () => {
       const revoked: string[] = []
       const store = Store.memory()
       const make = () =>
@@ -6572,7 +6583,7 @@ describe('create', () => {
       const instance = make()
       await instance
         .change({ signIn: true })
-        .commit(session('user_1', 'refresh-0'))
+        .commit(session(users[0]!, 'refresh-0'))
       let release = () => {}
       const holding = make().exclusive(
         () =>
@@ -6580,20 +6591,23 @@ describe('create', () => {
             release = resolve
           }),
       )
-      await instance.change({ signIn: true }).commit(session(user, 'refresh-1'))
+      for (const [index, user] of users.slice(1).entries())
+        await instance
+          .change({ signIn: true })
+          .commit(session(user, `refresh-${index + 1}`))
 
-      // The disconnection revoked each token of the user, as `connection.disconnect` reports.
-      const signOut = instance.signOut({ revoked: 'refresh-1' })
+      // The disconnection revoked the user's tokens so far, as `connection.disconnect` reports.
+      const signOut = instance.signOut({ revoked: disconnected })
       await expect
         .poll(async () =>
           JSON.stringify(await store.getItem('tempo-id:session')),
         )
-        .not.toContain('refresh-1')
+        .not.toContain('refresh-')
       release()
       await Promise.all([holding, signOut])
       await instance.exclusive(() => Promise.resolve())
 
-      expect(revoked).toEqual(user === 'user_1' ? [] : ['refresh-0'])
+      expect(revoked.sort()).toEqual(expected)
     })
 })
 

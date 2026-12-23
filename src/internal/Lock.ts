@@ -19,7 +19,8 @@ import * as Clock from './Clock.js'
  * Returns a lock that runs each call of a name after the earlier calls of that name settle, in the
  * order of the calls. A rejected call releases the lock too. A waiter can retire a hold past its
  * optional lease even if its owner no longer runs. `fn` receives no `check`, and a `renew` that
- * restarts the lease of its call at the given milliseconds. An aborted `options.signal` ends a
+ * restarts the lease of its call at the given milliseconds, and returns whether the call still holds
+ * the lock. An aborted `options.signal` ends a
  * call's wait, which then rejects with the signal's reason and runs no `fn`. It serves the callers that share the
  * returned function, such as the instances on one store.
  *
@@ -153,8 +154,7 @@ export function create(queues = new Map<string, Queue>()): create.ReturnType {
             turn.lease?.send({ at, lease, type: 'lease.renewed' })
             // A lease that ended hands the lock to the next call at once, and no later renewal
             // restores it.
-            if (lease <= 0)
-              return release(queue, turn, { at, type: 'lease.checked' })
+            if (lease <= 0) release(queue, turn, { at, type: 'lease.checked' })
             // Each waiter armed its timer for at most `queue.longest`, so a shorter lease wakes
             // every waiter, and none depends on another to observe the earlier deadline.
             if (
@@ -162,6 +162,8 @@ export function create(queues = new Map<string, Queue>()): create.ReturnType {
               lease < queue.longest
             )
               wakeWaiters(queue)
+            // A release takes the call off the head of the queue, also for a call without a lease.
+            return queue.head === turn
           })
         }
         // A Worker's time is sampled per request. No waiter arms a timer beyond the full lease.
@@ -196,8 +198,12 @@ export declare namespace create {
      * Runs once the call holds the lock. `renew(lease)` restarts the lease of the call at `lease`
      * milliseconds, such as when the holder confirms a lock of its own. A `lease` of 0 or less
      * ends the hold at once, and the next call runs. After the lease ended, `renew` does nothing.
+     * It returns whether the call still holds the lock.
      */
-    fn: (check: undefined, renew: (lease: number) => void) => Promise<result>,
+    fn: (
+      check: undefined,
+      renew: (lease: number) => boolean,
+    ) => Promise<result>,
     options?: Store.lock.Options,
   ) => Promise<result>
 }

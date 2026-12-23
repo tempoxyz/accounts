@@ -159,6 +159,34 @@ export function redirectRefused(error: unknown): boolean {
   )
 }
 
+/**
+ * Returns the list that the JSON of a success response holds under `options.field`. Throws
+ * `server_error` with `options.status` for a body without it, such as from a proxy at the instance's
+ * `url`. The refusal quotes none of the response.
+ */
+export function list<value>(
+  body: unknown,
+  options: list.Options,
+): readonly value[] {
+  const { field, status } = options
+  const value = (body as Record<string, unknown> | null)?.[field]
+  if (Array.isArray(value)) return value
+  throw new RequestError({
+    code: 'server_error',
+    message: `Invalid response: the response holds no list of \`${field}\`. Check the instance's \`url\`, then retry the request.`,
+    status,
+  })
+}
+
+export declare namespace list {
+  type Options = {
+    /** The member of the body that holds the list. */
+    field: string
+    /** The HTTP status of the response. */
+    status: number
+  }
+}
+
 /** An OAuth error response, with Tempo ID's extension members. */
 export type ErrorBody = {
   /** The pending claim of `claim_pending`, or the fresh one of `claim_expired`. */
@@ -574,6 +602,12 @@ const integrityAlgorithms = [
  * In a page, the browser follows the redirects, since `manual` hides `Location`. Each request then
  * sends the first request's headers. An `init.redirect` other than `follow` goes to `fn` as it is.
  *
+ * Returns the response, and whether the API of `url` sent it. A redirect to another origin drops the
+ * proof, so a `DPoP-Nonce` header after it names no nonce of the API. After redirects that `fn`
+ * follows itself, as in a page, the response counts as the API's: its URL can be of a host that
+ * `fn` sends the API's requests to, and a dropped nonce fails each request, while a wrong one costs
+ * one more.
+ *
  * @throws {TypeError} For a redirect to a URL other than `http:` or `https:`, to a URL with a
  * username or password, to another origin with `init.mode` `same-origin`, or after 20 redirects.
  * Also for a final response whose body matches no hash of `init.integrity`.
@@ -581,10 +615,10 @@ const integrityAlgorithms = [
 export async function tokenFetch(
   fn: typeof globalThis.fetch,
   options: tokenFetch.Options,
-): Promise<Response> {
+): Promise<tokenFetch.ReturnType> {
   const { init, url } = options
   if ((init.redirect ?? 'follow') !== 'follow' || page() !== undefined)
-    return fn(url, init)
+    return { answered: true, response: await fn(url, init) }
 
   // A redirect response never matches the metadata of the final response.
   const { integrity, ...rest } = init
@@ -597,6 +631,8 @@ export async function tokenFetch(
   let referrer = init.referrer
   let referrerPolicy = init.referrerPolicy
   let current = url
+  // Whether each redirect stayed at the origin of the request.
+  let same = true
   for (let redirects = 0; ; redirects++) {
     const response = await fn(current, {
       ...rest,
@@ -618,7 +654,13 @@ export async function tokenFetch(
       location === null ||
       (!changes && !resendable(body))
     )
-      return final(response, { integrity, redirected: redirects > 0 })
+      return {
+        answered: same,
+        response: await final(response, {
+          integrity,
+          redirected: redirects > 0,
+        }),
+      }
     void response.body?.cancel().catch(() => undefined)
     // The message never names the URL: its userinfo, query, or fragment can hold a token.
     const next = (() => {
@@ -659,7 +701,8 @@ export async function tokenFetch(
       ])
         headers.delete(name)
     }
-    if (next.origin !== current.origin)
+    if (next.origin !== current.origin) {
+      same = false
       for (const name of [
         'authorization',
         'cookie',
@@ -667,6 +710,7 @@ export async function tokenFetch(
         'proxy-authorization',
       ])
         headers.delete(name)
+    }
     // A DPoP proof names one URL and method, and an API accepts each proof once, so the next request
     // at the same origin sends a new one. After a hop to another origin, the request holds no proof,
     // and no later hop restores the access token.
@@ -728,6 +772,13 @@ export declare namespace tokenFetch {
       | undefined
     /** The URL of the request. */
     url: URL
+  }
+
+  type ReturnType = {
+    /** Whether `tokenFetch` followed no redirect to another origin. */
+    answered: boolean
+    /** The final response. */
+    response: Response
   }
 }
 

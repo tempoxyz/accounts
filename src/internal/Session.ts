@@ -160,6 +160,16 @@ export type Rotation = {
   truncated?: boolean | undefined
 }
 
+/** A replaced session whose revocation has not finished. */
+type Replacement = {
+  /** Whether a disconnection revoked the refresh token of `session` with the user's others. */
+  disconnected: boolean
+  /** The replaced session. */
+  session: Session.Any
+  /** The refresh tokens of the session, and of each later session of the same user here. */
+  tokens: Set<string>
+}
+
 /** The message that a tab posts to the instance's other tabs after it saves the session. */
 type Message = {
   /**
@@ -560,9 +570,9 @@ export function create(options: create.Options): create.ReturnType {
   // count of sign-outs with it. A sign-in that started after such a logout follows it, so that
   // sign-out overtakes no such sign-in.
   const remoteEnds: { at: number; signOuts: number }[] = []
-  // The refresh tokens of the sessions that a disconnection here ended. It revoked the user's earlier
-  // tokens too, such as the one that the session's sign-in replaced.
-  const disconnected = new Set<string>()
+  // The replaced sessions whose revocation has not finished. Each entry holds the refresh tokens of
+  // the session's user since then, so a disconnection of any of them marks the entry.
+  const replacements = new Set<Replacement>()
   let held = actor?.getSnapshot().context.session
   actor?.subscribe((snapshot) => {
     if (snapshot.context.session === held) return
@@ -570,6 +580,9 @@ export function create(options: create.Options): create.ReturnType {
     obtained = Date.now()
     obtainedLogouts = snapshot.context.logouts.remote
     obtainedEnded = snapshot.context.logouts.ended
+    for (const replacement of replacements)
+      if (held?.refreshToken && Session.same(held, replacement.session))
+        replacement.tokens.add(held.refreshToken)
   })
 
   /** Returns the machine's context. */
@@ -1671,8 +1684,8 @@ export function create(options: create.Options): create.ReturnType {
       /** The commit of the sign-in or the restore that replaced the session. */
       commit?:
         | (NonNullable<machines.abandoned.Options['commit']> & {
-            /** The session that replaced it. */
-            session: Session.Any | undefined
+            /** The entry of the replaced session, which a disconnection marks. */
+            replacement: Replacement | undefined
           })
         | undefined
       /** When the instance obtained the session, in milliseconds since the epoch. */
@@ -1710,15 +1723,11 @@ export function create(options: create.Options): create.ReturnType {
         // adopts the stored session only as `newer` decides. Otherwise it keeps the token, and a
         // revocation of it counts as a reuse at its next refresh. After a sign-out, the store holds no
         // session to adopt, and no context keeps the token.
-        const by = commit?.session
         if (
           !machines.abandoned({
             commit,
             current: context(),
-            disconnected:
-              !!by?.refreshToken &&
-              disconnected.has(by.refreshToken) &&
-              Session.subject(by) === Session.subject(session),
+            disconnected: commit?.replacement?.disconnected === true,
             emptied: !!record && !stored,
             starts: [...remotes.values()],
           }) &&
@@ -3013,6 +3022,14 @@ export function create(options: create.Options): create.ReturnType {
           })()
           if (options.localAccount && kept?.account)
             localAccounts.add(kept.account)
+          const replacement: Replacement | undefined = revocable?.refreshToken
+            ? {
+                disconnected: false,
+                session: revocable,
+                tokens: new Set([revocable.refreshToken]),
+              }
+            : undefined
+          if (replacement) replacements.add(replacement)
           set(kept, {
             grant:
               kept && !options.update
@@ -3063,6 +3080,7 @@ export function create(options: create.Options): create.ReturnType {
               : undefined,
           ])
           if (saved) {
+            if (replacement) replacements.delete(replacement)
             // A failed save rejects the sign-in, so the instance holds none of its session, unless a
             // later change replaced it. No store holds its refresh token, which ends beside the
             // rejection. A revocation without an answer keeps the token for the next sign-out.
@@ -3076,8 +3094,10 @@ export function create(options: create.Options): create.ReturnType {
           // waits for no round trip, and it rejects nothing.
           if (revocable)
             void revokeReplaced(revocable, {
-              commit: { context: issued, obtained: obtainedAt, session: kept },
+              commit: { context: issued, obtained: obtainedAt, replacement },
               since,
+            }).finally(() => {
+              if (replacement) replacements.delete(replacement)
             })
           if (overwriting)
             void overwriting.then(async (record) => {
@@ -3532,7 +3552,12 @@ export function create(options: create.Options): create.ReturnType {
       // shares one that keeps it.
       // The machine's `joins` guard decides whether the call joins.
       const everywhere = options.everywhere === true
-      if (options.revoked) disconnected.add(options.revoked)
+      // A disconnection revoked the user's earlier tokens too, such as the one that the session's
+      // sign-in replaced.
+      if (options.revoked)
+        for (const replacement of replacements)
+          if (replacement.tokens.has(options.revoked))
+            replacement.disconnected = true
       if (actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })) {
         actor.send({ everywhere, type: 'signOut.join' })
         // A call during `signOut.start`, such as from a listener, finds no run yet, so it gets no page.
@@ -3620,6 +3645,7 @@ export function create(options: create.Options): create.ReturnType {
       return () => subscription.unsubscribe()
     },
     unmark: () => mark(false),
+    unread: () => !!actor && hydrating === undefined && context().version === 0,
     async waitAuthorization() {
       const locks = (
         globalThis.navigator as { locks?: LockManager } | undefined
@@ -4458,6 +4484,12 @@ export declare namespace create {
      * such as `redirect.login`. The instance's own copy stays until the page leaves.
      */
     unmark: () => Promise<void>
+    /**
+     * Returns whether no read of the stored session started yet, and no change set the session. The
+     * caller's next `load` or `session.get` then starts the read, so it returns the store's latest
+     * copy, and the caller needs no `reload`.
+     */
+    unread: () => boolean
     /**
      * Waits for the authorization of another instance on the store, such as another tab's renewal,
      * then reads the store and resolves its session. The wait ends after `authorizeWait`. It is no
@@ -6089,7 +6121,7 @@ export namespace machines {
    * | No sign-out started                                           | `false` |
    * | A logout can have revoked the token, as {@link restored} says | `false` |
    * | One before the commit can have, as {@link covered} says       | `false` |
-   * | A disconnection ended the same user's replacing session       | `false` |
+   * | A disconnection revoked the token with the same user's others | `false` |
    * | Otherwise, also while a logout of this instance runs          | `true`  |
    */
   export function abandoned(
@@ -6118,7 +6150,7 @@ export namespace machines {
         | undefined
       /** The instance's context now. */
       current: session.Context
-      /** Whether a disconnection ended the same user's session that replaced the session. */
+      /** Whether a disconnection ended the session, or a later one of the same user. */
       disconnected: boolean
       /** Whether the store was read and holds no session. */
       emptied: boolean
@@ -7323,15 +7355,6 @@ export namespace machines {
     }
 
     type ReturnType = Session.Any | undefined
-  }
-
-  /**
-   * Returns whether the instance's first load of the stored session ended, or a change set the
-   * session first. Until then, the load's read is the current one, so a caller reads the store no
-   * more.
-   */
-  export function loaded(snapshot: machines.session.Snapshot): boolean {
-    return snapshot.context.loaded
   }
 
   /**

@@ -528,6 +528,36 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
+  test('behavior: the first dpop with the store writes the DPoP key once, as a JWK, without a write of a `CryptoKey` that the storage refuses', async () => {
+    const { result } = await run([
+      "const { dpop } = await import('../plugins/dpop.ts')",
+      'const puts = []',
+      'const storage = this.ctx.storage',
+      '// Records the outcome of each write, and passes each call to the storage.',
+      'const recorded = {',
+      '  delete: (keys) => storage.delete(keys),',
+      '  get: (key) => storage.get(key),',
+      '  getAlarm: () => storage.getAlarm(),',
+      '  list: (options) => storage.list(options),',
+      '  put: (...args) => storage.put(...args).then(',
+      "    () => { puts.push('fulfilled') },",
+      '    (error) => { puts.push(error.name); throw error },',
+      '  ),',
+      '  setAlarm: (time) => storage.setAlarm(time),',
+      '}',
+      'await dpop({ store: DurableObjectStore.create(recorded) })',
+      'return Response.json({ puts })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "puts": [
+          "fulfilled",
+        ],
+      }
+    `)
+  }, 30_000)
+
   test('behavior: concurrent first calls of dpop with the store keep one DPoP key, which the next start of the object restores', async () => {
     const { result } = await run([
       "const { dpop } = await import('../plugins/dpop.ts')",
