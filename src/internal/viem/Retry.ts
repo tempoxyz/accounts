@@ -13,6 +13,7 @@ import { decodeFunctionData, formatUnits, type Hex, type Transport } from 'viem'
 import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
 import { RequestError } from '../../Accounts.js'
+import type * as Session from '../../Session.js'
 import * as FeeAllowance from '../FeeAllowance.js'
 import type { TempoAccount } from '../TempoAccount.js'
 
@@ -1114,28 +1115,46 @@ export declare namespace denied {
  * @example
  * ```ts
  * const requests = Retry.headless({
- *   account: { address: '0x…', owner: 'webAuthn' },
- *   holder: '0x…',
+ *   accessKey: { account: '0x…', chainId: 4217 },
+ *   session: {
+ *     accessKey: { account: '0x…', chainId: 4217 },
+ *     account: { address: '0x…', owner: 'webAuthn' },
+ *   },
  * })
  * // false
  * ```
  */
 export function headless(options: headless.Options): boolean {
-  const { account, holder } = options
-  // An account's address can differ by chain, so the session's account can be another one than the
-  // access key's, and its owner then tells nothing of the access key's account.
-  if (!account || !holder || !Address.isEqual(account.address, holder))
+  const { accessKey, session } = options
+  const { account } = session
+  // The session's account is the one on the chain of its own access key, also while a switch moves
+  // the session to another chain. Its owners can differ on another chain, and so can its address, so
+  // it tells nothing of another account.
+  if (
+    !account ||
+    !session.accessKey ||
+    session.accessKey.chainId !== accessKey.chainId ||
+    !Address.isEqual(account.address, accessKey.account)
+  )
     return true
   return account.owner !== 'webAuthn'
 }
 
 export declare namespace headless {
   type Options = {
-    /** The session's account on the access key's chain. Absent if the session names no owner there. */
-    account: Pick<TempoAccount, 'address' | 'owner'> | undefined
-    /** The address of the access key's account. */
-    holder: Address.Address | undefined
+    /** The expired access key. */
+    accessKey: AccessKey
+    /** The session that holds it, with its own access key and the account on that access key's chain. */
+    session: {
+      accessKey?: AccessKey | undefined
+      account?: Pick<TempoAccount, 'address' | 'owner'> | undefined
+    }
   }
+
+  type AccessKey = Pick<
+    NonNullable<Session.Any['accessKey']>,
+    'account' | 'chainId'
+  >
 }
 
 /**
