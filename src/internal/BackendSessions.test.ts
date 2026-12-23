@@ -1166,6 +1166,161 @@ describe('BackendSessions.create', () => {
     `)
   }, 30_000)
 
+  test('counts the lifetime of the tokens of a resend from the first send', async () => {
+    const issuer = await rotating({ unanswered: ['503'] })
+    const sessions = BackendSessions.create(issuer.auth, {
+      store: Store.memory(),
+    })
+    const { id } = await expired(sessions)
+
+    const reading = sessions.get({ id })
+    await issuer.received
+    const receivedAt = Date.now()
+    const session = await reading
+
+    expect({
+      sent: issuer.sent.length,
+      within: session!.expiresAt <= receivedAt + 3_600_000,
+    }).toMatchInlineSnapshot(`
+      {
+        "sent": 2,
+        "within": true,
+      }
+    `)
+  })
+
+  test('refreshes a session that replaced another during an unanswered refresh, once its access token expired', async () => {
+    const issuer = await rotating({ unanswered: ['503'] })
+    const store = Store.memory()
+    const a = BackendSessions.create(issuer.auth, { shared: true, store })
+    const b = BackendSessions.create(issuer.auth, { shared: true, store })
+    const { id } = await expired(a)
+
+    const reading = a.get({ id })
+    await issuer.received
+    await b.save({
+      id,
+      session: Session.from({
+        accessToken: 'access-token-b',
+        expiresAt: Date.now(),
+        refreshToken: 'refresh-token-b',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+    const session = await reading
+
+    expect({
+      accessToken: session && 'accessToken' in session && session.accessToken,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-2",
+        "sent": [
+          "refresh-token",
+          "refresh-token-b",
+        ],
+      }
+    `)
+  })
+
+  test('sends an unanswered refresh once on a shared store without `lock`', async () => {
+    const issuer = await rotating({ unanswered: ['503'] })
+    const { lock: _, ...memory } = Store.memory()
+    const sessions = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store: Store.from(memory),
+    })
+    const { id } = await expired(sessions)
+
+    const error = await sessions.get({ id }).catch((error: unknown) => error)
+
+    expect({
+      read: await sessions.get({ id }),
+      sent: issuer.sent,
+      status: (error as Accounts.RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "read": undefined,
+        "sent": [
+          "refresh-token",
+        ],
+        "status": 503,
+      }
+    `)
+  })
+
+  test('calls the signer of the app once for a refresh whose client assertion fails with a server error', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    let signed = 0
+    const { config } = Accounts.create({
+      clientAssertion() {
+        signed++
+        return Promise.reject(
+          new Accounts.RequestError({
+            code: 'server_error',
+            message: 'The signer is unavailable.',
+            status: 503,
+          }),
+        )
+      },
+      clientId: 'app',
+      url: String(issuer.auth.url),
+    })
+    const sessions = BackendSessions.create(config, { store: Store.memory() })
+    const { id } = await expired(sessions)
+
+    const error = await sessions.get({ id }).catch((error: Error) => error)
+
+    expect({
+      message: (error as Error).message,
+      sent: issuer.sent,
+      signed,
+    }).toMatchInlineSnapshot(`
+      {
+        "message": "The signer is unavailable.",
+        "sent": [],
+        "signed": 1,
+      }
+    `)
+  })
+
+  test('sends the refresh token no second time once another replica ended the session during the client assertion of the resend', async () => {
+    const issuer = await rotating({ unanswered: ['503'] })
+    const store = Store.memory()
+    const signing = Promise.withResolvers<void>()
+    const ended = Promise.withResolvers<void>()
+    let signed = 0
+    const { config } = Accounts.create({
+      async clientAssertion() {
+        signed++
+        if (signed === 2) {
+          signing.resolve()
+          await ended.promise
+        }
+        return 'assertion'
+      },
+      clientId: 'app',
+      url: String(issuer.auth.url),
+    })
+    const a = BackendSessions.create(config, { shared: true, store })
+    const b = BackendSessions.create(config, { shared: true, store })
+    const { id } = await expired(a)
+
+    const reading = a.get({ id })
+    await signing.promise
+    await b.end({ id, revoke: false })
+    ended.resolve()
+
+    expect({ read: await reading, sent: issuer.sent }).toMatchInlineSnapshot(`
+      {
+        "read": undefined,
+        "sent": [
+          "refresh-token",
+        ],
+      }
+    `)
+  })
+
   test('ends the session at the deadline of its refresh when a resend stalls', async () => {
     const issuer = await rotating({ unanswered: ['503', 'stall'] })
     const sessions = BackendSessions.create(issuer.auth, {

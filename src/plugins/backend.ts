@@ -540,7 +540,8 @@ export function backend(options: backend.Options) {
          *   `invalid_grant`. A refusal with a 4xx status keeps the session for the next request. A
          *   refresh without a response, or with a 5xx status, goes again after one and three more
          *   seconds, and receives the tokens that Tempo ID rotated. If none is answered, the session
-         *   ends. If another DPoP key, or no key, binds the session's
+         *   ends. With a `store` without `lock`, such as `Store.workersKv`, the session ends without
+         *   a second send. If another DPoP key, or no key, binds the session's
          *   tokens, a read that needs a refresh throws `invalid_dpop_proof` with status 400, sends
          *   no refresh, and keeps the session.
          *

@@ -353,16 +353,18 @@ export function create(
    * runs without it.
    */
   async function exclusive(id: string, refused?: string) {
-    if (!store.lock) return refresh(id, { refused })
+    // Without the lock, another process that shares the store can refresh the session meanwhile.
+    const alone = !shared
+    if (!store.lock) return refresh(id, { alone, refused })
     let started = false
     return await store
       .lock(refreshKey(id), () => {
         started = true
-        return refresh(id, { refused })
+        return refresh(id, { alone: true, refused })
       })
       .catch((error: unknown) => {
         if (started) throw error
-        return refresh(id, { refused })
+        return refresh(id, { alone, refused })
       })
   }
 
@@ -444,64 +446,89 @@ export function create(
    * Sends the refresh token of the session `id`, and again after a send without an answer, within the
    * 30 seconds in which Tempo ID replays the tokens of a rotation. Returns no `tokens` for a refused
    * refresh token, and `current` once the store holds another session, or none, before a resend.
-   * Throws the error of the unanswered send when no resend is answered.
+   * Throws the error of the unanswered send when no resend is answered. Unless the refresh runs
+   * `alone`, another process can have started the window earlier, so an unanswered send is final.
    */
-  async function exchange(options: { id: string; refreshToken: string }) {
-    const { id, refreshToken } = options
+  async function exchange(options: {
+    alone: boolean
+    id: string
+    refreshToken: string
+  }) {
+    const { alone, id, refreshToken } = options
     // The start of the first fetch, which can start the replay window. A change of the system's time
     // never moves it.
     let sentAt: number | undefined
-    let refused = false
+    let refusal: RequestError | undefined
     let unanswered: RequestError | undefined
+    const changed = Symbol('changed')
     const expired = (at: number) =>
       sentAt !== undefined && at - sentAt > InternalSession.replayWindow
 
     for (const delay of resendDelays) {
+      let dispatchedAt: number | undefined
       const result = await Api.refresh(auth, {
+        // Another process can end or replace the session before a resend, which revokes the token.
+        // The read follows the client assertion, so a slow signer hides no such change. A failed
+        // read shows none, so the resend goes.
+        async prepare() {
+          if (sentAt === undefined) return
+          const stored = await read(id).then(
+            (current) => ({ current }),
+            () => undefined,
+          )
+          if (stored && refreshTokenOf(stored.current) !== refreshToken)
+            throw { current: stored.current, tag: changed }
+        },
         refreshToken,
         sent() {
-          // A slow client assertion of a resend can pass the window, so the check runs at the fetch.
-          if (unanswered && expired(performance.now())) throw unanswered
-          sentAt ??= performance.now()
+          // A slow client assertion or read of a resend can pass the window, so the check runs at
+          // the fetch.
+          const now = performance.now()
+          if (expired(now)) throw unanswered ?? refusal
+          sentAt ??= now
+          dispatchedAt = now
           // Every send waits until one deadline after the first fetch, so a stalled send settles.
-          return sentAt + Api.refreshTimeout - performance.now()
+          return sentAt + Api.refreshTimeout - now
         },
       }).then(
         (tokens) => ({ tokens }),
         (error: unknown) => ({ error }),
       )
-      if ('tokens' in result) return result
+      if ('tokens' in result) {
+        const { tokens } = result
+        // A resend can return the tokens of an earlier send, so their lifetime counts from the first.
+        const waited = (dispatchedAt ?? 0) - (sentAt ?? 0)
+        return { tokens: { ...tokens, expiresAt: tokens.expiresAt - waited } }
+      }
 
       const { error } = result
-      if (!(error instanceof RequestError)) throw unanswered ?? error
+      if ((error as { tag?: unknown } | null)?.tag === changed) {
+        unknown.delete(refreshToken)
+        return { current: (error as { current: Stored | undefined }).current }
+      }
+      // The window of a refused token passed before its resend, so the refusal is final.
+      if (error === refusal) return { tokens: undefined }
+      // An attempt that sent no request, such as one whose client assertion failed, goes once.
+      if (dispatchedAt === undefined || !(error instanceof RequestError))
+        throw unanswered ?? error
       // A server error carries no answer, also with `invalid_grant`.
-      const refusal = keeps(error) && error.code === 'invalid_grant'
+      const refuses = keeps(error) && error.code === 'invalid_grant'
       if (!keeps(error)) unanswered = error
       // Tempo ID refuses the token while its rotation runs: one of an unanswered send, or one of
       // another process that shares the store. Without either, a refusal is final.
-      const resend = refusal
-        ? !!unanswered || (shared && !refused)
-        : !!unanswered && transient(error)
-      if (refusal) refused = true
+      const resend = refuses
+        ? !!unanswered || (shared && !refusal)
+        : alone && !!unanswered && transient(error)
+      if (refuses) refusal = error
       if (
         !resend ||
         delay === undefined ||
         expired(performance.now() + delay)
       ) {
-        if (refusal) return { tokens: undefined }
+        if (refuses) return { tokens: undefined }
         throw unanswered ?? error
       }
       await new Promise((resolve) => setTimeout(resolve, delay))
-      // Another process can end or replace the session during the wait, which revokes the token.
-      // A failed read shows no such change, so the resend goes.
-      const stored = await read(id).then(
-        (current) => ({ current }),
-        () => undefined,
-      )
-      if (stored && refreshTokenOf(stored.current) !== refreshToken) {
-        unknown.delete(refreshToken)
-        return stored
-      }
     }
     throw new Error('Unreachable.')
   }
@@ -513,15 +540,19 @@ export function create(
    */
   async function refresh(
     id: string,
-    options: { attempt?: number | undefined; refused?: string | undefined },
+    options: {
+      alone: boolean
+      attempt?: number | undefined
+      refused?: string | undefined
+    },
   ): Promise<Stored | undefined> {
-    const { attempt = 1, refused } = options
+    const { alone, attempt = 1, refused } = options
     // Replicas may disagree on every read. Release the refresh lock rather than retry forever.
     function replacement(current: Stored | undefined) {
       if (!current || usable(current)) return current
       if (attempt >= expiryAttempts)
         throw new Error('Session expiry could not confirm the stored session.')
-      return refresh(id, { attempt: attempt + 1, refused })
+      return refresh(id, { alone, attempt: attempt + 1, refused })
     }
 
     const stored = await read(id)
@@ -599,7 +630,7 @@ export function create(
     unknown.add(refreshToken)
     const outcome = await (async () => {
       try {
-        return await exchange({ id, refreshToken })
+        return await exchange({ alone, id, refreshToken })
       } catch (error) {
         // Any other refusal returns before a rotation, so the session stays for the next request.
         if (error instanceof RequestError && keeps(error)) {
@@ -615,7 +646,8 @@ export function create(
         throw error
       }
     })()
-    if ('current' in outcome) return outcome.current
+    // The session that replaced this one can need a refresh of its own.
+    if ('current' in outcome) return replacement(outcome.current)
     const { tokens } = outcome
     // A refused refresh token is revoked or expired, so the session ends.
     if (!tokens) {
@@ -1359,7 +1391,9 @@ export declare namespace create {
      * expired ends without a refresh, and returns `undefined`. A refresh
      * without a response, or with a server error, goes again after one and three more seconds, since
      * Tempo ID replays the tokens of a rotation for 30 seconds. If none is answered, the session ends
-     * and the call throws, since a later send would revoke the app's refresh tokens.
+     * and the call throws, since a later send would revoke the app's refresh tokens. With `shared` and
+     * a store without `lock`, the session ends without a resend, since another process can have
+     * rotated the token earlier.
      */
     get: (options: get.Options) => Promise<get.ReturnType>
     /**
