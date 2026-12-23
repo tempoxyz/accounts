@@ -19,6 +19,7 @@ import type { Store } from '../Store.js'
 import * as AccessKeyMeta from './AccessKeyMeta.js'
 import * as Api from './Api.js'
 import * as Lock from './Lock.js'
+import * as SiteStorage from './SiteStorage.js'
 import * as StoreValue from './StoreValue.js'
 import type * as TempoAccount from './TempoAccount.js'
 
@@ -875,8 +876,7 @@ export function create(options: create.Options): create.ReturnType {
       local?: boolean | undefined
     } = {},
   ): Promise<value> {
-    const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
-      ?.locks
+    const locks = SiteStorage.locks()
     const counts = options.counted !== false
     let hooks: Array<() => Promise<void>> | undefined
     let entered = false
@@ -2041,8 +2041,7 @@ export function create(options: create.Options): create.ReturnType {
             options.queued ? unanswered.read({ onError }) : undefined,
           ])
           const spansContexts =
-            typeof indexedDB !== 'undefined' &&
-            !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+            typeof indexedDB !== 'undefined' && !!SiteStorage.locks()
           const decision = machines.revokesExpired({
             digest: digest(refreshToken),
             digests,
@@ -2366,8 +2365,7 @@ export function create(options: create.Options): create.ReturnType {
    * authorization, through its Web Lock, such as another tab's restore. It reads no store.
    */
   async function contended() {
-    const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
-      ?.locks
+    const locks = SiteStorage.locks()
     if (!locks || !writes) return false
     const { held = [], pending = [] } = await locks.query()
     return [...held, ...pending].some(
@@ -2387,8 +2385,7 @@ export function create(options: create.Options): create.ReturnType {
     fn: () => Promise<value>,
     options: { contended?: boolean | undefined } = {},
   ): Promise<value> {
-    const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
-      ?.locks
+    const locks = SiteStorage.locks()
     if (!locks || !writes) return fn()
     const key = `${name}:authorize`
     return locks.request(key, { ifAvailable: true }, async (held) => {
@@ -2701,8 +2698,7 @@ export function create(options: create.Options): create.ReturnType {
           // A browser's Web Locks span every context on the store, and the refresh holds them, so
           // no other context received the new token, also after a failed read of the rotations.
           const spansContexts =
-            typeof indexedDB !== 'undefined' &&
-            !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+            typeof indexedDB !== 'undefined' && !!SiteStorage.locks()
           const shared = machines.shares({
             digest: digest(received),
             digests,
@@ -2881,11 +2877,7 @@ export function create(options: create.Options): create.ReturnType {
                           : undefined
                         const spansContexts =
                           typeof indexedDB !== 'undefined' &&
-                          !!(
-                            globalThis.navigator as
-                              | { locks?: unknown }
-                              | undefined
-                          )?.locks
+                          !!SiteStorage.locks()
                         const decision =
                           kept.refreshToken &&
                           machines.restored({
@@ -3281,8 +3273,7 @@ export function create(options: create.Options): create.ReturnType {
             // Without that serialization or a conditional write, another context's record can be
             // lost, so the record is contested.
             const spansContexts =
-              typeof indexedDB !== 'undefined' &&
-              !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+              typeof indexedDB !== 'undefined' && !!SiteStorage.locks()
             const contested =
               atomic && !store.update && (store.local === true || spansContexts)
                 ? known === undefined ||
@@ -3349,9 +3340,7 @@ export function create(options: create.Options): create.ReturnType {
           }
           // Without a conditional write, clear only where the lock spans every context on the store.
           // Elsewhere another process can save a completed rotation between the read and the write.
-          const locks = !!(
-            globalThis.navigator as { locks?: unknown } | undefined
-          )?.locks
+          const locks = !!SiteStorage.locks()
           const exclusiveStore =
             (typeof indexedDB !== 'undefined' && locks) ||
             (store.local === true && (locks || !!store.lock))
@@ -3480,9 +3469,7 @@ export function create(options: create.Options): create.ReturnType {
         .catch(() => false)
     },
     async contended() {
-      const locks = (
-        globalThis.navigator as { locks?: LockManager } | undefined
-      )?.locks
+      const locks = SiteStorage.locks()
       if (!locks || !writes || authorizations.size > 0) return false
       // A query that rejects counts as no other authorization, so the read goes on.
       const { held = [] } = await locks.query().catch(() => ({ held: [] }))
@@ -3648,9 +3635,7 @@ export function create(options: create.Options): create.ReturnType {
     unmark: () => mark(false),
     unread: () => !!actor && hydrating === undefined && context().version === 0,
     async waitAuthorization() {
-      const locks = (
-        globalThis.navigator as { locks?: LockManager } | undefined
-      )?.locks
+      const locks = SiteStorage.locks()
       if (!locks || !writes) return context().session
       const signal = AbortSignal.timeout(authorizeWait)
       // The lock is granted once the other authorization ends, which commits its session to the
@@ -3855,8 +3840,7 @@ export function create(options: create.Options): create.ReturnType {
       if (deferredSuccessors.size > 0) {
         const now = actor ? context() : undefined
         const spansContexts =
-          typeof indexedDB !== 'undefined' &&
-          !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+          typeof indexedDB !== 'undefined' && !!SiteStorage.locks()
         for (const [token, meta] of deferredSuccessors) {
           if (
             token === revoking?.refreshToken ||

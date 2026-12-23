@@ -10,6 +10,8 @@ The session suite sends a `Blob` from an iframe with a DPoP proof. If the API re
 
 The session suite also checks how long a page keeps each instance alive. It drops 20 instances on one memory store and asks Chromium to collect them. No session channel should keep a dropped instance alive.
 
+The session suite also launches a browser whose profile blocks the storage of the test apps. The page then holds its session in memory, and a reload shows the sign-in again.
+
 Chromium provides `WeakRef`. The test in `src/stores/Memory.test.ts` runs workerd without it and checks that an instance can restore a session without a listener.
 
 ## Model

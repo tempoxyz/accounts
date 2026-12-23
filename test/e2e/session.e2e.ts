@@ -5,7 +5,10 @@
  * returns the session that a page without `react` shows.
  * @module
  */
-import type { BrowserContext, Page } from '@playwright/test'
+import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { type BrowserContext, chromium, type Page } from '@playwright/test'
 import { Hint } from 'accounts/hint'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
@@ -1316,4 +1319,255 @@ test.describe('dialog.session', () => {
         await capture('renewed')
       })
     })
+})
+
+test.describe('a browser that blocks the storage of the app', () => {
+  const blocked = test.extend({
+    // Chromium reads the site settings of a profile at its launch, so the test launches its own
+    // browser. The setting is the one that a user saves with "On-device site data" set to "Don't
+    // allow" for the app's origin.
+    context: async ({ channel, headless, launchOptions }, use, info) => {
+      const folder = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'accounts-e2e-blocked-'),
+      )
+      await fs.mkdir(path.join(folder, 'Default'))
+      await fs.writeFile(
+        path.join(folder, 'Default', 'Preferences'),
+        JSON.stringify({
+          profile: {
+            content_settings: {
+              exceptions: {
+                cookies: {
+                  [`${Apps.thirdParty.url},*`]: { setting: 2 },
+                  [`${Apps.web.url},*`]: { setting: 2 },
+                },
+              },
+            },
+          },
+        }),
+      )
+      const context = await chromium.launchPersistentContext(folder, {
+        ...launchOptions,
+        ...(channel ? { channel } : {}),
+        headless,
+        // Playwright records only the contexts that it creates, and the proof needs a video.
+        recordVideo: { dir: info.outputPath('videos') },
+      })
+      // The profile opens a blank page of its own, so the videos start at the test's page.
+      const pages: Page[] = []
+      context.on('page', (page) => pages.push(page))
+      await use(context)
+      await context.close()
+      for (const page of pages) {
+        const file = await page.video()?.path()
+        if (file)
+          await info.attach('video', { contentType: 'video/webm', path: file })
+      }
+      await fs.rm(folder, { force: true, recursive: true })
+    },
+  })
+
+  for (const [variant, app] of [
+    ['a first-party app', Apps.web],
+    ['a third-party app', Apps.thirdParty],
+  ] as const)
+    blocked(
+      `shows the sign-in at load, and holds a session until the page unloads, for ${variant}`,
+      async ({ capture, code, email, page }) => {
+        await page.goto(`${app.url}${app.paths.dialog}`)
+
+        await test.step('shows the signed-out page in place of a failure', async () => {
+          await expect(page.locator('#history')).toHaveText('pending signedOut')
+          expect(
+            await page.evaluate(() => {
+              try {
+                return typeof window.sessionStorage
+              } catch (error) {
+                return (error as Error).name
+              }
+            }),
+          ).toBe('SecurityError')
+          await capture('signed-out')
+        })
+
+        await test.step('signs in, and sends a transfer', async () => {
+          const session = await enter(page, { code, email })
+          expect(session).toMatchObject({ email })
+          await Chain.fund({ address: session.key.account })
+          const sent = await Playwright.send(page, {
+            amount: '1',
+            to: privateKeyToAddress(generatePrivateKey()),
+          })
+          expect(sent.state).toBe('fulfilled')
+          await capture('signed-in')
+        })
+
+        await test.step('shows the sign-in again after a reload', async () => {
+          await page.reload()
+          await expect(page.locator('#status')).toHaveText('signedOut')
+          await capture('reloaded')
+        })
+      },
+    )
+
+  blocked('signs in with a popup', async ({ capture, code, email, page }) => {
+    await page.goto(`${Apps.web.url}${Apps.web.paths.popup}`)
+
+    await test.step('shows the signed-out page', async () => {
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await capture('signed-out')
+    })
+
+    await test.step('signs in on the page of the popup', async () => {
+      const window = await Playwright.popup(page, {
+        open: () => Playwright.start(page, { name: 'Sign in' }),
+      })
+      await Playwright.signIn(window, { code, email })
+
+      const session = await Playwright.outcome(page, { name: 'Sign in' })
+      expect(session).toMatchObject({ state: 'fulfilled', value: { email } })
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('signed-in')
+    })
+  })
+
+  // The callback page is another window, which reads no item of the sign-in here.
+  blocked(
+    'signs in with a popup that returns to an isolated page',
+    async ({ capture, code, email, page }) => {
+      await page.goto(`${Apps.web.url}${Apps.web.paths.isolated}`)
+
+      await test.step('signs in, and closes the popup', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in' }),
+        })
+        const closing = window.waitForEvent('close')
+        await Playwright.signIn(window, { code, email })
+        await closing
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in' }),
+        ).toMatchObject({ state: 'fulfilled', value: { email } })
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await capture('signed-in')
+      })
+    },
+  )
+
+  blocked(
+    'signs in with a second popup on an isolated page that names no policy',
+    async ({ capture, code, email, page }) => {
+      await page.goto(`${Apps.web.url}${Apps.web.paths.severed}`)
+
+      await test.step('receives no response of the first popup, and offers a second', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in' }),
+        })
+        await Playwright.idle(page)
+        const closing = window.waitForEvent('close')
+        await Playwright.signIn(window, { code, email })
+        await closing
+
+        await expect(Playwright.prompt(page)).toContainText(
+          'Continue in a Tempo ID window to finish signing in.',
+        )
+        await capture('offer')
+      })
+
+      await test.step('signs in with the code of the second popup', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.choose(page, { name: 'Continue' }),
+        })
+        await Playwright.approve(window)
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in' }),
+        ).toMatchObject({ state: 'fulfilled', value: { email } })
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await capture('signed-in')
+      })
+    },
+  )
+
+  blocked(
+    'renders a callback URL that no sign-in waits for',
+    async ({ capture, page }) => {
+      await page.goto(
+        `${Apps.web.url}${Apps.web.paths.isolated}?code=code&state=unknown`,
+      )
+
+      await test.step('shows the signed-out page, and stays open', async () => {
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await capture('signed-out')
+      })
+    },
+  )
+
+  // Each page posts the callback on the same channel, and only the opening page answers it.
+  blocked(
+    'renders a callback URL that two pages load at once',
+    async ({ capture, context, page }) => {
+      const pages = [page, await context.newPage()]
+
+      await test.step('shows the signed-out page on both', async () => {
+        await Promise.all(
+          pages.map((page) =>
+            page.goto(
+              `${Apps.web.url}${Apps.web.paths.isolated}?code=code&state=unknown`,
+            ),
+          ),
+        )
+        for (const page of pages)
+          await expect(page.locator('#status')).toHaveText('signedOut')
+        await capture('signed-out')
+      })
+    },
+  )
+
+  blocked(
+    'rejects a redirect before it leaves the page',
+    async ({ capture, page }) => {
+      const redirect = `${Apps.web.url}${Apps.web.paths.redirect}`
+      await page.goto(redirect)
+
+      await test.step('rejects the sign-in, and stays on the page', async () => {
+        expect(await Playwright.run(page, { name: 'Sign in' })).toMatchObject({
+          state: 'rejected',
+          value: { code: 'invalid_request', name: 'Accounts.RequestError' },
+        })
+        expect(page.url()).toBe(redirect)
+        await capture('rejected')
+      })
+    },
+  )
+
+  // A page load would lose the owner key, and the account's funds with it.
+  blocked('creates no local account', async ({ capture, page }) => {
+    await page.goto(url)
+
+    await test.step('rejects the account before it creates an owner key', async () => {
+      expect(
+        await Playwright.run(page, { name: 'Create a local account' }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: { name: 'Plugins.local.StoreRequiredError' },
+      })
+      await capture('rejected')
+    })
+  })
+
+  // A guest account from before the block stays in IndexedDB, which the page cannot reach.
+  blocked('disconnects no guest account', async ({ capture, page }) => {
+    await page.goto(url)
+
+    await test.step('rejects the removal of the key pair', async () => {
+      expect(
+        await Playwright.run(page, { name: 'Disconnect the guest account' }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: { message: expect.stringContaining('denies the page storage') },
+      })
+      await capture('rejected')
+    })
+  })
 })

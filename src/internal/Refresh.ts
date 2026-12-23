@@ -8,6 +8,7 @@ import type * as Plugin from '../Plugin.js'
 import type * as Session from '../Session.js'
 import * as Api from './Api.js'
 import * as InternalSession from './Session.js'
+import * as SiteStorage from './SiteStorage.js'
 /**
  * Refreshes the session's tokens with its refresh token, saves them, and returns the session.
  * Returns `undefined` without a session or without a refresh token. With `margin`, returns the
@@ -158,8 +159,7 @@ export async function refresh(
       update: true,
     })
     const latest = await reread
-    const locks = !!(globalThis.navigator as { locks?: unknown } | undefined)
-      ?.locks
+    const locks = !!SiteStorage.locks()
     // Only a browser's Web Locks span every context on the store: its pages and workers, which
     // also hold IndexedDB. Node's span the threads of one process only.
     const spansContexts = typeof indexedDB !== 'undefined' && locks

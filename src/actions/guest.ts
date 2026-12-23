@@ -33,6 +33,7 @@ import { type Config, RequestError, SignedOutError } from '../Accounts.js'
 import * as Api from '../internal/Api.js'
 import * as GuestKey from '../internal/GuestKey.js'
 import * as Payment from '../internal/PaymentFields.js'
+import * as SiteStorage from '../internal/SiteStorage.js'
 import * as Permissions from '../Permissions.js'
 import * as Session from '../Session.js'
 import type { Store } from '../Store.js'
@@ -386,6 +387,8 @@ export declare namespace coverage {
  * Forgets the instance's guest account: removes its key pair from the store. The next guest session
  * creates a new guest account. The funds of the forgotten guest account stay on its address, and no
  * key signs for it again. The instance's session stays as it is, so call it after a sign-out.
+ * @throws {Error} For an instance without `store` where the browser denies the page storage, such as
+ *   for a user who blocks the site's data. A key pair from before the block stays in IndexedDB.
  *
  * @example
  * ```ts
@@ -396,6 +399,10 @@ export declare namespace coverage {
  */
 export async function disconnect(auth: Config): Promise<void> {
   const store = GuestKey.storeOf(auth)
+  if (SiteStorage.replaces(store))
+    throw new Error(
+      "The browser denies the page storage, so the guest account stays in it. Allow the site's data in the browser, then try again.",
+    )
   const key = GuestKey.keyOf(auth)
   // The removal waits for a creation in progress, which would otherwise save the key pair after it.
   await exclusive(store, { key }, () => store.removeItem(key))
@@ -1649,8 +1656,7 @@ async function exclusive<value>(
   options: exclusive.Options,
   fn: (check?: () => Promise<void>) => Promise<value>,
 ): Promise<value> {
-  const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
-    ?.locks
+  const locks = SiteStorage.locks()
   // The lock's name is no entry of the store, so a store that locks each entry never waits for the
   // lock that its caller holds.
   const name = `${options.key}:exclusive`

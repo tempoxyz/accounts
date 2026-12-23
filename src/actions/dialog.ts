@@ -44,6 +44,7 @@ import {
 import * as Popup from '../internal/Popup.js'
 import * as PopupWindow from '../internal/PopupWindow.js'
 import * as Sheet from '../internal/Sheet.js'
+import * as SiteStorage from '../internal/SiteStorage.js'
 import type { Store } from '../Store.js'
 import * as Funding from './funding.js'
 import type * as redirect from './redirect.js'
@@ -107,9 +108,10 @@ export class PageRequiredError extends Error {
  * Tempo ID's page in the popup posts the callback to the opening page itself, so only an app whose
  * page sends `Cross-Origin-Opener-Policy: same-origin` needs it. That policy severs the popup's
  * `window.opener`, and the popup then returns to the redirect URI. The page reads the sign-in's item
- * from IndexedDB, whatever the instance's `store`, since it is another window. Call it there before
- * `Actions.redirect.complete`, which removes the callback. The `iframe` mode needs it too, since its
- * dialog falls back to a popup.
+ * from IndexedDB, whatever the instance's `store`, since it is another window. Where the browser
+ * denies the page storage, the opening page confirms the sign-in in place of the item. Call it there
+ * before `Actions.redirect.complete`, which removes the callback. The `iframe` mode needs it too,
+ * since its dialog falls back to a popup.
  *
  * @example
  * ```ts
@@ -128,13 +130,19 @@ export async function callback(auth: Config): Promise<boolean> {
   const store = items(auth)
   const name = channel({ state })
   // A custom `store` may return `null` for a missing item.
-  if ((await store.getItem(name)) == null) return false
+  const stored = (await store.getItem(name)) != null
+  // Where the browser denies storage, no window reads the item of another, so the opening page
+  // answers for its sign-in.
+  if (!stored && !SiteStorage.denied()) return false
 
   // A page on the way, such as one that sends its own `Cross-Origin-Opener-Policy`, can sever
   // `window.opener`, so the callback reaches the opening page on a channel of the page's origin.
   const broadcast = new BroadcastChannel(name)
+  const taken = stored || answer(broadcast)
   broadcast.postMessage({ url: url.href } satisfies Message)
+  const ours = await taken
   broadcast.close()
+  if (!ours) return false
   // The opening page takes one callback for the sign-in, and removes the item too once it ends, so a
   // slow or failing store holds neither the callback nor the popup's close.
   void Promise.resolve()
@@ -917,8 +925,11 @@ async function authorize<
       callback: Callback.Received
       funding?: Sheet.machines.sheet.Funding | undefined
     }>((resolve, reject) => {
-      listener.onmessage = (event: MessageEvent<Message>) =>
+      listener.onmessage = (event: MessageEvent<Message>) => {
+        // A callback page that reads no item waits for this answer.
+        listener.postMessage(null)
         resolve({ callback: { url: event.data.url } })
+      }
       aborted.catch(reject)
       cancelled.catch(reject)
       closed.catch(reject)
@@ -1436,6 +1447,25 @@ function unanswered(
     message:
       'The sign-in received no response from the backend. Check the connection, then sign in again.',
     status: 0,
+  })
+}
+
+/**
+ * Milliseconds that the opening page has to answer a callback page that reads no item. No sign-in
+ * waits for the callback after it, so the page loads as any other.
+ */
+const answerTimeout = 1_000
+
+/**
+ * Returns whether the opening page answers on `broadcast` within {@link answerTimeout}. Another page
+ * that loads the same callback URL posts its {@link Message} there too, which is no answer.
+ */
+function answer(broadcast: BroadcastChannel) {
+  return new Promise<boolean>((resolve) => {
+    broadcast.onmessage = (event: MessageEvent<Message | null>) => {
+      if (event.data === null) resolve(true)
+    }
+    setTimeout(() => resolve(false), answerTimeout)
   })
 }
 
