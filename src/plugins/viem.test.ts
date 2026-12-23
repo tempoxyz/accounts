@@ -439,6 +439,58 @@ describe('viem', () => {
     `)
   })
 
+  test('keeps the claim of the protocol nonce at the end of a transfer of its own nonce key, so another instance on the origin still takes an expiring nonce', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const nonceKeys: string[] = []
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const b = sharedInstance({ log, name: 'b', nonceKeys, owner, path })
+    await b.dialog.signIn()
+    await b.viem.sendTransactionSync(transaction)
+    // The node holds only the receipt of the second transfer. The first one makes the access key
+    // known as registered to the instance, so no later fill waits for a registration.
+    const receipts = [undefined, landed]
+    const a = sharedInstance({
+      get landed() {
+        return receipts.shift()
+      },
+      log,
+      name: 'a',
+      nonceKeys,
+      owner,
+      path,
+    })
+    await a.session.get()
+
+    await a.viem.sendTransactionSync(transaction)
+    const held = a.viem.sendTransactionSync(transaction)
+    await expect
+      .poll(() => log.filter((entry) => entry === 'a:send').length)
+      .toBe(2)
+    await a.viem.sendTransactionSync({ ...transaction, nonceKey: 5n })
+    await b.viem.sendTransactionSync(transaction)
+    land()
+    await held
+
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "b:protocol",
+        "a:protocol",
+        "a:protocol",
+        "a:0x5",
+        "b:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      ]
+    `)
+  })
+
   test('attaches no key authorization after a reverted transaction that registered the access key, for a synchronous and an asynchronous send', async () => {
     const logs: Record<string, string[]> = {}
     for (const method of ['sendTransaction', 'sendTransactionSync'] as const) {
@@ -5096,30 +5148,40 @@ describe('members', () => {
 })
 
 describe('machines.claim', () => {
-  test('holds the protocol nonce from a claim until the sends end or the hold expires, and is free once the lock ended', () => {
+  test('holds the protocol nonce from a claim until its send ends or a limit passes, and is free once the lock ended', () => {
     const [initial] = initialTransition(machines.claim)
 
     const claiming = step(initial, { type: 'claim.start' })
     const held = step(claiming, { type: 'lock.taken' })
-    const releasing = step(held, { type: 'sends.end' })
+    const sending = step(held, { type: 'transaction.signed' })
+    const releasing = step(sending, { type: 'send.end' })
 
     expect(
-      [
-        initial,
-        claiming,
-        held,
-        step(held, { type: 'claim.start' }),
-        releasing,
-        step(held, expiry),
-        step(releasing, { type: 'lock.end' }),
-      ].map((snapshot) => snapshot.value),
+      [initial, claiming, held, sending, releasing].map(
+        (snapshot) => snapshot.value,
+      ),
     ).toMatchInlineSnapshot(`
       [
         "free",
         "claiming",
         "held",
+        "sending",
+        "releasing",
+      ]
+    `)
+    expect(
+      [
+        step(held, { type: 'claim.start' }),
+        step(held, expiries.held),
+        step(sending, { type: 'claim.start' }),
+        step(sending, expiries.sending),
+        step(releasing, { type: 'lock.end' }),
+      ].map((snapshot) => snapshot.value),
+    ).toMatchInlineSnapshot(`
+      [
         "held",
         "releasing",
+        "held",
         "releasing",
         "free",
       ]
@@ -5172,29 +5234,33 @@ describe('machines.claim', () => {
           "held",
           "refused",
           "releasing",
+          "sending",
         ]
       `)
     expect([...handled].sort()).toEqual(Object.keys(events).sort())
   })
 
-  /** The event of the timer that ends a hold. */
-  const expiry = { type: 'xstate.after.sendLimit.claim.held' } as const
+  /** The events of the timers that end a claim, by its state. */
+  const expiries = {
+    held: { type: 'xstate.after.turnLimit.claim.held' },
+    sending: { type: 'xstate.after.sendLimit.claim.sending' },
+  } as const
 
-  /** A machine event, or the event of its timer. */
-  type Step = machines.claim.Event | typeof expiry
+  /** A machine event, or the event of a timer. */
+  type Step = machines.claim.Event | (typeof expiries)[keyof typeof expiries]
 
   /** Returns the snapshot after `steps`, in order, from `snapshot`. */
   function step(snapshot: machines.claim.Snapshot, ...steps: readonly Step[]) {
     return steps.reduce(
       (current, event) =>
-        // The timer's event is not in `Event`, which the machine's types name, but the machine
-        // handles it.
+        // The timers' events are not in `Event`, which the machine's types name, but the machine
+        // handles them.
         getNextSnapshot(machines.claim, current, event as machines.claim.Event),
       snapshot,
     )
   }
 
-  /** The events of each type that the runner, the lock, and the timer send from a snapshot. */
+  /** The events of each type that the runner, the lock, and the timers send from a snapshot. */
   const events: {
     [type in Step['type']]: (
       snapshot: machines.claim.Snapshot,
@@ -5212,9 +5278,12 @@ describe('machines.claim', () => {
       snapshot.matches('claiming') ? [{ type: 'lock.refused' }] : [],
     'lock.taken': (snapshot) =>
       snapshot.matches('claiming') ? [{ type: 'lock.taken' }] : [],
-    'sends.end': () => [{ type: 'sends.end' }],
-    'xstate.after.sendLimit.claim.held': (snapshot) =>
-      snapshot.matches('held') ? [expiry] : [],
+    'send.end': () => [{ type: 'send.end' }],
+    'transaction.signed': () => [{ type: 'transaction.signed' }],
+    'xstate.after.sendLimit.claim.sending': (snapshot) =>
+      snapshot.matches('sending') ? [expiries.sending] : [],
+    'xstate.after.turnLimit.claim.held': (snapshot) =>
+      snapshot.matches('held') ? [expiries.held] : [],
   }
 
   /** The traversal of the machine's graph, keyed by the state. */
@@ -5803,7 +5872,7 @@ function sharedInstance(options: {
   owner: `0x${string}`
   path: string
 }) {
-  const { landed, log, name, nonceKeys, owner, path } = options
+  const { log, name, nonceKeys, owner, path } = options
   const store = File.create(path)
   return Accounts.create({
     chain: 42431,
@@ -5843,7 +5912,7 @@ function sharedInstance(options: {
                 first as TxEnvelopeTempo.Serialized,
               )
               log.push(`${name}:send`)
-              await landed
+              await options.landed
               log.push(`${name}:receipt`)
               const hash = `0x${'11'.repeat(32)}`
               return {

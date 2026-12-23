@@ -499,8 +499,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // after a refused fill, leaves its entry until it expires.
       const sending = new Map<string, readonly number[]>()
       // The account of each signed transaction of an access key, whose send ends its entry in
-      // `sending`.
-      const senders_signed = new Map<string, string>()
+      // `sending`, and whether it takes the protocol nonce, so its send ends the claim too.
+      const senders_signed = new Map<
+        string,
+        { address: string; protocol: boolean }
+      >()
       // The claim of each account's protocol nonce among the instances of the origin, by account,
       // which the instance's transaction that takes that nonce holds until its send settles.
       const claims = new Map<string, machines.claim.Actor>()
@@ -525,10 +528,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       function endSend(address: string) {
         const [, ...rest] = sending.get(address) ?? []
         if (rest.length > 0) sending.set(address, rest)
-        else {
-          sending.delete(address)
-          claims.get(address)?.send({ type: 'sends.end' })
-        }
+        else sending.delete(address)
       }
 
       /**
@@ -1159,7 +1159,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             // A transaction that is signed but never sent stays, so the oldest goes first.
             if (senders_signed.size >= registeredLimit)
               senders_signed.delete(senders_signed.keys().next().value!)
-            senders_signed.set(signed, account.address.toLowerCase())
+            const address = account.address.toLowerCase()
+            const { nonceKey } = transaction as { nonceKey?: unknown }
+            const protocol = nonceKey === undefined || nonceKey === 0n
+            senders_signed.set(signed, { address, protocol })
+            if (protocol)
+              claims.get(address)?.send({ type: 'transaction.signed' })
             const { keyAuthorization } = transaction as {
               keyAuthorization?: KeyAuthorization.KeyAuthorization | undefined
             }
@@ -1380,7 +1385,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // The node holds a sent transaction once the send settles, so a later fill reads the
                 // next nonce.
                 .finally(() => {
-                  if (sender) endSend(sender)
+                  if (!sender) return
+                  endSend(sender.address)
+                  if (sender.protocol)
+                    claims.get(sender.address)?.send({ type: 'send.end' })
                 })
                 .catch((error: unknown) => {
                   // Viem sends the transaction of a failed fill, unless the node reverted it, or
@@ -5352,15 +5360,18 @@ export namespace machines {
   /**
    * The machine of an instance's claim of one account's protocol nonce, among the instances of the
    * origin. The transaction that takes the nonce holds the claim until its send settles, and at most
-   * {@link sendLimit}. The `lock` actor asks for the lock in `claiming`, and holds it in `held`.
+   * {@link sendLimit}. One that no signature follows, such as after a refused fill, holds it for at
+   * most {@link turnLimit}. The `lock` actor asks for the lock in `claiming`, and holds it in `held`
+   * and `sending`.
    *
    * | State       | The protocol nonce                                                          |
    * | ----------- | --------------------------------------------------------------------------- |
    * | `claiming`  | Asked for by a transaction of the instance                                  |
    * | `free`      | Claimed by no transaction of the instance, or by one whose lock failed       |
-   * | `held`      | Held by a transaction of the instance, so other instances leave it           |
+   * | `held`      | Held by a transaction in preparation, so other instances leave it            |
    * | `refused`   | Held by another instance at the last claim, so the transaction leaves it     |
    * | `releasing` | Given up, until the lock ends                                               |
+   * | `sending`   | Held by a signed transaction, until its send settles                        |
    */
   export const claim = setup({
     actions: {
@@ -5375,7 +5386,7 @@ export namespace machines {
       /** Asks for the lock and holds it. The runner provides it with `claiming`. */
       lock: fromCallback<EventObject>(() => {}),
     },
-    delays: { sendLimit },
+    delays: { sendLimit, turnLimit },
     types: { events: {} as claim.Event },
   }).createMachine({
     id: 'claim',
@@ -5394,12 +5405,12 @@ export namespace machines {
         on: { 'claim.start': { target: 'claiming' } },
       },
       held: {
-        after: { sendLimit: { target: 'releasing' } },
+        after: { turnLimit: { target: 'releasing' } },
         on: {
-          // The instance's earlier transaction expired without its send, so the next one takes over.
+          // The instance counts no transaction in flight, so the next one takes over the claim.
           'claim.start': { reenter: true, target: 'held' },
           'lock.end': { target: 'free' },
-          'sends.end': { target: 'releasing' },
+          'transaction.signed': { target: 'sending' },
         },
       },
       refused: {
@@ -5409,6 +5420,14 @@ export namespace machines {
       releasing: {
         entry: 'end',
         on: { 'lock.end': { target: 'free' } },
+      },
+      sending: {
+        after: { sendLimit: { target: 'releasing' } },
+        on: {
+          'claim.start': { target: 'held' },
+          'lock.end': { target: 'free' },
+          'send.end': { target: 'releasing' },
+        },
       },
     },
   })
@@ -5433,8 +5452,12 @@ export namespace machines {
           type: 'lock.taken'
         }
       | {
-          /** The last send in flight of the account in the instance settled. */
-          type: 'sends.end'
+          /** The send of a transaction with the protocol nonce settled. */
+          type: 'send.end'
+        }
+      | {
+          /** The access key signed a transaction with the protocol nonce. */
+          type: 'transaction.signed'
         }
 
     /** A running machine. */
