@@ -267,6 +267,10 @@ export declare namespace relay {
       /**
        * The app's Tempo API key, with the `rpc-relay:sponsor` scope. With it, the plugin runs in
        * the Tempo API mode, and the sponsor of the API key pays the fees.
+       *
+       * The route answers with the status, the body, and the `Retry-After` of the Tempo API, so Viem
+       * sends a rate-limited request again after that time. For a page at another origin, list
+       * `Retry-After` in `Access-Control-Expose-Headers`.
        */
       apiKey: string
       /** The origin of the Tempo API. Defaults to `https://api.tempo.xyz`. */
