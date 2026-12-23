@@ -50,6 +50,7 @@ import * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
 import * as FeeAllowance from '../internal/FeeAllowance.js'
 import * as Charge from '../internal/mpp/Charge.js'
+import * as Init from '../internal/mpp/Init.js'
 import * as Payer from '../internal/mpp/Payer.js'
 import * as PaymentSession from '../internal/mpp/PaymentSession.js'
 import * as SessionManager from '../internal/mpp/SessionManager.js'
@@ -1676,7 +1677,7 @@ export function mpp(options: mpp.Options = {}) {
           fetch: async (input, request) => {
             // The request sends, and decides whether it can send again, from one read of its
             // `init`, so a getter that answers another body later decides nothing.
-            const init = request && membersOf(request)
+            const init = request && Init.membersOf(request)
             if (!overrides.session && !overrides.account)
               await load({ signal: SessionManager.signalOf(input, init) })
             // A fixed session signs for a backend, which shows no screen.
@@ -3845,7 +3846,7 @@ function create(options: {
       // No charge makes a malformed `maxAmount` valid, so the payer refuses it before any request.
       if (maxAmount !== undefined) assertMaxAmount(maxAmount)
       // The charge sends, and decides whether it can send again, from one read of its `init`.
-      const init = request && membersOf(request)
+      const init = request && Init.membersOf(request)
       const call: Turn = {}
       const tracked = { ...init, [turnOf]: call }
       // A credential that the endpoint did not answer with success can still land, such as a
@@ -4167,117 +4168,6 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
   if (init?.body !== undefined && init.body !== null)
     return Api.resendable(init.body as RequestInit['body'])
   return !(input instanceof Request && input.body instanceof ReadableStream)
-}
-
-/**
- * The members of a `RequestInit` that `Request` or the runtime's `fetch` reads, also where a proxy
- * lists none of them. A read of one that throws rejects the request, as `fetch` does, so a
- * `dispatcher` that throws never sends through the default one. They read in the order of the
- * dictionary that `Request` reads, as a getter can answer from a member read before it.
- */
-const requestMembers = [
-  'body',
-  'cache',
-  'credentials',
-  'dispatcher',
-  'duplex',
-  'headers',
-  'integrity',
-  'keepalive',
-  'method',
-  'mode',
-  'priority',
-  'redirect',
-  'referrer',
-  'referrerPolicy',
-  'signal',
-  'window',
-] as const
-
-/**
- * Returns the members of `init` for a copy of it. A spread drops inherited and non-enumerable
- * members, such as the `method` and `body` of the request, or a refusal of a payment method in
- * `Accept-Payment`. The copy reads each member that `Request` reads once, as `fetch` does, so a
- * getter that answers differently on each read gives the copy one value. It also takes each other
- * member that a spread takes, and each other data member of `init` and its prototypes, such as the
- * `cf` option of the runtime's `fetch`. It calls no inherited getter outside
- * them, since `fetch` reads none, and a getter of a `Request` subclass can throw.
- */
-function membersOf(init: RequestInit | undefined): RequestInit {
-  const members: Record<PropertyKey, unknown> = {}
-  if (!init) return members
-
-  const read = new Set<PropertyKey>()
-  // The members that read `undefined`, which the copy keeps only where `init` holds them.
-  const absent = new Set<PropertyKey>()
-  // A key such as `__proto__` is a member of the copy, not its prototype.
-  const define = (key: PropertyKey, value: unknown) =>
-    Object.defineProperty(members, key, {
-      configurable: true,
-      enumerable: true,
-      value,
-      writable: true,
-    })
-  const copy = (key: PropertyKey, value: unknown) => {
-    read.add(key)
-    if (value === undefined) absent.add(key)
-    else define(key, value)
-  }
-  for (const key of requestMembers)
-    // A getter reads with `init` as its receiver, as `Request` reads it.
-    copy(key, (init as Record<PropertyKey, unknown>)[key])
-  // A proxy can give a cycle of prototypes, so the walk visits each object once.
-  const visited = new Set<object>()
-  for (
-    let object: object | null = init;
-    object && object !== Object.prototype && !visited.has(object);
-    object = prototypeOf(object)
-  ) {
-    visited.add(object)
-    for (const key of Reflect.ownKeys(object)) {
-      if (key === 'constructor') continue
-      const own = object === init
-      if (read.has(key)) {
-        // An own member of `init` that reads `undefined` stays in the copy, as a spread keeps it,
-        // so it shadows a member of `Object.prototype`, such as a `dispatcher` that `Request`
-        // would read there.
-        if (
-          own &&
-          absent.has(key) &&
-          Reflect.getOwnPropertyDescriptor(object, key)?.enumerable
-        )
-          define(key, undefined)
-        continue
-      }
-      const descriptor = Reflect.getOwnPropertyDescriptor(object, key)
-      // A spread reads each own enumerable member of `init`, a getter too.
-      if (own && descriptor?.enumerable) {
-        const value = (init as Record<PropertyKey, unknown>)[key]
-        copy(key, value)
-        if (value === undefined) define(key, undefined)
-      }
-      // A nearer accessor shadows a data member of a farther prototype.
-      else if (!descriptor || !('value' in descriptor)) read.add(key)
-      // A data member reads through `init`, so a proxy can answer it as `fetch` would read it. The
-      // copy skips one that throws, since `fetch` reads no inherited member outside `Request`'s.
-      else {
-        read.add(key)
-        try {
-          copy(key, (init as Record<PropertyKey, unknown>)[key])
-        } catch {}
-      }
-    }
-  }
-  return members
-}
-
-/** Returns the prototype of `object`, or `null` when a proxy refuses to give it. */
-function prototypeOf(object: object): object | null {
-  try {
-    return Object.getPrototypeOf(object)
-  } catch {
-    return null
-  }
 }
 
 /**

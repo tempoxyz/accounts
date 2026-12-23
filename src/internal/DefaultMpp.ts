@@ -7,6 +7,7 @@ import * as Accounts from '../Accounts.js'
 import type { mpp } from '../mpp/index.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
+import * as Init from './mpp/Init.js'
 import * as PaymentSession from './mpp/PaymentSession.js'
 import * as SessionManager from './mpp/SessionManager.js'
 import * as Signal from './Signal.js'
@@ -93,7 +94,9 @@ export function plugin(): Mpp {
           return payer
         }
         return {
-          fetch: async (input, init) => {
+          fetch: async (input, request) => {
+            // The wait and the payment read one copy of `init`, so a getter gives both one signal.
+            const init = request && Init.membersOf(request)
             const signal = SessionManager.signalOf(input, init)
             return (await call({ signal })).fetch(input, init)
           },

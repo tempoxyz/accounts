@@ -95,6 +95,38 @@ describe('DefaultMpp', () => {
     `)
   })
 
+  test('sends a fetch with the signal that a getter of its `init` answers first', async () => {
+    const accounts = DefaultAccounts.create({
+      chain: 42431,
+      clientId: 'example',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const signals = [
+      new AbortController().signal,
+      AbortSignal.abort(new Error('A later read stopped the payment.')),
+    ]
+    let reads = 0
+    const session = await signedIn('user_1')
+
+    // Nothing listens at the discard port, so a sent request rejects with a network error.
+    const error = await accounts
+      .mpp({ session })
+      .fetch('http://127.0.0.1:9/paid', {
+        get signal() {
+          return signals[Math.min(reads++, 1)]!
+        },
+      })
+      .catch((error: Error) => error)
+
+    expect({ message: (error as Error).message, reads }).toMatchInlineSnapshot(`
+      {
+        "message": "fetch failed",
+        "reads": 1,
+      }
+    `)
+  })
+
   test('rejects a fetch and an MCP call with the reason of their abort while a stalled Redis holds the first session read', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)

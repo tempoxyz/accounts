@@ -106,6 +106,10 @@ export function signalOf(
   input: RequestInfo | URL | undefined,
   init?: { signal?: AbortSignal | null | undefined },
 ) {
-  if (init?.signal !== undefined) return init.signal ?? undefined
-  return input instanceof Request ? input.signal : undefined
+  const signal = init?.signal
+  if (signal !== undefined) return signal ?? undefined
+  // A request of another Fetch implementation or realm fails `instanceof Request`, so its shape
+  // decides.
+  if (typeof input !== 'object' || !('signal' in input)) return undefined
+  return input.signal ?? undefined
 }
