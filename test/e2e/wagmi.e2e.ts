@@ -680,6 +680,30 @@ test.describe('wagmi', () => {
       })
     })
 
+    test('shows no error in the wagmi example when the user closes the dialog', async ({
+      capture,
+      page,
+    }) => {
+      await page.goto(Web.url({ example: '1', path: Apps.web.paths.wagmi }))
+
+      await test.step('opens the dialog at the example’s Connect', async () => {
+        await Playwright.start(page, { name: 'Connect with Tempo' })
+        await Playwright.dialog(page)
+        await capture('dialog')
+      })
+
+      await test.step('closes the dialog, and the example shows Connect again with no error', async () => {
+        await page.keyboard.press('Escape')
+
+        await Playwright.uncovered(page)
+        await expect(
+          page.getByRole('button', { name: 'Connect with Tempo' }),
+        ).toBeEnabled()
+        await expect(page.getByRole('status')).toHaveText('')
+        await capture('closed')
+      })
+    })
+
     test('connects the session of another tab’s sign-in that closes the dialog of `connect`', async ({
       capture,
       code,

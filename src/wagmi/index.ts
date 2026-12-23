@@ -1113,6 +1113,10 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // next `disconnect` calls the connector again, whose sign-out then revokes the refresh token. The
     // next sign-out or sign-in of the instance itself ends that connection too.
     const disconnects = createActor(machines.disconnect).start()
+    // The refusals of restores that the running `isAuthorized` calls emitted. Concurrent calls share
+    // one restore, so each refusal is one wagmi `error`. The last call to end clears them, so an equal
+    // value of a later restore is a new `error`.
+    const refusals = { calls: 0, emitted: new Set<unknown>() }
     // The `connect` calls with `chainId` that switched the chain, so a failed one selects the
     // earlier chain again.
     const connects = createActor(machines.connect).start()
@@ -2533,10 +2537,45 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       getProvider: (parameters = {}) =>
         settle(() => getProvider(parameters.chainId)),
       id: 'tempoId',
+      /**
+       * Returns whether the instance holds a session that wagmi's `reconnect` connects.
+       *
+       * wagmi drops an error of this call, and the instance throws the refusal of a redirect only
+       * once. The connector therefore emits a failed restore as wagmi's `error` before it throws.
+       * The user's denial arrives as `UserRejectedRequestError`, as `connect` throws it.
+       *
+       * @example
+       * ```ts
+       * connector.emitter.on('error', (event) => console.error(event.error))
+       * await reconnect(config)
+       * ```
+       */
       async isAuthorized() {
-        const session = await saved({ renew: true })
-        if (!session) return false
-        return !foreign(session)
+        refusals.calls += 1
+        try {
+          const session = await saved({ renew: true })
+          if (!session) return false
+          return !foreign(session)
+        } catch (cause) {
+          // A plugin's hook can reject with any value, and wagmi's `error` carries an `Error`.
+          const refusal =
+            cause instanceof Error
+              ? cause
+              : new Error('The restore of the session failed.', { cause })
+          // A restore shows no prompt, so its `AbortError`, such as an aborted transaction of the
+          // store, is no user's close.
+          const error = Callback.denied(refusal)
+            ? new UserRejectedRequestError(refusal)
+            : refusal
+          if (!refusals.emitted.has(cause)) {
+            refusals.emitted.add(cause)
+            config.emitter.emit('error', { error })
+          }
+          throw error
+        } finally {
+          refusals.calls -= 1
+          if (refusals.calls === 0) refusals.emitted.clear()
+        }
       },
       name: 'Tempo ID',
       onAccountsChanged,

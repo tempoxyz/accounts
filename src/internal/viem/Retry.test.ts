@@ -258,29 +258,6 @@ describe('attempt', () => {
   })
 })
 
-describe('abortable', () => {
-  test('rejects with the reason of an aborted signal, and handles a later rejection of the value', async () => {
-    const unhandled: unknown[] = []
-    const record = (reason: unknown) => unhandled.push(reason)
-    process.on('unhandledRejection', record)
-
-    const error = await Retry.abortable(
-      Promise.reject(new Error('The store is offline.')),
-      { signal: AbortSignal.abort(new Error('The request timed out.')) },
-    ).catch((error: unknown) => error)
-    // Node reports an unhandled rejection after the microtasks of the current turn.
-    await new Promise((resolve) => setImmediate(resolve))
-    process.off('unhandledRejection', record)
-
-    expect({ error, unhandled }).toMatchInlineSnapshot(`
-      {
-        "error": [Error: The request timed out.],
-        "unhandled": [],
-      }
-    `)
-  })
-})
-
 describe('create', () => {
   test('names no error of a failure that its transport did not mark, since the node may have taken the transaction', () => {
     const retry = Retry.create()
@@ -1068,6 +1045,58 @@ describe('keeps', () => {
         expired: { ...expired, organization: undefined },
         renewed: { ...expired, organization: undefined },
       }),
+    ).toMatchInlineSnapshot(`true`)
+  })
+})
+
+describe('headless', () => {
+  const holder = '0x14791697260E4c9A71f18484C9f997B308e59325'
+  const accessKey = { account: holder, chainId: 4217 } as const
+  const passkey = { address: holder, owner: 'webAuthn' } as const
+
+  test.each([
+    [
+      'an account of another owner than a passkey',
+      { accessKey, account: { address: holder, owner: 'server' } },
+      true,
+    ],
+    ['a session without an account', { accessKey }, true],
+    ['an account of passkeys alone', { accessKey, account: passkey }, false],
+    [
+      'an account of passkeys alone in lowercase',
+      {
+        accessKey,
+        account: {
+          ...passkey,
+          address: holder.toLowerCase() as typeof holder,
+        },
+      },
+      false,
+    ],
+    [
+      'an account of passkeys alone, for an access key of another account',
+      {
+        accessKey,
+        account: {
+          ...passkey,
+          address: '0x0000000000000000000000000000000000000001',
+        },
+      },
+      true,
+    ],
+    [
+      'an account of passkeys alone, for an access key on another chain than the session, as during a switch',
+      { accessKey: { ...accessKey, chainId: 42431 }, account: passkey },
+      true,
+    ],
+    [
+      'an account of passkeys alone, for an access key beside a session without one',
+      { account: passkey },
+      true,
+    ],
+  ] as const)('%s returns %o', (_, session, requests) => {
+    expect(
+      Retry.headless({ accessKey, session }) === requests,
     ).toMatchInlineSnapshot(`true`)
   })
 })

@@ -13,7 +13,10 @@ import { decodeFunctionData, formatUnits, type Hex, type Transport } from 'viem'
 import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
 import { RequestError } from '../../Accounts.js'
+import type * as Session from '../../Session.js'
 import * as FeeAllowance from '../FeeAllowance.js'
+import * as Signal from '../Signal.js'
+import type { TempoAccount } from '../TempoAccount.js'
 
 /** What a failure needs before its transaction can send again. */
 export type Failure =
@@ -528,7 +531,7 @@ export function attempt<value>(
         // wait, and stops its own send. A fix that resolves after the abort holds a send that never
         // follows, so its hold ends.
         const fixing = fix(failure, error)
-        const nextHeld = await abortable(fixing, { signal }).catch(
+        const nextHeld = await Signal.abortable(fixing, { signal }).catch(
           (reason: unknown) => {
             void fixing.then(
               (late) => endOf(late)?.(),
@@ -539,7 +542,7 @@ export function attempt<value>(
         )
         if (signal?.aborted) {
           endOf(nextHeld)?.()
-          throw aborted(signal)
+          throw Signal.aborted(signal)
         }
         return call(new Set([...tried, failure.kind]), nextHeld)
       })
@@ -1121,6 +1124,55 @@ export declare namespace denied {
 }
 
 /**
+ * Returns whether a retry requests the renewal of an expired access key with no screen, before a
+ * sign-in on Tempo ID's page. Tempo ID refuses the request for an account that only passkeys own.
+ *
+ * @example
+ * ```ts
+ * const requests = Retry.headless({
+ *   accessKey: { account: '0x…', chainId: 4217 },
+ *   session: {
+ *     accessKey: { account: '0x…', chainId: 4217 },
+ *     account: { address: '0x…', owner: 'webAuthn' },
+ *   },
+ * })
+ * // false
+ * ```
+ */
+export function headless(options: headless.Options): boolean {
+  const { accessKey, session } = options
+  const { account } = session
+  // The session's account is the one on the chain of its own access key, also while a switch moves
+  // the session to another chain. Its owners can differ on another chain, and so can its address, so
+  // it tells nothing of another account.
+  if (
+    !account ||
+    !session.accessKey ||
+    session.accessKey.chainId !== accessKey.chainId ||
+    !Address.isEqual(account.address, accessKey.account)
+  )
+    return true
+  return account.owner !== 'webAuthn'
+}
+
+export declare namespace headless {
+  type Options = {
+    /** The expired access key. */
+    accessKey: AccessKey
+    /** The session that holds it, with its own access key and the account on that access key's chain. */
+    session: {
+      accessKey?: AccessKey | undefined
+      account?: Pick<TempoAccount, 'address' | 'owner'> | undefined
+    }
+  }
+
+  type AccessKey = Pick<
+    NonNullable<Session.Any['accessKey']>,
+    'account' | 'chainId'
+  >
+}
+
+/**
  * Returns what a retry does with the headless renewal of an expired access key, and whether the retry
  * revokes the renewal's refresh token. A sign-in or a sign-out that replaced the chain's access key
  * during the renewal supersedes it, and the renewal's own change ends its tokens. Another retry's
@@ -1377,7 +1429,7 @@ export function resends(): resends.ReturnType {
     options: resends.CheckOptions = {},
   ): Promise<value> {
     const { signal, timeout } = options
-    if (signal?.aborted) throw aborted(signal)
+    if (signal?.aborted) throw Signal.aborted(signal)
     const key = accessKey.toLowerCase()
     const actor = actorOf(key)
     const id = String(++ids)
@@ -1392,12 +1444,12 @@ export function resends(): resends.ReturnType {
       } catch {
         actor.send({ id, type: 'check.cancel' })
         cleanup(key, actor)
-        if (signal?.aborted) throw aborted(signal)
+        if (signal?.aborted) throw Signal.aborted(signal)
         throw new Error('The check wait ended.')
       }
     }
     const controller = new AbortController()
-    const onAbort = () => controller.abort(aborted(signal!))
+    const onAbort = () => controller.abort(Signal.aborted(signal!))
     signal?.addEventListener('abort', onAbort, { once: true })
     const timer =
       timeout !== undefined
@@ -1411,7 +1463,7 @@ export function resends(): resends.ReturnType {
       const running = fn(controller.signal)
       // Prevent an unhandled rejection if abort or timeout settles the race before `running` rejects.
       void running.catch(() => undefined)
-      return await abortable(running, {
+      return await Signal.abortable(running, {
         signal: controller.signal,
       })
     } finally {
@@ -1585,15 +1637,6 @@ declare namespace follows {
 }
 
 /**
- * Returns the reason of the aborted `signal`, or an `AbortError` for React Native's `AbortSignal`,
- * which has neither `reason` nor `throwIfAborted`.
- *
- * @example
- * ```ts
- * if (signal.aborted) throw Retry.aborted(signal)
- * ```
- */
-/**
  * Returns whether a call resolved with `hash`: as its result, or as a value of its result, such as
  * the `hash` of a token action's result.
  */
@@ -1603,37 +1646,4 @@ function returned(result: unknown, hash: Hex): boolean {
   if (matches(result)) return true
   if (!result || typeof result !== 'object') return false
   return Object.values(result).some(matches)
-}
-
-export function aborted(signal: AbortSignal): unknown {
-  if (signal.reason !== undefined) return signal.reason
-  return Object.assign(new Error('The operation was aborted.'), {
-    name: 'AbortError',
-  })
-}
-
-/** Resolves `value`, or rejects with the reason of `options.signal` once it aborts. */
-export async function abortable<value>(
-  value: Promise<value>,
-  options: { signal: AbortSignal | undefined },
-): Promise<value> {
-  const { signal } = options
-  if (!signal) return await value
-  if (signal.aborted) {
-    // The caller stops waiting, so a later rejection of `value` would otherwise go unhandled.
-    value.catch(() => undefined)
-    throw aborted(signal)
-  }
-  let abort: (() => void) | undefined
-  try {
-    return await Promise.race([
-      value,
-      new Promise<never>((_, reject) => {
-        abort = () => reject(aborted(signal))
-        signal.addEventListener('abort', abort, { once: true })
-      }),
-    ])
-  } finally {
-    if (abort) signal.removeEventListener('abort', abort)
-  }
 }

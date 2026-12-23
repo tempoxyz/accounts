@@ -424,8 +424,9 @@ export function backend(options: backend.Options) {
             // in lower case.
             return tokenHeaders && Object.fromEntries(new Headers(tokenHeaders))
           }
+          // Returns the response, and the nonce that the API requires in the next proof, if any.
           const send = async (tokenHeaders: Record<string, string>) => {
-            const response = await Api.tokenFetch(
+            const { answered, response } = await Api.tokenFetch(
               config.fetch ?? globalThis.fetch,
               {
                 init: {
@@ -437,12 +438,16 @@ export function backend(options: backend.Options) {
               },
             )
             // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. After the
-            // refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2).
-            const next =
-              'dpop' in tokenHeaders ? response.headers.get('dpop-nonce') : null
+            // refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2). After a
+            // redirect to another origin, the header names no nonce of the API.
+            const names = 'dpop' in tokenHeaders && answered
+            const next = names ? response.headers.get('dpop-nonce') : null
             if (next && (nonces.has(url.origin) || Api.dpopNonce(response)))
               nonces.set(url.origin, next)
-            return response
+            return {
+              nonce: names ? Api.dpopNonce(response) : undefined,
+              response,
+            }
           }
           // An abort during a slow refresh or the read of a slow body rejects at once with the
           // signal's reason, as in `session.fetch`, so a caller tells a cancellation from a refusal.
@@ -453,12 +458,10 @@ export function backend(options: backend.Options) {
            * response and the headers that sent it.
            */
           const attempt = async (tokenHeaders: Record<string, string>) => {
-            const response = await send(tokenHeaders)
-            const first = { response, sent: tokenHeaders }
             // The retry proves the nonce of this refusal, since a concurrent request to the API can
             // replace the last nonce of its origin first.
-            const nonce =
-              'dpop' in tokenHeaders ? Api.dpopNonce(response) : undefined
+            const { nonce, response } = await send(tokenHeaders)
+            const first = { response, sent: tokenHeaders }
             if (nonce === undefined || !Api.resendable(init.body)) return first
             // The request reached the API, so a failed read of the session returns its refusal.
             const proved = await abortable(
@@ -478,7 +481,7 @@ export function backend(options: backend.Options) {
             )
               return first
             void response.body?.cancel().catch(() => undefined)
-            return { response: await send(proved), sent: proved }
+            return { response: (await send(proved)).response, sent: proved }
           }
           const tokenHeaders = await abortable(() => headers(), signal)
           if (!tokenHeaders) return undefined
@@ -528,6 +531,11 @@ export function backend(options: backend.Options) {
          * With a store that has `update`, such as `Store.memory`, expiry of a session without a
          * refresh token keeps a new session that another instance saves under the same ID.
          *
+         * If `clientAssertion` or the DPoP proof of a refresh fails, the read rejects with its error
+         * and keeps the session. An `Accounts.RequestError` of it becomes the
+         * `cause` of a plain error, since Tempo ID answered nothing. One with status 408 or 429
+         * rejects as it is, so `handler.authenticate` answers as for a rate limit of Tempo ID.
+         *
          * With a `store` that has `lock`, such as `Store.file` or `Store.redis`, the instances on
          * the store refresh a session one at a time, so they send one refresh. With `store`, if
          * Tempo ID refuses the refresh with `invalid_grant`, `get` sends it once more after one
@@ -538,8 +546,10 @@ export function backend(options: backend.Options) {
          * is final.
          * @throws {Accounts.RequestError} When a refresh fails for a reason other than
          *   `invalid_grant`. A refusal with a 4xx status keeps the session for the next request. A
-         *   failure without a response, or with a 5xx status, ends the session, since Tempo ID may
-         *   have rotated the refresh token. If another DPoP key, or no key, binds the session's
+         *   refresh without a response, or with a 5xx status, goes again after one and three more
+         *   seconds, and receives the tokens that Tempo ID rotated. If none is answered, the session
+         *   ends. With a `store` without `lock`, such as `Store.workersKv`, the session ends without
+         *   a second send. If another DPoP key, or no key, binds the session's
          *   tokens, a read that needs a refresh throws `invalid_dpop_proof` with status 400, sends
          *   no refresh, and keeps the session.
          *
@@ -888,7 +898,7 @@ export function backend(options: backend.Options) {
           },
           async get(request, options = {}) {
             const id = idOf(request)
-            // A refresh without a response, or with a 5xx status, ends the session, and a refusal that
+            // A refresh whose resends go unanswered too ends the session, and a refusal that
             // repeats at each read, such as `invalid_dpop_proof`, never serves it, so the request names
             // none, as `GET /auth/session` answers. A request timeout or a rate limit keeps the session
             // for the next read.

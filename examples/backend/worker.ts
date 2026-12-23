@@ -5,7 +5,7 @@
  * the server.
  * @module
  */
-import { Accounts, DurableObject, Sessions } from 'accounts/cloudflare'
+import { Accounts, DurableObject, KeySet, Sessions } from 'accounts/cloudflare'
 import { backend, viem } from 'accounts/plugins'
 import { env } from 'cloudflare:workers'
 import { Hono } from 'hono'
@@ -26,30 +26,36 @@ declare global {
 export const SESSIONS = DurableObject.sessions()
 
 /**
- * The instance, on Tempo testnet. Without a registration, the app's origin is its client ID. Each
- * sign-in requests an access key that sends up to 100 OUSD for a day.
+ * Returns the instance of a request, on Tempo testnet. Without a registration, the app's origin is
+ * its client ID. Each sign-in requests an access key that sends up to 100 OUSD for a day. Each
+ * request creates its instance, since the timers of an instance end with the request that started
+ * them. A later request on the same instance can then wait for them without end. `keySet` keeps the
+ * instance's background writes running after the response, and shares the key set between instances.
  */
-const accounts = Accounts.create({
-  accessKey: () => ({
-    expiry: '1d',
-    limits: [{ limit: '100', token: 'ousd' }],
-  }),
-  chain: 'testnet',
-  clientId: process.env.APP_URL,
-  plugins: [
-    backend({ sessions: Sessions.durableObject(env.SESSIONS) }),
-    viem(),
-  ],
-})
+function tempo() {
+  return Accounts.create({
+    accessKey: () => ({
+      expiry: '1d',
+      limits: [{ limit: '100', token: 'ousd' }],
+    }),
+    chain: 'testnet',
+    clientId: process.env.APP_URL,
+    keySet: KeySet.cacheApi(),
+    plugins: [
+      backend({ sessions: Sessions.durableObject(env.SESSIONS) }),
+      viem(),
+    ],
+  })
+}
 
 export default new Hono()
   // GET /api/auth/login, GET /api/auth/callback, POST /api/auth/logout, and GET /api/auth/session, under the handler's
   // default `/api`. The callback is `/api/auth/callback`.
-  .all('/api/*', (c) => accounts.handler.fetch(c.req.raw))
+  .all('/api/*', (c) => tempo().handler.fetch(c.req.raw))
   // Another site cannot post the app's forms, such as `/pay`.
   .use(csrf())
   .get('/', async (c) => {
-    const session = await accounts.session.get(c.req.raw)
+    const session = await tempo().session.get(c.req.raw)
     if (session?.method !== 'tempo-id')
       return c.html(html`<a href="/api/auth/login">Sign in with Tempo</a>`)
     return c.html(html`
@@ -65,6 +71,7 @@ export default new Hono()
     `)
   })
   .post('/pay', async (c) => {
+    const accounts = tempo()
     const session = await accounts.session.get(c.req.raw)
     if (session?.method !== 'tempo-id') return c.redirect('/', 302)
     // This session's access key signs, which no other request reaches.

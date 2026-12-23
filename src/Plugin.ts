@@ -300,8 +300,8 @@ export type Context = {
     /**
      * Calls `listener` at each sign-out of the instance, once it emptied the session and before the
      * revocation's answer, also at another context's sign-out that this instance reads. It runs also
-     * for a plugin whose actions another plugin builds, which runs no hooks. Returns the function
-     * that unsubscribes.
+     * for a plugin whose actions another plugin builds, which runs no hooks. An error that
+     * `listener` throws is dropped. Returns the function that unsubscribes.
      */
     onSignOut: (listener: () => void) => () => void
     /**
