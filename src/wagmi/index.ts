@@ -1113,6 +1113,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // next `disconnect` calls the connector again, whose sign-out then revokes the refresh token. The
     // next sign-out or sign-in of the instance itself ends that connection too.
     const disconnects = createActor(machines.disconnect).start()
+    // The errors of failed restores that `isAuthorized` emitted. Concurrent calls share one restore,
+    // so its refusal rejects each of them, and only the first emits it.
+    const emitted = new WeakSet<Error>()
     // The `connect` calls with `chainId` that switched the chain, so a failed one selects the
     // earlier chain again.
     const connects = createActor(machines.connect).start()
@@ -2550,12 +2553,21 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
        * ```
        */
       async isAuthorized() {
-        const session = await saved({ renew: true })
-          .catch(rethrowRejection)
-          .catch((error: Error) => {
+        const session = await saved({ renew: true }).catch((cause: unknown) => {
+          // A plugin's hook can reject with any value, and wagmi's `error` carries an `Error`.
+          const refusal =
+            cause instanceof Error
+              ? cause
+              : new Error('The restore of the session failed.', { cause })
+          const error = isRejection(refusal)
+            ? new UserRejectedRequestError(refusal)
+            : refusal
+          if (!emitted.has(refusal)) {
+            emitted.add(refusal)
             config.emitter.emit('error', { error })
-            throw error
-          })
+          }
+          throw error
+        })
         if (!session) return false
         return !foreign(session)
       },

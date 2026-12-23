@@ -4230,6 +4230,95 @@ describe('tempoId', () => {
     `)
   })
 
+  test('emits the refusal of a restore as one `error` for concurrent `isAuthorized` calls, and as an `Error` for a value that is none', async () => {
+    const refused = async (reason: unknown, count: number) => {
+      let reads = 0
+      let reject: ((reason: unknown) => void) | undefined
+      // As the callback of `redirect`, every restore of the page shares one result.
+      const restored = new Promise<void>((_, fail) => {
+        reject = fail
+      })
+      const config = createConfig({
+        chains: [tempo],
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              Plugin.from({
+                hooks: {
+                  restore() {
+                    reads += 1
+                    return restored
+                  },
+                },
+                id: 'callback',
+              }),
+            ],
+            store: Store.memory(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports: { [tempo.id]: http('http://127.0.0.1:9') },
+      })
+      const connector = config.connectors[0]!
+      const errors: unknown[] = []
+      connector.emitter.on('error', ({ error }) => {
+        errors.push({
+          cause: error.cause === reason,
+          error: error instanceof Error,
+          name: error.name,
+        })
+      })
+      const calls = Promise.allSettled(
+        Array.from({ length: count }, () => connector.isAuthorized()),
+      )
+      await expect.poll(() => reads > 0).toBe(true)
+      reject!(reason)
+      const results = await calls
+      return { errors, results: results.map(({ status }) => status) }
+    }
+
+    expect({
+      denied: await refused(
+        new Accounts.RequestError({
+          code: 'access_denied',
+          message: 'User denied access',
+          status: 0,
+        }),
+        2,
+      ),
+      value: await refused('refused', 1),
+    }).toMatchInlineSnapshot(`
+      {
+        "denied": {
+          "errors": [
+            {
+              "cause": true,
+              "error": true,
+              "name": "UserRejectedRequestError",
+            },
+          ],
+          "results": [
+            "rejected",
+            "rejected",
+          ],
+        },
+        "value": {
+          "errors": [
+            {
+              "cause": true,
+              "error": true,
+              "name": "Error",
+            },
+          ],
+          "results": [
+            "rejected",
+          ],
+        },
+      }
+    `)
+  })
+
   test('returns no accounts from `eth_accounts` and `getAccounts` on a denied restore, and still rejects on a server error', async () => {
     const makeConfig = (error: Accounts.RequestError) => {
       let restores = 0
