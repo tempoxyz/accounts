@@ -373,7 +373,7 @@ export const config = createConfig({
 
 ### Sign in by redirect
 
-The <SourceLink name="redirect" path="src/plugins/redirect.ts">`redirect`</SourceLink> plugin signs in on Tempo ID's page, and wagmi reconnects on the page that the browser returns to. If Tempo ID refuses the return, wagmi stays disconnected, and the connector emits the refusal once as wagmi's `error`. The user's denial arrives as Viem's `UserRejectedRequestError`. Listen before the provider mounts.
+The <SourceLink name="redirect" path="src/plugins/redirect.ts">`redirect`</SourceLink> plugin signs in on Tempo ID's page, and wagmi reconnects on the page that the browser returns to. If Tempo ID refuses the return, wagmi stays disconnected, and the connector emits the refusal once as wagmi's `error`.
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
@@ -387,8 +387,10 @@ export const accounts = Accounts.create({
 })
 
 const [connector] = accounts.wagmi.connectors
+// Listen before the provider mounts.
 // [!code hl:start]
 connector!.emitter.on('error', ({ error }) => {
+  // The user denied the request.
   if (error instanceof UserRejectedRequestError) return
   console.error(error)
 })
