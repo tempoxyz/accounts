@@ -690,6 +690,170 @@ describe('fetch', () => {
     `)
   })
 
+  test('sends a request again with the nonce of the API after a redirect to the same origin, through a fetch that sends requests to another host', async () => {
+    const dpop = await Dpop.create()
+    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt: Dpop.thumbprint(dpop) }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const requests: string[] = []
+    const host = await listen((request, response) => {
+      const proof = String(request.headers.dpop ?? '')
+      const { nonce } = JSON.parse(
+        Base64.toString(proof.split('.')[1] ?? ''),
+      ) as { nonce?: string | undefined }
+      requests.push(`${request.url} nonce=${nonce}`)
+      if (request.url === '/old') response.writeHead(307, { location: '/new' })
+      else if (nonce !== 'api-nonce')
+        response.writeHead(401, {
+          'dpop-nonce': 'api-nonce',
+          'www-authenticate': 'DPoP error="use_dpop_nonce"',
+        })
+      response.end()
+    })
+    const auth = Accounts.from({
+      clientId: 'client_test',
+      dpop,
+      fetch: (input, init) =>
+        fetch(new URL(new URL(String(input)).pathname, host), init),
+    })
+    const nonces = new Map<string, string>()
+
+    const response = await Actions.fetch(auth, {
+      accessToken,
+      nonces,
+      url: 'https://api.example.com/old',
+    })
+
+    expect({
+      nonces: [...nonces],
+      requests,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "nonces": [
+          [
+            "https://api.example.com",
+            "api-nonce",
+          ],
+        ],
+        "requests": [
+          "/old nonce=undefined",
+          "/new nonce=undefined",
+          "/old nonce=api-nonce",
+          "/new nonce=api-nonce",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test('keeps the nonce of the API, and throws no error, with a fetch that follows redirects itself, as in React Native', async () => {
+    const dpop = await Dpop.create()
+    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt: Dpop.thumbprint(dpop) }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const refuse = (nonce: string) =>
+      ({
+        'dpop-nonce': nonce,
+        'www-authenticate': 'DPoP error="use_dpop_nonce"',
+      }) as const
+    const other = await listen((_request, response) => {
+      response.writeHead(401, refuse('other-nonce'))
+      response.end()
+    })
+    const requests: string[] = []
+    const api = await listen((request, response) => {
+      requests.push(String(request.url))
+      if (request.url === '/moved')
+        response.writeHead(307, { location: `${other}/me` })
+      else response.writeHead(401, refuse('api-nonce'))
+      response.end()
+    })
+
+    const results: Record<string, unknown> = {}
+    for (const [name, properties] of Object.entries({
+      malformed: { url: 'not a URL' },
+      native: { redirected: undefined },
+    }))
+      for (const path of ['/me', '/moved']) {
+        const auth = Accounts.from({
+          clientId: 'client_test',
+          dpop,
+          async fetch(input, init) {
+            const response = await fetch(input, { ...init, redirect: 'follow' })
+            for (const [key, value] of Object.entries(properties))
+              Object.defineProperty(response, key, { value })
+            return response
+          },
+        })
+        const nonces = new Map<string, string>()
+        requests.length = 0
+        const response = await Actions.fetch(auth, {
+          accessToken,
+          nonces,
+          url: `${api}${path}`,
+        })
+        results[`${name} ${path}`] = {
+          nonces: [...nonces.values()],
+          requests: [...requests],
+          status: response.status,
+        }
+      }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "malformed /me": {
+          "nonces": [
+            "api-nonce",
+          ],
+          "requests": [
+            "/me",
+            "/me",
+          ],
+          "status": 401,
+        },
+        "malformed /moved": {
+          "nonces": [],
+          "requests": [
+            "/moved",
+          ],
+          "status": 401,
+        },
+        "native /me": {
+          "nonces": [
+            "api-nonce",
+          ],
+          "requests": [
+            "/me",
+            "/me",
+          ],
+          "status": 401,
+        },
+        "native /moved": {
+          "nonces": [],
+          "requests": [
+            "/moved",
+          ],
+          "status": 401,
+        },
+      }
+    `)
+  })
+
   test('sends no nonce to an API that names one in `DPoP-Nonce` without a `use_dpop_nonce` refusal', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.

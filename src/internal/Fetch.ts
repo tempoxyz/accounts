@@ -83,7 +83,7 @@ export async function fetch(
     const proved = 'dpop' in tokenHeaders
     // The nonce of the next proof after a redirect. A redirect can name a new nonce (RFC 9449 §8.2).
     let current = nonce
-    const response = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
+    const sent = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
       init: { ...init, headers, method },
       // A redirect to the same origin names another URL, and can change the method, so its request
       // sends a new proof. Only an API that requires a nonce gets the nonce of the redirect, which
@@ -108,7 +108,8 @@ export async function fetch(
     // `DPoP-Nonce` without that refusal can refuse the nonce once it expires, so the proofs to it
     // hold none. After the refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2).
     // After a redirect to another origin, the header names no nonce of the API.
-    const answered = proved && Api.answeredBy(response, url)
+    const { response } = sent
+    const answered = proved && sent.answered
     const next = answered ? response.headers.get('dpop-nonce') : null
     if (
       next &&

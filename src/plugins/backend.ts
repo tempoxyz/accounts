@@ -424,8 +424,9 @@ export function backend(options: backend.Options) {
             // in lower case.
             return tokenHeaders && Object.fromEntries(new Headers(tokenHeaders))
           }
+          // Returns the response, and the nonce that the API requires in the next proof, if any.
           const send = async (tokenHeaders: Record<string, string>) => {
-            const response = await Api.tokenFetch(
+            const { answered, response } = await Api.tokenFetch(
               config.fetch ?? globalThis.fetch,
               {
                 init: {
@@ -439,13 +440,14 @@ export function backend(options: backend.Options) {
             // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. After the
             // refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2). After a
             // redirect to another origin, the header names no nonce of the API.
-            const next =
-              'dpop' in tokenHeaders && Api.answeredBy(response, url)
-                ? response.headers.get('dpop-nonce')
-                : null
+            const names = 'dpop' in tokenHeaders && answered
+            const next = names ? response.headers.get('dpop-nonce') : null
             if (next && (nonces.has(url.origin) || Api.dpopNonce(response)))
               nonces.set(url.origin, next)
-            return response
+            return {
+              nonce: names ? Api.dpopNonce(response) : undefined,
+              response,
+            }
           }
           // An abort during a slow refresh or the read of a slow body rejects at once with the
           // signal's reason, as in `session.fetch`, so a caller tells a cancellation from a refusal.
@@ -456,14 +458,10 @@ export function backend(options: backend.Options) {
            * response and the headers that sent it.
            */
           const attempt = async (tokenHeaders: Record<string, string>) => {
-            const response = await send(tokenHeaders)
-            const first = { response, sent: tokenHeaders }
             // The retry proves the nonce of this refusal, since a concurrent request to the API can
             // replace the last nonce of its origin first.
-            const nonce =
-              'dpop' in tokenHeaders && Api.answeredBy(response, url)
-                ? Api.dpopNonce(response)
-                : undefined
+            const { nonce, response } = await send(tokenHeaders)
+            const first = { response, sent: tokenHeaders }
             if (nonce === undefined || !Api.resendable(init.body)) return first
             // The request reached the API, so a failed read of the session returns its refusal.
             const proved = await abortable(
@@ -483,7 +481,7 @@ export function backend(options: backend.Options) {
             )
               return first
             void response.body?.cancel().catch(() => undefined)
-            return { response: await send(proved), sent: proved }
+            return { response: (await send(proved)).response, sent: proved }
           }
           const tokenHeaders = await abortable(() => headers(), signal)
           if (!tokenHeaders) return undefined
