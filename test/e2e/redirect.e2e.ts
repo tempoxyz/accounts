@@ -124,6 +124,62 @@ test.describe('redirect', () => {
     })
   })
 
+  test('sends one request for a double click, and another after the user returns or stops the navigation', async ({
+    capture,
+    context,
+    page,
+  }) => {
+    const requests: string[] = []
+    page.on('request', (request) => {
+      if (request.url().startsWith(`${TempoId.url}/oauth2/authorize?`))
+        requests.push(new URL(request.url()).pathname)
+    })
+    const signIn = page.getByRole('button', { exact: true, name: 'Sign in' })
+    await page.goto(url)
+
+    await test.step('leaves for Tempo ID with one request at a double click', async () => {
+      await signIn.dblclick()
+
+      await page.waitForURL(`${TempoId.url}/**`)
+      expect(requests.splice(0)).toEqual(['/oauth2/authorize'])
+      await capture('Tempo ID')
+    })
+
+    await test.step('sends a request of its own at a click after the return', async () => {
+      await page.goBack()
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await signIn.click()
+
+      await page.waitForURL(`${TempoId.url}/**`)
+      expect(requests.splice(0)).toEqual(['/oauth2/authorize'])
+      await capture('Tempo ID again')
+    })
+
+    await test.step('sends a request of its own at a click after a stopped navigation', async () => {
+      await page.goto(url)
+      const session = await context.newCDPSession(page)
+      // The request stays open, so the navigation runs until the user stops it.
+      const held = Promise.withResolvers<void>()
+      await page.route(
+        `${TempoId.url}/oauth2/authorize?*`,
+        async (route) => {
+          held.resolve()
+          await new Promise(() => {})
+          await route.abort()
+        },
+        { times: 1 },
+      )
+      await signIn.click()
+      await held.promise
+      await session.send('Page.stopLoading')
+      await signIn.click()
+
+      await page.waitForURL(`${TempoId.url}/**`)
+      expect(requests).toEqual(['/oauth2/authorize', '/oauth2/authorize'])
+      await capture('Tempo ID after the stop')
+    })
+  })
+
   test('returns signed out from a silent sign-in without a Tempo ID session, and tries once', async ({
     capture,
     page,

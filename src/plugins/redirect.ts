@@ -4,6 +4,13 @@
  * @module
  */
 import { Bytes, Hex } from 'ox'
+import {
+  type ActorRefFrom,
+  createActor,
+  fromCallback,
+  type SnapshotFrom,
+  setup,
+} from 'xstate'
 import type * as Accounts from '../Accounts.js'
 import { RedirectUriRequiredError, SupersededError } from '../Accounts.js'
 import * as Callback from '../internal/Callback.js'
@@ -150,6 +157,12 @@ export function redirect(options: redirect.Options = {}) {
   // The number of sign-outs of each instance, so a sign-in removes the flag only when no sign-out
   // started since it read the flag.
   const signOuts = new WeakMap<Plugin.Context['config'], number>()
+  // The latest sign-in of each instance that leaves the page, which a sign-in of the same request
+  // joins while the page still takes clicks.
+  const leaving = new WeakMap<
+    Plugin.Context['config'],
+    { actor: machines.leave.Actor; promise: Promise<undefined> }
+  >()
   // The email that each instance wrote last, so a refresh of the same user's session writes nothing.
   const hinted = new WeakMap<Plugin.Context['config'], string>()
   // The count of each instance's sign-outs in both modes, and its pending write of the email.
@@ -378,11 +391,13 @@ export function redirect(options: redirect.Options = {}) {
         },
         /**
          * Sends the user to Tempo ID's sign-in. Without `open`, the page leaves, and the promise
-         * resolves with `undefined`. If a sign-out runs, such as at a switch of account, the page
-         * leaves only after the sign-out revokes its refresh token. With `open`, it builds the URL,
-         * redeems the callback, sets the instance's session, and returns it. It returns `undefined`
-         * when `open` resolves with no URL, such as for a dismissed browser. The session holds no
-         * Tempo Account. A sign-in with `open` that starts while another of the same parameters is
+         * resolves with `undefined`. A call of the same parameters within a second, such as at a
+         * double click, joins the first, so the page sends one request. A call after a failure, a
+         * stopped navigation, a sign-out, or a return to the page joins none. If a sign-out runs,
+         * such as at a switch of account, the page leaves only after the sign-out revokes its
+         * refresh token. With `open`, it builds the URL, redeems the callback, sets the instance's
+         * session, and returns it. It returns `undefined` when `open` resolves with no URL, such as
+         * for a dismissed browser. The session holds no Tempo Account. A sign-in with `open` that starts while another of the same parameters is
          * pending, such as at a double tap, joins it, so the browser opens once. One after a
          * sign-out or a `switchChain` joins none, nor does one with other parameters, such as a
          * new `challenge`, or with a function as `accessKey`. With `open`, each interactive call
@@ -515,7 +530,7 @@ export function redirect(options: redirect.Options = {}) {
           // with `prompt=login` or on the new chain. Some `open` functions never settle when the
           // user closes the browser, so a sign-in joins only within `joinInterval` of the pending
           // one's call, before the browser covers the app.
-          if (!open) return signIn_(parameters)
+          if (!open) return leave(parameters)
           // One copy, so the snapshot, the request and a later check read each value of the caller's
           // object once, and a later change of it never changes the request. An object other than a
           // plain one gets no snapshot, so it stays as it is.
@@ -646,6 +661,64 @@ export function redirect(options: redirect.Options = {}) {
             return start()
           })
         },
+      }
+
+      /**
+       * Starts a sign-in that leaves the page, or joins one of the same request that started within
+       * `joinInterval`. The page takes clicks until Tempo ID responds, so a second click would
+       * cancel the first navigation and send the request again.
+       */
+      async function leave(parameters: redirect.signIn.Parameters) {
+        // An object other than a plain one gets no snapshot, so it stays as it is, and joins none.
+        const prototype = Object.getPrototypeOf(parameters)
+        if (prototype !== Object.prototype && prototype !== null)
+          return signIn_(parameters)
+        // One copy, so the snapshot and the request read each value of the caller's object once.
+        const copy = { ...parameters }
+        // A silent sign-in keeps a mark of its own in the tab, and outside a page, a sign-in refuses.
+        if (copy.prompt === 'none' || typeof document === 'undefined')
+          return signIn_(copy)
+        const { chainId, clientId, redirectUri, resource, scope, url } =
+          context.config
+        const request = snapshotOf(copy, {
+          chainId,
+          clientId,
+          redirectUri,
+          resource,
+          scope,
+          signOuts: context.session.signOutVersion?.(),
+          url,
+        })
+        const current = leaving.get(context.config)
+        if (current && machines.joins(current.actor.getSnapshot(), { request }))
+          return current.promise
+
+        const promise = signIn_(copy).then(() => undefined)
+        const actor = createActor(
+          machines.leave.provide({
+            actors: {
+              page: fromCallback<machines.leave.Event>((args) => {
+                const stay = () => args.sendBack({ type: 'page.stay' })
+                // The page returned from the back-forward cache.
+                globalThis.addEventListener?.('pageshow', stay)
+                // The user stopped the navigation. A browser without the Navigation API reports none.
+                globalThis.navigation?.addEventListener('navigateerror', stay)
+                return () => {
+                  globalThis.removeEventListener?.('pageshow', stay)
+                  globalThis.navigation?.removeEventListener(
+                    'navigateerror',
+                    stay,
+                  )
+                }
+              }),
+            },
+          }),
+          { input: { request } },
+        ).start()
+        leaving.set(context.config, { actor, promise })
+        // The caller handles the failure of its own promise.
+        void promise.catch(() => actor.send({ type: 'signIn.fail' }))
+        return promise
       }
 
       async function signIn_(
@@ -1233,8 +1306,8 @@ const silentInterval = 60 * 60 * 1000
 const silentRetryInterval = 60 * 1000
 
 /**
- * How long after a sign-in with `open` a sign-in of the same parameters joins it, in milliseconds:
- * a second. A double tap lands within it, before the browser covers the app.
+ * How long after a sign-in a sign-in of the same parameters joins it, in milliseconds: a second. A
+ * double tap lands within it, before the browser covers the app or the page leaves.
  */
 const joinInterval = 1000
 
@@ -1520,3 +1593,79 @@ const applied = new WeakSet<object>()
 
 /** Stores that started completing a redirect callback on this page. */
 const completedStores = new WeakSet<object>()
+
+export namespace machines {
+  /**
+   * One sign-in that leaves the page. The page takes clicks until Tempo ID responds, so a second
+   * sign-in of the same request joins this one while it is `leaving`.
+   *
+   * | State     | A sign-in of the same request |
+   * | --------- | ----------------------------- |
+   * | `leaving` | Joins this one.               |
+   * | `settled` | Starts its own.               |
+   */
+  export const leave = setup({
+    actors: {
+      /** Reports that the page stays, until the machine leaves `leaving`. `redirect.ts` provides it. */
+      page: fromCallback<leave.Event>(() => {}),
+    },
+    delays: {
+      /** The time after the start in which a sign-in of the same request joins. */
+      joinInterval,
+    },
+    types: {
+      context: {} as leave.Context,
+      events: {} as leave.Event,
+      input: {} as leave.Input,
+    },
+  }).createMachine({
+    context: (args) => ({ request: args.input.request }),
+    id: 'leave',
+    initial: 'leaving',
+    states: {
+      leaving: {
+        after: { joinInterval: 'settled' },
+        invoke: { src: 'page' },
+        on: { 'page.stay': 'settled', 'signIn.fail': 'settled' },
+      },
+      settled: { type: 'final' },
+    },
+  })
+
+  /** The types of {@link leave}. */
+  export namespace leave {
+    /** The context of the machine. */
+    export type Context = {
+      /**
+       * The snapshot of the sign-in's parameters and of the instance's defaults. `undefined` for a
+       * request that no other sign-in joins, such as one with a function as `accessKey`.
+       */
+      request: string | undefined
+    }
+
+    /** An event of the machine. */
+    export type Event =
+      /** The page returned from the back-forward cache, or the user stopped the navigation. */
+      | { type: 'page.stay' }
+      /** The sign-in failed before the page left. */
+      | { type: 'signIn.fail' }
+
+    /** The input of the machine. */
+    export type Input = Context
+
+    /** A running sign-in that leaves the page. */
+    export type Actor = ActorRefFrom<typeof leave>
+
+    /** A snapshot of the machine. */
+    export type Snapshot = SnapshotFrom<typeof leave>
+  }
+
+  /** Returns whether a sign-in of `options.request` joins the one of `snapshot`. */
+  export function joins(snapshot: leave.Snapshot, options: leave.Input) {
+    if (options.request === undefined) return false
+    return (
+      snapshot.matches('leaving') &&
+      snapshot.context.request === options.request
+    )
+  }
+}

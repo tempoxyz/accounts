@@ -13,6 +13,8 @@ import * as Path from 'node:path'
 import { Base64, PublicKey, Secp256k1 } from 'ox'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
+import { createActor, fromCallback, waitFor } from 'xstate'
+import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
 import type * as Permissions from '../Permissions.js'
@@ -20,6 +22,7 @@ import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { redirect } from './index.js'
+import { machines } from './redirect.js'
 
 describe('redirect', () => {
   test('login answers a signed-out page request with the sign-in of the instance’s Tempo ID, and refuses outside a page without a request', () => {
@@ -3950,3 +3953,120 @@ type Opened = {
   /** The `redirect_uri` of the URL, or `null` without one. */
   redirectUri: string | null
 }
+
+describe('machines.leave', () => {
+  /** Starts the machine, and records the start and the stop of its watch of the page. */
+  function start(options: { joinInterval?: number; request?: string } = {}) {
+    const { joinInterval = 60_000, request = 'a' } = options
+    const effects: string[] = []
+    const actor = createActor(
+      machines.leave.provide({
+        actors: {
+          page: fromCallback<machines.leave.Event>(() => {
+            effects.push('page.start')
+            return () => effects.push('page.stop')
+          }),
+        },
+        delays: { joinInterval },
+      }),
+      { input: { request } },
+    ).start()
+    return { actor, effects }
+  }
+
+  test('settles, and stops the watch of the page, once the page stays or the sign-in fails', () => {
+    const results = (['page.stay', 'signIn.fail'] as const).map((type) => {
+      const { actor, effects } = start()
+      actor.send({ type })
+      return { effects, type, value: actor.getSnapshot().value }
+    })
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "effects": [
+            "page.start",
+            "page.stop",
+          ],
+          "type": "page.stay",
+          "value": "settled",
+        },
+        {
+          "effects": [
+            "page.start",
+            "page.stop",
+          ],
+          "type": "signIn.fail",
+          "value": "settled",
+        },
+      ]
+    `)
+  })
+
+  test('settles, and stops the watch of the page, after the interval', async () => {
+    const { actor, effects } = start({ joinInterval: 0 })
+    const before = actor.getSnapshot().value
+    await waitFor(actor, (snapshot) => snapshot.status === 'done')
+
+    expect(before).toMatchInlineSnapshot(`"leaving"`)
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"settled"`)
+    expect(effects).toMatchInlineSnapshot(`
+      [
+        "page.start",
+        "page.stop",
+      ]
+    `)
+  })
+
+  test('reaches every state along its shortest paths, and joins only while the page leaves', () => {
+    const events = {
+      'page.stay': { type: 'page.stay' },
+      'signIn.fail': { type: 'signIn.fail' },
+    } satisfies Record<machines.leave.Event['type'], machines.leave.Event>
+    const paths = getShortestPaths(machines.leave, {
+      events: Object.values(events),
+      input: { request: 'a' },
+    })
+
+    expect(
+      paths.map(({ state }) => ({
+        handled: Object.values(events).filter((event) => state.can(event))
+          .length,
+        joins: machines.joins(state, { request: 'a' }),
+        value: state.value,
+      })),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "handled": 2,
+          "joins": true,
+          "value": "leaving",
+        },
+        {
+          "handled": 0,
+          "joins": false,
+          "value": "settled",
+        },
+      ]
+    `)
+  })
+
+  test.for([
+    { expected: true, held: 'a', name: 'the same request', request: 'a' },
+    { expected: false, held: 'a', name: 'another request', request: 'b' },
+    {
+      expected: false,
+      held: undefined,
+      name: 'a request that no sign-in joins',
+      request: undefined,
+    },
+  ])('joins: $name', (row) => {
+    const actor = createActor(machines.leave, {
+      input: { request: row.held },
+    }).start()
+    const joins = machines.joins(actor.getSnapshot(), { request: row.request })
+    actor.stop()
+
+    expect(joins).toBe(row.expected)
+  })
+})
