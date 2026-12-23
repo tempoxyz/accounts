@@ -13283,6 +13283,59 @@ describe('session.refresh', () => {
     `)
   }, 20_000)
 
+  test('runs each `session.onSignOut` listener and sends the revocation, when an earlier listener throws', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const events: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch(input) {
+        events.push(new URL(String(input)).pathname)
+        return Promise.resolve(new Response(null))
+      },
+      plugins: [
+        Plugin.from({
+          actions(context) {
+            context.session.onSignOut(() => {
+              events.push('first')
+              throw new Error('The listener failed.')
+            })
+            context.session.onSignOut(() => void events.push('second'))
+            return {}
+          },
+          id: 'probe',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    await accounts.signOut()
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "first",
+        "second",
+        "/oauth2/revoke",
+      ]
+    `)
+  })
+
   test("runs `afterSignOut` in an instance whose refresh another instance's sign-out overtakes, and returns no session", async () => {
     const store = Store.memory()
     await store.setItem(

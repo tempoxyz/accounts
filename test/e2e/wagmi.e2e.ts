@@ -2,7 +2,7 @@
  * Tests the wagmi page of the web test app: a wagmi app whose wallet is Tempo ID. The cases cover
  * the `tempoId` connector, which signs in through the dialog at wagmi's `connect`, the reads of the
  * chain before the deposit page of an unfunded transfer, a transfer with the hook of `wagmi/tempo`, a batch of transfers above the limit, a message that the access key signs, the connection after a reload, the
- * disconnection, a dialog that the user closes, a switch to a second chain of the config, and the
+ * disconnection, also while the dialog of a higher limit shows, a dialog that the user closes, a switch to a second chain of the config, and the
  * config of the `wagmi` plugin over the app's own instance, also its stored connection after a reload.
  * @module
  */
@@ -454,6 +454,55 @@ test.describe('wagmi', () => {
           value: null,
         })
         await capture('disconnected after a reload')
+      })
+    })
+
+    test('closes the dialog of a transfer above the limit at a disconnection, and rejects the transfer with no approval', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      await connect(page, { capture, code, email })
+
+      await test.step('opens the dialog of a higher limit for a transfer above the limit', async () => {
+        await Playwright.submit(page, {
+          amount: '150',
+          to: privateKeyToAddress(generatePrivateKey()),
+        })
+        await Playwright.dialog(page)
+        await capture('dialog')
+      })
+
+      await test.step('disconnects, which closes the dialog and rejects the transfer', async () => {
+        const requests: string[] = []
+        page.on('request', (request) => {
+          const url = new URL(request.url())
+          if (
+            url.origin === new URL(TempoId.url).origin &&
+            request.method() === 'POST'
+          )
+            requests.push(`POST ${url.pathname}`)
+        })
+        // The open dialog makes the page inert, so the page's own script clicks the control.
+        await page
+          .getByRole('button', { exact: true, name: 'Disconnect' })
+          .evaluate((button: HTMLButtonElement) => button.click())
+
+        expect(
+          await Playwright.outcome(page, { name: 'Send OUSD' }),
+        ).toMatchObject({
+          state: 'rejected',
+          value: { name: 'Accounts.SignedOutError' },
+        })
+        await Playwright.uncovered(page)
+        await expect(status(page)).toHaveText('disconnected')
+        expect(await Playwright.run(page, { name: 'Session' })).toEqual({
+          state: 'fulfilled',
+          value: null,
+        })
+        expect(requests).toEqual(['POST /oauth2/revoke'])
+        await capture('disconnected')
       })
     })
 

@@ -43,6 +43,7 @@ import * as Accounts from '../Accounts.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as TempoAccount from '../internal/TempoAccount.js'
+import * as ViemSettings from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -633,6 +634,176 @@ describe('viem', () => {
       }
     `)
   })
+
+  test('rejects a retry with SignedOutError at a sign-out while its device grant waits for the approval, before the revocation has an answer, also beside a plugin whose hook rejects, for a client that another plugin builds, and while a sign-out with `everywhere` waits for the first', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    const revocations: Http.ServerResponse[] = []
+    const tempoId = Http.createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        if (request.url === '/device/code') {
+          response.writeHead(200, { 'Content-Type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              device_code: 'device-code',
+              expires_in: 600,
+              interval: 1,
+              user_code: 'ABCD-EFGH',
+              verification_uri: `${url}/device`,
+            }),
+          )
+          return
+        }
+        if (request.url === '/oauth2/token') {
+          response.writeHead(400, { 'Content-Type': 'application/json' })
+          response.end(JSON.stringify({ error: 'authorization_pending' }))
+          return
+        }
+        if (request.url === '/oauth2/revoke') {
+          revocations.push(response)
+          // Only the first revocation stays without an answer. A later sign-out sends it again.
+          if (revocations.length > 1) response.destroy()
+          return
+        }
+        response.writeHead(404)
+        response.end()
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+    // The node refuses each transaction for the access key's spent limit.
+    const transport = custom({
+      request(args: { method: string }) {
+        if (args.method === 'eth_chainId') return Promise.resolve('0xa5bf')
+        return Promise.reject(
+          Object.assign(
+            new Error(
+              'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+            ),
+            { code: 3, data: '0x8a9e71ea' },
+          ),
+        )
+      },
+    })
+
+    /** Signs out of an instance with `plugins` while its transfer waits for the approval. */
+    async function interrupt(
+      plugins: readonly Plugin.Option[],
+      options: { clientId?: string; everywhere?: boolean } = {},
+    ) {
+      const { clientId = 'cli:acme-example', everywhere = false } = options
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify([url, clientId, 42431])}`,
+        {
+          state: {
+            session: Session.from({
+              accessKey: createAccessKey({
+                chainId: 42431,
+                limits: [{ limit: 10_000_000n, token }],
+                owner: Secp256k1.randomPrivateKey(),
+              }),
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const codes: string[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId,
+        plugins: [
+          device({ onCode: (code) => void codes.push(code.userCode) }),
+          ...plugins,
+        ],
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      const sent = (accounts as unknown as { viem: viem.Namespace }).viem
+        .sendTransactionSync({
+          ...Actions.token.transfer.call({
+            amount: 20_000_000n,
+            to: '0x00000000000000000000000000000000000000b0',
+            token,
+          }),
+          feeToken: token,
+        })
+        .catch((reason: unknown) => reason)
+      await expect.poll(() => codes, { timeout: 5_000 }).toEqual(['ABCD-EFGH'])
+      revocations.length = 0
+      const signedOut = accounts.signOut().catch((reason: unknown) => reason)
+      const later = everywhere
+        ? accounts.signOut({ everywhere }).catch((reason: unknown) => reason)
+        : undefined
+      const transaction = await sent
+      await expect.poll(() => revocations.length).toBe(1)
+      revocations[0]!.destroy()
+      await later
+
+      return { signOut: await signedOut, transaction }
+    }
+
+    expect({
+      default: await interrupt([viem({ transport })]),
+      nested: await interrupt([
+        Plugin.from({
+          extend(instance: Accounts.Accounts, context: Plugin.Context) {
+            const client = viem({ transport }).actions!(
+              context,
+            ) as viem.Namespace & {
+              [ViemSettings.attach]: (instance: Accounts.Accounts) => void
+            }
+            client[ViemSettings.attach](instance)
+            return { viem: client }
+          },
+          id: 'nested',
+        }),
+      ]),
+      rejecting: await interrupt([
+        Plugin.from({
+          hooks: {
+            beforeSignOut: () => Promise.reject(new Error('hook refused')),
+          },
+          id: 'rejecting',
+        }),
+        viem({ transport }),
+      ]),
+      waiting: await interrupt([viem({ transport })], {
+        clientId: 'example',
+        everywhere: true,
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "default": {
+          "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+          "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        },
+        "nested": {
+          "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+          "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        },
+        "rejecting": {
+          "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+          "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        },
+        "waiting": {
+          "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+          "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        },
+      }
+    `)
+  }, 20_000)
 
   test('starts the device funding retry with the reverted required balance when the RPC balance read fails', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const
