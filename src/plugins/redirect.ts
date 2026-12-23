@@ -668,28 +668,32 @@ export function redirect(options: redirect.Options = {}) {
        * `joinInterval`. The page takes clicks until Tempo ID responds, so a second click would
        * cancel the first navigation and send the request again.
        */
-      function leave(parameters: redirect.signIn.Parameters) {
-        // A silent sign-in keeps a mark of its own in the tab, and outside a page, a sign-in refuses.
-        if (parameters.prompt === 'none' || typeof document === 'undefined')
+      async function leave(parameters: redirect.signIn.Parameters) {
+        // An object other than a plain one gets no snapshot, so it stays as it is, and joins none.
+        const prototype = Object.getPrototypeOf(parameters)
+        if (prototype !== Object.prototype && prototype !== null)
           return signIn_(parameters)
-        const { chainId, clientId, redirectUri, resource, url } = context.config
-        const request = snapshotOf(parameters, {
+        // One copy, so the snapshot and the request read each value of the caller's object once.
+        const copy = { ...parameters }
+        // A silent sign-in keeps a mark of its own in the tab, and outside a page, a sign-in refuses.
+        if (copy.prompt === 'none' || typeof document === 'undefined')
+          return signIn_(copy)
+        const { chainId, clientId, redirectUri, resource, scope, url } =
+          context.config
+        const request = snapshotOf(copy, {
           chainId,
           clientId,
           redirectUri,
           resource,
-          signOuts: hintOuts.get(context.config) ?? 0,
+          scope,
+          signOuts: context.session.signOutVersion?.(),
           url,
         })
         const current = leaving.get(context.config)
         if (current && machines.joins(current.actor.getSnapshot(), { request }))
           return current.promise
 
-        // A snapshot holds only plain values, so a copy sends the request that the snapshot names,
-        // also if the app changes its object before the sign-in reads it.
-        const promise = signIn_(
-          request === undefined ? parameters : structuredClone(parameters),
-        ).then(() => undefined)
+        const promise = signIn_(copy).then(() => undefined)
         const actor = createActor(
           machines.leave.provide({
             actors: {
