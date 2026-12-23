@@ -476,6 +476,20 @@ function closedError(error: unknown) {
       cause: error,
       name: 'AbortError',
     })
+  return pendingError(error)
+}
+
+/**
+ * Returns the `AbortError` of a ceremony that the browser refused while another ceremony of the page
+ * is pending, or `undefined` for any other error. It holds `error` as its `cause`.
+ */
+export function pendingError(error: unknown) {
+  const cause = (
+    error as
+      | { cause?: { message?: unknown; name?: unknown } | undefined }
+      | undefined
+  )?.cause
+  const name = cause?.name
   // The browser runs one ceremony at a time. Chromium refuses another with an `OperationError`, and
   // earlier releases with an `InvalidStateError`, whose message names the pending request. The
   // pending prompt continues, so the app ignores the refusal as it ignores a closed prompt.

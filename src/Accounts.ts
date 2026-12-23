@@ -945,6 +945,9 @@ export type Accounts<
      * @throws {RequestError} With `server_error` and status 0, when the check of the browser's
      *   Tempo ID session or the authorization receives no response, such as offline, or the check
      *   receives none within 10 seconds. The session stays as it was. Authorize again.
+     * @throws {Error} Named `AbortError`, when a call with `passkey: true` meets another passkey
+     *   prompt of the page that is pending, such as at a second click. That prompt continues, and
+     *   the session does not change.
      *
      * @example
      * ```ts
