@@ -118,6 +118,47 @@ describe('closed', () => {
   })
 })
 
+describe('pendingStep', () => {
+  test('returns an `AbortError` for a prompt that the browser refuses while another is pending, and the error of a closed prompt or a failed request', () => {
+    const refused = new Error('The ceremony failed.', {
+      cause: new DOMException(
+        'A request is already pending.',
+        'OperationError',
+      ),
+    })
+    const closed = new Error('The ceremony failed.', {
+      cause: new DOMException(
+        'The operation was not allowed.',
+        'NotAllowedError',
+      ),
+    })
+    const name = (cause: Error, reason?: 'webauthn_required') =>
+      (
+        Headless.pendingStep(
+          new RequestError({
+            cause,
+            code: 'server_error',
+            message: 'The step failed.',
+            reason,
+            status: reason ? 401 : 0,
+          }),
+        ) as Error
+      ).name
+
+    expect({
+      closed: name(closed, 'webauthn_required'),
+      pending: name(refused, 'webauthn_required'),
+      request: name(refused),
+    }).toMatchInlineSnapshot(`
+      {
+        "closed": "Accounts.RequestError",
+        "pending": "AbortError",
+        "request": "Accounts.RequestError",
+      }
+    `)
+  })
+})
+
 describe('closedStep', () => {
   const closed = new RequestError({
     cause: new Error('The ceremony failed.', {
