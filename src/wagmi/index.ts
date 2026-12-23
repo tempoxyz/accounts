@@ -2559,7 +2559,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             cause instanceof Error
               ? cause
               : new Error('The restore of the session failed.', { cause })
-          const error = isRejection(refusal)
+          // A restore shows no prompt, so its `AbortError`, such as an aborted transaction of the
+          // store, is no user's close.
+          const error = Callback.denied(refusal)
             ? new UserRejectedRequestError(refusal)
             : refusal
           if (!emitted.has(refusal)) {

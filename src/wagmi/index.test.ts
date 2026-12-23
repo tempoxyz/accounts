@@ -4230,7 +4230,7 @@ describe('tempoId', () => {
     `)
   })
 
-  test('emits the refusal of a restore as one `error` for concurrent `isAuthorized` calls, and as an `Error` for a value that is none', async () => {
+  test('emits the refusal of a restore as one `error` for concurrent `isAuthorized` calls, as an `Error` for a value that is none, and as itself for an `AbortError` of the store', async () => {
     const refused = async (reason: unknown, count: number) => {
       let reads = 0
       let reject: ((reason: unknown) => void) | undefined
@@ -4264,7 +4264,7 @@ describe('tempoId', () => {
       const errors: unknown[] = []
       connector.emitter.on('error', ({ error }) => {
         errors.push({
-          cause: error.cause === reason,
+          cause: error === reason ? 'none' : error.cause === reason,
           error: error instanceof Error,
           name: error.name,
         })
@@ -4279,6 +4279,10 @@ describe('tempoId', () => {
     }
 
     expect({
+      aborted: await refused(
+        new DOMException('The transaction was aborted.', 'AbortError'),
+        1,
+      ),
       denied: await refused(
         new Accounts.RequestError({
           code: 'access_denied',
@@ -4290,6 +4294,18 @@ describe('tempoId', () => {
       value: await refused('refused', 1),
     }).toMatchInlineSnapshot(`
       {
+        "aborted": {
+          "errors": [
+            {
+              "cause": "none",
+              "error": true,
+              "name": "AbortError",
+            },
+          ],
+          "results": [
+            "rejected",
+          ],
+        },
         "denied": {
           "errors": [
             {
