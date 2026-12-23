@@ -1583,7 +1583,7 @@ describe('Store.redis', () => {
       await end.promise
       calls.push('first ended')
     })
-    // The first renewal, after 10 seconds, finds the lock gone, before the lease of 30 seconds ends.
+    // The first renewal, after 5 seconds, finds the lock gone, before the lease of 15 seconds ends.
     const second = await (async () => {
       try {
         return await store.lock!(
@@ -1842,7 +1842,7 @@ describe('Store.redis', () => {
 })
 
 describe('machines.renewal', () => {
-  test('renews the lease nine times, so it ends 120 seconds after the hold starts, then lets it lapse', async () => {
+  test('renews the lease 21 times, so it ends 120 seconds after the hold starts, then lets it lapse', async () => {
     const renews: number[] = []
     const actor = createActor(
       Redis.machines.renewal.provide({
@@ -1851,7 +1851,7 @@ describe('machines.renewal', () => {
             renews.push(args.context.renewals)
           },
         },
-        // A short interval runs the nine renewals at once, in the order of the real timers.
+        // A short interval runs the 21 renewals at once, in the order of the real timers.
         delays: { renewalInterval: 1 },
       }),
     ).start()
@@ -1864,7 +1864,7 @@ describe('machines.renewal', () => {
     expect({ renewals: lapsing.context.renewals, renews })
       .toMatchInlineSnapshot(`
       {
-        "renewals": 9,
+        "renewals": 21,
         "renews": [
           1,
           2,
@@ -1875,6 +1875,18 @@ describe('machines.renewal', () => {
           7,
           8,
           9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
         ],
       }
     `)

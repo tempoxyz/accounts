@@ -11,6 +11,7 @@ import postgres from 'postgres'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
+import * as InternalSession from '../internal/Session.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -1486,6 +1487,85 @@ describe('Store.postgres', () => {
       }
     `)
   })
+
+  test('behavior: a replica keeps the session of a replica that crashed after its refresh rotated the token', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    // The first replica reaches no database once Tempo ID answers its refresh, as after a crash, so
+    // it neither saves the new tokens nor releases the lock.
+    let crashed = false
+    const replica = (options: { crashes: boolean }) =>
+      Postgres.create({
+        async query(text, values) {
+          if (options.crashes && crashed) throw new Error('connection lost')
+          return await database.query(text, [...values])
+        },
+      })
+    const second = replica({ crashes: false })
+    await second.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() - 1_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // As Tempo ID, the endpoint returns the same tokens for a rotated token for 30 seconds, and
+    // refuses it later.
+    const sends: number[] = []
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        fetch: (() => {
+          sends.push(Date.now())
+          if (sends.at(-1)! - sends[0]! >= 30_000)
+            return Promise.resolve(
+              Response.json({ error: 'invalid_grant' }, { status: 400 }),
+            )
+          crashed = true
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token-new',
+              expires_in: 300,
+              refresh_token: 'refresh-token-new',
+              token_type: 'Bearer',
+            }),
+          )
+        }) as typeof globalThis.fetch,
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+
+    const first = await create(replica({ crashes: true }))
+      .session.accessToken()
+      .catch((error: Error) => error.message)
+    const accounts = create(second)
+    const token = await accounts.session
+      .accessToken()
+      .catch((error: Error) => error.name)
+
+    expect({
+      first,
+      refreshToken: (await accounts.session.get())?.refreshToken,
+      // A later send races the end of the 30 seconds, and a refusal then ends the session.
+      replayed: sends.at(-1)! - sends[0]! < InternalSession.replayWindow,
+      token,
+    }).toMatchInlineSnapshot(`
+      {
+        "first": "connection lost",
+        "refreshToken": "refresh-token-new",
+        "replayed": true,
+        "token": "access-token-new",
+      }
+    `)
+  }, 60_000)
 
   test('behavior: the check of a hold passes while the hold keeps its lease, and throws once another replica took it', async () => {
     const database = new PGlite()

@@ -22,12 +22,14 @@ import type * as Store from '../Store.js'
  * milliseconds, so a fraction rounds up. The store sends `GET`, `SET`, and `DEL` with each key as it
  * is, such as `tempo-id:session:<id>`. `takeItem` reads and deletes with one `GETDEL`, so replicas
  * that share the database take each value once. `lock` holds the key `<key>:lock` with a lease of
- * 30 seconds, set to a token of the hold with `SET` and `NX`, renews the lease each 10 seconds
+ * 15 seconds, set to a token of the hold with `SET` and `NX`, renews the lease each 5 seconds
  * while the hold runs, until the lease ends 120 seconds after the hold starts, and releases it with
  * an `EVAL` that deletes only that token. The holds of a key on the stores of one `client` wait in
  * memory, so each sends one `SET`, and only a hold that waits for another process sends one each 10
  * milliseconds. If an attempt gets no answer within 1 second, the next hold sends its own. A
- * crashed holder's lock expires within 30 seconds, and a hung holder's at about 120 seconds.
+ * crashed holder's lock expires within 15 seconds, and a hung holder's at about 120 seconds. If the
+ * holder crashed after its refresh rotated the token, the next refresh thus still receives the new
+ * tokens, which Tempo ID returns again for 30 seconds.
  * `update` reads with `GET` and writes with an `EVAL` that sets
  * the key only if it still holds the value read and no `lock` holds the key, and reads again otherwise. On
  * Redis Cluster, where the key and its lock occupy two hash slots, `update` writes under `lock`,
@@ -413,9 +415,11 @@ const attemptLease = 1_000
 
 /**
  * Milliseconds that a `lock` holds without a renewal, so the lock of a crashed holder expires. A
- * holder renews it each third of the lease while its `fn` runs.
+ * holder renews it each third of the lease while its `fn` runs. The lease is shorter than
+ * `replayWindow` in `Session.ts`, so a refresh that waited for the lock of a crashed holder still
+ * recovers the tokens of the holder's rotation.
  */
-const lease = 30_000
+const lease = 15_000
 
 /**
  * Milliseconds after the start of a hold past which no renewal extends its lease, so a hold whose
@@ -478,8 +482,8 @@ export declare namespace create {
 export namespace machines {
   /**
    * The machine of the renewals of one hold of `lock`. In `renewing`, each `renewalInterval` renews
-   * the lease while the renewed lease ends within `holdLimit` of the start of the hold. The ninth
-   * renewal, at 90 seconds, extends the lease to 120 seconds, so a hold whose `fn` never settles
+   * the lease while the renewed lease ends within `holdLimit` of the start of the hold. The 21st
+   * renewal, at 105 seconds, extends the lease to 120 seconds, so a hold whose `fn` never settles
    * frees the lock at about 120 seconds.
    *
    * | State      | Meaning                                                            |

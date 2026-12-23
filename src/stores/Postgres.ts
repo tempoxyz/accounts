@@ -35,14 +35,16 @@ class LockLostError extends Error {
  * `delete … returning`, so replicas that share the table take each value once. `update` writes only
  * if the row still holds the value it read, so replicas that share the table write the logout
  * index of a `sid` without losing each other's sessions, in a read and a write. `lock` holds a
- * row with a 30-second lease on the database's clock, and renews the lease each 10 seconds while the
+ * row with a 15-second lease on the database's clock, and renews the lease each 5 seconds while the
  * hold runs, until the lease ends 120 seconds after the hold starts. So replicas that share the
  * table refresh a session's token once, also when the refresh outlasts the lease. `lock` passes
  * `fn` a check, which reads the lease in one write on the primary, and throws once the hold lost it.
  * `lock` then runs `fn` again under a new hold, up to 3 holds in all, and then rejects with the
  * check's error. A refusal of a refresh token under a hold whose check passes is final while the
  * table holds the refresh's own record of the pending rotation, so the refresh sends no retry. A crashed
- * holder's lock expires within 30 seconds, and a hung holder's at about 120 seconds. The instances on
+ * holder's lock expires within 15 seconds, and a hung holder's at about 120 seconds. If the holder
+ * crashed after its refresh rotated the token, the next refresh thus still receives the new tokens,
+ * which Tempo ID returns again for 30 seconds. The instances on
  * one table hear each other's saved changes in memory through `connect`, also through another store
  * of the same `client`, so a sign-out empties the session of every such instance in the process at
  * once. An instance in another process reads the sign-out from the table at its next refresh.
@@ -397,9 +399,11 @@ export function create(
 
 /**
  * How long a hold of `lock` keeps the lock without a renewal, in milliseconds, unless it releases
- * it first. A holder renews it each third of the lease while its `fn` runs.
+ * it first. A holder renews it each third of the lease while its `fn` runs. The lease is shorter than
+ * `replayWindow` in `Session.ts`, so a refresh that waited for the lock of a crashed holder still
+ * recovers the tokens of the holder's rotation.
  */
-const lease = 30_000
+const lease = 15_000
 
 /**
  * Milliseconds after the start of a hold past which no renewal extends its lease, so a hold whose
