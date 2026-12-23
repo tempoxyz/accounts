@@ -13,7 +13,7 @@ import * as Path from 'node:path'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { AbortController as NativeAbortController } from 'abort-controller'
-import { Address, Base64, P256, Secp256k1 } from 'ox'
+import { Address, Base64, Hex, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
   type BaseError,
@@ -25,6 +25,7 @@ import {
   http,
   multicall3Abi,
 } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
 import * as TempoViem from 'viem/tempo'
 import { Abis, type Account, Actions, Addresses } from 'viem/tempo'
 import { tempo } from 'viem/tempo/chains'
@@ -398,6 +399,187 @@ describe('viem', () => {
           "fulfilled",
         ],
       }
+    `)
+  })
+
+  test('takes an expiring nonce for a transfer that starts while another instance on the origin, such as one of another tab, sends with the same access key, and the protocol nonce once that transfer lands', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const nonceKeys: string[] = []
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const b = sharedInstance({ log, name: 'b', nonceKeys, owner, path })
+    await b.dialog.signIn()
+    // The chain registers the access key, so no later transaction waits for its registration.
+    await b.viem.sendTransactionSync(transaction)
+    const a = sharedInstance({ landed, log, name: 'a', nonceKeys, owner, path })
+    await a.session.get()
+
+    const first = a.viem.sendTransactionSync(transaction)
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    await b.viem.sendTransactionSync(transaction)
+    land()
+    await first
+    await b.viem.sendTransactionSync(transaction)
+    await b.viem.sendTransactionSync(transaction)
+
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "b:protocol",
+        "a:protocol",
+        "b:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "b:protocol",
+        "b:protocol",
+      ]
+    `)
+  })
+
+  test('keeps the claim of the protocol nonce at the end of a transfer of its own nonce key, so another instance on the origin still takes an expiring nonce', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const nonceKeys: string[] = []
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const b = sharedInstance({ log, name: 'b', nonceKeys, owner, path })
+    await b.dialog.signIn()
+    await b.viem.sendTransactionSync(transaction)
+    // The node holds only the receipt of the second transfer. The first one makes the access key
+    // known as registered to the instance, so no later fill waits for a registration.
+    const receipts = [undefined, landed]
+    const a = sharedInstance({
+      get landed() {
+        return receipts.shift()
+      },
+      log,
+      name: 'a',
+      nonceKeys,
+      owner,
+      path,
+    })
+    await a.session.get()
+
+    await a.viem.sendTransactionSync(transaction)
+    const held = a.viem.sendTransactionSync(transaction)
+    await expect
+      .poll(() => log.filter((entry) => entry === 'a:send').length)
+      .toBe(2)
+    await a.viem.sendTransactionSync({ ...transaction, nonceKey: 5n })
+    await b.viem.sendTransactionSync(transaction)
+    land()
+    await held
+
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "b:protocol",
+        "a:protocol",
+        "a:protocol",
+        "a:0x5",
+        "b:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      ]
+    `)
+  })
+
+  test('keeps the protocol nonce while another instance on the origin sends, for a transfer whose `validBefore` is later than an expiring nonce allows, and for one of another chain', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const nonceKeys: string[] = []
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const b = sharedInstance({ log, name: 'b', nonceKeys, owner, path })
+    await b.dialog.signIn()
+    await b.viem.sendTransactionSync(transaction)
+    const c = sharedInstance({
+      chain: 4217,
+      log,
+      name: 'c',
+      nonceKeys,
+      owner,
+      path: Path.join(directory, 'other.json'),
+    })
+    await c.dialog.signIn()
+    await c.viem.sendTransactionSync(transaction)
+    const a = sharedInstance({ landed, log, name: 'a', nonceKeys, owner, path })
+    await a.session.get()
+
+    const first = a.viem.sendTransactionSync(transaction)
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    const now = Math.floor(Date.now() / 1000)
+    await b.viem.sendTransactionSync({ ...transaction, validBefore: now + 60 })
+    await b.viem.sendTransactionSync({
+      ...transaction,
+      validBefore: now + 60 * 60,
+    })
+    await c.viem.sendTransactionSync(transaction)
+    land()
+    await first
+
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "b:protocol",
+        "c:protocol",
+        "a:protocol",
+        "b:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "b:protocol",
+        "c:protocol",
+      ]
+    `)
+  })
+
+  test('claims no protocol nonce for a transfer with a fee payer, so another instance on the origin keeps the protocol nonce', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const nonceKeys: string[] = []
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const b = sharedInstance({ log, name: 'b', nonceKeys, owner, path })
+    await b.dialog.signIn()
+    await b.viem.sendTransactionSync(transaction)
+    const a = sharedInstance({ landed, log, name: 'a', nonceKeys, owner, path })
+    await a.session.get()
+
+    const first = a.viem.sendTransactionSync({
+      ...transaction,
+      feePayer: privateKeyToAccount(Secp256k1.randomPrivateKey()),
+    })
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    await b.viem.sendTransactionSync(transaction)
+    land()
+    await first
+
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "b:protocol",
+        "a:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "b:protocol",
+      ]
     `)
   })
 
@@ -5227,6 +5409,157 @@ describe('members', () => {
   })
 })
 
+describe('machines.claim', () => {
+  test('holds the protocol nonce from a claim until its send ends or a limit passes, and is free once the lock ended', () => {
+    const [initial] = initialTransition(machines.claim)
+
+    const claiming = step(initial, { type: 'claim.start' })
+    const held = step(claiming, { type: 'lock.taken' })
+    const sending = step(held, { type: 'transaction.signed' })
+    const releasing = step(sending, { type: 'send.end' })
+
+    expect(
+      [initial, claiming, held, sending, releasing].map(
+        (snapshot) => snapshot.value,
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        "free",
+        "claiming",
+        "held",
+        "sending",
+        "releasing",
+      ]
+    `)
+    expect(
+      [
+        step(held, { type: 'claim.start' }),
+        step(held, expiries.held),
+        step(sending, { type: 'claim.start' }),
+        step(sending, expiries.sending),
+        step(releasing, { type: 'lock.end' }),
+      ].map((snapshot) => snapshot.value),
+    ).toMatchInlineSnapshot(`
+      [
+        "held",
+        "releasing",
+        "held",
+        "releasing",
+        "free",
+      ]
+    `)
+  })
+
+  test('refuses a claim while another instance holds the lock, frees one whose lock fails, and claims again after both', () => {
+    const [initial] = initialTransition(machines.claim)
+    const claiming = step(initial, { type: 'claim.start' })
+
+    const refused = step(claiming, { type: 'lock.refused' })
+    const failed = step(claiming, { type: 'lock.end' })
+
+    expect(
+      [
+        refused,
+        step(refused, { type: 'claim.start' }),
+        failed,
+        step(failed, { type: 'claim.start' }),
+      ].map((snapshot) => snapshot.value),
+    ).toMatchInlineSnapshot(`
+      [
+        "refused",
+        "claiming",
+        "free",
+        "claiming",
+      ]
+    `)
+  })
+
+  test('reaches every state along its shortest paths, and handles every event type', () => {
+    const snapshots = getShortestPaths(machines.claim, traversal).map(
+      (path) => path.state,
+    )
+
+    const handled = new Set(
+      snapshots.flatMap((snapshot) =>
+        traversal
+          .events(snapshot)
+          .filter((event) => snapshot.can(event))
+          .map((event) => event.type),
+      ),
+    )
+
+    expect([...new Set(snapshots.map((snapshot) => snapshot.value))].sort())
+      .toMatchInlineSnapshot(`
+        [
+          "claiming",
+          "free",
+          "held",
+          "refused",
+          "releasing",
+          "sending",
+        ]
+      `)
+    expect([...handled].sort()).toEqual(Object.keys(events).sort())
+  })
+
+  /** The events of the timers that end a claim, by its state. */
+  const expiries = {
+    held: { type: 'xstate.after.turnLimit.claim.held' },
+    sending: { type: 'xstate.after.sendLimit.claim.sending' },
+  } as const
+
+  /** A machine event, or the event of a timer. */
+  type Step = machines.claim.Event | (typeof expiries)[keyof typeof expiries]
+
+  /** Returns the snapshot after `steps`, in order, from `snapshot`. */
+  function step(snapshot: machines.claim.Snapshot, ...steps: readonly Step[]) {
+    return steps.reduce(
+      (current, event) =>
+        // The timers' events are not in `Event`, which the machine's types name, but the machine
+        // handles them.
+        getNextSnapshot(machines.claim, current, event as machines.claim.Event),
+      snapshot,
+    )
+  }
+
+  /** The events of each type that the runner, the lock, and the timers send from a snapshot. */
+  const events: {
+    [type in Step['type']]: (
+      snapshot: machines.claim.Snapshot,
+    ) => readonly Step[]
+  } = {
+    'claim.start': (snapshot) =>
+      snapshot.matches('claiming') || snapshot.matches('releasing')
+        ? []
+        : [{ type: 'claim.start' }],
+    'lock.end': (snapshot) =>
+      snapshot.matches('free') || snapshot.matches('refused')
+        ? []
+        : [{ type: 'lock.end' }],
+    'lock.refused': (snapshot) =>
+      snapshot.matches('claiming') ? [{ type: 'lock.refused' }] : [],
+    'lock.taken': (snapshot) =>
+      snapshot.matches('claiming') ? [{ type: 'lock.taken' }] : [],
+    'send.end': () => [{ type: 'send.end' }],
+    'transaction.signed': () => [{ type: 'transaction.signed' }],
+    'xstate.after.sendLimit.claim.sending': (snapshot) =>
+      snapshot.matches('sending') ? [expiries.sending] : [],
+    'xstate.after.turnLimit.claim.held': (snapshot) =>
+      snapshot.matches('held') ? [expiries.held] : [],
+  }
+
+  /** The traversal of the machine's graph, keyed by the state. */
+  const traversal = {
+    // The traversal's type names only `Event`, though the machine handles every `Step`.
+    events: (snapshot: machines.claim.Snapshot) =>
+      Object.values(events).flatMap((fn) =>
+        fn(snapshot),
+      ) as readonly machines.claim.Event[],
+    serializeState: (snapshot: machines.claim.Snapshot) =>
+      JSON.stringify(snapshot.value),
+  }
+})
+
 describe('machines.hold', () => {
   test('holds the registration from a fill through its signature until a registration, a failure, or an expiry', () => {
     const [initial] = initialTransition(machines.hold)
@@ -5793,16 +6126,20 @@ const transaction = {
  * holds the receipt until `landed` resolves. Its store records each lock of a registration's hold.
  */
 function sharedInstance(options: {
+  /** The chain of the instance. Defaults to 42431. */
+  chain?: 4217 | 42431 | undefined
   landed?: Promise<void> | undefined
   log: string[]
   name: string
+  /** Receives the nonce key of each fill, or `protocol` for a fill without one. */
+  nonceKeys?: string[] | undefined
   owner: `0x${string}`
   path: string
 }) {
-  const { landed, log, name, owner, path } = options
+  const { chain = 42431, log, name, nonceKeys, owner, path } = options
   const store = File.create(path)
   return Accounts.create({
-    chain: 42431,
+    chain,
     clientId: 'https://app.example.com',
     plugins: [
       dialog({ privateKey: owner }),
@@ -5811,17 +6148,20 @@ function sharedInstance(options: {
         transport: custom({
           async request(args: { method: string; params?: unknown }) {
             const [first] = (args.params ?? []) as readonly unknown[]
-            if (args.method === 'eth_chainId') return '0xa5bf'
+            if (args.method === 'eth_chainId') return Hex.fromNumber(chain)
             if (args.method === 'eth_fillTransaction') {
               const request = first as Record<string, unknown>
               log.push(
                 `${name}:fill:${request.keyAuthorization ? 'authorization' : 'none'}`,
               )
+              nonceKeys?.push(
+                `${name}:${typeof request.nonceKey === 'string' ? request.nonceKey : 'protocol'}`,
+              )
               return {
                 raw: '0x',
                 tx: {
                   ...request,
-                  chainId: '0xa5bf',
+                  chainId: Hex.fromNumber(chain),
                   gas: '0x186a0',
                   maxFeePerGas: '0x3b9aca00',
                   maxPriorityFeePerGas: '0x1',
@@ -5836,7 +6176,7 @@ function sharedInstance(options: {
                 first as TxEnvelopeTempo.Serialized,
               )
               log.push(`${name}:send`)
-              await landed
+              await options.landed
               log.push(`${name}:receipt`)
               const hash = `0x${'11'.repeat(32)}`
               return {

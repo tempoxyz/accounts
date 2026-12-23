@@ -41,6 +41,7 @@ import {
   fromCallback,
   fromPromise,
   type SnapshotFrom,
+  sendTo,
   setup,
   spawnChild,
   stopChild,
@@ -232,7 +233,9 @@ export declare namespace RetryClosedError {
  *
  * A transaction of an access key whose node fills its nonce, and that starts while another
  * transaction of the same account is in flight in the instance, takes an expiring nonce, as Viem's
- * own transactions do within one turn of the event loop. A client of a fixed `session` takes an
+ * own transactions do within one turn of the event loop. Where Web Locks exist, so does one that
+ * attaches no key authorization, and that starts while another tab of the origin prepares or sends
+ * one with the protocol nonce, without a request more. A client of a fixed `session` takes an
  * expiring nonce for each such transaction that attaches no key authorization, since another
  * instance, such as that of another request of a Worker, can send for the session at once.
  * Concurrent requests of a server for one session thus each land, without a request more, once the
@@ -496,8 +499,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // after a refused fill, leaves its entry until it expires.
       const sending = new Map<string, readonly number[]>()
       // The account of each signed transaction of an access key, whose send ends its entry in
-      // `sending`.
-      const senders_signed = new Map<string, string>()
+      // `sending`, and the name of its claim if it takes the protocol nonce, which its send ends too.
+      const senders_signed = new Map<
+        string,
+        { address: string; claim: string | undefined }
+      >()
+      // The claim of each account's protocol nonce among the instances of the origin, by the name
+      // that `claimName` returns, which the instance's transaction that takes that nonce holds until its send settles.
+      const claims = new Map<string, machines.claim.Actor>()
 
       /**
        * Adds a transaction of the account `address` to `sending`, and returns whether another
@@ -523,12 +532,50 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /**
+       * Claims the protocol nonce that `name`, of `claimName`, stands for, and returns whether another instance of
+       * the origin, such as that of another tab, holds it. Instances share no `sending`, and the
+       * node gives the fills of two tabs one protocol nonce, so it refuses the second send. The
+       * claim is a Web Lock that waits for no other holder, so it adds no request. Without Web
+       * Locks, such as on a Worker, no instance claims.
+       */
+      async function claimed(name: string) {
+        const locks = (
+          globalThis.navigator as { locks?: LockManager } | undefined
+        )?.locks
+        if (!locks) return false
+        const actor =
+          claims.get(name) ??
+          createActor(
+            machines.claim.provide({
+              actors: {
+                lock: machines.claiming(locks, name),
+              },
+            }),
+            { clock: Clock.unref },
+          ).start()
+        // The oldest claim goes first, so a long-running backend holds a bounded map. Its actor
+        // still ends its lock.
+        if (!claims.has(name) && claims.size >= registeredLimit)
+          claims.delete(claims.keys().next().value!)
+        claims.set(name, actor)
+        // The lock of the instance's last transaction ends just after its send, so the next
+        // transaction waits for that end, and keeps the protocol nonce.
+        await waitFor(actor, (snapshot) => !snapshot.matches('releasing'))
+        actor.send({ type: 'claim.start' })
+        const snapshot = await waitFor(
+          actor,
+          (snapshot) => !snapshot.matches('claiming'),
+        )
+        return snapshot.matches('refused')
+      }
+
+      /**
        * Returns `chain`, whose preparation of a transaction of an access key takes an expiring
-       * nonce while another transaction of the same account is in flight in the instance, or with
-       * `shared`, for each transaction that attaches no key authorization. Both would otherwise fill
-       * the same protocol nonce, and the node keeps one of them. Viem detects only transactions that
-       * start in one turn of the event loop, and a server's requests start in turns of their own. A
-       * client of a fixed session is `shared`, since another instance, such as that of another
+       * nonce while another transaction of the same account is in flight in the instance. So does each
+       * transaction that attaches no key authorization while another instance of the origin holds the
+       * account's protocol nonce, or with `shared`. Both would otherwise fill the same protocol
+       * nonce, and the node keeps one of them. Viem detects only transactions that start in one turn
+       * of the event loop, and a server's requests start in turns of their own. A client of a fixed session is `shared`, since another instance, such as that of another
        * request or replica, can send for the session at once. A send of `options.account`,
        * the client's own account, that no access key signs rejects with `options.refusal` before
        * the fill, so the node receives no request.
@@ -639,10 +686,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 !parameters?.includes('nonce')
               )
                 return fn(prepared, args)
-              const concurrent = startSend(account.address.toLowerCase())
+              const sender = account.address.toLowerCase()
+              const chainId = prepared.chainId ?? prepared.chain?.id
+              const concurrent = startSend(sender)
               const expiring = await (async () => {
                 if (concurrent) return true
-                if (!shared) return false
+                if (!shared) {
+                  // Viem gives a transaction with a fee payer an expiring nonce of its own.
+                  if (prepared.feePayer) return false
+                  const claim = claimName(sender, chainId ?? chain.id)
+                  if (!(await claimed(claim))) return false
+                  // The node refuses an expiring nonce for a transaction that stays valid longer.
+                  const end = Date.now() / 1000 + expiringLimit
+                  if (Number(prepared.validBefore ?? 0) > end) return false
+                }
                 // A transaction that carries the key authorization keeps the protocol nonce. A
                 // concurrent one of another instance that carries it too then fails at its send,
                 // since the node never includes a second registration of the access key.
@@ -1111,7 +1168,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             // A transaction that is signed but never sent stays, so the oldest goes first.
             if (senders_signed.size >= registeredLimit)
               senders_signed.delete(senders_signed.keys().next().value!)
-            senders_signed.set(signed, account.address.toLowerCase())
+            const address = account.address.toLowerCase()
+            const { nonceKey } = transaction as { nonceKey?: unknown }
+            const claim =
+              (nonceKey === undefined || nonceKey === 0n) &&
+              transaction.chainId !== undefined
+                ? claimName(address, transaction.chainId)
+                : undefined
+            senders_signed.set(signed, { address, claim })
+            if (claim) claims.get(claim)?.send({ type: 'transaction.signed' })
             const { keyAuthorization } = transaction as {
               keyAuthorization?: KeyAuthorization.KeyAuthorization | undefined
             }
@@ -1332,7 +1397,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // The node holds a sent transaction once the send settles, so a later fill reads the
                 // next nonce.
                 .finally(() => {
-                  if (sender) endSend(sender)
+                  if (!sender) return
+                  endSend(sender.address)
+                  if (sender.claim)
+                    claims.get(sender.claim)?.send({ type: 'send.end' })
                 })
                 .catch((error: unknown) => {
                   // Viem sends the transaction of a failed fill, unless the node reverted it, or
@@ -4830,6 +4898,17 @@ const turnLimit = 5_000
  */
 const sendLimit = 30_000
 
+/** How long a transaction of an expiring nonce may stay valid, in seconds, at most. */
+const expiringLimit = 300
+
+/**
+ * Returns the name of the Web Lock that claims the protocol nonce of the account `address` on the
+ * chain `chainId`. Each chain counts a nonce of its own.
+ */
+function claimName(address: string, chainId: number) {
+  return `tempo-id:nonce:${chainId}:${address}`
+}
+
 /**
  * How long a hold waits for the signature of a filled transaction, in milliseconds. A fill that no
  * signature follows, such as a preview of the transaction, then holds the next fill no longer.
@@ -5055,6 +5134,8 @@ declare namespace Prepare {
     chain?: { id: number } | undefined
     /** The chain ID of the request. */
     chainId?: number | undefined
+    /** The fee payer of the transaction, absent when the account pays the fee. */
+    feePayer?: unknown
     /** The key authorization that the transaction carries. Absent before the fill attaches one. */
     keyAuthorization?: unknown
     /** The nonce of the request, absent when the node fills it. */
@@ -5063,6 +5144,8 @@ declare namespace Prepare {
     nonceKey?: unknown
     /** The fields that the preparation fills. */
     parameters?: readonly string[] | undefined
+    /** The Unix seconds until which the transaction is valid, absent for no end. */
+    validBefore?: bigint | number | undefined
   }
 
   /** The arguments of the preparation hook of a chain. */
@@ -5346,6 +5429,138 @@ declare namespace reverted_limit {
 
 /** The state machines that this module runs. */
 export namespace machines {
+  /**
+   * The machine of an instance's claim of one account's protocol nonce, among the instances of the
+   * origin. The transaction that takes the nonce holds the claim until its send settles, and at most
+   * {@link sendLimit}. One that no signature follows, such as after a refused fill, holds it for at
+   * most {@link turnLimit}. The `lock` actor asks for the lock in `claiming`, and holds it in `held`
+   * and `sending`.
+   *
+   * | State       | The protocol nonce                                                          |
+   * | ----------- | --------------------------------------------------------------------------- |
+   * | `claiming`  | Asked for by a transaction of the instance                                  |
+   * | `free`      | Claimed by no transaction of the instance, or by one whose lock failed       |
+   * | `held`      | Held by a transaction in preparation, so other instances leave it            |
+   * | `refused`   | Held by another instance at the last claim, so the transaction leaves it     |
+   * | `releasing` | Given up, until the lock ends                                               |
+   * | `sending`   | Held by a signed transaction, until its send settles                        |
+   */
+  export const claim = setup({
+    actions: {
+      /** Tells `lock` to end the lock. It reports the end with `lock.end`. */
+      end: sendTo('lock', { type: 'release' }),
+      /** Starts `lock`, which asks for the lock. */
+      lock: spawnChild('lock', { id: 'lock' }),
+      /** Stops `lock`. */
+      stop: stopChild('lock'),
+    },
+    actors: {
+      /** Asks for the lock and holds it. The runner provides it with `claiming`. */
+      lock: fromCallback<EventObject>(() => {}),
+    },
+    delays: { sendLimit, turnLimit },
+    types: { events: {} as claim.Event },
+  }).createMachine({
+    id: 'claim',
+    initial: 'free',
+    states: {
+      claiming: {
+        entry: 'lock',
+        on: {
+          'lock.end': { target: 'free' },
+          'lock.refused': { target: 'refused' },
+          'lock.taken': { target: 'held' },
+        },
+      },
+      free: {
+        entry: 'stop',
+        on: { 'claim.start': { target: 'claiming' } },
+      },
+      held: {
+        after: { turnLimit: { target: 'releasing' } },
+        on: {
+          // The instance counts no transaction in flight, so the next one takes over the claim.
+          'claim.start': { reenter: true, target: 'held' },
+          'lock.end': { target: 'free' },
+          'transaction.signed': { target: 'sending' },
+        },
+      },
+      refused: {
+        entry: 'stop',
+        on: { 'claim.start': { target: 'claiming' } },
+      },
+      releasing: {
+        entry: 'end',
+        on: { 'lock.end': { target: 'free' } },
+      },
+      sending: {
+        after: { sendLimit: { target: 'releasing' } },
+        on: {
+          'claim.start': { target: 'held' },
+          'lock.end': { target: 'free' },
+          'send.end': { target: 'releasing' },
+        },
+      },
+    },
+  })
+
+  export declare namespace claim {
+    /** An event of a claim. */
+    type Event =
+      | {
+          /** A transaction of the instance asks for the protocol nonce. */
+          type: 'claim.start'
+        }
+      | {
+          /** The lock ended, or the request for it failed. */
+          type: 'lock.end'
+        }
+      | {
+          /** Another instance holds the lock. */
+          type: 'lock.refused'
+        }
+      | {
+          /** The instance holds the lock. */
+          type: 'lock.taken'
+        }
+      | {
+          /** The send of a transaction with the protocol nonce settled. */
+          type: 'send.end'
+        }
+      | {
+          /** The access key signed a transaction with the protocol nonce. */
+          type: 'transaction.signed'
+        }
+
+    /** A running machine. */
+    type Actor = ActorRefFrom<typeof claim>
+
+    /** A snapshot of the machine. */
+    type Snapshot = SnapshotFrom<typeof claim>
+  }
+
+  /**
+   * Returns the actor that asks `locks` for the lock `name` for a claim, without a wait for another
+   * holder. It holds the lock until it receives an event or stops.
+   */
+  export function claiming(locks: LockManager, name: string) {
+    return fromCallback<EventObject>((args) => {
+      let release = () => {}
+      const released = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      args.receive(() => release())
+      const end = () => args.sendBack({ type: 'lock.end' })
+      locks
+        .request(name, { ifAvailable: true }, async (lock) => {
+          args.sendBack({ type: lock ? 'lock.taken' : 'lock.refused' })
+          if (lock) await released
+        })
+        .then(end, end)
+      return () => release()
+    })
+  }
+
   /**
    * The machine of the hold of one registration, which one transaction whose fill carries its
    * authorization takes at a time. The hold lasts while that transaction can still register the
