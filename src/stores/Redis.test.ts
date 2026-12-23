@@ -1342,7 +1342,7 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
-  test('behavior: instances on two stores of one client wait for the refresh lock in memory, so each takes it with one attempt', async () => {
+  test('behavior: the holds of a key on three stores of one client wait in memory, so each sends one attempt', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
       .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
@@ -1351,54 +1351,43 @@ describe('Store.redis', () => {
       host: container.getHost(),
       port: container.getMappedPort(6379),
     })
-    // Each attempt to take a lock, a `SET` with `NX`.
-    let attempts = 0
-    const client = {
-      sendCommand: (args: string[]) => {
-        if (args[0] === 'SET' && args.includes('NX')) attempts++
+    // The attempts of each client to take the lock, a `SET` with `NX`.
+    const attempts = { client: 0, replica: 0 }
+    const create = (name: keyof typeof attempts): Redis.create.Client => ({
+      sendCommand(args) {
+        if (args[0] === 'SET' && args.includes('NX')) attempts[name] += 1
         return ioredis.call(...(args as [string, ...string[]]))
       },
-    }
-    // `fetch` records each request, and answers the refresh with new tokens after 300 milliseconds.
-    const requests: string[] = []
-    const accounts = Accounts.create({
-      clientId: 'https://app.example.com',
-      async fetch(input, init) {
-        const token = new URLSearchParams(String(init?.body)).get(
-          'refresh_token',
-        )
-        requests.push(`${new URL(String(input)).pathname} ${token}`)
-        await new Promise((resolve) => setTimeout(resolve, 300))
-        return Response.json({
-          access_token: 'access-token-1',
-          expires_in: 3600,
-          refresh_token: 'refresh-token-1',
-          token_type: 'Bearer',
-        })
-      },
-      url: 'http://127.0.0.1:9',
     })
-    // Three instances, each on its own store of the client, such as a store that each request of
-    // one process creates.
-    const instances = Array.from({ length: 3 }, () =>
-      BackendSessions.create(accounts.config, {
-        shared: true,
-        store: Redis.create(client),
-      }),
-    )
-    const { id } = await instances[0]!.save({
-      session: Session.from({
-        accessToken: 'access-token',
-        expiresAt: Date.now() - 1000,
-        refreshToken: 'refresh-token',
-        user: { email: 'user@example.com', id: 'user_1' },
-      }),
-    })
+    const client = create('client')
+    const stores = [client, client, client].map((entry) => Redis.create(entry))
+    const replica = Redis.create(create('replica'))
+    const waiting: number[] = []
 
-    const sessions = await (async () => {
+    const results = await (async () => {
       try {
         return await Promise.all(
-          instances.map((instance) => instance.get({ id })),
+          stores.map((store, index) =>
+            store.lock!('key', async () => {
+              if (index > 0) return index
+              // Another replica polls for the held lock, while the other stores send no attempt.
+              const controller = new AbortController()
+              const wait = replica.lock!(
+                'key',
+                () => Promise.resolve('taken'),
+                {
+                  signal: controller.signal,
+                },
+              ).catch(() => 'gave up')
+              await expect
+                .poll(() => attempts.replica)
+                .toBeGreaterThanOrEqual(5)
+              controller.abort()
+              await wait
+              waiting.push(attempts.client)
+              return index
+            }),
+          ),
         )
       } finally {
         ioredis.disconnect()
@@ -1407,21 +1396,19 @@ describe('Store.redis', () => {
     })()
 
     expect({
-      accessTokens: sessions.map((session) =>
-        session?.method === 'tempo-id' ? session.accessToken : undefined,
-      ),
-      attempts,
-      requests,
+      attempts: attempts.client,
+      results,
+      waiting,
     }).toMatchInlineSnapshot(`
       {
-        "accessTokens": [
-          "access-token-1",
-          "access-token-1",
-          "access-token-1",
-        ],
         "attempts": 3,
-        "requests": [
-          "/oauth2/token refresh-token",
+        "results": [
+          0,
+          1,
+          2,
+        ],
+        "waiting": [
+          1,
         ],
       }
     `)
