@@ -1418,8 +1418,10 @@ export type Accounts<
        *
        * A call from a function `reauthorize` or a plugin's `restore` hook waits for no
        * authorization, since that authorization waits for it. The instance cannot tell such a call
-       * from another one. While the callback runs, every call waits only for the authorizations
-       * that the callback starts, such as `authorize`, and throws {@link SignedOutError} otherwise.
+       * from another one that starts while the callback runs. Every such call waits only for the
+       * authorizations that the callback starts, such as `authorize`, and throws
+       * {@link SignedOutError} otherwise. A call that starts before the callback waits for the
+       * whole authorization.
        *
        * @throws {SignedOutError} Without a session, when the access token expires within 5 seconds
        *   and the session holds no refresh token, such as after a sign-in without `offline_access`,
