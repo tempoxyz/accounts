@@ -1456,10 +1456,15 @@ function unanswered(
  */
 const answerTimeout = 1_000
 
-/** Returns whether the opening page answers on `broadcast` within {@link answerTimeout}. */
+/**
+ * Returns whether the opening page answers on `broadcast` within {@link answerTimeout}. Another page
+ * that loads the same callback URL posts its {@link Message} there too, which is no answer.
+ */
 function answer(broadcast: BroadcastChannel) {
   return new Promise<boolean>((resolve) => {
-    broadcast.onmessage = () => resolve(true)
+    broadcast.onmessage = (event: MessageEvent<Message | null>) => {
+      if (event.data === null) resolve(true)
+    }
     setTimeout(() => resolve(false), answerTimeout)
   })
 }

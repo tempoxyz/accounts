@@ -1503,6 +1503,27 @@ test.describe('a browser that blocks the storage of the app', () => {
     },
   )
 
+  // Each page posts the callback on the same channel, and only the opening page answers it.
+  blocked(
+    'renders a callback URL that two pages load at once',
+    async ({ capture, context, page }) => {
+      const pages = [page, await context.newPage()]
+
+      await test.step('shows the signed-out page on both', async () => {
+        await Promise.all(
+          pages.map((page) =>
+            page.goto(
+              `${Apps.web.url}${Apps.web.paths.isolated}?code=code&state=unknown`,
+            ),
+          ),
+        )
+        for (const page of pages)
+          await expect(page.locator('#status')).toHaveText('signedOut')
+        await capture('signed-out')
+      })
+    },
+  )
+
   blocked(
     'rejects a redirect before it leaves the page',
     async ({ capture, page }) => {
