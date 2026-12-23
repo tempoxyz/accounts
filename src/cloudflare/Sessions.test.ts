@@ -5,6 +5,7 @@
  */
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Consumers from 'node:stream/consumers'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
@@ -917,6 +918,60 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
         "log": [
           "first",
           "next",
+        ],
+      }
+    `)
+  })
+
+  test('returns the rotated tokens from a resend in the object after an unanswered refresh', async () => {
+    const sent: string[] = []
+    const server = Http.createServer((request, response) => {
+      void Consumers.text(request).then((body) => {
+        sent.push(String(new URLSearchParams(body).get('refresh_token')))
+        response.writeHead(sent.length === 1 ? 503 : 200, {
+          'content-type': 'application/json',
+        })
+        response.end(
+          JSON.stringify(
+            sent.length === 1
+              ? { error: 'server_error' }
+              : {
+                  access_token: 'access-token-2',
+                  expires_in: 3600,
+                  refresh_token: 'refresh-token-2',
+                  token_type: 'Bearer',
+                },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const result = await run([
+      'const worker = Accounts.create({',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      `  url: 'http://127.0.0.1:${port}',`,
+      '})',
+      'const session = { accessToken: "access-token", expiresAt: Date.now(), refreshToken: "refresh-token", user: { email: "user@example.com", id: "user_1" } }',
+      'const { id } = await worker.backend.save({ session })',
+      'const read = () => worker.backend.get({ id }).then((s) => s?.accessToken ?? null, (e) => e.status)',
+      'return Response.json([await read(), await read()])',
+    ])
+
+    expect({ result, sent }).toMatchInlineSnapshot(`
+      {
+        "result": [
+          "access-token-2",
+          "access-token-2",
+        ],
+        "sent": [
+          "refresh-token",
+          "refresh-token",
         ],
       }
     `)
