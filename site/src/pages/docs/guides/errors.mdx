@@ -199,7 +199,7 @@ export function fieldError(error: Accounts.RequestError, name: string) {
 
 ### Wait out a rate limit
 
-<SourceLink name="RequestError.meta" path="src/Accounts.ts">`meta`</SourceLink> holds the values that the refusal compared. For `rate_limited`, it holds the seconds to wait, if Tempo ID knows them.
+<SourceLink name="RequestError.meta" path="src/Accounts.ts">`meta`</SourceLink> holds the values that the refusal compared. For `rate_limited`, it holds the seconds to wait, if Tempo ID knows them. A dialog's sign-in that exceeds a rate limit as Tempo ID redeems its code holds no `meta`.
 
 ```ts [main.ts]
 import { Accounts } from 'accounts'

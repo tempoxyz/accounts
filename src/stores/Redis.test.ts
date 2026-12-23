@@ -1342,6 +1342,78 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: the holds of a key on three stores of one client wait in memory, so each sends one attempt', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const ioredis = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    // The attempts of each client to take the lock, a `SET` with `NX`.
+    const attempts = { client: 0, replica: 0 }
+    const create = (name: keyof typeof attempts): Redis.create.Client => ({
+      sendCommand(args) {
+        if (args[0] === 'SET' && args.includes('NX')) attempts[name] += 1
+        return ioredis.call(...(args as [string, ...string[]]))
+      },
+    })
+    const client = create('client')
+    const stores = [client, client, client].map((entry) => Redis.create(entry))
+    const replica = Redis.create(create('replica'))
+    const waiting: number[] = []
+
+    const results = await (async () => {
+      try {
+        return await Promise.all(
+          stores.map((store, index) =>
+            store.lock!('key', async () => {
+              if (index > 0) return index
+              // Another replica polls for the held lock, while the other stores send no attempt.
+              const controller = new AbortController()
+              const wait = replica.lock!(
+                'key',
+                () => Promise.resolve('taken'),
+                {
+                  signal: controller.signal,
+                },
+              ).catch(() => 'gave up')
+              await expect
+                .poll(() => attempts.replica)
+                .toBeGreaterThanOrEqual(5)
+              controller.abort()
+              await wait
+              waiting.push(attempts.client)
+              return index
+            }),
+          ),
+        )
+      } finally {
+        ioredis.disconnect()
+        await container.stop()
+      }
+    })()
+
+    expect({
+      attempts: attempts.client,
+      results,
+      waiting,
+    }).toMatchInlineSnapshot(`
+      {
+        "attempts": 3,
+        "results": [
+          0,
+          1,
+          2,
+        ],
+        "waiting": [
+          1,
+        ],
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a hold whose attempt gets no answer keeps the other holds of the key on the store waiting for at most a second', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)

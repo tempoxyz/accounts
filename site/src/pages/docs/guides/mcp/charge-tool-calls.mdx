@@ -422,6 +422,8 @@ export const accounts = Accounts.create({
 
 A charge above what the access key's limit leaves throws <SourceLink name="LimitError" path="src/mpp/index.ts">`mpp.LimitError`</SourceLink> before the access key signs, so it pays nothing. A paid call whose charge reverts since a concurrent charge spent the limit throws the same error. The user then signs in again for a new access key.
 
+A tool whose every Tempo charge names another chain than the access key's throws <SourceLink name="ChainError" path="src/mpp/index.ts">`mpp.ChainError`</SourceLink> before the access key signs.
+
 ::::
 
 ## Use cases

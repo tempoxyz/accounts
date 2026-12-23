@@ -67,6 +67,136 @@ describe('account.get', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('rejects with `rejected`, and sends no request, for a third-party client ID with a session', async () => {
+    const clientIds = [
+      'https://app.example.com',
+      'app_01JZ8Q4N6T0W3X5Y7Z9A1B2C3D',
+      'cli:acme-deploy',
+    ]
+
+    const results = await Promise.all(
+      clientIds.map(async (clientId) => {
+        const memory = Store.memory()
+        await memory.setItem(
+          `tempo-id:session:["http://127.0.0.1:9","${clientId}",42431]`,
+          {
+            state: {
+              session: Session.from({
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                refreshToken: 'refresh-token',
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+        const requests: string[] = []
+        const accounts = Accounts.create({
+          chain: 42431,
+          clientId,
+          fetch: (input, init) => {
+            requests.push(
+              `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+            )
+            return globalThis.fetch(input, init)
+          },
+          store: memory,
+          url: 'http://127.0.0.1:9',
+        })
+        const error = await accounts.account.get().then(
+          () => undefined,
+          (error: Accounts.RequestError) => error,
+        )
+        return {
+          clientId,
+          message: error?.message,
+          reason: error?.reason,
+          requests,
+          session: accounts.session.status.get().status,
+          status: error?.status,
+        }
+      }),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "clientId": "https://app.example.com",
+          "message": "Account read refused: the client ID names a third-party app, which reads no account. Sign in with an access key on the chain, and read \`session.accessKey.account\`.",
+          "reason": "rejected",
+          "requests": [],
+          "session": "signedIn",
+          "status": 400,
+        },
+        {
+          "clientId": "app_01JZ8Q4N6T0W3X5Y7Z9A1B2C3D",
+          "message": "Account read refused: the client ID names a third-party app, which reads no account. Sign in with an access key on the chain, and read \`session.accessKey.account\`.",
+          "reason": "rejected",
+          "requests": [],
+          "session": "signedIn",
+          "status": 400,
+        },
+        {
+          "clientId": "cli:acme-deploy",
+          "message": "Account read refused: the client ID names a third-party app, which reads no account. Sign in with an access key on the chain, and read \`session.accessKey.account\`.",
+          "reason": "rejected",
+          "requests": [],
+          "session": "signedIn",
+          "status": 400,
+        },
+      ]
+    `)
+  })
+
+  test('rejects with `rejected`, and sends no refresh, for a third-party client ID whose access token expired', async () => {
+    const memory = Store.memory()
+    await memory.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() - 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      store: memory,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.account.get().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error,
+    )
+
+    expect({
+      reason: error?.reason,
+      requests,
+      status: error?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "reason": "rejected",
+        "requests": [],
+        "status": 400,
+      }
+    `)
+  })
+
   test('throws SignedOutError outside a page without a session, from the `fetch` of an authorization that waits for the read', async () => {
     const reads: unknown[] = []
     const requests: string[] = []
@@ -175,12 +305,11 @@ describe('account.get', () => {
 
   test('refreshes once when Tempo ID refuses the live access token, and signs out when it refuses the refresh token too', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       // The user's Tempo ID session ended elsewhere, so Tempo ID refuses both tokens.
       fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
@@ -244,13 +373,12 @@ describe('account.get', () => {
 
   test('refreshes once more, and signs out, when Tempo ID refuses the tokens that another context received during the read too, and their refresh token', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     const user = { email: 'user@example.com', id: 'user_1' }
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         const { pathname } = new URL(request.url)
@@ -336,13 +464,12 @@ describe('account.get', () => {
 
   test('refreshes once more, and signs out, when Tempo ID refuses the tokens that a third context received during the second read too, and their refresh token', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     const user = { email: 'user@example.com', id: 'user_1' }
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         const { pathname } = new URL(request.url)
@@ -446,8 +573,7 @@ describe('account.get', () => {
 
   test('refreshes once more for a later refusal of the access token that a refresh after an earlier refusal replaced with the tokens of another context, when Tempo ID refuses them', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     const user = { email: 'user@example.com', id: 'user_1' }
     let release = () => {}
@@ -456,7 +582,7 @@ describe('account.get', () => {
     })
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         const { pathname } = new URL(request.url)
@@ -554,14 +680,13 @@ describe('account.get', () => {
 
   test('throws SignedOutError at each of two overlapping reads that Tempo ID refuses, after one refresh', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     // The reads of the account, which answer at their release.
     const reads: (() => void)[] = []
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       // The user's Tempo ID session ended elsewhere, so Tempo ID refuses both tokens.
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
@@ -628,13 +753,12 @@ describe('account.get', () => {
 
   test('throws SignedOutError, and reads no account of another user, when another context signs in another user during the refused read', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     let release = () => {}
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         const { pathname } = new URL(request.url)
@@ -719,13 +843,12 @@ describe('account.get', () => {
 
   test('throws SignedOutError, and reads no account without a token, when another context signs out during the refused read', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     let release = () => {}
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         const { pathname } = new URL(request.url)
@@ -784,6 +907,135 @@ describe('account.get', () => {
 })
 
 describe('authorize', () => {
+  test('sends the session check of a visitor without a session beside the load of the authorization, before its first step', async () => {
+    const steps: string[] = []
+    // Nothing listens at the URL, so the session check rejects with `server_error`.
+    const accounts = Accounts.create({
+      // The authorization reads the instance's access key first, once its module loaded.
+      accessKey: () => {
+        steps.push('accessKey')
+        return { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] }
+      },
+      chain: 42431,
+      clientId: 'client_test',
+      fetch: (input, init) => {
+        steps.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      redirectUri: 'https://app.example.com/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const code = await accounts.authorize().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.code,
+    )
+
+    expect({ code, steps }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "steps": [
+          "GET /v1/auth/session",
+          "accessKey",
+        ],
+      }
+    `)
+  })
+
+  test('sends the session check of a call with `check: true` beside the load of the authorization, and none with `check: false` or an instance with `resource`', async () => {
+    const authorize = async (
+      parameters: { check: boolean },
+      resource?: readonly string[],
+    ) => {
+      const steps: string[] = []
+      const accounts = Accounts.create({
+        accessKey: () => {
+          steps.push('accessKey')
+          return { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] }
+        },
+        chain: 42431,
+        clientId: 'client_test',
+        fetch: (input, init) => {
+          steps.push(
+            `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+          )
+          return globalThis.fetch(input, init)
+        },
+        redirectUri: 'https://app.example.com/callback',
+        resource,
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+      })
+      const code = await accounts.authorize(parameters).then(
+        () => undefined,
+        (error: Accounts.RequestError) => error.code,
+      )
+      return { code, steps }
+    }
+
+    expect({
+      check: await authorize({ check: true }),
+      // The authorization counts each entry of the list, also an empty one.
+      resource: await authorize({ check: true }, Array(1)),
+      skip: await authorize({ check: false }),
+    }).toMatchInlineSnapshot(`
+      {
+        "check": {
+          "code": "server_error",
+          "steps": [
+            "GET /v1/auth/session",
+            "accessKey",
+          ],
+        },
+        "resource": {
+          "code": "interaction_required",
+          "steps": [],
+        },
+        "skip": {
+          "code": "server_error",
+          "steps": [
+            "accessKey",
+            "POST /v1/authorize",
+          ],
+        },
+      }
+    `)
+  })
+
+  test('checks the session at the `url` of the authorization, after a change of `url` during the load of its module', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      fetch: (input) => {
+        const { origin, pathname } = new URL(String(input))
+        requests.push(`${origin}${pathname}`)
+        // The first request goes out before the module loads.
+        accounts.config.url = 'https://second.example.com'
+        const user =
+          origin === 'https://second.example.com' ? { id: 'user_1' } : null
+        return Promise.resolve(Response.json({ user }))
+      },
+      redirectUri: 'https://app.example.com/callback',
+      store: Store.memory(),
+      url: 'https://first.example.com',
+    })
+
+    // The response of the authorization holds no tokens, so the call rejects after its request.
+    await accounts.authorize({ accessKey: false }).catch(() => undefined)
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "https://first.example.com/v1/auth/session",
+        "https://second.example.com/v1/auth/session",
+        "https://second.example.com/v1/authorize",
+      ]
+    `)
+  })
+
   test('rejects with `rejected`, and sends no request, for a third-party client ID', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({

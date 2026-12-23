@@ -941,6 +941,38 @@ describe('authorize', () => {
     `)
   })
 
+  test('handles the rejection of a `checked` check that the call throws before it reads', async () => {
+    const unhandled: unknown[] = []
+    const listener = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', listener)
+    onTestFinished(() => {
+      process.off('unhandledRejection', listener)
+    })
+    const auth = Accounts.from({
+      clientId: 'client_test',
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await Actions.authorize(auth, {
+      accessKey: { expiry: '1d', limits: [] },
+      checked: {
+        signedIn: Promise.reject(new Error('No response.')),
+        url: auth.url,
+      },
+    }).catch((error: Accounts.RequestError) => error.reason)
+    // Node reports an unhandled rejection before the next macrotask.
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect({ error, unhandled }).toMatchInlineSnapshot(`
+      {
+        "error": "empty_limits",
+        "unhandled": [],
+      }
+    `)
+  })
+
   test('follows no redirect in the session check', async () => {
     const requests: string[] = []
     const fetch: typeof globalThis.fetch = (input, init) => {
