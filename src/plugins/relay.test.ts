@@ -1,7 +1,8 @@
 /**
  * Runs the `relay` plugin's route without a server: the access token check before each relay, and
  * `authorize`, batches, a DPoP proof behind a proxy and its repeat, and a resource's tokens. The issuer's key set comes through the instance's `fetch`, and nothing listens at the
- * Tempo API's URL, so a request that passes the check receives the route's 503.
+ * Tempo API's URL, so a request that passes the check receives the route's 503. The test of the
+ * API's rate limit listens there itself.
  * @module
  */
 import * as Http from 'node:http'
