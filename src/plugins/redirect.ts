@@ -150,6 +150,12 @@ export function redirect(options: redirect.Options = {}) {
   // The number of sign-outs of each instance, so a sign-in removes the flag only when no sign-out
   // started since it read the flag.
   const signOuts = new WeakMap<Plugin.Context['config'], number>()
+  // The latest sign-in of each instance that leaves the page, which a sign-in of the same snapshot
+  // joins while the page still takes clicks.
+  const leaving = new WeakMap<
+    Plugin.Context['config'],
+    { at: number; promise: Promise<undefined>; snapshot: string | undefined }
+  >()
   // The email that each instance wrote last, so a refresh of the same user's session writes nothing.
   const hinted = new WeakMap<Plugin.Context['config'], string>()
   // The count of each instance's sign-outs in both modes, and its pending write of the email.
@@ -378,8 +384,11 @@ export function redirect(options: redirect.Options = {}) {
         },
         /**
          * Sends the user to Tempo ID's sign-in. Without `open`, the page leaves, and the promise
-         * resolves with `undefined`. If a sign-out runs, such as at a switch of account, the page
-         * leaves only after the sign-out revokes its refresh token. With `open`, it builds the URL,
+         * resolves with `undefined`. A call of the same parameters within a second, such as at a
+         * double click, joins the first, so the page sends one request. A call after a failure, a
+         * stopped navigation, a sign-out, or a return to the page joins none. If a sign-out runs,
+         * such as at a switch of account, the page leaves only after the sign-out revokes its
+         * refresh token. With `open`, it builds the URL,
          * redeems the callback, sets the instance's session, and returns it. It returns `undefined`
          * when `open` resolves with no URL, such as for a dismissed browser. The session holds no
          * Tempo Account. A sign-in with `open` that starts while another of the same parameters is
@@ -515,7 +524,7 @@ export function redirect(options: redirect.Options = {}) {
           // with `prompt=login` or on the new chain. Some `open` functions never settle when the
           // user closes the browser, so a sign-in joins only within `joinInterval` of the pending
           // one's call, before the browser covers the app.
-          if (!open) return signIn_(parameters)
+          if (!open) return leave(parameters)
           // One copy, so the snapshot, the request and a later check read each value of the caller's
           // object once, and a later change of it never changes the request. An object other than a
           // plain one gets no snapshot, so it stays as it is.
@@ -646,6 +655,51 @@ export function redirect(options: redirect.Options = {}) {
             return start()
           })
         },
+      }
+
+      /**
+       * Starts a sign-in that leaves the page, or joins one of the same parameters that started
+       * within `joinInterval`. The page takes clicks until Tempo ID responds, so a second click
+       * would cancel the first navigation and send the request again.
+       */
+      function leave(parameters: redirect.signIn.Parameters) {
+        // A silent sign-in keeps a mark of its own in the tab, and outside a page, a sign-in refuses.
+        if (parameters.prompt === 'none' || typeof document === 'undefined')
+          return signIn_(parameters)
+        const at = Date.now()
+        const { chainId, clientId, redirectUri, resource, url } = context.config
+        const snapshot = snapshotOf(parameters, {
+          chainId,
+          clientId,
+          redirectUri,
+          resource,
+          signOuts: hintOuts.get(context.config) ?? 0,
+          url,
+        })
+        const current = leaving.get(context.config)
+        if (
+          current &&
+          snapshot !== undefined &&
+          current.snapshot === snapshot &&
+          at - current.at < joinInterval
+        )
+          return current.promise
+
+        const promise = signIn_(parameters).then(() => undefined)
+        const entry = { at, promise, snapshot }
+        leaving.set(context.config, entry)
+        // After a failure, a stopped navigation, or a return to the page from the back-forward cache,
+        // a click starts again. A browser without the Navigation API reports no stopped navigation.
+        const release = () => {
+          if (leaving.get(context.config) === entry)
+            leaving.delete(context.config)
+        }
+        void promise.catch(release)
+        globalThis.addEventListener?.('pageshow', release, { once: true })
+        globalThis.navigation?.addEventListener('navigateerror', release, {
+          once: true,
+        })
+        return promise
       }
 
       async function signIn_(
@@ -1233,8 +1287,8 @@ const silentInterval = 60 * 60 * 1000
 const silentRetryInterval = 60 * 1000
 
 /**
- * How long after a sign-in with `open` a sign-in of the same parameters joins it, in milliseconds:
- * a second. A double tap lands within it, before the browser covers the app.
+ * How long after a sign-in a sign-in of the same parameters joins it, in milliseconds: a second. A
+ * double tap lands within it, before the browser covers the app or the page leaves.
  */
 const joinInterval = 1000
 

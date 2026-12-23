@@ -3319,6 +3319,130 @@ describe('redirect', () => {
     `)
   })
 
+  test('joins a second signIn without open that starts before the page leaves, such as a double click, so the page sends one request', async () => {
+    const directory = Fs.mkdtempSync(
+      Path.join(Os.tmpdir(), 'accounts-redirect-'),
+    )
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Http from 'node:http'",
+          "import * as Path from 'node:path'",
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { redirect } from './index.ts'",
+          'const page = new EventTarget()',
+          'globalThis.addEventListener = page.addEventListener.bind(page)',
+          "globalThis.document = { cookie: '' }",
+          'let navigations = 0',
+          'globalThis.window = { location: { assign: () => { navigations += 1 } } }',
+          `const directory = ${JSON.stringify(directory)}`,
+          'let failing = false',
+          'let requests = 0',
+          'const server = Http.createServer((_request, response) => {',
+          '  requests += 1',
+          "  response.writeHead(failing ? 503 : 200, { connection: 'close', 'content-type': 'application/json' })",
+          "  response.end(JSON.stringify(failing ? { error: 'server_error' } : { expires_in: 60, request_uri: 'urn:ietf:params:oauth:request_uri:test' }))",
+          '})',
+          "await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))",
+          'async function run(name, fn) {',
+          '  failing = false',
+          '  navigations = 0',
+          '  requests = 0',
+          "  const store = Store.file(Path.join(directory, name + '.json'))",
+          '  const accounts = Accounts.create({',
+          "    accessKey: () => ({ expiry: '1d', limits: [{ limit: '5', token: 'ousd' }] }),",
+          '    chain: 42431,',
+          "    clientId: 'example-web',",
+          '    plugins: [redirect({ par: true })],',
+          "    redirectUri: 'https://app.example/callback',",
+          '    store,',
+          "    url: 'http://127.0.0.1:' + server.address().port,",
+          '  })',
+          '  await fn(accounts)',
+          "  const pending = (await store.getItem('tempo-id:redirects'))?.length ?? 0",
+          '  return { navigations, pending, requests }',
+          '}',
+          'const results = {',
+          "  afterFailure: await run('afterFailure', async (accounts) => {",
+          '    failing = true',
+          '    await accounts.redirect.signIn().catch(() => undefined)',
+          '    failing = false',
+          '    await accounts.redirect.signIn()',
+          '  }),',
+          "  afterReturn: await run('afterReturn', async (accounts) => {",
+          '    await accounts.redirect.signIn()',
+          "    page.dispatchEvent(new Event('pageshow'))",
+          '    await accounts.redirect.signIn()',
+          '  }),',
+          "  afterSignOut: await run('afterSignOut', async (accounts) => {",
+          '    await accounts.redirect.signIn()',
+          '    await accounts.signOut()',
+          '    await accounts.redirect.signIn()',
+          '  }),',
+          "  doubleClick: await run('doubleClick', async (accounts) => {",
+          '    await Promise.all([accounts.redirect.signIn(), accounts.redirect.signIn()])',
+          '    await accounts.redirect.signIn()',
+          '  }),',
+          "  otherParameters: await run('otherParameters', async (accounts) => {",
+          '    await accounts.redirect.signIn()',
+          "    await accounts.redirect.signIn({ challenge: 'Sign in' })",
+          '  }),',
+          '}',
+          'console.log(JSON.stringify(results))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    try {
+      const result = ChildProcess.spawnSync(
+        process.execPath,
+        ['--input-type=module'],
+        { encoding: 'utf8', input: output.outputFiles[0]!.text },
+      )
+
+      expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+        {
+          "afterFailure": {
+            "navigations": 1,
+            "pending": 1,
+            "requests": 2,
+          },
+          "afterReturn": {
+            "navigations": 2,
+            "pending": 2,
+            "requests": 2,
+          },
+          "afterSignOut": {
+            "navigations": 2,
+            "pending": 2,
+            "requests": 2,
+          },
+          "doubleClick": {
+            "navigations": 1,
+            "pending": 1,
+            "requests": 1,
+          },
+          "otherParameters": {
+            "navigations": 2,
+            "pending": 2,
+            "requests": 2,
+          },
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  }, 20_000)
+
   test('silent signIn shortens the throttle to a minute only when the pushed request fails, and keeps the hour mark when the store write fails after a pushed request succeeds', async () => {
     const directory = Fs.mkdtempSync(
       Path.join(Os.tmpdir(), 'accounts-redirect-'),

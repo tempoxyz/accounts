@@ -58,6 +58,8 @@ The page's origin is the client ID, and its root is the default redirect URI.
 
 <SourceLink name="signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink> leaves the page. On the return, the first render of <SourceLink name="useSession" path="src/react/index.ts">`accounts.useSession`</SourceLink> redeems the code, saves the [session](/docs/guides/user-session), and removes the callback's parameters from the address bar. Read the session before any routing that reads the URL.
 
+A double click sends one request, since a second call of the same parameters within a second joins the first.
+
 If the app did not request the code, the plugin removes it from the redirect URI without a token exchange. It does not add missing query parameters from the redirect URI. A page at another path keeps its own `code`, such as the callback of another provider, unless its `iss` names Tempo ID.
 
 If Tempo ID refuses the return, such as at the user's denial, <SourceLink name="useSession" path="src/react/index.ts">`accounts.useSession`</SourceLink> throws the <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> to the nearest error boundary. Without one, React removes the page. The boundary shows the refusal and the sign-in again.
