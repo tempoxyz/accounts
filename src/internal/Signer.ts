@@ -195,6 +195,9 @@ export declare namespace live {
 /**
  * Returns the `signMessage` and `signTypedData` of the account's owner. The account's passkeys sign
  * in the browser, when they reach the threshold. Returns `undefined` when no owner can sign alone.
+ *
+ * A linked wallet signs only in the app that linked it. An account that only linked wallets own
+ * rejects with `Accounts.AccessKeyRequiredError`.
  */
 function ownerSigners(
   config: Config,
@@ -208,6 +211,12 @@ function ownerSigners(
   if (!account || !Address.isEqual(account.address, address)) return undefined
 
   const { config: configuration, keys } = account
+  // Neither Tempo ID nor a passkey signs for a linked wallet. If the wallet is the only owner, the
+  // session still names the account, so a signature rejects as one without an access key does.
+  if (keys.length > 0 && keys.every((key) => key.type === 'linked')) {
+    const required = () => Promise.reject(new AccessKeyRequiredError())
+    return { signMessage: required, signTypedData: required }
+  }
   if (configuration) {
     // Only the user's own passkeys sign, and the heaviest of them that one signature holds must
     // reach the threshold.

@@ -1,16 +1,21 @@
 /**
  * Tests that the account actions that send a credential to Tempo ID follow no redirect, so a redirect never
- * sends the request on to another origin, and the machine of an approval page's readiness and its
- * guest account's one signature.
+ * sends the request on to another origin, and name the issuer in their DPoP proofs. Also tests the
+ * machine of an approval page's readiness and its guest account's one signature.
  * @module
  */
+import { decodeJwt } from 'jose'
+import { Base64 } from 'ox'
 import { createActor, fromPromise, waitFor } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as Dpop from '../internal/Dpop.js'
 import * as Session from '../Session.js'
 import * as AccountActions from './account.js'
 import { machines } from './account.js'
+
+const base64url = { pad: false, url: true } as const
 
 describe('Actions.account.claim', () => {
   test('returns an undefined `transactionHash` for a recovered claim whose transaction the chain does not hold', async () => {
@@ -219,6 +224,43 @@ describe('Actions.account.PageRequiredError', () => {
     expect(error.message).toMatchInlineSnapshot(
       `"No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, and its limits leave out the payment's token, so this payment needs a sign-in for an access key whose limits name the token."`,
     )
+  })
+})
+
+describe('Actions.account.unlink', () => {
+  test('names the path at the issuer in the proof of an unlink that `url` sends to another address', async () => {
+    const dpop = await Dpop.create()
+    const proofs: string[] = []
+    // `url` reaches Tempo ID through a proxy, and Tempo ID compares `htu` with its issuer.
+    const auth = Accounts.from({
+      clientId: 'https://app.example.com',
+      dpop,
+      fetch: (_input, init) => {
+        proofs.push(new Headers(init?.headers).get('dpop')!)
+        return Promise.resolve(Response.json({ address: '0x00' }))
+      },
+      issuer: 'https://id.example.com',
+      url: 'http://127.0.0.1:8787',
+    })
+    const accessToken = [
+      Base64.fromString(JSON.stringify({ alg: 'RS256' }), base64url),
+      Base64.fromString(
+        JSON.stringify({ cnf: { jkt: Dpop.thumbprint(dpop) } }),
+        base64url,
+      ),
+      'signature',
+    ].join('.')
+
+    await AccountActions.unlink(auth, {
+      accessToken,
+      address: '0x7a3f9c2b1e5d8a4f6c0b3e7d9a2f5c8b1e4d7a0f',
+    })
+
+    expect(proofs.map((proof) => decodeJwt(proof).htu)).toMatchInlineSnapshot(`
+      [
+        "https://id.example.com/v1/account/unlink",
+      ]
+    `)
   })
 })
 

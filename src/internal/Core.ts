@@ -327,47 +327,60 @@ export async function runAuthorize(
   // Another tab's sign-in takes no lock here, so the store is read again. A sign-in there of another
   // user overtakes this authorization, as one in this instance does. Another tab's restore of the
   // same user does not.
-  if (!change.overtaken()) {
-    // A restore whose result holds no access key, such as for `passkey: 'skip'`, can keep the
-    // session that the reload adopts in place of its result. A call with a challenge always commits
-    // its result, whose `challengeSignature` the app verifies, and a call with `accessKey: false` its
-    // result without an access key, except for a background restore, which never drops another
-    // context's sign-in with an access key.
-    const keeps =
-      !session.accessKey &&
-      parameters.challenge === undefined &&
-      (parameters.accessKey !== false || !!parameters.restore)
-    // The result keeps the same user's session that another context saved with an access key
-    // during the call, such as another tab's sign-in, only for the account that the call names, or
-    // that the result holds. A call that names an organization, or `null` for none, keeps only a
-    // session of that organization. A call that names none keeps any, such as a background restore.
-    const kept = (latest: Session.Any): latest is Session.TempoIdSession => {
-      if (!keeps || !Session.tempoId(latest) || !latest.accessKey) return false
-      if (
-        parameters.organization !== undefined &&
-        latest.user?.organization?.id !== session.user?.organization?.id
-      )
-        return false
-      const wanted = parameters.account ?? session.account?.address
-      const account = latest.accessKey.account ?? latest.account?.address
-      return (
-        wanted === undefined || (!!account && Address.isEqual(account, wanted))
-      )
-    }
-    // The adoption runs the plugins' `afterSignIn` hooks where no commit follows it, as the commit would:
-    // for another user's session, which overtakes the call, and for a session that the call keeps.
-    const latest = await context.session
-      .reload({
-        hooks: (latest) =>
-          InternalSession.machines.supersedes({
-            held,
-            implicit,
-            latest,
-            renewed,
-            session,
-          }) || kept(latest),
-      })
-      .catch(() => undefined)
+  // A restore whose result holds no access key, such as for `passkey: 'skip'`, can keep the
+  // session that the reload adopts in place of its result. A call with a challenge always commits
+  // its result, whose `challengeSignature` the app verifies, and a call with `accessKey: false` its
+  // result without an access key, except for a background restore, which never drops another
+  // context's sign-in with an access key.
+  const keeps =
+    !session.accessKey &&
+    parameters.challenge === undefined &&
+    (parameters.accessKey !== false || !!parameters.restore)
+  // The result keeps the same user's session that another context saved with an access key
+  // during the call, such as another tab's sign-in, only for the account that the call names, or
+  // that the result holds. A call that names an organization, or `null` for none, keeps only a
+  // session of that organization. A call that names none keeps any, such as a background restore.
+  const kept = (latest: Session.Any): latest is Session.TempoIdSession => {
+    if (!keeps || !Session.tempoId(latest) || !latest.accessKey) return false
+    if (
+      parameters.organization !== undefined &&
+      latest.user?.organization?.id !== session.user?.organization?.id
+    )
+      return false
+    const wanted = parameters.account ?? session.account?.address
+    const account = latest.accessKey.account ?? latest.account?.address
+    return (
+      wanted === undefined || (!!account && Address.isEqual(account, wanted))
+    )
+  }
+  // The adoption runs the plugins' `afterSignIn` hooks where no commit follows it, as the commit would:
+  // for another user's session, which overtakes the call, and for a session that the call keeps. A
+  // failed read leaves `reloaded` undefined, which the commit below accounts for.
+  const reloaded = change.overtaken()
+    ? { latest: undefined }
+    : await context.session
+        .reload({
+          hooks: (latest) =>
+            InternalSession.machines.supersedes({
+              held,
+              implicit,
+              latest,
+              renewed,
+              session,
+            }) || kept(latest),
+        })
+        .then(
+          (latest) => ({ latest }),
+          () => undefined,
+        )
+  const latest = reloaded?.latest
+  // A reload that only raised the count of unlinks adopted no session, so the commit drops the
+  // account that an unlink removed.
+  if (
+    latest &&
+    latest !== held &&
+    !InternalSession.machines.recounts(latest, { held })
+  ) {
     if (
       InternalSession.machines.supersedes({
         held,
@@ -378,11 +391,17 @@ export async function runAuthorize(
       })
     )
       throw new SupersededError()
-    if (latest && latest !== held && kept(latest))
+    if (kept(latest))
       return { ...latest, upgradeAvailable: result.upgradeAvailable }
   }
-  await change.commit(session)
-  return { ...session, upgradeAvailable: result.upgradeAvailable }
+  const committed = InternalSession.machines.authorized(session, {
+    current: context.session.get(),
+    failed: !reloaded,
+    held,
+    latest,
+  })
+  await change.commit(committed)
+  return { ...committed, upgradeAvailable: result.upgradeAvailable }
 }
 
 /**
