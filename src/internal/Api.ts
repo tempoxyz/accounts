@@ -496,16 +496,16 @@ function challengeError(response: Response, expected: string) {
  * Returns whether the origin of `options.url`, the URL of the request, sent `response`, after any
  * redirects that `fetch` followed. Without a redirect, a response at another URL is of a `fetch`
  * that sends requests through another host, so it is the API's. React Native's `fetch` never sets
- * `redirected`, so there the URL of the response alone names its origin. After a redirect, a URL
- * that does not parse never names the API.
+ * `redirected`, so a redirect that it followed looks the same, and its response counts as the API's:
+ * a nonce of another origin costs one more request, while a dropped nonce fails each request. After
+ * a redirect, a URL that does not parse never names the API.
  */
 function answeredBy(response: Response, options: answeredBy.Options): boolean {
-  const redirected: boolean | undefined = response.redirected
-  if (redirected === false || !response.url) return true
+  if (!response.redirected || !response.url) return true
   try {
     return new URL(response.url).origin === options.url.origin
   } catch {
-    return !redirected
+    return false
   }
 }
 
