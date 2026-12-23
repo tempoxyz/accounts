@@ -259,6 +259,8 @@ export declare namespace claim {
  *
  * @throws {Accounts.RequestError} With `server_error` and status 0, when the read receives no
  *   response, such as offline. `cause` holds the platform's error. Read the connection again.
+ * @throws {Accounts.RequestError} With `server_error` and the HTTP response status, when the
+ *   response holds no list of access keys, such as a page of a proxy at `url`. Check `url`.
  *
  * @example
  * ```ts
@@ -279,21 +281,21 @@ export async function connection(
     `/v1/connection?${new URLSearchParams({ client_id: auth.clientId })}`,
     auth.url,
   )
-  const body = await Api.json<Connection.Response>(
-    await offline.fetch!(url, {
-      // The route's CORS response admits any origin without credentials, so the token is the only
-      // credential.
-      credentials: 'omit',
-      headers: await Api.tokenHeaders(auth, {
-        accessToken: options.accessToken,
-        method: 'GET',
-        tempoId: true,
-        url,
-      }),
-      // A redirect would send the access token to another origin.
-      redirect: 'manual',
+  const response = await offline.fetch!(url, {
+    // The route's CORS response admits any origin without credentials, so the token is the only
+    // credential.
+    credentials: 'omit',
+    headers: await Api.tokenHeaders(auth, {
+      accessToken: options.accessToken,
+      method: 'GET',
+      tempoId: true,
+      url,
     }),
-  )
+    // A redirect would send the access token to another origin.
+    redirect: 'manual',
+  })
+  const body = await Api.json<Connection.Response>(response)
+  Api.list(body, { field: 'accessKeys', status: response.status })
   return toConnection(body)
 }
 
@@ -312,6 +314,8 @@ export declare namespace connection {
  *
  * @throws {Accounts.RequestError} With `server_error` and status 0, when the read receives no
  *   response, such as offline. `cause` holds the platform's error. Read the connections again.
+ * @throws {Accounts.RequestError} With `server_error` and the HTTP response status, when the
+ *   response holds no list of connections, such as a page of a proxy at `url`. Check `url`.
  *
  * @example
  * ```ts
@@ -326,19 +330,18 @@ export async function connections(
     message:
       'The read of the connections received no response. Check the connection, and read the connections again.',
   })
-  const body = await Api.json<{
-    connections: readonly Connection.Response[]
-  }>(
-    await offline.fetch!(
-      new URL(
-        `/v1/account/connections?${new URLSearchParams({ client_id: auth.clientId })}`,
-        auth.url,
-      ),
-      // A redirect would send the session cookie's request to another origin.
-      { credentials: 'include', redirect: 'manual' },
+  const response = await offline.fetch!(
+    new URL(
+      `/v1/account/connections?${new URLSearchParams({ client_id: auth.clientId })}`,
+      auth.url,
     ),
+    // A redirect would send the session cookie's request to another origin.
+    { credentials: 'include', redirect: 'manual' },
   )
-  return body.connections.map(toConnection)
+  return Api.list<Connection.Response>(await Api.json(response), {
+    field: 'connections',
+    status: response.status,
+  }).map(toConnection)
 }
 
 /**
@@ -448,6 +451,8 @@ export declare namespace disconnectApp {
  *
  * @throws {Accounts.RequestError} With `rejected` and status 400, when `clientId` names a third-party
  *   app, such as an origin. The call sends no request.
+ * @throws {Accounts.RequestError} With `server_error` and the HTTP response status, when the
+ *   response holds no list of accounts, such as a page of a proxy at `url`. Check `url`.
  *
  * @example
  * ```ts
@@ -483,26 +488,25 @@ export async function get(
     })}`,
     auth.url,
   )
-  const listed = await Api.json<{
-    tempo: readonly Api.TempoAccountResponse[]
-  }>(
-    await offline.fetch!(url, {
-      credentials: 'include',
-      // A redirect would send the access token or the session cookie's request to another origin.
-      redirect: 'manual',
-      ...(options.accessToken
-        ? {
-            headers: await Api.tokenHeaders(auth, {
-              accessToken: options.accessToken,
-              method: 'GET',
-              tempoId: true,
-              url,
-            }),
-          }
-        : {}),
-    }),
+  const response = await offline.fetch!(url, {
+    credentials: 'include',
+    // A redirect would send the access token or the session cookie's request to another origin.
+    redirect: 'manual',
+    ...(options.accessToken
+      ? {
+          headers: await Api.tokenHeaders(auth, {
+            accessToken: options.accessToken,
+            method: 'GET',
+            tempoId: true,
+            url,
+          }),
+        }
+      : {}),
+  })
+  const [account] = Api.list<Api.TempoAccountResponse>(
+    await Api.json(response),
+    { field: 'tempo', status: response.status },
   )
-  const [account] = listed.tempo
   if (!account) return undefined
   return ApiAccount.tempoAccount(account, { getFn: options.getFn })
 }

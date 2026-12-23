@@ -149,6 +149,54 @@ describe('account.get', () => {
     `)
   })
 
+  test('rejects with `rejected`, and sends no refresh, for a third-party client ID whose access token expired', async () => {
+    const memory = Store.memory()
+    await memory.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() - 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      store: memory,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.account.get().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error,
+    )
+
+    expect({
+      reason: error?.reason,
+      requests,
+      status: error?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "reason": "rejected",
+        "requests": [],
+        "status": 400,
+      }
+    `)
+  })
+
   test('throws SignedOutError outside a page without a session, from the `fetch` of an authorization that waits for the read', async () => {
     const reads: unknown[] = []
     const requests: string[] = []

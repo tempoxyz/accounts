@@ -1377,28 +1377,6 @@ describe('machines.session', () => {
       })
   })
 
-  describe('loaded', () => {
-    const cases = [
-      ['before the first load', [], false],
-      ['after the load', [{ type: 'load' }], true],
-      [
-        'after a set before the load',
-        [{ session: undefined, type: 'set' }],
-        true,
-      ],
-    ] as const
-
-    for (const [name, events, expected] of cases)
-      test(`returns ${expected} ${name}`, () => {
-        const actor = createActor(machines.session).start()
-        for (const event of events) actor.send(event)
-
-        const result = machines.loaded(actor.getSnapshot())
-
-        expect(result).toBe(expected)
-      })
-  })
-
   describe('visible', () => {
     /** A saved session that time alone expired, without a refresh token to renew it. */
     const lapsed = Session.from({

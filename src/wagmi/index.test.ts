@@ -4553,6 +4553,72 @@ describe('tempoId', () => {
 })
 
 describe('wagmi', () => {
+  test('reads the shared `Store.file` once at the first `reconnect` or `connect` of a process with a held session, also with `chainId`', async () => {
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const path = Path.join(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+      'store.json',
+    )
+    const file = Store.file(path)
+    await file.setItem(key, await (await sessionStore()).getItem(key))
+    const reads: string[] = []
+    const store = Store.from({
+      ...file,
+      async getItem(name) {
+        if (name === key) reads.push(name)
+        return file.getItem(name)
+      },
+    })
+    /** Returns the reads of the session and the status after `action` on a new instance. */
+    async function readsOf(action: (config: wagmi.Config) => Promise<unknown>) {
+      const accounts = Accounts.create({
+        clientId: 'https://app.example.com',
+        plugins: [wagmi()],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      reads.length = 0
+
+      await action(accounts.wagmi)
+
+      return {
+        reads: reads.length,
+        status: getConnection(accounts.wagmi).status,
+      }
+    }
+
+    const results = {
+      connect: await readsOf((config) =>
+        connect(config, { connector: config.connectors[0]! }),
+      ),
+      connectWithChainId: await readsOf((config) =>
+        connect(config, {
+          chainId: tempo.id,
+          connector: config.connectors[0]!,
+        }),
+      ),
+      reconnect: await readsOf((config) => reconnect(config)),
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "connect": {
+          "reads": 1,
+          "status": "connected",
+        },
+        "connectWithChainId": {
+          "reads": 1,
+          "status": "connected",
+        },
+        "reconnect": {
+          "reads": 1,
+          "status": "connected",
+        },
+      }
+    `)
+  })
+
   test("sends the session's access token on the owner's account read without a `viem` plugin", async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()

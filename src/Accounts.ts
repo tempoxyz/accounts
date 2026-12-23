@@ -766,6 +766,8 @@ export type Accounts<
        *   a response.
        * @throws {RequestError} With `server_error` and status 0, when the read receives no
        *   response, such as offline. `cause` holds the platform's error. Read the account again.
+       * @throws {RequestError} With `server_error` and the HTTP response status, when the response
+       *   holds no list of accounts, such as a page of a proxy at `url`. Check `url`.
        * @throws {RequestError} When Tempo ID refuses the read, with one of these `reason` values,
        *   which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
        *   - `session_required`: The read sends the session cookie, and the browser holds no Tempo
@@ -1052,6 +1054,8 @@ export type Accounts<
        *   `session.refresh` throws it.
        * @throws {RequestError} With `server_error` and status 0, when the read receives no
        *   response, such as offline. `cause` holds the platform's error. Read the connection again.
+       * @throws {RequestError} With `server_error` and the HTTP response status, when the response
+       *   holds no list of access keys, such as a page of a proxy at `url`. Check `url`.
        *
        * @example
        * ```ts
@@ -2572,6 +2576,7 @@ export function create<
       status: session.status,
       stored: session.stored,
       unmark: session.unmark,
+      unread: session.unread,
     },
   }
 
@@ -2614,7 +2619,8 @@ export function create<
    * browser knows whether the `Lax` cookie reaches Tempo ID from it. A cross-origin page then sends one
    * CORS preflight. A DPoP token that the instance's key does not bind, such as in a worker that
    * shares the page's session without its DPoP key, leaves the read to the cookie, as does a page whose
-   * session holds no live access token. Returns `undefined` then, and on a page without a session.
+   * session holds no live access token. Returns `undefined` then, on a page without a session, and
+   * for the session of a third-party client ID, whose read sends no request.
    * Outside a page, an instance without a session throws `SignedOutError` after one load of the
    * session, and sends no account read. The load revokes an expired session's refresh token.
    */
@@ -2633,6 +2639,8 @@ export function create<
     // reaches it.
     if (Session.guest(current)) throw new GuestSessionError()
     if (Session.local(current)) throw new LocalSessionError()
+    // Tempo ID refuses the read of a third-party app with any token, so the call refreshes none.
+    if (ClientId.thirdParty(config.clientId)) return undefined
     if (
       page !== undefined &&
       Api.unbound(config, { accessToken: current.accessToken })

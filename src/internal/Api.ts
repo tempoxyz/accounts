@@ -159,6 +159,34 @@ export function redirectRefused(error: unknown): boolean {
   )
 }
 
+/**
+ * Returns the list that the JSON of a success response holds under `options.field`. Throws
+ * `server_error` with `options.status` for a body without it, such as from a proxy at the instance's
+ * `url`. The refusal quotes none of the response.
+ */
+export function list<value>(
+  body: unknown,
+  options: list.Options,
+): readonly value[] {
+  const { field, status } = options
+  const value = (body as Record<string, unknown> | null)?.[field]
+  if (Array.isArray(value)) return value
+  throw new RequestError({
+    code: 'server_error',
+    message: `Invalid response: the response holds no list of \`${field}\`. Check the instance's \`url\`, then retry the request.`,
+    status,
+  })
+}
+
+export declare namespace list {
+  type Options = {
+    /** The member of the body that holds the list. */
+    field: string
+    /** The HTTP status of the response. */
+    status: number
+  }
+}
+
 /** An OAuth error response, with Tempo ID's extension members. */
 export type ErrorBody = {
   /** The pending claim of `claim_pending`, or the fresh one of `claim_expired`. */
