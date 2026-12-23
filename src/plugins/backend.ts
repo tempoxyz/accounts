@@ -528,6 +528,11 @@ export function backend(options: backend.Options) {
          * With a store that has `update`, such as `Store.memory`, expiry of a session without a
          * refresh token keeps a new session that another instance saves under the same ID.
          *
+         * If `clientAssertion` or the DPoP proof of a refresh fails, the read rejects with its error
+         * and keeps the session. An `Accounts.RequestError` of it becomes the
+         * `cause` of a plain error, since Tempo ID answered nothing. One with status 408 or 429
+         * rejects as it is, so `handler.authenticate` answers as for a rate limit of Tempo ID.
+         *
          * With a `store` that has `lock`, such as `Store.file` or `Store.redis`, the instances on
          * the store refresh a session one at a time, so they send one refresh. With `store`, if
          * Tempo ID refuses the refresh with `invalid_grant`, `get` sends it once more after one
@@ -538,8 +543,10 @@ export function backend(options: backend.Options) {
          * is final.
          * @throws {Accounts.RequestError} When a refresh fails for a reason other than
          *   `invalid_grant`. A refusal with a 4xx status keeps the session for the next request. A
-         *   failure without a response, or with a 5xx status, ends the session, since Tempo ID may
-         *   have rotated the refresh token. If another DPoP key, or no key, binds the session's
+         *   refresh without a response, or with a 5xx status, goes again after one and three more
+         *   seconds, and receives the tokens that Tempo ID rotated. If none is answered, the session
+         *   ends. With a `store` without `lock`, such as `Store.workersKv`, the session ends without
+         *   a second send. If another DPoP key, or no key, binds the session's
          *   tokens, a read that needs a refresh throws `invalid_dpop_proof` with status 400, sends
          *   no refresh, and keeps the session.
          *
@@ -888,7 +895,7 @@ export function backend(options: backend.Options) {
           },
           async get(request, options = {}) {
             const id = idOf(request)
-            // A refresh without a response, or with a 5xx status, ends the session, and a refusal that
+            // A refresh whose resends go unanswered too ends the session, and a refusal that
             // repeats at each read, such as `invalid_dpop_proof`, never serves it, so the request names
             // none, as `GET /auth/session` answers. A request timeout or a rate limit keeps the session
             // for the next read.

@@ -265,6 +265,8 @@ A closed dialog is no refusal. <SourceLink name="signIn" path="src/plugins/dialo
 
 The browser runs one passkey prompt at a time. While another prompt of the page is pending, such as at a second click, the plugins throw the same `AbortError`, and that prompt continues. An autofill sign-in with `mediation: 'conditional'` stays pending, so the app aborts it through `signal` before a sign-in from a button.
 
+While a sign-in or registration prompt of the `passkey` plugin runs, a second <SourceLink name="signIn" path="src/plugins/passkey.ts">`passkey.signIn`</SourceLink> of the same instance throws before its options request. For any other prompt of the page, it throws after that request.
+
 If the app aborts <SourceLink name="signIn" path="src/plugins/passkey.ts">`passkey.signIn`</SourceLink> during the options request, the browser cancels the fetch. The call rejects with the signal's reason instead of a network error.
 
 An authenticator that already holds one of the user's passkeys refuses a new one, so `passkey.register` throws an `Error` named `InvalidStateError`. The app offers a sign-in with that passkey instead.
