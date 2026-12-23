@@ -230,7 +230,7 @@ export const accounts = Accounts.create({
 ```
 
 :::warning
-In a browser, the store must keep a `CryptoKey` as it is, as IndexedDB and <SourceLink name="create" path="src/stores/Memory.ts">`Store.memory`</SourceLink> do. Outside a browser, <SourceLink name="create" path="src/stores/File.ts">`Store.file`</SourceLink> keeps the private key as a JWK, beside the refresh token, so the next run of a CLI refreshes its session. The <SourceLink name="create" path="src/stores/DurableObject.ts">`Store.durableObject`</SourceLink> of a Durable Object keeps it as a JWK too, so the next start of the object refreshes its session. Two first runs on one file at once keep one DPoP key, since <SourceLink name="dpop" path="src/plugins/dpop.ts">`dpop`</SourceLink> creates it under the file's lock. A shared store, such as <SourceLink name="create" path="src/stores/Postgres.ts">`Store.postgres`</SourceLink> or <SourceLink name="create" path="src/stores/Redis.ts">`Store.redis`</SourceLink>, keeps no private key, so a session that another process's DPoP key binds never refreshes there.
+In a browser, the store must keep a `CryptoKey` as it is, as IndexedDB and <SourceLink name="create" path="src/stores/Memory.ts">`Store.memory`</SourceLink> do. Outside a browser, <SourceLink name="create" path="src/stores/File.ts">`Store.file`</SourceLink> keeps the private key as a JWK, beside the refresh token, so the next run of a CLI refreshes its session. The <SourceLink name="create" path="src/stores/DurableObject.ts">`Store.durableObject`</SourceLink> of a Durable Object keeps it as a JWK too, so the next start of the object refreshes its session. Two first runs on one file at once keep one DPoP key, since <SourceLink name="dpop" path="src/plugins/dpop.ts">`dpop`</SourceLink> creates it under the file's lock. A shared store, such as <SourceLink name="create" path="src/stores/Postgres.ts">`Store.postgres`</SourceLink> or <SourceLink name="create" path="src/stores/Redis.ts">`Store.redis`</SourceLink>, keeps no private key, so <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> throws for the plugin's DPoP key beside one. [Load the DPoP key from a secret](#load-the-dpop-key-from-a-secret) there.
 :::
 
 Outside a browser, the wagmi connector's `reconnect` skips such a session, and its `connect` signs in again.
@@ -264,6 +264,46 @@ export const accounts = Accounts.create({
   dpop: await Dpop.create(), // [!code hl]
 })
 ```
+
+### Load the DPoP key from a secret
+
+An instance on a shared store, such as <SourceLink name="create" path="src/stores/Postgres.ts">`Store.postgres`</SourceLink>, loads its DPoP key with <SourceLink name="fromJwk" path="src/internal/Dpop.ts">`Dpop.fromJwk`</SourceLink>. Each run then refreshes the session that an earlier run saved. Create the private JWK once, and keep it in a secret, apart from the database.
+
+:::code-group
+
+```ts [tempo.config.ts]
+import { Accounts, Store } from 'accounts'
+import { Dpop } from 'accounts/internal'
+import { device } from 'accounts/plugins'
+import { Pool } from 'pg'
+
+export const accounts = Accounts.create({
+  chain: 'testnet',
+  clientId: 'cli:acme-example',
+  dpop: await Dpop.fromJwk(JSON.parse(process.env.DPOP_KEY!)), // [!code hl]
+  plugins: [
+    device({
+      onCode: (code) =>
+        console.log(
+          `Open ${code.verificationUriComplete} and confirm the code ${code.userCode}.`,
+        ),
+    }),
+  ],
+  store: Store.postgres(
+    new Pool({ connectionString: process.env.DATABASE_URL }),
+  ),
+})
+```
+
+```ts [createKey.ts]
+import { Dpop } from 'accounts/internal'
+
+// Prints the value of `DPOP_KEY`. Run it once.
+const { privateKey } = await Dpop.create({ extractable: true })
+console.log(JSON.stringify(await crypto.subtle.exportKey('jwk', privateKey)))
+```
+
+:::
 
 ## Next steps
 

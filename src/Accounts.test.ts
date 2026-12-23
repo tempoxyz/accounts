@@ -6,6 +6,7 @@
  * third-party app's `authorize` before any request, and the reasons of `RequestError`.
  * @module
  */
+import { PGlite } from '@electric-sql/pglite'
 import { AbortController as NativeAbortController } from 'abort-controller'
 import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
@@ -2710,6 +2711,55 @@ describe('create', () => {
         "memory": true,
         "none": true,
         "same": true,
+      }
+    `)
+  })
+
+  test('throws for a DPoP key of the process on an instance that keeps its session in a shared or durable store, whose next run could not refresh the session', async () => {
+    const database = new PGlite()
+    const shared = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    // The storage of a Durable Object keeps its values across restarts, as this store states.
+    const durable = Store.from({ ...Store.memory(), durable: true })
+    // A database keeps no private key, so the plugin creates one for the process, also with `store`.
+    const plugins = {
+      none: await dpop(),
+      shared: await dpop({ store: shared }),
+    }
+    const create = (options: Partial<Accounts.create.Options>) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'cli:acme-deploy',
+        url: 'http://127.0.0.1:9',
+        ...options,
+      })
+    const attempt = (options: Partial<Accounts.create.Options>) => {
+      try {
+        create(options)
+        return undefined
+      } catch (error) {
+        return String(error)
+      }
+    }
+
+    // A DPoP key that each run loads, such as from a secret, refreshes the session of each run.
+    const created = await Dpop.create({ extractable: true })
+    const jwk = await crypto.subtle.exportKey('jwk', created.privateKey)
+    const loaded = create({ dpop: await Dpop.fromJwk(jwk), store: shared })
+    await database.close()
+
+    expect({
+      durable: attempt({ plugins: [plugins.none], store: durable }),
+      loaded: Dpop.thumbprint(loaded.config.dpop!) === Dpop.thumbprint(created),
+      shared: attempt({ plugins: [plugins.none], store: shared }),
+      sharedInPlugin: attempt({ plugins: [plugins.shared], store: shared }),
+    }).toMatchInlineSnapshot(`
+      {
+        "durable": "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
+        "loaded": true,
+        "shared": "TypeError: Conflicting options: the DPoP key lasts as long as the process, but the instance keeps its session in a shared store, such as a database, which keeps no private key, so the next run could not refresh the session. Set \`dpop\` to a DPoP key that each run loads, such as with \`Dpop.fromJwk\` from a secret.",
+        "sharedInPlugin": "TypeError: Conflicting options: the DPoP key lasts as long as the process, but the instance keeps its session in a shared store, such as a database, which keeps no private key, so the next run could not refresh the session. Set \`dpop\` to a DPoP key that each run loads, such as with \`Dpop.fromJwk\` from a secret.",
       }
     `)
   })
