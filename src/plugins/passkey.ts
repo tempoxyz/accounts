@@ -86,13 +86,15 @@ export function passkey(options: passkey.Options = {}) {
       // runs one ceremony at a time, so `signIn` throws before its options request while one runs.
       const prompts = new Set<Prompt>()
 
-      // Returns whether a prompt runs. An aborted prompt counts as ended at once, also where `getFn`
+      // Returns whether the prompt runs. An aborted prompt counts as ended at once, also where `getFn`
       // ignores its signal, so a sign-in right after the abort runs.
+      function runs({ expiresAt, signal }: Prompt): boolean {
+        return !signal?.aborted && Date.now() < expiresAt
+      }
+
+      // Returns whether a prompt of the instance runs.
       function prompting(): boolean {
-        const now = Date.now()
-        return [...prompts].some(
-          ({ expiresAt, signal }) => !signal?.aborted && now < expiresAt,
-        )
+        return [...prompts].some(runs)
       }
 
       // Runs `show`, whose prompt takes `request`, and holds the prompt in `prompts` until it ends.
@@ -112,6 +114,8 @@ export function passkey(options: passkey.Options = {}) {
           expiresAt: Date.now() + (publicKey?.timeout ?? promptLifetime),
           signal,
         }
+        // A prompt that ended without a result, such as one whose `getFn` never settles, leaves here.
+        for (const ended of prompts) if (!runs(ended)) prompts.delete(ended)
         prompts.add(running)
         try {
           return await show()
