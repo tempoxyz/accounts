@@ -3176,12 +3176,14 @@ describe('authenticate', () => {
     const second = await load(jar)
 
     expect({
+      cacheControl: headers?.get('cache-control'),
       first: first.type,
       reads: reads.filter((key) => key.startsWith('tempo-id:session:')).length,
       second: second.type,
       setCookie: headers?.getSetCookie(),
     }).toMatchInlineSnapshot(`
       {
+        "cacheControl": "private, no-store",
         "first": "signedOut",
         "reads": 1,
         "second": "signedOut",
@@ -3211,6 +3213,131 @@ describe('authenticate', () => {
           "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         ],
         "status": 401,
+      }
+    `)
+  })
+
+  test('keeps the cookie of an ended session while a sign-in that replaces it is in progress', async () => {
+    const accounts = instance()
+    const { id } = await accounts.backend.save({ session: session() })
+    const login = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login`),
+    )
+    await accounts.backend.end({ id, revoke: false })
+    const sid = `__Host-tempo-id.sid=${id}`
+    const authenticate = async (
+      cookie: string,
+      options: { silent: boolean },
+    ) => {
+      const { silent } = options
+      const result = await accounts.handler.authenticate(
+        new Request(page, {
+          headers: { ...(silent ? navigate : {}), cookie },
+        }),
+        silent ? { mode: 'silent' } : {},
+      )
+      const headers =
+        result.type === 'response' ? result.response.headers : result.headers
+      return headers?.getSetCookie() ?? []
+    }
+
+    const redirect = `${sid}; ${cookies(login)}`
+    const siwe = `${sid}; __Host-tempo-id.siwe=pending`
+    const grant = `${sid}; __Secure-tempo-id-grant=grant`
+
+    expect({
+      grantFetch: await authenticate(grant, { silent: false }),
+      redirectFetch: await authenticate(redirect, { silent: false }),
+      redirectPage: await authenticate(redirect, { silent: true }),
+      siweFetch: await authenticate(siwe, { silent: false }),
+      siwePage: await authenticate(siwe, { silent: true }),
+    }).toMatchInlineSnapshot(`
+      {
+        "grantFetch": [],
+        "redirectFetch": [],
+        "redirectPage": [],
+        "siweFetch": [],
+        "siwePage": [],
+      }
+    `)
+  })
+
+  test('ends a session that Tempo ID refuses at each read, and deletes its cookie', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      clientId: origin,
+      handler: { basePath: '/accounts' },
+      plugins: [backend({ store: Store.memory() })],
+      url: `http://127.0.0.1:${port}`,
+    })
+    // Another DPoP key binds the access token, so each refresh throws `invalid_dpop_proof`.
+    const accessToken = [
+      { alg: 'ES256', typ: 'at+jwt' },
+      { cnf: { jkt: 'thumbprint' } },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const load = async (options: { silent: boolean }) => {
+      const { silent } = options
+      const { id } = await accounts.backend.save({
+        session: Session.from({
+          ...session(),
+          accessToken,
+          expiresAt: 0,
+          refreshToken: 'refresh-token',
+        }),
+      })
+      const result = await accounts.handler.authenticate(
+        new Request(page, {
+          headers: {
+            ...(silent ? navigate : {}),
+            cookie: `__Host-tempo-id.sid=${id}`,
+          },
+        }),
+        silent ? { mode: 'silent' } : {},
+      )
+      const headers =
+        result.type === 'response' ? result.response.headers : result.headers
+      return {
+        session: await accounts.backend.get({ id }),
+        setCookie: headers?.getSetCookie(),
+      }
+    }
+
+    expect({
+      fetch: await load({ silent: false }),
+      page: await load({ silent: true }),
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "fetch": {
+          "session": undefined,
+          "setCookie": [
+            "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+          ],
+        },
+        "page": {
+          "session": undefined,
+          "setCookie": [
+            "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+          ],
+        },
+        "requests": [
+          "POST /oauth2/revoke",
+          "POST /oauth2/revoke",
+        ],
       }
     `)
   })

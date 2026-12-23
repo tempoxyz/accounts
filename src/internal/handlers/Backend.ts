@@ -385,8 +385,27 @@ export function create(options: create.Options): create.ReturnType {
       : undefined
     const page = `${url.pathname}${url.search}`
     /** Returns the `Set-Cookie` value that deletes the session cookie. */
-    const ended = () =>
+    const deletion = () =>
       BackendCookie.serialize({ name: BackendCookie.names.session, scope })
+    // A sign-in in progress sets a new session cookie, and a deletion names no value, so a late one
+    // would delete the new cookie. A fetch with a session grant can run beside a page that exchanges it.
+    const signingIn = () =>
+      pendings(request, { scope }).length > 0 ||
+      BackendCookie.get(request, { name: BackendCookie.names.siwe, scope }) !==
+        undefined ||
+      (!navigation(request) && grantOf(request) !== undefined)
+    /**
+     * Returns whether the response deletes the session cookie, since no later request reads a session
+     * from it. The store can keep a session that Tempo ID refuses at each read, such as with
+     * `invalid_dpop_proof`, so it ends first, as `GET /session` ends it.
+     */
+    const ends = async () => {
+      if (!id || signingIn()) return false
+      if (read !== undefined && !(read instanceof RequestError)) return false
+      if (read && BackendSessions.keeps(read))
+        await backend.end({ id }).catch(() => undefined)
+      return true
+    }
     // A session of another organization, or of none, is no member's session, so the request signs in
     // for `organization` as a browser without a session does, and the new session replaces it.
     const member =
@@ -546,15 +565,17 @@ export function create(options: create.Options): create.ReturnType {
     // reads the cookie's session. A session of another organization ends first, and the request
     // repeats at its own path without its cookie, so the route never reads a refused session.
     const leaveSignedOut = async (): Promise<authenticate.ReturnType> => {
-      if (!id) return { type: 'signedOut' }
-      // A cookie of an ended session names nothing, so the page deletes it, and its next request
-      // reads no session.
-      if (read === undefined)
+      if (await ends())
         return {
-          headers: new Headers({ 'set-cookie': ended() }),
+          // No shared cache keeps the page, since it would delete the cookies of other browsers.
+          headers: new Headers({
+            'cache-control': 'private, no-store',
+            'set-cookie': deletion(),
+          }),
           type: 'signedOut',
         }
-      if (read instanceof RequestError || member) return { type: 'signedOut' }
+      if (!id || read === undefined || read instanceof RequestError || member)
+        return { type: 'signedOut' }
       await backend.end({ id }).catch(() => undefined)
       // A 307 repeats the request with its method and body, such as a bearer POST. A relative path
       // stays on the origin that the browser sees, also behind a proxy. `/.` keeps a `//` path on it.
@@ -616,8 +637,7 @@ export function create(options: create.Options): create.ReturnType {
       return leaveSignedOut()
     if (!navigation(request)) {
       const headers = new Headers({ 'cache-control': 'no-store' })
-      // A cookie of an ended session names nothing, so the response deletes it.
-      if (id && read === undefined) headers.set('set-cookie', ended())
+      if (await ends()) headers.set('set-cookie', deletion())
       return {
         response: Response.json(
           {
@@ -1680,7 +1700,9 @@ export declare namespace authenticate {
     | {
         /**
          * The `Set-Cookie` value that deletes the cookie of an ended session, so the next request
-         * reads no session. Append it to the page's response. Absent without such a cookie.
+         * reads no session, and the `Cache-Control` value that keeps the page out of shared caches. Set
+         * them on the page's response. Absent without such a cookie, and during a sign-in, which
+         * replaces the cookie.
          */
         headers?: Headers | undefined
         /** The page renders without a session. */
