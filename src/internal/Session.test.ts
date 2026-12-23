@@ -2254,6 +2254,18 @@ describe('machines.session', () => {
       ],
       ['no sign-out since the commit', { current: context(0) }, false],
       [
+        "another context's sign-out that erased the session",
+        {
+          commit: {
+            context: context(0),
+            erased: true,
+            obtained: { ended: 0, remote: 0 },
+          },
+          current: context(0),
+        },
+        true,
+      ],
+      [
         'a logout that runs',
         { current: context(1, { running: 1, started: 1 }) },
         true,
