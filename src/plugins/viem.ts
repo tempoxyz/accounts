@@ -242,7 +242,8 @@ export declare namespace RetryClosedError {
  *
  * The access key attaches its key authorization to transactions until the chain registers the
  * access key. While a transaction of the instance attaches it, the fill of another that attaches it
- * waits until the first transaction's receipt or failure, for up to 5 seconds. A fill that no
+ * waits until the first transaction's receipt or failure, for up to 5 seconds. So does the fill of
+ * another instance on a `store` with `lock`, or of another tab where Web Locks exist. A fill that no
  * signature follows within 1 second, such as a preview, holds no later fill. Once the first lands,
  * the node refuses the second fill as registered, and Viem fills it again without the key
  * authorization. A receipt of a transaction that attaches
@@ -944,9 +945,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // lands, and drops the second transaction, whose send then waits until it times out. So the
         // hold of an instance on a store with `lock` also takes the store's lock of the
         // registration, which ends with the hold. The lock of a `local` store runs in memory, so it
-        // adds no round trip.
+        // adds no round trip. The default store of a page has no `lock`, so the hold of a tab takes
+        // a Web Lock, which its other tabs wait for.
         const shared = store()
-        const locks = shared?.lock ? shared : undefined
+        const locks = shared?.lock ? shared : webLocks()
         const actor =
           filling.get(name) ??
           createActor(
@@ -5027,6 +5029,29 @@ function markName(accessKey: NonNullable<Session.Any['accessKey']>) {
   })
 }
 
+/**
+ * Returns a `lock` of Web Locks, for a store that has none, or `undefined` where the runtime has no
+ * Web Locks. A browser can suspend a background tab that holds the lock, along with the timer that
+ * ends its hold. So the wait rejects once it outlasts the longest hold, and the fill starts
+ * without the lock.
+ */
+function webLocks(): Pick<Store, 'lock'> | undefined {
+  const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
+    ?.locks
+  if (!locks) return undefined
+  return {
+    lock: async (key, fn, options) => {
+      const signals = [AbortSignal.timeout(turnLimit + signLimit + turnLimit)]
+      if (options?.signal) signals.push(options.signal)
+      return await locks.request(
+        key,
+        { signal: AbortSignal.any(signals) },
+        () => fn(),
+      )
+    },
+  }
+}
+
 /** Returns the store key of the registration of the access key of `key` on its chain. */
 function registrationName(key: KeyAuthorizationManager.Key) {
   return `tempo-id:registered:${JSON.stringify([Number(key.chainId), key.address.toLowerCase(), key.accessKey.toLowerCase()])}`
@@ -5517,7 +5542,7 @@ export namespace machines {
    * failed lock sends `lock.taken` too, so the fill starts without it, as on a store without
    * `lock`.
    */
-  export function locked(store: Store, key: string) {
+  export function locked(store: Pick<Store, 'local' | 'lock'>, key: string) {
     return fromCallback<EventObject>((args) => {
       const controller = new AbortController()
       let end = () => {}
