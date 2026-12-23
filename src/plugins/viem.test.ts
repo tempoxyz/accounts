@@ -400,6 +400,45 @@ describe('viem', () => {
     `)
   })
 
+  test('takes an expiring nonce for a transfer that starts while another instance on the origin, such as one of another tab, sends with the same access key, and the protocol nonce once that transfer lands', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const nonceKeys: string[] = []
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const b = sharedInstance({ log, name: 'b', nonceKeys, owner, path })
+    await b.dialog.signIn()
+    // The chain registers the access key, so no later transaction waits for its registration.
+    await b.viem.sendTransactionSync(transaction)
+    const a = sharedInstance({ landed, log, name: 'a', nonceKeys, owner, path })
+    await a.session.get()
+
+    const first = a.viem.sendTransactionSync(transaction)
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    await b.viem.sendTransactionSync(transaction)
+    land()
+    await first
+    await b.viem.sendTransactionSync(transaction)
+    await b.viem.sendTransactionSync(transaction)
+
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "b:protocol",
+        "a:protocol",
+        "b:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "b:protocol",
+        "b:protocol",
+      ]
+    `)
+  })
+
   test('attaches no key authorization after a reverted transaction that registered the access key, for a synchronous and an asynchronous send', async () => {
     const logs: Record<string, string[]> = {}
     for (const method of ['sendTransaction', 'sendTransactionSync'] as const) {
@@ -1266,6 +1305,174 @@ describe('viem', () => {
     expect(error).toMatchInlineSnapshot(
       `[Accounts.RequestError: The code request received no response. Check the connection, and request a new code.]`,
     )
+  })
+
+  test('requests a new access key at a retry for the old lifetime or expiry, and for at least the time that the approval and the deposit can take', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    const requested: (number | undefined)[] = []
+    const tempoId = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        const encoded = new URLSearchParams(body).get('key_authorization')
+        const authorization = encoded
+          ? (JSON.parse(Base64.toString(encoded)) as { expiry?: number })
+          : undefined
+        requested.push(authorization?.expiry)
+        response.writeHead(400, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ error: 'invalid_request' }))
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url =
+      'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+    const refusals = {
+      balance: Object.assign(new Error('execution reverted'), {
+        code: 3,
+        data: encodeErrorResult({
+          abi: Abis.tip20,
+          args: [1_000_000n, 3_000_000n, token],
+          errorName: 'InsufficientBalance',
+        }),
+      }),
+      limit: Object.assign(
+        new Error(
+          'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+        ),
+        { code: 3, data: '0x8a9e71ea' },
+      ),
+    }
+
+    /** Returns the minutes until the expiry that the retry requests for an access key. */
+    async function minutes(options: {
+      /** The seconds until the old access key's expiry. */
+      expiry: number
+      lifetime: number
+      refusal: keyof typeof refusals
+    }) {
+      const { expiry, lifetime, refusal } = options
+      requested.length = 0
+      const store = Store.memory()
+      await store.setItem(
+        'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
+        {
+          state: {
+            session: Session.from({
+              accessKey: {
+                ...createAccessKey({
+                  chainId: 42431,
+                  expiry,
+                  limits: [{ limit: 10_000_000n, token }],
+                  owner: Secp256k1.randomPrivateKey(),
+                }),
+                lifetime,
+              },
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: () => {} }),
+          viem({
+            transport: custom(
+              {
+                request(args: { method: string }) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0xa5bf')
+                  if (args.method === 'eth_call')
+                    return Promise.reject(new Error('rpc unavailable'))
+                  return Promise.reject(refusals[refusal])
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store,
+        url,
+      })
+      await accounts.session.get()
+      const now = Date.now() / 1000
+      await accounts.viem
+        .sendTransactionSync({
+          ...Actions.token.transfer.call({
+            amount: 3_000_000n,
+            to: '0x00000000000000000000000000000000000000b0',
+            token,
+          }),
+          feeToken: token,
+        })
+        .catch(() => undefined)
+      return requested.map((value) =>
+        value === undefined ? 'none' : Math.round((value - now) / 60),
+      )
+    }
+
+    expect({
+      'deposit, 15 minutes left': await minutes({
+        expiry: 15 * 60,
+        lifetime: 2 * 60 * 60,
+        refusal: 'balance',
+      }),
+      'deposit, 25 minutes left': await minutes({
+        expiry: 25 * 60,
+        lifetime: 2 * 60 * 60,
+        refusal: 'balance',
+      }),
+      'deposit, lifetime of 2 minutes': await minutes({
+        expiry: 60,
+        lifetime: 120,
+        refusal: 'balance',
+      }),
+      'limit, 15 minutes left': await minutes({
+        expiry: 15 * 60,
+        lifetime: 2 * 60 * 60,
+        refusal: 'limit',
+      }),
+      'limit, lifetime of 2 minutes': await minutes({
+        expiry: 60,
+        lifetime: 120,
+        refusal: 'limit',
+      }),
+      'limit, lifetime that ended before the response': await minutes({
+        expiry: 60,
+        lifetime: -5,
+        refusal: 'limit',
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "deposit, 15 minutes left": [
+          120,
+        ],
+        "deposit, 25 minutes left": [
+          25,
+        ],
+        "deposit, lifetime of 2 minutes": [
+          21,
+        ],
+        "limit, 15 minutes left": [
+          15,
+        ],
+        "limit, lifetime of 2 minutes": [
+          11,
+        ],
+        "limit, lifetime that ended before the response": [
+          11,
+        ],
+      }
+    `)
   })
 
   test('pay rejects with AccessKeyRequiredError outside a page for an access key that the chain holds expired or does not hold, as for a revoked one', async () => {
@@ -3193,6 +3400,219 @@ describe('viem', () => {
     expect(pending).toMatchInlineSnapshot(`undefined`)
   })
 
+  test("keeps the registration mark of a fixed session's access key when its fill fails before the node answers, such as at a refusal of the relay route", async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const session = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      accessKey: createAccessKey({ chainId: 4217, owner }),
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const address = KeyAuthorization.fromRpc(
+      session.accessKey!.keyAuthorization,
+    ).address
+    const name = `tempo-id:registered:${JSON.stringify([4217, session.accessKey!.account.toLowerCase(), address.toLowerCase()])}`
+    // A route before the node refuses each request, as the relay route refuses a caller without a
+    // valid access token.
+    const route = Http.createServer((_, response) => {
+      response.writeHead(401, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          error: {
+            code: -32002,
+            data: { reason: 'invalid_token' },
+            message: 'Invalid access token.',
+          },
+          id: null,
+          jsonrpc: '2.0',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => route.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      route.close()
+    })
+    const { port } = route.address() as { port: number }
+    // Each request of a Worker creates its own instance on the shared store.
+    const create = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({ store }),
+          viem({
+            transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
+          }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+    // Viem removes the key authorization once the chain registered the access key, which marks it.
+    await (
+      create().viem({ session }).account as Account.AccessKeyAccount
+    ).keyAuthorizationManager!.remove({
+      accessKey: address,
+      address: session.accessKey!.account,
+      chainId: 4217,
+    })
+    await expect.poll(() => store.getItem(name)).toBeDefined()
+
+    const error = await Actions.token
+      .transferSync(create().viem({ session }), {
+        amount: 1n,
+        to: '0x0000000000000000000000000000000000000001',
+        token: Addresses.ousd,
+      })
+      .catch((error: Error) => error.name)
+    const marked = (await store.getItem(name)) !== undefined
+
+    expect({ error, marked }).toMatchInlineSnapshot(`
+      {
+        "error": "ContractFunctionExecutionError",
+        "marked": true,
+      }
+    `)
+  })
+
+  test("deletes the registration mark of a fixed session's access key only at a refusal that names an access key the chain does not hold", async () => {
+    const missing = 'Account keychain error: KeyNotFound(KeyNotFound)'
+    // The answer of the route to each fill, and to each other request that follows it.
+    const answers = {
+      'code -1': { error: { code: -1, message: missing } },
+      'error status': {
+        error: { code: -32003, message: missing, status: 503 },
+      },
+      'estimate after a refused fill': {
+        error: { code: -32003, message: missing },
+        fill: { code: -32002, message: 'Invalid access token.' },
+        status: 401,
+      },
+      'internal error': { error: { code: -32603, message: 'Internal error' } },
+      'lost service': {
+        error: { code: -32000, message: 'Unavailable' },
+        status: 503,
+      },
+      'missing access key': { error: { code: -32003, message: missing } },
+      'missing access key with HTTP 502': {
+        error: { code: -32003, message: missing },
+        status: 502,
+      },
+    } as Record<
+      string,
+      {
+        error: { code: number; message: string; status?: number }
+        fill?: { code: number; message: string }
+        status?: number
+      }
+    >
+    const marked: Record<string, boolean> = {}
+    for (const [label, answer] of Object.entries(answers)) {
+      const store = Store.memory()
+      const session = Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        accessKey: createAccessKey({
+          chainId: 4217,
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      const address = KeyAuthorization.fromRpc(
+        session.accessKey!.keyAuthorization,
+      ).address
+      const name = `tempo-id:registered:${JSON.stringify([4217, session.accessKey!.account.toLowerCase(), address.toLowerCase()])}`
+      const route = Http.createServer((request, response) => {
+        let body = ''
+        request.on('data', (chunk) => (body += chunk))
+        request.on('end', () => {
+          const { id, method } = JSON.parse(body) as {
+            id: number
+            method: string
+          }
+          const results: Record<string, unknown> = {
+            eth_chainId: '0x1079',
+            eth_getTransactionCount: '0x0',
+            eth_maxPriorityFeePerGas: '0x1',
+            eth_getBlockByNumber: {
+              baseFeePerGas: '0x1',
+              number: '0x1',
+              timestamp: '0x1',
+              transactions: [],
+            },
+          }
+          const refused = answer.fill && method !== 'eth_fillTransaction'
+          response.writeHead(
+            refused || results[method] ? 200 : (answer.status ?? 200),
+            { 'content-type': 'application/json' },
+          )
+          response.end(
+            JSON.stringify({
+              id,
+              jsonrpc: '2.0',
+              ...(results[method]
+                ? { result: results[method] }
+                : {
+                    error: refused
+                      ? answer.error
+                      : (answer.fill ?? answer.error),
+                  }),
+            }),
+          )
+        })
+      })
+      await new Promise<void>((resolve) =>
+        route.listen(0, '127.0.0.1', resolve),
+      )
+      onTestFinished(() => {
+        route.close()
+      })
+      const { port } = route.address() as { port: number }
+      // Each request of a Worker creates its own instance on the shared store.
+      const create = () =>
+        Accounts.create({
+          chain: 4217,
+          clientId: 'https://app.example.com',
+          plugins: [
+            backend({ store }),
+            viem({
+              transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
+            }),
+          ],
+          url: 'http://127.0.0.1:9',
+        })
+      // Viem removes the key authorization once the chain registered the access key, which marks it.
+      await (
+        create().viem({ session }).account as Account.AccessKeyAccount
+      ).keyAuthorizationManager!.remove({
+        accessKey: address,
+        address: session.accessKey!.account,
+        chainId: 4217,
+      })
+      await expect.poll(() => store.getItem(name)).toBeDefined()
+
+      await Actions.token
+        .transferSync(create().viem({ session }), {
+          amount: 1n,
+          to: '0x0000000000000000000000000000000000000001',
+          token: Addresses.ousd,
+        })
+        .catch(() => {})
+      marked[label] = (await store.getItem(name)) !== undefined
+    }
+
+    expect(marked).toMatchInlineSnapshot(`
+      {
+        "code -1": false,
+        "error status": false,
+        "estimate after a refused fill": false,
+        "internal error": true,
+        "lost service": true,
+        "missing access key": false,
+        "missing access key with HTTP 502": false,
+      }
+    `)
+  })
+
   test('deletes the registration mark at a sign-out after a write of it that the store holds in flight', async () => {
     const memory = Store.memory()
     let release = () => {}
@@ -4675,6 +5095,140 @@ describe('members', () => {
   })
 })
 
+describe('machines.claim', () => {
+  test('holds the protocol nonce from a claim until the sends end or the hold expires, and is free once the lock ended', () => {
+    const [initial] = initialTransition(machines.claim)
+
+    const claiming = step(initial, { type: 'claim.start' })
+    const held = step(claiming, { type: 'lock.taken' })
+    const releasing = step(held, { type: 'sends.end' })
+
+    expect(
+      [
+        initial,
+        claiming,
+        held,
+        step(held, { type: 'claim.start' }),
+        releasing,
+        step(held, expiry),
+        step(releasing, { type: 'lock.end' }),
+      ].map((snapshot) => snapshot.value),
+    ).toMatchInlineSnapshot(`
+      [
+        "free",
+        "claiming",
+        "held",
+        "held",
+        "releasing",
+        "releasing",
+        "free",
+      ]
+    `)
+  })
+
+  test('refuses a claim while another instance holds the lock, frees one whose lock fails, and claims again after both', () => {
+    const [initial] = initialTransition(machines.claim)
+    const claiming = step(initial, { type: 'claim.start' })
+
+    const refused = step(claiming, { type: 'lock.refused' })
+    const failed = step(claiming, { type: 'lock.end' })
+
+    expect(
+      [
+        refused,
+        step(refused, { type: 'claim.start' }),
+        failed,
+        step(failed, { type: 'claim.start' }),
+      ].map((snapshot) => snapshot.value),
+    ).toMatchInlineSnapshot(`
+      [
+        "refused",
+        "claiming",
+        "free",
+        "claiming",
+      ]
+    `)
+  })
+
+  test('reaches every state along its shortest paths, and handles every event type', () => {
+    const snapshots = getShortestPaths(machines.claim, traversal).map(
+      (path) => path.state,
+    )
+
+    const handled = new Set(
+      snapshots.flatMap((snapshot) =>
+        traversal
+          .events(snapshot)
+          .filter((event) => snapshot.can(event))
+          .map((event) => event.type),
+      ),
+    )
+
+    expect([...new Set(snapshots.map((snapshot) => snapshot.value))].sort())
+      .toMatchInlineSnapshot(`
+        [
+          "claiming",
+          "free",
+          "held",
+          "refused",
+          "releasing",
+        ]
+      `)
+    expect([...handled].sort()).toEqual(Object.keys(events).sort())
+  })
+
+  /** The event of the timer that ends a hold. */
+  const expiry = { type: 'xstate.after.sendLimit.claim.held' } as const
+
+  /** A machine event, or the event of its timer. */
+  type Step = machines.claim.Event | typeof expiry
+
+  /** Returns the snapshot after `steps`, in order, from `snapshot`. */
+  function step(snapshot: machines.claim.Snapshot, ...steps: readonly Step[]) {
+    return steps.reduce(
+      (current, event) =>
+        // The timer's event is not in `Event`, which the machine's types name, but the machine
+        // handles it.
+        getNextSnapshot(machines.claim, current, event as machines.claim.Event),
+      snapshot,
+    )
+  }
+
+  /** The events of each type that the runner, the lock, and the timer send from a snapshot. */
+  const events: {
+    [type in Step['type']]: (
+      snapshot: machines.claim.Snapshot,
+    ) => readonly Step[]
+  } = {
+    'claim.start': (snapshot) =>
+      snapshot.matches('claiming') || snapshot.matches('releasing')
+        ? []
+        : [{ type: 'claim.start' }],
+    'lock.end': (snapshot) =>
+      snapshot.matches('free') || snapshot.matches('refused')
+        ? []
+        : [{ type: 'lock.end' }],
+    'lock.refused': (snapshot) =>
+      snapshot.matches('claiming') ? [{ type: 'lock.refused' }] : [],
+    'lock.taken': (snapshot) =>
+      snapshot.matches('claiming') ? [{ type: 'lock.taken' }] : [],
+    'sends.end': () => [{ type: 'sends.end' }],
+    'xstate.after.sendLimit.claim.held': (snapshot) =>
+      snapshot.matches('held') ? [expiry] : [],
+  }
+
+  /** The traversal of the machine's graph, keyed by the state. */
+  const traversal = {
+    // The traversal's type names only `Event`, though the machine handles every `Step`.
+    events: (snapshot: machines.claim.Snapshot) =>
+      Object.values(events).flatMap((fn) =>
+        fn(snapshot),
+      ) as readonly machines.claim.Event[],
+    serializeState: (snapshot: machines.claim.Snapshot) =>
+      JSON.stringify(snapshot.value),
+  }
+})
+
 describe('machines.hold', () => {
   test('holds the registration from a fill through its signature until a registration, a failure, or an expiry', () => {
     const [initial] = initialTransition(machines.hold)
@@ -5244,10 +5798,12 @@ function sharedInstance(options: {
   landed?: Promise<void> | undefined
   log: string[]
   name: string
+  /** Receives the nonce key of each fill, or `protocol` for a fill without one. */
+  nonceKeys?: string[] | undefined
   owner: `0x${string}`
   path: string
 }) {
-  const { landed, log, name, owner, path } = options
+  const { landed, log, name, nonceKeys, owner, path } = options
   const store = File.create(path)
   return Accounts.create({
     chain: 42431,
@@ -5264,6 +5820,9 @@ function sharedInstance(options: {
               const request = first as Record<string, unknown>
               log.push(
                 `${name}:fill:${request.keyAuthorization ? 'authorization' : 'none'}`,
+              )
+              nonceKeys?.push(
+                `${name}:${typeof request.nonceKey === 'string' ? request.nonceKey : 'protocol'}`,
               )
               return {
                 raw: '0x',

@@ -41,6 +41,7 @@ import {
   fromCallback,
   fromPromise,
   type SnapshotFrom,
+  sendTo,
   setup,
   spawnChild,
   stopChild,
@@ -232,7 +233,9 @@ export declare namespace RetryClosedError {
  *
  * A transaction of an access key whose node fills its nonce, and that starts while another
  * transaction of the same account is in flight in the instance, takes an expiring nonce, as Viem's
- * own transactions do within one turn of the event loop. A client of a fixed `session` takes an
+ * own transactions do within one turn of the event loop. Where Web Locks exist, so does one that
+ * attaches no key authorization, and that starts while another tab of the origin prepares or sends
+ * one with the protocol nonce, without a request more. A client of a fixed `session` takes an
  * expiring nonce for each such transaction that attaches no key authorization, since another
  * instance, such as that of another request of a Worker, can send for the session at once.
  * Concurrent requests of a server for one session thus each land, without a request more, once the
@@ -498,6 +501,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The account of each signed transaction of an access key, whose send ends its entry in
       // `sending`.
       const senders_signed = new Map<string, string>()
+      // The claim of each account's protocol nonce among the instances of the origin, by account,
+      // which the instance's transaction that takes that nonce holds until its send settles.
+      const claims = new Map<string, machines.claim.Actor>()
 
       /**
        * Adds a transaction of the account `address` to `sending`, and returns whether another
@@ -519,16 +525,57 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       function endSend(address: string) {
         const [, ...rest] = sending.get(address) ?? []
         if (rest.length > 0) sending.set(address, rest)
-        else sending.delete(address)
+        else {
+          sending.delete(address)
+          claims.get(address)?.send({ type: 'sends.end' })
+        }
+      }
+
+      /**
+       * Claims the protocol nonce of the account `address`, and returns whether another instance of
+       * the origin, such as that of another tab, holds it. Instances share no `sending`, and the
+       * node gives the fills of two tabs one protocol nonce, so it refuses the second send. The
+       * claim is a Web Lock that waits for no other holder, so it adds no request. Without Web
+       * Locks, such as on a Worker, no instance claims.
+       */
+      async function claimed(address: string) {
+        const locks = (
+          globalThis.navigator as { locks?: LockManager } | undefined
+        )?.locks
+        if (!locks) return false
+        const actor =
+          claims.get(address) ??
+          createActor(
+            machines.claim.provide({
+              actors: {
+                lock: machines.claiming(locks, `tempo-id:nonce:${address}`),
+              },
+            }),
+            { clock: Clock.unref },
+          ).start()
+        // The oldest claim goes first, so a long-running backend holds a bounded map. Its actor
+        // still ends its lock.
+        if (!claims.has(address) && claims.size >= registeredLimit)
+          claims.delete(claims.keys().next().value!)
+        claims.set(address, actor)
+        // The lock of the instance's last transaction ends just after its send, so the next
+        // transaction waits for that end, and keeps the protocol nonce.
+        await waitFor(actor, (snapshot) => !snapshot.matches('releasing'))
+        actor.send({ type: 'claim.start' })
+        const snapshot = await waitFor(
+          actor,
+          (snapshot) => !snapshot.matches('claiming'),
+        )
+        return snapshot.matches('refused')
       }
 
       /**
        * Returns `chain`, whose preparation of a transaction of an access key takes an expiring
-       * nonce while another transaction of the same account is in flight in the instance, or with
-       * `shared`, for each transaction that attaches no key authorization. Both would otherwise fill
-       * the same protocol nonce, and the node keeps one of them. Viem detects only transactions that
-       * start in one turn of the event loop, and a server's requests start in turns of their own. A
-       * client of a fixed session is `shared`, since another instance, such as that of another
+       * nonce while another transaction of the same account is in flight in the instance. So does each
+       * transaction that attaches no key authorization while another instance of the origin holds the
+       * account's protocol nonce, or with `shared`. Both would otherwise fill the same protocol
+       * nonce, and the node keeps one of them. Viem detects only transactions that start in one turn
+       * of the event loop, and a server's requests start in turns of their own. A client of a fixed session is `shared`, since another instance, such as that of another
        * request or replica, can send for the session at once. A send of `options.account`,
        * the client's own account, that no access key signs rejects with `options.refusal` before
        * the fill, so the node receives no request.
@@ -639,10 +686,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 !parameters?.includes('nonce')
               )
                 return fn(prepared, args)
-              const concurrent = startSend(account.address.toLowerCase())
+              const sender = account.address.toLowerCase()
+              const concurrent = startSend(sender)
               const expiring = await (async () => {
                 if (concurrent) return true
-                if (!shared) return false
+                if (!shared && !(await claimed(sender))) return false
                 // A transaction that carries the key authorization keeps the protocol nonce. A
                 // concurrent one of another instance that carries it too then fails at its send,
                 // since the node never includes a second registration of the access key.
@@ -2200,11 +2248,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * which each call of the screen waits for. With `options.raise`, the limit of its token adds
        * its amount, and the sign-in
        * always shows, also for an expired access key. The new access key keeps the old one's
-       * expiry while it is more than {@link approvalTime} ahead. Otherwise it takes the instance's
-       * `accessKey` expiry.
-       * Without one, it takes the old one's lifetime from now, as a renewal does, or else the
-       * expiry that Tempo ID fills. A sign-in that returns another user or account sets no
-       * session, and rejects.
+       * expiry while it is more than {@link approvalTime} ahead, and {@link depositLimit} more where a
+       * deposit follows the approval. Otherwise it takes the instance's `accessKey` expiry.
+       * Without one, it takes the old one's lifetime from now, as a renewal does, and at least that
+       * time, or else the expiry that Tempo ID fills. A sign-in that returns another user or account
+       * sets no session, and rejects.
        */
       async function fix(
         failure: Retry.Failure,
@@ -2324,30 +2372,44 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // expiry, or the one that Tempo ID fills.
         const milliseconds =
           !!authorization.expiry && authorization.expiry >= 1_000_000_000_000
-        // `kept`: the earliest granted expiry, in Unix seconds, at which the new access key keeps the
-        // old one's lifetime. An earlier expiry means that Tempo ID shortened the request. Tempo ID
+        // The wait for the approval, and for the deposit after it, which the transaction sends after.
+        const waitTime = approvalTime + (funding ? depositLimit / 1_000 : 0)
+        // `full`: whether Tempo ID granted the request without a shorter expiry, so the new access key
+        // keeps the old one's lifetime. Absent for a request of no such lifetime. Tempo ID
         // refuses an approval after the requested expiry, so an old expiry that can pass while the
         // screen waits counts as expired.
-        const { expiry, kept } = (() => {
+        const { expiry, full } = ((): {
+          expiry: Permissions.Permissions['expiry']
+          full?: ((granted: Granted) => boolean) | undefined
+        } => {
           if (
             authorization.expiry &&
             !milliseconds &&
-            authorization.expiry > Math.floor(Date.now() / 1000) + approvalTime
-          )
-            return { expiry: authorization.expiry, kept: authorization.expiry }
-          if (resolved) return { expiry: resolved.expiry, kept: undefined }
-          if (milliseconds) return { expiry: undefined, kept: undefined }
+            authorization.expiry > Math.floor(Date.now() / 1000) + waitTime
+          ) {
+            const requested = authorization.expiry
+            return {
+              expiry: requested,
+              full: (granted) => granted.expiry >= requested,
+            }
+          }
+          if (resolved) return { expiry: resolved.expiry }
+          if (milliseconds) return { expiry: undefined }
           // An instance without `accessKey` renews an expired access key that the sign-in named for
           // the same lifetime, as `authorize` does, so the new access key lives no longer than the first.
           // A duration counts from the request, which a popup's Continue prompt can delay, so the
-          // request starts no earlier than now. A lifetime within `approvalTime` can end while the
-          // screen waits, so Tempo ID fills the expiry in its place.
-          if (previous.lifetime && previous.lifetime > approvalTime)
+          // sign-in's own lifetime tells whether Tempo ID shortened it, to the second that can pass as
+          // the request builds. A lifetime within `waitTime` can end while the screen waits, so the
+          // request names `waitTime` in its place. An expiry that the request leaves out takes the
+          // default of a day or Tempo ID's, which can exceed the first by far.
+          if (previous.lifetime !== undefined) {
+            const seconds = Math.max(previous.lifetime, waitTime)
             return {
-              expiry: `${previous.lifetime}s` as Permissions.Duration,
-              kept: Math.floor(Date.now() / 1000) + previous.lifetime,
+              expiry: `${seconds}s` as Permissions.Duration,
+              full: (granted) => (granted.lifetime ?? 0) >= seconds - 1,
             }
-          return { expiry: undefined, kept: undefined }
+          }
+          return { expiry: undefined }
         })()
         // On a chain without an access key, the instance's `accessKey` names the tokens by symbol,
         // which resolve on that chain. Without one, the other chain's limits and scopes apply.
@@ -2609,13 +2671,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           }
           // A new access key that Tempo ID granted in full keeps the old one's lifetime, which a later
           // renewal requests. The time left until its expiry is shorter by the sign-in's latency, which
-          // repeated retries would add up.
+          // repeated retries would add up. A lifetime that ended before its sign-in's response counts
+          // as none.
           const granted = KeyAuthorization.fromRpc(
             session.accessKey.keyAuthorization,
           )
           const { keyId } = session.accessKey.keyAuthorization
           const next =
-            kept !== undefined && granted.expiry && granted.expiry >= kept
+            granted.expiry &&
+            previous.lifetime !== undefined &&
+            previous.lifetime > 0 &&
+            full?.({
+              expiry: granted.expiry,
+              lifetime: session.accessKey.lifetime,
+            })
               ? {
                   ...session,
                   accessKey: {
@@ -4247,14 +4316,15 @@ export declare namespace viem {
      * resource. The sign-in requests the resources and the API scopes of the session's access token
      * again.
      *
-     * The new access key keeps the old one's expiry while it is more than 10 minutes ahead, the
-     * longest wait of a device code. Tempo ID refuses an approval after the requested expiry. An
-     * access key that expires sooner counts as expired. An expired access key's replacement takes
+     * The new access key keeps the old one's expiry while it is more than 11 minutes ahead: the
+     * longest wait of a device code, and a minute to send. Outside a page, a retry that waits for a
+     * deposit after the approval needs 21 minutes. Tempo ID refuses an approval after the requested
+     * expiry. An access key that expires sooner counts as expired. An expired access key's replacement takes
      * the expiry of the instance's `accessKey`. Without it, the replacement
      * takes the expired access key's lifetime, counted from the retry's request, as
-     * `accounts.authorize` renews it, so it lives no longer than the first. An access key without a
-     * lifetime, such as one that never expires, or with a lifetime of 10 minutes or less, takes the
-     * expiry that Tempo ID fills. A sign-in
+     * `accounts.authorize` renews it, so it lives no longer than the first. A shorter lifetime
+     * than those 11 or 21 minutes counts as them, so the transaction sends before the expiry. An access key without
+     * a lifetime, such as one that never expires, takes the expiry that Tempo ID fills. A sign-in
      * that returns another user or Tempo Account sets no session, and the call rejects with
      * {@link RetryAccountError}.
      */
@@ -4740,12 +4810,16 @@ type Screen = {
  */
 const depositLimit = 600_000
 
+/** The grant of a retry's request: its expiry in Unix seconds, and its lifetime in seconds. */
+type Granted = { expiry: number; lifetime: number | undefined }
+
 /**
- * How long a retry's screen can wait for the user's approval, in seconds: the longest lifetime of a
- * device code. Tempo ID refuses an approval after the requested expiry, so a new access key keeps
- * the old one's expiry only if that expiry is later.
+ * How long a retry can take until its transaction sends, in seconds: the longest lifetime of a
+ * device code, 10 minutes, and a minute to send after an approval at its end. Tempo ID refuses an
+ * approval after the requested expiry, and the chain a transaction after it, so a new access key
+ * keeps the old one's expiry only if that expiry is later.
  */
-const approvalTime = 600
+const approvalTime = 660
 
 /** How often a retry outside a page reads the balance while it waits for a deposit, in milliseconds. */
 const depositInterval = 2_000
@@ -5275,6 +5349,123 @@ declare namespace reverted_limit {
 
 /** The state machines that this module runs. */
 export namespace machines {
+  /**
+   * The machine of an instance's claim of one account's protocol nonce, among the instances of the
+   * origin. The transaction that takes the nonce holds the claim until its send settles, and at most
+   * {@link sendLimit}. The `lock` actor asks for the lock in `claiming`, and holds it in `held`.
+   *
+   * | State       | The protocol nonce                                                          |
+   * | ----------- | --------------------------------------------------------------------------- |
+   * | `claiming`  | Asked for by a transaction of the instance                                  |
+   * | `free`      | Claimed by no transaction of the instance, or by one whose lock failed       |
+   * | `held`      | Held by a transaction of the instance, so other instances leave it           |
+   * | `refused`   | Held by another instance at the last claim, so the transaction leaves it     |
+   * | `releasing` | Given up, until the lock ends                                               |
+   */
+  export const claim = setup({
+    actions: {
+      /** Tells `lock` to end the lock. It reports the end with `lock.end`. */
+      end: sendTo('lock', { type: 'release' }),
+      /** Starts `lock`, which asks for the lock. */
+      lock: spawnChild('lock', { id: 'lock' }),
+      /** Stops `lock`. */
+      stop: stopChild('lock'),
+    },
+    actors: {
+      /** Asks for the lock and holds it. The runner provides it with `claiming`. */
+      lock: fromCallback<EventObject>(() => {}),
+    },
+    delays: { sendLimit },
+    types: { events: {} as claim.Event },
+  }).createMachine({
+    id: 'claim',
+    initial: 'free',
+    states: {
+      claiming: {
+        entry: 'lock',
+        on: {
+          'lock.end': { target: 'free' },
+          'lock.refused': { target: 'refused' },
+          'lock.taken': { target: 'held' },
+        },
+      },
+      free: {
+        entry: 'stop',
+        on: { 'claim.start': { target: 'claiming' } },
+      },
+      held: {
+        after: { sendLimit: { target: 'releasing' } },
+        on: {
+          // The instance's earlier transaction expired without its send, so the next one takes over.
+          'claim.start': { reenter: true, target: 'held' },
+          'lock.end': { target: 'free' },
+          'sends.end': { target: 'releasing' },
+        },
+      },
+      refused: {
+        entry: 'stop',
+        on: { 'claim.start': { target: 'claiming' } },
+      },
+      releasing: {
+        entry: 'end',
+        on: { 'lock.end': { target: 'free' } },
+      },
+    },
+  })
+
+  export declare namespace claim {
+    /** An event of a claim. */
+    type Event =
+      | {
+          /** A transaction of the instance asks for the protocol nonce. */
+          type: 'claim.start'
+        }
+      | {
+          /** The lock ended, or the request for it failed. */
+          type: 'lock.end'
+        }
+      | {
+          /** Another instance holds the lock. */
+          type: 'lock.refused'
+        }
+      | {
+          /** The instance holds the lock. */
+          type: 'lock.taken'
+        }
+      | {
+          /** The last send in flight of the account in the instance settled. */
+          type: 'sends.end'
+        }
+
+    /** A running machine. */
+    type Actor = ActorRefFrom<typeof claim>
+
+    /** A snapshot of the machine. */
+    type Snapshot = SnapshotFrom<typeof claim>
+  }
+
+  /**
+   * Returns the actor that asks `locks` for the lock `name` for a claim, without a wait for another
+   * holder. It holds the lock until it receives an event or stops.
+   */
+  export function claiming(locks: LockManager, name: string) {
+    return fromCallback<EventObject>((args) => {
+      let release = () => {}
+      const released = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      args.receive(() => release())
+      const end = () => args.sendBack({ type: 'lock.end' })
+      locks
+        .request(name, { ifAvailable: true }, async (lock) => {
+          args.sendBack({ type: lock ? 'lock.taken' : 'lock.refused' })
+          if (lock) await released
+        })
+        .then(end, end)
+      return () => release()
+    })
+  }
+
   /**
    * The machine of the hold of one registration, which one transaction whose fill carries its
    * authorization takes at a time. The hold lasts while that transaction can still register the
