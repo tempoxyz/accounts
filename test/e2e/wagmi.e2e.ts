@@ -1,7 +1,7 @@
 /**
  * Tests the wagmi page of the web test app: a wagmi app whose wallet is Tempo ID. The cases cover
  * the `tempoId` connector, which signs in through the dialog at wagmi's `connect`, the reads of the
- * chain before the deposit page of an unfunded transfer, a transfer with the hook of `wagmi/tempo`, a message that the access key signs, the connection after a reload, the
+ * chain before the deposit page of an unfunded transfer, a transfer with the hook of `wagmi/tempo`, a batch of transfers above the limit, a message that the access key signs, the connection after a reload, the
  * disconnection, a dialog that the user closes, a switch to a second chain of the config, and the
  * config of the `wagmi` plugin over the app's own instance, also its stored connection after a reload.
  * @module
@@ -215,6 +215,45 @@ test.describe('wagmi', () => {
           await Verify.accessKey({ address: account, message, signature }),
         ).toBe(false)
         await capture('signed')
+      })
+    })
+
+    test('requests a limit that covers the sum of a batch above the limit, and sends the batch after one approval', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const account = await connect(page, { capture, code, email })
+
+      await test.step('sends 1 OUSD within the limit of 100', async () => {
+        const transfer = await Playwright.send(page, {
+          amount: '1',
+          to: privateKeyToAddress(generatePrivateKey()),
+        })
+
+        expect(transfer.state).toBe('fulfilled')
+        await capture('sent within the limit')
+      })
+
+      await test.step('sends 70 and 80 OUSD in one transaction after one approval of a limit of 250', async () => {
+        const name = 'Send 70 and 80 OUSD at once'
+        await Playwright.start(page, { name })
+        const dialog = await Playwright.dialog(page)
+        await expect(Playwright.grant(dialog)).toContainText(['Spend $250'])
+        await capture('new limit')
+        await Playwright.approve(dialog)
+        const batch = await Playwright.outcome(page, { name })
+
+        expect(batch).toMatchObject({
+          state: 'fulfilled',
+          value: { status: 'success' },
+        })
+        expect(
+          await Chain.balance({ address: batch.value.to, token: Chain.ousd }),
+        ).toBe(150_000_000n)
+        await expect(page.locator('#account')).toHaveText(account)
+        await capture('sent')
       })
     })
 
@@ -588,6 +627,30 @@ test.describe('wagmi', () => {
           state: 'fulfilled',
           value: null,
         })
+        await capture('closed')
+      })
+    })
+
+    test('shows no error in the wagmi example when the user closes the dialog', async ({
+      capture,
+      page,
+    }) => {
+      await page.goto(Web.url({ example: '1', path: Apps.web.paths.wagmi }))
+
+      await test.step('opens the dialog at the example’s Connect', async () => {
+        await Playwright.start(page, { name: 'Connect with Tempo' })
+        await Playwright.dialog(page)
+        await capture('dialog')
+      })
+
+      await test.step('closes the dialog, and the example shows Connect again with no error', async () => {
+        await page.keyboard.press('Escape')
+
+        await Playwright.uncovered(page)
+        await expect(
+          page.getByRole('button', { name: 'Connect with Tempo' }),
+        ).toBeEnabled()
+        await expect(page.getByRole('status')).toHaveText('')
         await capture('closed')
       })
     })

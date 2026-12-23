@@ -267,7 +267,8 @@ export declare namespace RetryClosedError {
  * On a page, a transaction of the session's access key that the node refuses for a low balance, a
  * spent limit, or an access key that the chain does not hold shows Tempo ID's screen that fixes it,
  * then sends again, unless `retry` turns it off. An expired access key first renews through the
- * browser's Tempo ID session, with no screen, while the session's status is `reauthorizing`. With
+ * browser's Tempo ID session, with no screen, while the session's status is `reauthorizing`. If the
+ * session's account names a passkey as its owner, the screen shows at once in that status. With
  * that retry, the node receives no transaction of
  * an expired access key that this app holds. Outside a page, a transaction of an access key that
  * this app holds on the client's chain, and that expired, rejects before the node receives it, with
@@ -1313,12 +1314,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
                 .catch((error: unknown) => {
                   // Viem sends the transaction of a failed fill, unless the node reverted it, or
-                  // refused its authorization as registered. Its signature then takes the hold.
+                  // refused its authorization as registered or revoked. Its signature then takes the
+                  // hold.
                   if (
                     held &&
                     !signal?.aborted &&
                     !reverted(error) &&
-                    !refusedWith(error, { name: 'KeyAlreadyExists' })
+                    !refusedWith(error, { name: 'KeyAlreadyExists' }) &&
+                    !refusedWith(error, { name: 'KeyAlreadyRevoked' })
                   ) {
                     handOff(carried!, unfilledName(carried!), held.hold)
                     held.settle('fill.done')
@@ -1374,16 +1377,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 }
                 held.settle('fill.done')
               }
-              // Only a successful receipt shows that the chain applied the authorization. An
-              // asynchronous send's receipt arrives with a later read.
+              // A receipt shows that the chain applied the authorization, also a reverted one: the
+              // chain registers the access key before it runs the calls, such as for a transfer whose
+              // fee spends the rest of its limit. An asynchronous send's receipt arrives with a later
+              // read.
               if (
                 registration &&
                 args.method === 'eth_sendRawTransactionSync'
               ) {
-                if (
-                  (result as { status?: unknown } | undefined)?.status === '0x1'
-                )
-                  mark(registration)
+                if (included(result)) mark(registration)
                 else fail(registration)
               } else if (registration && typeof result === 'string') {
                 if (landing.size >= registeredLimit)
@@ -1398,8 +1400,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   : undefined
               if (landed) {
                 landing.delete((signed as string).toLowerCase())
-                if ((result as { status?: unknown }).status === '0x1')
-                  mark(landed)
+                if (included(result)) mark(landed)
                 else fail(landed)
               }
               return result
@@ -2372,7 +2373,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             : undefined
         /** Renews the access key, or signs in on Tempo ID's page, and commits the new session. */
         const renew = async () => {
-          const request = renewal
+          // Tempo ID refuses the headless request for an account that only passkeys own, so the retry
+          // sends none, and signs in on the page at once.
+          const headlessly =
+            renewal &&
+            onChain &&
+            Retry.headless({ accessKey: onChain, session: before })
+          const request = headlessly
             ? import('../internal/Actions.js')
                 .then((Actions) =>
                   Actions.authorize(config, {
@@ -4313,8 +4320,9 @@ export declare namespace viem {
          * sign-in, the retry compares the refused amount with its token's whole limit. It takes the
          * amount and token of Viem's `AccessKeySpendingLimitExceededError`, or, without that error,
          * the TIP-20 `transfer` or `transferWithMemo` of a transaction request of one call, such as
-         * one that `transferSync` of `wagmi/tempo` sends, or else the call's own `amount` and
-         * `token`, such as those of `token.transferSync`. For an amount above the whole limit that
+         * one that `transferSync` of `wagmi/tempo` sends, or the sum of a batch whose every call is
+         * such a transfer of one token, or else the call's own `amount` and `token`, such as those of
+         * `token.transferSync`. For an amount above the whole limit that
          * Viem's error or such a transfer names, the new access key's limit of the token is the old
          * limit plus the amount, so the old limit still pays the fees. For a named amount
          * of a `USD` token within 0.1 of the whole limit, which the fees can take, the new limit is
@@ -4841,6 +4849,15 @@ function refused(error: unknown, options: { refusals: WeakSet<Error> }) {
   )
     if (cause instanceof Error && options.refusals.has(cause)) return true
   return false
+}
+
+/**
+ * Returns whether `value`, the result of a send or of a receipt read, is the receipt of a
+ * transaction that the chain included, with the status `0x1` or the status `0x0` of a revert.
+ */
+function included(value: unknown) {
+  const { status } = (value ?? {}) as { status?: unknown }
+  return status === '0x1' || status === '0x0'
 }
 
 /**

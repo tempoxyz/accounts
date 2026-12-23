@@ -3577,6 +3577,7 @@ export function create(options: create.Options): create.ReturnType {
       return () => subscription.unsubscribe()
     },
     unmark: () => mark(false),
+    unread: () => !!actor && hydrating === undefined && context().version === 0,
     async waitAuthorization() {
       const locks = (
         globalThis.navigator as { locks?: LockManager } | undefined
@@ -4415,6 +4416,12 @@ export declare namespace create {
      * such as `redirect.login`. The instance's own copy stays until the page leaves.
      */
     unmark: () => Promise<void>
+    /**
+     * Returns whether no read of the stored session started yet, and no change set the session. The
+     * caller's next `load` or `session.get` then starts the read, so it returns the store's latest
+     * copy, and the caller needs no `reload`.
+     */
+    unread: () => boolean
     /**
      * Waits for the authorization of another instance on the store, such as another tab's renewal,
      * then reads the store and resolves its session. The wait ends after `authorizeWait`. It is no
@@ -7225,15 +7232,6 @@ export namespace machines {
     }
 
     type ReturnType = Session.Any | undefined
-  }
-
-  /**
-   * Returns whether the instance's first load of the stored session ended, or a change set the
-   * session first. Until then, the load's read is the current one, so a caller reads the store no
-   * more.
-   */
-  export function loaded(snapshot: machines.session.Snapshot): boolean {
-    return snapshot.context.loaded
   }
 
   /**

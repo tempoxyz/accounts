@@ -15,6 +15,11 @@ describe('signalOf', () => {
   ][] = [
     ['no signal of a URL string', [url], undefined],
     ['no signal of a `URL`', [new URL(url)], undefined],
+    [
+      'no signal of a `URL` that holds another one',
+      [Object.assign(new URL(url), { signal: other })],
+      undefined,
+    ],
     ['no signal without an input', [undefined], undefined],
     ['the signal of `init`', [url, { signal: own }], own],
     ['the signal of a `Request`', [request], request.signal],

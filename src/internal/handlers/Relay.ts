@@ -588,9 +588,14 @@ function tempoApi(options: create.Options.TempoApi): Handler.Handler {
           status: 503,
         })
       }
+      const retryAfter = response.headers.get('retry-after')
       // A Node `fetch` decodes a compressed body, so the response forwards none of its encoding.
       return new Response(response.body, {
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          // Viem's transport waits this long before it sends a refused request again.
+          ...(retryAfter ? { 'retry-after': retryAfter } : {}),
+        },
         status: response.status,
       })
     },

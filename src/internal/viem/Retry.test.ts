@@ -431,6 +431,60 @@ describe('refused', () => {
     `)
   })
 
+  test('returns the sum of the TIP-20 transfers of a batch of one token', () => {
+    const calls = [70_000_000n, 80_000_000n].map((amount) => {
+      const { data, to } = Actions.token.transfer.call({
+        amount,
+        to: accessKey,
+        token: pathUsd,
+      })
+      return { data, to }
+    })
+
+    expect(
+      Retry.refused(new Error('Execution reverted.'), {
+        parameters: { calls },
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "amount": 150000000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test('returns undefined for a batch of transfers of two tokens, of a transfer and another call, or of no call', () => {
+    const transfer = Actions.token.transfer.call({
+      amount: 70_000_000n,
+      to: accessKey,
+      token: pathUsd,
+    })
+    const other = Actions.token.transfer.call({
+      amount: 80_000_000n,
+      to: accessKey,
+      token: '0x20c0000000000000000000000000000000000001',
+    })
+    const approve = Actions.token.approve.call({
+      amount: 80_000_000n,
+      spender: accessKey,
+      token: pathUsd,
+    })
+
+    expect(
+      [[transfer, other], [transfer, approve], []].map((calls) =>
+        Retry.refused(new Error('Execution reverted.'), {
+          parameters: { calls },
+        }),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        undefined,
+        undefined,
+        undefined,
+      ]
+    `)
+  })
+
   test("returns undefined for a transfer from another account, which spends none of the access key's limit", () => {
     const { data, to } = Actions.token.transfer.call({
       amount: 150_000_000n,
@@ -991,6 +1045,58 @@ describe('keeps', () => {
         expired: { ...expired, organization: undefined },
         renewed: { ...expired, organization: undefined },
       }),
+    ).toMatchInlineSnapshot(`true`)
+  })
+})
+
+describe('headless', () => {
+  const holder = '0x14791697260E4c9A71f18484C9f997B308e59325'
+  const accessKey = { account: holder, chainId: 4217 } as const
+  const passkey = { address: holder, owner: 'webAuthn' } as const
+
+  test.each([
+    [
+      'an account of another owner than a passkey',
+      { accessKey, account: { address: holder, owner: 'server' } },
+      true,
+    ],
+    ['a session without an account', { accessKey }, true],
+    ['an account of passkeys alone', { accessKey, account: passkey }, false],
+    [
+      'an account of passkeys alone in lowercase',
+      {
+        accessKey,
+        account: {
+          ...passkey,
+          address: holder.toLowerCase() as typeof holder,
+        },
+      },
+      false,
+    ],
+    [
+      'an account of passkeys alone, for an access key of another account',
+      {
+        accessKey,
+        account: {
+          ...passkey,
+          address: '0x0000000000000000000000000000000000000001',
+        },
+      },
+      true,
+    ],
+    [
+      'an account of passkeys alone, for an access key on another chain than the session, as during a switch',
+      { accessKey: { ...accessKey, chainId: 42431 }, account: passkey },
+      true,
+    ],
+    [
+      'an account of passkeys alone, for an access key beside a session without one',
+      { account: passkey },
+      true,
+    ],
+  ] as const)('%s returns %o', (_, session, requests) => {
+    expect(
+      Retry.headless({ accessKey, session }) === requests,
     ).toMatchInlineSnapshot(`true`)
   })
 })

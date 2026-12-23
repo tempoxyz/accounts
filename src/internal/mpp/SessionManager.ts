@@ -109,7 +109,8 @@ export function signalOf(
   const signal = init?.signal
   if (signal !== undefined) return signal ?? undefined
   // A request of another Fetch implementation or realm fails `instanceof Request`, so its shape
-  // decides.
-  if (typeof input !== 'object' || !('signal' in input)) return undefined
+  // decides. A `URL` has no `url`, and `fetch` reads no `signal` that an app adds to one.
+  if (typeof input !== 'object' || !('signal' in input) || !('url' in input))
+    return undefined
   return input.signal ?? undefined
 }
