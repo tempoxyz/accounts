@@ -8,7 +8,7 @@ import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Base64 } from 'ox'
-import { describe, expect, onTestFinished, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test, vi } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Actions from './Actions.js'
 import * as Dpop from './Dpop.js'
@@ -691,15 +691,17 @@ describe('fetch', () => {
   })
 
   test.each([
-    { name: 'a fetch', native: undefined },
-    // React Native's fetch never sets `redirected`.
+    { name: 'a fetch', page: false, redirect: undefined },
+    // React Native's fetch ignores `manual`.
     {
-      name: 'the fetch of React Native',
-      native: { configurable: true, value: undefined },
+      name: 'a fetch that follows redirects itself',
+      page: false,
+      redirect: 'follow',
     },
-  ])(
-    'sends a request again with the nonce of the API after a redirect to the same origin, through $name that sends requests to another host',
-    async ({ native }) => {
+    { name: 'the fetch of a page', page: true, redirect: undefined },
+  ] as const)(
+    'sends a request again with the nonce of the API after a redirect to the same origin, through $name, with requests sent to another host',
+    async ({ page, redirect }) => {
       const dpop = await Dpop.create()
       // A DPoP token names the thumbprint of its key in `cnf.jkt`.
       const accessToken = [
@@ -732,12 +734,15 @@ describe('fetch', () => {
         dpop,
         async fetch(input, init) {
           const target = new URL(new URL(String(input)).pathname, host)
-          const response = await fetch(target, init)
-          if (native) Object.defineProperty(response, 'redirected', native)
-          return response
+          return fetch(target, { ...init, ...(redirect ? { redirect } : {}) })
         },
       })
       const nonces = new Map<string, string>()
+      if (page) {
+        vi.stubGlobal('document', {})
+        vi.stubGlobal('location', new URL('https://app.example.com'))
+        onTestFinished(() => void vi.unstubAllGlobals())
+      }
 
       const response = await Actions.fetch(auth, {
         accessToken,
@@ -768,84 +773,6 @@ describe('fetch', () => {
     `)
     },
   )
-
-  test('keeps the nonce of the API, and throws no error, with a fetch that follows redirects itself, and reports a malformed URL', async () => {
-    const dpop = await Dpop.create()
-    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
-    const accessToken = [
-      { alg: 'RS256', typ: 'at+jwt' },
-      { cnf: { jkt: Dpop.thumbprint(dpop) }, sub: 'user_1' },
-    ]
-      .map((part) =>
-        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
-      )
-      .concat('signature')
-      .join('.')
-    const refuse = (nonce: string) =>
-      ({
-        'dpop-nonce': nonce,
-        'www-authenticate': 'DPoP error="use_dpop_nonce"',
-      }) as const
-    const other = await listen((_request, response) => {
-      response.writeHead(401, refuse('other-nonce'))
-      response.end()
-    })
-    const requests: string[] = []
-    const api = await listen((request, response) => {
-      requests.push(String(request.url))
-      if (request.url === '/moved')
-        response.writeHead(307, { location: `${other}/me` })
-      else response.writeHead(401, refuse('api-nonce'))
-      response.end()
-    })
-
-    const results: Record<string, unknown> = {}
-    for (const path of ['/me', '/moved']) {
-      const auth = Accounts.from({
-        clientId: 'client_test',
-        dpop,
-        async fetch(input, init) {
-          const response = await fetch(input, { ...init, redirect: 'follow' })
-          Object.defineProperty(response, 'url', { value: 'not a URL' })
-          return response
-        },
-      })
-      const nonces = new Map<string, string>()
-      requests.length = 0
-      const response = await Actions.fetch(auth, {
-        accessToken,
-        nonces,
-        url: `${api}${path}`,
-      })
-      results[path] = {
-        nonces: [...nonces.values()],
-        requests: [...requests],
-        status: response.status,
-      }
-    }
-
-    expect(results).toMatchInlineSnapshot(`
-      {
-        "/me": {
-          "nonces": [
-            "api-nonce",
-          ],
-          "requests": [
-            "/me",
-            "/me",
-          ],
-          "status": 401,
-        },
-        "/moved": {
-          "nonces": [],
-          "requests": [
-            "/moved",
-          ],
-          "status": 401,
-        },
-      }
-    `)
-  })
 
   test('sends no nonce to an API that names one in `DPoP-Nonce` without a `use_dpop_nonce` refusal', async () => {
     const dpop = await Dpop.create()

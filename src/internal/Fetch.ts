@@ -135,8 +135,8 @@ export declare namespace fetch {
     /**
      * The DPoP nonce of each API, by origin. The first proof holds the nonce of the URL's origin.
      * A `use_dpop_nonce` refusal sets the nonce, and then each `DPoP-Nonce` header of a DPoP
-     * request replaces it. A response of another origin after a redirect changes no nonce. Absent,
-     * each call starts without a nonce.
+     * request replaces it. A response of another origin changes no nonce, except in a page or with a
+     * `fetch` that follows redirects itself. Absent, each call starts without a nonce.
      */
     nonces?: Pick<Map<string, string>, 'get' | 'set'> | undefined
   }

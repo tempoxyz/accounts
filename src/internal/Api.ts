@@ -493,30 +493,6 @@ function challengeError(response: Response, expected: string) {
 }
 
 /**
- * Returns whether the origin of `options.url`, the URL of the request, sent `response`, after any
- * redirects that `fetch` followed. Without a redirect, a response at another URL is of a `fetch`
- * that sends requests through another host, so it is the API's. React Native's `fetch` never sets
- * `redirected`, so a redirect that it followed looks the same, and its response counts as the API's:
- * a nonce of another origin costs one more request, while a dropped nonce fails each request. After
- * a redirect, a URL that does not parse never names the API.
- */
-function answeredBy(response: Response, options: answeredBy.Options): boolean {
-  if (!response.redirected || !response.url) return true
-  try {
-    return new URL(response.url).origin === options.url.origin
-  } catch {
-    return false
-  }
-}
-
-declare namespace answeredBy {
-  type Options = {
-    /** The URL of the request that `fetch` received. */
-    url: URL
-  }
-}
-
-/**
  * Returns the nonce that the response requires in the next DPoP proof: the `DPoP-Nonce` header of
  * a status 401 with a `DPoP` challenge that names `use_dpop_nonce` (RFC 9449 §9).
  * Permits spaces and tabs around the challenge separator (RFC 9110 §11.2).
@@ -599,7 +575,10 @@ const integrityAlgorithms = [
  * sends the first request's headers. An `init.redirect` other than `follow` goes to `fn` as it is.
  *
  * Returns the response, and whether the API of `url` sent it. A redirect to another origin drops the
- * proof, so a `DPoP-Nonce` header after it names no nonce of the API.
+ * proof, so a `DPoP-Nonce` header after it names no nonce of the API. After redirects that `fn`
+ * follows itself, as in a page, the response counts as the API's: its URL can be of a host that
+ * `fn` sends the API's requests to, and a dropped nonce fails each request, while a wrong one costs
+ * one more.
  *
  * @throws {TypeError} For a redirect to a URL other than `http:` or `https:`, to a URL with a
  * username or password, to another origin with `init.mode` `same-origin`, or after 20 redirects.
@@ -610,10 +589,8 @@ export async function tokenFetch(
   options: tokenFetch.Options,
 ): Promise<tokenFetch.ReturnType> {
   const { init, url } = options
-  if ((init.redirect ?? 'follow') !== 'follow' || page() !== undefined) {
-    const response = await fn(url, init)
-    return { answered: answeredBy(response, { url }), response }
-  }
+  if ((init.redirect ?? 'follow') !== 'follow' || page() !== undefined)
+    return { answered: true, response: await fn(url, init) }
 
   // A redirect response never matches the metadata of the final response.
   const { integrity, ...rest } = init
@@ -650,8 +627,7 @@ export async function tokenFetch(
       (!changes && !resendable(body))
     )
       return {
-        // A `fetch` that ignores `manual`, such as React Native's, follows redirects itself.
-        answered: same && answeredBy(response, { url: current }),
+        answered: same,
         response: await final(response, {
           integrity,
           redirected: redirects > 0,
@@ -771,7 +747,7 @@ export declare namespace tokenFetch {
   }
 
   type ReturnType = {
-    /** Whether the origin of the request sent the response, with no redirect to another origin. */
+    /** Whether `tokenFetch` followed no redirect to another origin. */
     answered: boolean
     /** The final response. */
     response: Response
