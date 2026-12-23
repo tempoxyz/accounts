@@ -266,7 +266,8 @@ export declare namespace RetryClosedError {
  * On a page, a transaction of the session's access key that the node refuses for a low balance, a
  * spent limit, or an access key that the chain does not hold shows Tempo ID's screen that fixes it,
  * then sends again, unless `retry` turns it off. An expired access key first renews through the
- * browser's Tempo ID session, with no screen, while the session's status is `reauthorizing`. With
+ * browser's Tempo ID session, with no screen, while the session's status is `reauthorizing`. If the
+ * session's account names a passkey as its owner, the screen shows at once in that status. With
  * that retry, the node receives no transaction of
  * an expired access key that this app holds. Outside a page, a transaction of an access key that
  * this app holds on the client's chain, and that expired, rejects before the node receives it, with
@@ -2371,7 +2372,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             : undefined
         /** Renews the access key, or signs in on Tempo ID's page, and commits the new session. */
         const renew = async () => {
-          const request = renewal
+          // Tempo ID refuses the headless request for an account that only passkeys own, so the retry
+          // sends none, and signs in on the page at once.
+          const headlessly =
+            renewal &&
+            onChain &&
+            Retry.headless({ accessKey: onChain, session: before })
+          const request = headlessly
             ? import('../internal/Actions.js')
                 .then((Actions) =>
                   Actions.authorize(config, {

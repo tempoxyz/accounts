@@ -1072,6 +1072,58 @@ describe('keeps', () => {
   })
 })
 
+describe('headless', () => {
+  const holder = '0x14791697260E4c9A71f18484C9f997B308e59325'
+  const accessKey = { account: holder, chainId: 4217 } as const
+  const passkey = { address: holder, owner: 'webAuthn' } as const
+
+  test.each([
+    [
+      'an account of another owner than a passkey',
+      { accessKey, account: { address: holder, owner: 'server' } },
+      true,
+    ],
+    ['a session without an account', { accessKey }, true],
+    ['an account of passkeys alone', { accessKey, account: passkey }, false],
+    [
+      'an account of passkeys alone in lowercase',
+      {
+        accessKey,
+        account: {
+          ...passkey,
+          address: holder.toLowerCase() as typeof holder,
+        },
+      },
+      false,
+    ],
+    [
+      'an account of passkeys alone, for an access key of another account',
+      {
+        accessKey,
+        account: {
+          ...passkey,
+          address: '0x0000000000000000000000000000000000000001',
+        },
+      },
+      true,
+    ],
+    [
+      'an account of passkeys alone, for an access key on another chain than the session, as during a switch',
+      { accessKey: { ...accessKey, chainId: 42431 }, account: passkey },
+      true,
+    ],
+    [
+      'an account of passkeys alone, for an access key beside a session without one',
+      { account: passkey },
+      true,
+    ],
+  ] as const)('%s returns %o', (_, session, requests) => {
+    expect(
+      Retry.headless({ accessKey, session }) === requests,
+    ).toMatchInlineSnapshot(`true`)
+  })
+})
+
 describe('renewal', () => {
   test('commits a kept renewal', () => {
     expect(
