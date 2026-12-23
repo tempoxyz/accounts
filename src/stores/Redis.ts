@@ -28,8 +28,9 @@ import type * as Store from '../Store.js'
  * memory, so each sends one `SET`, and only a hold that waits for another process sends one each 10
  * milliseconds. If an attempt gets no answer within 1 second, the next hold sends its own. A
  * crashed holder's lock expires within 15 seconds, and a hung holder's at about 120 seconds. If the
- * holder crashed after its refresh rotated the token, the next refresh thus still receives the new
- * tokens, which Tempo ID returns again for 30 seconds.
+ * holder crashed after Tempo ID answered its refresh within 5 seconds, the next refresh thus still
+ * receives the new tokens, which Tempo ID returns again for 30 seconds. A slower answer renews the
+ * lease, so the lock can outlast them.
  * `update` reads with `GET` and writes with an `EVAL` that sets
  * the key only if it still holds the value read and no `lock` holds the key, and reads again otherwise. On
  * Redis Cluster, where the key and its lock occupy two hash slots, `update` writes under `lock`,
@@ -416,8 +417,8 @@ const attemptLease = 1_000
 /**
  * Milliseconds that a `lock` holds without a renewal, so the lock of a crashed holder expires. A
  * holder renews it each third of the lease while its `fn` runs. The lease is shorter than
- * `replayWindow` in `Session.ts`, so a refresh that waited for the lock of a crashed holder still
- * recovers the tokens of the holder's rotation.
+ * `replayWindow` in `Session.ts`, so a refresh that waited for the lock of a holder that crashed before
+ * its first renewal still recovers the tokens of the holder's rotation.
  */
 const lease = 15_000
 
