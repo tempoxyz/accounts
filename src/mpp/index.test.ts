@@ -3673,6 +3673,71 @@ describe('mpp', () => {
     },
   )
 
+  test('rejects an MCP tool call with the error of the client, whose cause carries a charge on another chain', async () => {
+    const failure = new Error('The adapter failed.', {
+      cause: {
+        _meta: {
+          'org.paymentauth/payment-required': { challenges: [offer(4217)] },
+        },
+        content: [],
+      },
+    })
+
+    const error = await instance()
+      .mpp({ session: session({ expiry: 3600 }) })
+      .mcp({ callTool: () => Promise.reject(failure) })
+      .callTool({ arguments: {}, name: 'fortune' })
+      .catch((error: unknown) => error)
+
+    expect(error).toBe(failure)
+  })
+
+  test("rejects an MCP tool call whose charge names no chain with the error of mppx, once the app's order declines the charge", async () => {
+    const error = await instance({ chain: 4217 })
+      .mpp({
+        orderChallenges: () => [],
+        session: session({ chainId: 4217, expiry: 3600 }),
+      })
+      .mcp({
+        callTool: () =>
+          Promise.reject(
+            Object.assign(new Error('Payment Required'), {
+              code: -32042,
+              data: { challenges: [offer()] },
+            }),
+          ),
+      })
+      .callTool({ arguments: {}, name: 'fortune' })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Error: No compatible payment method. Server offers: tempo.charge. Client has: tempo.charge]`,
+    )
+  })
+
+  test('rejects an MCP tool call for the charge in the metadata of its result, beside another charge in the fields of an error', async () => {
+    const error = await instance()
+      .mpp({ session: session({ expiry: 3600 }) })
+      .mcp({
+        callTool: () =>
+          Promise.resolve({
+            _meta: {
+              'org.paymentauth/payment-required': { challenges: [offer(4217)] },
+            },
+            code: -32042,
+            content: [],
+            data: { challenges: [offer(42431)] },
+            message: 'Payment Required',
+          }),
+      })
+      .callTool({ arguments: {}, name: 'fortune' })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[mpp.ChainError: The charge is on chain 4217, but the payer acts on chain 42431. Pay on chain 42431.]`,
+    )
+  })
+
   test('rejects an MCP tool call whose paid call names another chain with the error of mppx, since the access key signed a charge', async () => {
     const charge = (chainId: number) =>
       Challenge.fromMethod(Methods.charge, {
@@ -7852,6 +7917,21 @@ function session(options: {
     accessToken: 'access-token',
     expiresAt: Date.now() + 60 * 60 * 1000,
     user: { email: 'user@example.com', id: 'user_1' },
+  })
+}
+
+/** Returns an MCP tool's charge of 0.01 on a chain, or on no named chain. */
+function offer(chainId?: number) {
+  return Challenge.fromMethod(Methods.charge, {
+    id: 'charge',
+    realm: 'mcp.test',
+    request: {
+      amount: '0.01',
+      ...(chainId !== undefined ? { chainId } : {}),
+      currency: '0x20c0000000000000000000000000000000000000',
+      decimals: 6,
+      recipient: '0x00000000000000000000000000000000000000aa',
+    },
   })
 }
 
