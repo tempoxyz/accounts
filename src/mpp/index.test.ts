@@ -2188,6 +2188,109 @@ describe('mpp', () => {
     `)
   })
 
+  test.each([
+    { client: 'fetch', refused: 'before' },
+    { client: 'fetch', refused: 'after' },
+    { client: 'mcp', refused: 'before' },
+    { client: 'mcp', refused: 'after' },
+  ] as const)(
+    'pays a charge of $client with the access key that another instance on the store signs in for, when the chain first refuses the revoked one $refused the sign-in',
+    async ({ client, refused }) => {
+      // Processes share the store, as they share `Store.redis`, without messages between them.
+      const store = Store.memory()
+      const owner = Secp256k1.randomPrivateKey()
+      const first = session({ expiry: 3600, owner })
+      // A later sign-in receives later tokens, which the read of the store adopts.
+      const second = Session.from({
+        ...session({ expiry: 3600, owner }),
+        expiresAt: first.expiresAt! + 1_000,
+      })
+      const keyId = first.accessKey!.keyAuthorization.keyId.toLowerCase()
+      // The access key of each fill. The node refuses the first one as revoked, and answers no other
+      // call, so the charge fails after the fill that shows which access key pays.
+      const fills: ('first' | 'second')[] = []
+      const node = Http.createServer((request, response) => {
+        let body = ''
+        request.on('data', (chunk: Buffer) => (body += chunk))
+        request.on('end', () => {
+          const { id, method } = JSON.parse(body) as {
+            id: number
+            method: string
+          }
+          const revoked = body.toLowerCase().includes(keyId)
+          if (method === 'eth_fillTransaction')
+            fills.push(revoked ? 'first' : 'second')
+          response.setHeader('content-type', 'application/json')
+          response.end(
+            JSON.stringify({
+              error: {
+                code: -32003,
+                message: revoked
+                  ? 'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))'
+                  : 'the node answers no call',
+              },
+              id,
+              jsonrpc: '2.0',
+            }),
+          )
+        })
+      })
+      await new Promise<void>((resolve) => node.listen(0, '127.0.0.1', resolve))
+      onTestFinished(
+        () => new Promise<void>((resolve) => node.close(() => resolve())),
+      )
+      const address = node.address()
+      if (!address || typeof address === 'string') throw new Error('No port.')
+      const accounts = instance({
+        fetch: server({ amount: '0.01' }).fetch,
+        store: Store.from({
+          getItem: (key) => store.getItem(key),
+          removeItem: (key) => store.removeItem(key),
+          setItem: (key, value, options) => store.setItem(key, value, options),
+        }),
+        transport: http(`http://127.0.0.1:${address.port}`, { retryCount: 0 }),
+      })
+      async function charge() {
+        if (client === 'fetch') return accounts.fetch('http://mpp.test/paid')
+        return accounts
+          .mpp()
+          .mcp({
+            callTool: () =>
+              Promise.reject(
+                Object.assign(new Error('Payment Required'), {
+                  code: -32042,
+                  data: { challenges: [offer(42431)], httpStatus: 402 },
+                }),
+              ),
+          })
+          .callTool({ arguments: {}, name: 'fortune' })
+      }
+      await store.setItem(name, { state: { session: first }, version: 0 })
+      await accounts.session.get()
+      if (refused === 'before')
+        expect(
+          await charge().catch((error: unknown) => (error as Error).name),
+        ).toMatchInlineSnapshot(`"Accounts.AccessKeyRequiredError"`)
+
+      // Another process signs the user in again, which writes its session to the store.
+      await store.setItem(name, { state: { session: second }, version: 0 })
+      const error = await charge().catch((error: unknown) => error)
+
+      expect({
+        fills: fills.filter((fill, index) => fill !== fills[index - 1]),
+        refused: error instanceof Accounts.AccessKeyRequiredError,
+      }).toMatchInlineSnapshot(`
+        {
+          "fills": [
+            "first",
+            "second",
+          ],
+          "refused": false,
+        }
+      `)
+    },
+  )
+
   test('pays a charge when a read of the store fails', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'session.json')

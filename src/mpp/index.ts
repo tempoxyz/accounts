@@ -335,8 +335,9 @@ export class SubscriptionOnlyError extends Error {
 }
 
 /**
- * The property of a request's `init` whose callback the payer runs before the request sends a
- * credential. mppx names no request in `onChallenge`, and passes a copy of `init` to its events.
+ * The property of a request's `init`, or of an MCP call's options, whose callback the payer runs
+ * before the request sends a credential. mppx names no request in `onChallenge`, and passes a copy of
+ * `init` to its events.
  */
 const credentialCreated = Symbol('credentialCreated')
 
@@ -1674,6 +1675,37 @@ export function mpp(options: mpp.Options = {}) {
         )
       }
 
+      /**
+       * Calls `send`, and calls it once more with the access key that another instance on the store
+       * signed in for. The payer takes its access key before the store read of its charge, so the
+       * charge can fail with a revoked or expired access key that the read replaced. Only a call that sent no
+       * credential runs again, and only for the same user, Tempo Account, and chain.
+       */
+      async function adopted<value>(
+        send: () => Promise<value>,
+        options: {
+          /** Returns whether `send` can run again. */
+          replayable: () => boolean
+        },
+      ) {
+        const started = context.session.get()
+        const started_ends = ends
+        return send().catch((error: unknown) => {
+          const current = context.session.get()
+          const keyId = current?.accessKey?.keyAuthorization.keyId
+          if (
+            !(revoked(error) instanceof Accounts.AccessKeyRequiredError) ||
+            !options.replayable() ||
+            !started ||
+            ends !== started_ends ||
+            !Payer.active(current, started) ||
+            keyId === started.accessKey?.keyAuthorization.keyId
+          )
+            throw error
+          return send()
+        })
+      }
+
       /** Returns the payer that resolves its access key at each call, as `payer` does. */
       function bind(overrides: mpp.Overrides = {}): mpp.Payer {
         return {
@@ -1711,14 +1743,19 @@ export function mpp(options: mpp.Options = {}) {
             // merchant decides, so the request that follows the page reads none, and its
             // subscription opens the dialog, also for a balance that is still too low.
             let balance = resendable(input, init)
+            const replayable = () => !sent && resendable(input, init)
             const send = async () => {
               try {
-                return await payer(overrides, {
-                  balance,
-                  page: true,
-                  resend: copyable(input, init),
-                  signal: SessionManager.signalOf(input, init),
-                }).fetch(input, tracked)
+                return await adopted(
+                  async () =>
+                    payer(overrides, {
+                      balance,
+                      page: true,
+                      resend: copyable(input, init),
+                      signal: SessionManager.signalOf(input, init),
+                    }).fetch(input, tracked),
+                  { replayable },
+                )
               } catch (error) {
                 if (shortfall(error)) balance = false
                 throw error
@@ -1732,7 +1769,7 @@ export function mpp(options: mpp.Options = {}) {
                 ? ['balance']
                 : ['accessKey', 'balance', 'limit'],
               overrides,
-              replayable: () => !sent && resendable(input, init),
+              replayable,
               signal: SessionManager.signalOf(input, init),
             }).catch((error: unknown) => {
               throw revoked(error)
@@ -1744,12 +1781,29 @@ export function mpp(options: mpp.Options = {}) {
             async callTool(params, resultSchema, options) {
               if (!overrides.session && !overrides.account)
                 await load({ signal: options?.signal })
-              return payer(overrides, { signal: options?.signal })
-                .mcp(client)
-                .callTool(params, resultSchema, options)
-                .catch((error: unknown) => {
-                  throw revoked(error)
-                })
+              // As for `fetch`, only a call that sent no credential runs again.
+              let sent = false
+              const send = async () =>
+                payer(overrides, { signal: options?.signal })
+                  .mcp(client)
+                  .callTool(params, resultSchema, {
+                    ...options,
+                    [credentialCreated]: () => {
+                      sent = true
+                    },
+                  } as typeof options)
+              return (
+                overrides.session
+                  ? send()
+                  : adopted(send, {
+                      replayable: () =>
+                        !sent &&
+                        params._meta?.[PaymentMcp.credentialMetaKey] ===
+                          undefined,
+                    })
+              ).catch((error: unknown) => {
+                throw revoked(error)
+              })
             },
           }),
           session(parameters) {
@@ -2352,7 +2406,8 @@ export declare namespace mpp {
      * the session ends while the request waits for its 402 challenge, the access key
      * signs nothing, also if this instance signs the same user in again. If another instance signs
      * out and signs the same user in again before this one reads the store, such as at the message
-     * of the sign-out, the change counts as a renewal, as for `session`.
+     * of the sign-out, the change counts as a renewal, as for `session`. If the chain refuses the
+     * replaced access key as revoked, the request sends once more and pays with the new one.
      *
      * In a browser, the `fetch` of the instance's session also pays a 402 subscription challenge. A
      * subscription's credential is the Tempo Account's own signature of the merchant's access key.
@@ -3988,6 +4043,10 @@ function create(options: {
                     },
                   })
                   credentials++
+                  const init = options as
+                    | { [credentialCreated]?: (() => void) | undefined }
+                    | undefined
+                  init?.[credentialCreated]?.()
                   return credential
                 },
               })),
