@@ -16,7 +16,13 @@
  * ```
  * @module
  */
-import { Challenge, Credential, Expires, Receipt } from 'mppx'
+import {
+  Challenge,
+  Credential,
+  Expires,
+  Mcp as PaymentMcp,
+  Receipt,
+} from 'mppx'
 import { Mppx, Transport as MppxTransport, tempo } from 'mppx/client'
 import * as TempoId from 'mppx/extensions/identity/tempo'
 import { McpClient } from 'mppx/mcp/client'
@@ -107,10 +113,10 @@ export declare namespace BalanceError {
 
 /**
  * A challenge names another chain than the payer's, so the payer signs nothing and no dialog opens:
- * a session or subscription challenge on another chain, or a 402 response whose every Tempo charge is on
- * another chain. The payer's chain is the chain of the session's access key, or the instance's
+ * a session or subscription challenge on another chain, or a 402 response or MCP tool whose every Tempo
+ * charge is on another chain. The payer's chain is the chain of the session's access key, or the instance's
  * chain for a named `account`. Without a chain, charge and subscription challenges name Tempo
- * testnet; session challenges use the payer chain.
+ * testnet. Session challenges and the charges of an MCP tool use the payer chain.
  */
 export class ChainError extends Error {
   override readonly name = 'mpp.ChainError'
@@ -2435,6 +2441,8 @@ export declare namespace mpp {
      *
      * @throws {Accounts.SignedOutError} As for `fetch`.
      * @throws {Accounts.AccessKeyRequiredError} As for `fetch`.
+     * @throws {ChainError} For a tool whose every Tempo charge names another chain, before the access
+     *   key signs.
      * @throws {LimitError} As for `fetch`.
      * @throws {MaxAmountError} For a charge that costs more than `maxAmount`.
      * @throws {MaxAmountInvalidError} For a `maxAmount` that is no decimal amount of 0 or more.
@@ -3669,11 +3677,18 @@ function create(options: {
   }
 
   /**
-   * Returns {@link ChainError} for a request whose 402 response offers Tempo charges only on other
+   * Returns {@link ChainError} for a request or tool call that offers Tempo charges only on other
    * chains, so mppx selected no offer. Returns `undefined` for any other request, such as one whose
    * selected subscription failed, so its own error stays.
    */
-  function elsewhere(call: Turn) {
+  function elsewhere(
+    call: Turn,
+    options: {
+      /** The chain of an offer that names none. Defaults to Tempo testnet. */
+      fallback?: number | undefined
+    } = {},
+  ) {
+    const { fallback = tempoModerato.id } = options
     // A payer of the payment page alone also pays charges, so it reads the offers too.
     if (!(account || pay) || !call.offers) return undefined
     // An offer whose chain is not a number names no chain that the payer can compare.
@@ -3683,7 +3698,7 @@ function create(options: {
         const details = offer.request.methodDetails as
           | { chainId?: unknown }
           | undefined
-        if (details?.chainId === undefined) return tempoModerato.id
+        if (details?.chainId === undefined) return fallback
         return typeof details.chainId === 'number' ? details.chainId : undefined
       })
     if (chains.includes(undefined)) return undefined
@@ -3913,13 +3928,28 @@ function create(options: {
           let credential: string | undefined
           // The charge of the call, which a spent limit's refusal names.
           let current: ReturnType<typeof charged>
+          // The tool's latest answer, whose offers mppx selects from.
+          let answer: Answer | undefined
           // mppx creates the credential without the call's signal, so the call's own account reads
           // it and the expiry, as `signer` describes.
           const signal = options?.signal
           // mppx replaces the `callTool` of the client that it wraps, so it wraps a copy of the
           // method, and the app's client stays unchanged.
           const paid = McpClient.wrap(
-            { callTool: client.callTool.bind(client) },
+            {
+              callTool: async (
+                ...parameters: Parameters<typeof client.callTool>
+              ) => {
+                try {
+                  const result = await client.callTool(...parameters)
+                  answer = answerOfResult(result)
+                  return result
+                } catch (error) {
+                  answer = answerOfError(error)
+                  throw error
+                }
+              },
+            },
             {
               methods: charge.map((method) => ({
                 ...method,
@@ -3961,7 +3991,18 @@ function create(options: {
             .catch(async (error: unknown) => {
               // Viem wraps the reason of an abort before a signature in its own error.
               if (signal?.aborted) throw Retry.aborted(signal)
+              // mppx's error for offers that no method pays names the answer as its `cause`. Any other
+              // error is of the client or the app, so it stays.
+              const unselected =
+                error instanceof Error &&
+                answer !== undefined &&
+                error.cause === answer.cause
               throw (
+                // Once the access key signed a charge, a later charge's chain is not the failure. mppx
+                // signs a charge without a chain on the payer's chain.
+                (!credential && unselected
+                  ? elsewhere({ offers: answer?.offers }, { fallback: chainId })
+                  : undefined) ??
                 (await spent(error, { charge: current, mark: false })) ??
                 (await insufficient(error, { charge: current, signal })) ??
                 refusal(error)
@@ -4108,6 +4149,34 @@ function create(options: {
     },
   }
   return created
+}
+
+/** The latest answer of an MCP tool, with the offers that mppx reads from it. */
+type Answer = {
+  /** The error or result of the tool, which mppx sets as the `cause` of its own error. */
+  cause: unknown
+  /** The offers of the answer. Absent for an answer that asks for no payment. */
+  offers: readonly Challenge.Challenge[] | undefined
+}
+
+/** Returns the answer of an MCP tool that threw, whose offers are in the error's `data`. */
+function answerOfError(cause: unknown): Answer {
+  return {
+    cause,
+    offers: McpClient.isPaymentRequiredError(cause)
+      ? cause.data.challenges
+      : undefined,
+  }
+}
+
+/** Returns the answer of an MCP tool that resolved, whose offers are in the result's `_meta`. */
+function answerOfResult(cause: {
+  _meta?: Record<string, unknown> | undefined
+}): Answer {
+  const required = cause._meta?.[PaymentMcp.paymentRequiredMetaKey] as
+    | { challenges?: readonly Challenge.Challenge[] | undefined }
+    | undefined
+  return { cause, offers: required?.challenges }
 }
 
 /** The receipt read of a charge's transaction, which settles once. */
