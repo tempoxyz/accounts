@@ -20,6 +20,7 @@ import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import { authorizeUrl } from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as SiteStorage from '../internal/SiteStorage.js'
 import * as User from '../internal/User.js'
 import * as Verifier from '../internal/Verifier.js'
 import type * as Pending from '../internal/Pending.js'
@@ -1176,8 +1177,7 @@ function exclusive<value>(
   auth: Config,
   fn: () => Promise<value>,
 ): Promise<value> {
-  const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
-    ?.locks
+  const locks = SiteStorage.locks()
   if (auth.store || !locks) return fn()
   return locks.request(`${indexKey}:exclusive`, fn)
 }

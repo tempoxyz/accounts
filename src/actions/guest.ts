@@ -33,6 +33,7 @@ import { type Config, RequestError, SignedOutError } from '../Accounts.js'
 import * as Api from '../internal/Api.js'
 import * as GuestKey from '../internal/GuestKey.js'
 import * as Payment from '../internal/PaymentFields.js'
+import * as SiteStorage from '../internal/SiteStorage.js'
 import * as Permissions from '../Permissions.js'
 import * as Session from '../Session.js'
 import type { Store } from '../Store.js'
@@ -1649,8 +1650,7 @@ async function exclusive<value>(
   options: exclusive.Options,
   fn: (check?: () => Promise<void>) => Promise<value>,
 ): Promise<value> {
-  const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
-    ?.locks
+  const locks = SiteStorage.locks()
   // The lock's name is no entry of the store, so a store that locks each entry never waits for the
   // lock that its caller holds.
   const name = `${options.key}:exclusive`

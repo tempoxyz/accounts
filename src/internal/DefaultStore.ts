@@ -4,10 +4,24 @@
  */
 /* istanbul ignore file -- IndexedDB exists only in a browser. */
 import type { Store } from '../Store.js'
+import * as Memory from '../stores/Memory.js'
 import * as IndexedDb from './IndexedDb.js'
+import * as SiteStorage from './SiteStorage.js'
 
 /** The default store, opened on first use. */
 let indexedDb: IndexedDb.create.ReturnType | undefined
+
+/** The store of a page whose browser denies storage, created on first use. */
+let memory: Store | undefined
+
+/**
+ * Returns the store in memory that takes the place of IndexedDB where the browser denies the page
+ * storage, which every instance of the page shares. Returns `undefined` elsewhere.
+ */
+export function fallback() {
+  if (!SiteStorage.denied()) return undefined
+  return (memory ??= Memory.create())
+}
 
 /**
  * Returns whether an instance with `store` keeps no session: outside a browser without `store`,
@@ -18,12 +32,11 @@ export function none(store: Store | undefined) {
 }
 
 /**
- * Returns `store`, or else IndexedDB in a browser. Returns `undefined` outside a browser without
- * `store`.
+ * Returns `store`, or else IndexedDB in a browser, or the store in memory where the browser denies
+ * IndexedDB. Returns `undefined` outside a browser without `store`.
  */
 export function get(store: Store | undefined) {
-  if (store) return store
-  return indexedDbOf(store)
+  return store ?? fallback() ?? indexedDbOf(store)
 }
 
 /**

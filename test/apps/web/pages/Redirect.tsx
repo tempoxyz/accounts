@@ -26,7 +26,7 @@ import * as App from '../App.js'
 
 /** Creates the page's instance, and renders the page. */
 export async function start() {
-  await second(sessionStorage.getItem('tempo-id-test:second'))
+  await second(setting('tempo-id-test:second'))
 
   const { accessKey, ...options } = await App.options()
   const accounts = Accounts.create({
@@ -34,15 +34,11 @@ export async function start() {
     // An app can name the access key only in its sign-in, so a renewal derives it from the session.
     ...(App.query.get('signInKey') === '1' ? {} : { accessKey }),
     plugins: [
-      redirect(
-        sessionStorage.getItem('tempo-id-test:par') === '1'
-          ? { par: true }
-          : {},
-      ),
+      redirect(setting('tempo-id-test:par') === '1' ? { par: true } : {}),
       ...App.plugins(),
     ],
-    redirectUri: `${window.location.origin}/redirect/${sessionStorage.getItem('tempo-id-test:redirect-query') ?? ''}`,
-    ...store(sessionStorage.getItem('tempo-id-test:store')),
+    redirectUri: `${window.location.origin}/redirect/${setting('tempo-id-test:redirect-query') ?? ''}`,
+    ...store(setting('tempo-id-test:store')),
   })
 
   App.mount(accounts, {
@@ -101,6 +97,15 @@ async function second(mode: string | null) {
       error instanceof Accounts.RequestError ? error.code : 'error',
   )
   sessionStorage.setItem('tempo-id-test:second-outcome', outcome)
+}
+
+/** Returns the item `key` of the tab's `sessionStorage`, or `null` where the browser blocks storage. */
+function setting(key: string) {
+  try {
+    return sessionStorage.getItem(key)
+  } catch {
+    return null
+  }
 }
 
 /**

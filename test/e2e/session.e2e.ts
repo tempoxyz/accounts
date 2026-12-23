@@ -5,7 +5,10 @@
  * returns the session that a page without `react` shows.
  * @module
  */
-import type { BrowserContext, Page } from '@playwright/test'
+import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { type BrowserContext, chromium, type Page } from '@playwright/test'
 import { Hint } from 'accounts/hint'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
@@ -1316,4 +1319,108 @@ test.describe('dialog.session', () => {
         await capture('renewed')
       })
     })
+})
+
+test.describe('a browser that blocks the storage of the app', () => {
+  const blocked = test.extend({
+    // Chromium reads the site settings of a profile at its launch, so the test launches its own
+    // browser. The setting is the one that a user saves with "On-device site data" set to "Don't
+    // allow" for the app's origin.
+    context: async ({ channel, headless, launchOptions }, use) => {
+      const folder = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'accounts-e2e-blocked-'),
+      )
+      await fs.mkdir(path.join(folder, 'Default'))
+      await fs.writeFile(
+        path.join(folder, 'Default', 'Preferences'),
+        JSON.stringify({
+          profile: {
+            content_settings: {
+              exceptions: {
+                cookies: {
+                  [`${Apps.thirdParty.url},*`]: { setting: 2 },
+                  [`${Apps.web.url},*`]: { setting: 2 },
+                },
+              },
+            },
+          },
+        }),
+      )
+      const context = await chromium.launchPersistentContext(folder, {
+        ...launchOptions,
+        ...(channel ? { channel } : {}),
+        headless,
+      })
+      await use(context)
+      await context.close()
+      await fs.rm(folder, { force: true, recursive: true })
+    },
+  })
+
+  for (const [variant, app] of [
+    ['a first-party app', Apps.web],
+    ['a third-party app', Apps.thirdParty],
+  ] as const)
+    blocked(
+      `shows the sign-in at load, and holds a session until the page unloads, for ${variant}`,
+      async ({ capture, code, email, page }) => {
+        await page.goto(`${app.url}${app.paths.dialog}`)
+
+        await test.step('shows the signed-out page in place of a failure', async () => {
+          await expect(page.locator('#history')).toHaveText('pending signedOut')
+          expect(
+            await page.evaluate(() => {
+              try {
+                return typeof window.sessionStorage
+              } catch (error) {
+                return (error as Error).name
+              }
+            }),
+          ).toBe('SecurityError')
+          await capture('signed-out')
+        })
+
+        await test.step('signs in, and sends a transfer', async () => {
+          const session = await enter(page, { code, email })
+          expect(session).toMatchObject({ email })
+          await Chain.fund({ address: session.key.account })
+          const sent = await Playwright.send(page, {
+            amount: '1',
+            to: privateKeyToAddress(generatePrivateKey()),
+          })
+          expect(sent.state).toBe('fulfilled')
+          await capture('signed-in')
+        })
+
+        await test.step('shows the sign-in again after a reload', async () => {
+          await page.reload()
+          await expect(page.locator('#status')).toHaveText('signedOut')
+          await capture('reloaded')
+        })
+      },
+    )
+
+  blocked('signs in with a popup', async ({ code, email, page }) => {
+    await page.goto(`${Apps.web.url}${Apps.web.paths.popup}`)
+    await expect(page.locator('#status')).toHaveText('signedOut')
+    const window = await Playwright.popup(page, {
+      open: () => Playwright.start(page, { name: 'Sign in' }),
+    })
+    await Playwright.signIn(window, { code, email })
+
+    const session = await Playwright.outcome(page, { name: 'Sign in' })
+    expect(session).toMatchObject({ state: 'fulfilled', value: { email } })
+    await expect(page.locator('#status')).toHaveText('signedIn')
+  })
+
+  blocked('rejects a redirect before it leaves the page', async ({ page }) => {
+    const redirect = `${Apps.web.url}${Apps.web.paths.redirect}`
+    await page.goto(redirect)
+
+    expect(await Playwright.run(page, { name: 'Sign in' })).toMatchObject({
+      state: 'rejected',
+      value: { name: 'Accounts.RequestError', code: 'invalid_request' },
+    })
+    expect(page.url()).toBe(redirect)
+  })
 })
