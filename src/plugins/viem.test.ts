@@ -13,7 +13,7 @@ import * as Path from 'node:path'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { AbortController as NativeAbortController } from 'abort-controller'
-import { Address, Base64, P256, Secp256k1 } from 'ox'
+import { Address, Base64, Hex, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
   type BaseError,
@@ -25,6 +25,7 @@ import {
   http,
   multicall3Abi,
 } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
 import * as TempoViem from 'viem/tempo'
 import { Abis, type Account, Actions, Addresses } from 'viem/tempo'
 import { tempo } from 'viem/tempo/chains'
@@ -487,6 +488,96 @@ describe('viem', () => {
         "a:protocol",
         "a:0x5",
         "b:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      ]
+    `)
+  })
+
+  test('keeps the protocol nonce while another instance on the origin sends, for a transfer whose `validBefore` is later than an expiring nonce allows, and for one of another chain', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const nonceKeys: string[] = []
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const b = sharedInstance({ log, name: 'b', nonceKeys, owner, path })
+    await b.dialog.signIn()
+    await b.viem.sendTransactionSync(transaction)
+    const c = sharedInstance({
+      chain: 4217,
+      log,
+      name: 'c',
+      nonceKeys,
+      owner,
+      path: Path.join(directory, 'other.json'),
+    })
+    await c.dialog.signIn()
+    await c.viem.sendTransactionSync(transaction)
+    const a = sharedInstance({ landed, log, name: 'a', nonceKeys, owner, path })
+    await a.session.get()
+
+    const first = a.viem.sendTransactionSync(transaction)
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    const now = Math.floor(Date.now() / 1000)
+    await b.viem.sendTransactionSync({ ...transaction, validBefore: now + 60 })
+    await b.viem.sendTransactionSync({
+      ...transaction,
+      validBefore: now + 60 * 60,
+    })
+    await c.viem.sendTransactionSync(transaction)
+    land()
+    await first
+
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "b:protocol",
+        "c:protocol",
+        "a:protocol",
+        "b:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "b:protocol",
+        "c:protocol",
+      ]
+    `)
+  })
+
+  test('claims no protocol nonce for a transfer with a fee payer, so another instance on the origin keeps the protocol nonce', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const nonceKeys: string[] = []
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const b = sharedInstance({ log, name: 'b', nonceKeys, owner, path })
+    await b.dialog.signIn()
+    await b.viem.sendTransactionSync(transaction)
+    const a = sharedInstance({ landed, log, name: 'a', nonceKeys, owner, path })
+    await a.session.get()
+
+    const first = a.viem.sendTransactionSync({
+      ...transaction,
+      feePayer: privateKeyToAccount(Secp256k1.randomPrivateKey()),
+    })
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    await b.viem.sendTransactionSync(transaction)
+    land()
+    await first
+
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "b:protocol",
+        "a:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "b:protocol",
       ]
     `)
   })
@@ -5864,6 +5955,8 @@ const transaction = {
  * holds the receipt until `landed` resolves. Its store records each lock of a registration's hold.
  */
 function sharedInstance(options: {
+  /** The chain of the instance. Defaults to 42431. */
+  chain?: 4217 | 42431 | undefined
   landed?: Promise<void> | undefined
   log: string[]
   name: string
@@ -5872,10 +5965,10 @@ function sharedInstance(options: {
   owner: `0x${string}`
   path: string
 }) {
-  const { log, name, nonceKeys, owner, path } = options
+  const { chain = 42431, log, name, nonceKeys, owner, path } = options
   const store = File.create(path)
   return Accounts.create({
-    chain: 42431,
+    chain,
     clientId: 'https://app.example.com',
     plugins: [
       dialog({ privateKey: owner }),
@@ -5884,7 +5977,7 @@ function sharedInstance(options: {
         transport: custom({
           async request(args: { method: string; params?: unknown }) {
             const [first] = (args.params ?? []) as readonly unknown[]
-            if (args.method === 'eth_chainId') return '0xa5bf'
+            if (args.method === 'eth_chainId') return Hex.fromNumber(chain)
             if (args.method === 'eth_fillTransaction') {
               const request = first as Record<string, unknown>
               log.push(
@@ -5897,7 +5990,7 @@ function sharedInstance(options: {
                 raw: '0x',
                 tx: {
                   ...request,
-                  chainId: '0xa5bf',
+                  chainId: Hex.fromNumber(chain),
                   gas: '0x186a0',
                   maxFeePerGas: '0x3b9aca00',
                   maxPriorityFeePerGas: '0x1',

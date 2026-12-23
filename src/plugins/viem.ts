@@ -499,13 +499,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // after a refused fill, leaves its entry until it expires.
       const sending = new Map<string, readonly number[]>()
       // The account of each signed transaction of an access key, whose send ends its entry in
-      // `sending`, and whether it takes the protocol nonce, so its send ends the claim too.
+      // `sending`, and the name of its claim if it takes the protocol nonce, which its send ends too.
       const senders_signed = new Map<
         string,
-        { address: string; protocol: boolean }
+        { address: string; claim: string | undefined }
       >()
-      // The claim of each account's protocol nonce among the instances of the origin, by account,
-      // which the instance's transaction that takes that nonce holds until its send settles.
+      // The claim of each account's protocol nonce among the instances of the origin, by the name
+      // that `claimName` returns, which the instance's transaction that takes that nonce holds until its send settles.
       const claims = new Map<string, machines.claim.Actor>()
 
       /**
@@ -532,32 +532,32 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /**
-       * Claims the protocol nonce of the account `address`, and returns whether another instance of
+       * Claims the protocol nonce that `name`, of `claimName`, stands for, and returns whether another instance of
        * the origin, such as that of another tab, holds it. Instances share no `sending`, and the
        * node gives the fills of two tabs one protocol nonce, so it refuses the second send. The
        * claim is a Web Lock that waits for no other holder, so it adds no request. Without Web
        * Locks, such as on a Worker, no instance claims.
        */
-      async function claimed(address: string) {
+      async function claimed(name: string) {
         const locks = (
           globalThis.navigator as { locks?: LockManager } | undefined
         )?.locks
         if (!locks) return false
         const actor =
-          claims.get(address) ??
+          claims.get(name) ??
           createActor(
             machines.claim.provide({
               actors: {
-                lock: machines.claiming(locks, `tempo-id:nonce:${address}`),
+                lock: machines.claiming(locks, name),
               },
             }),
             { clock: Clock.unref },
           ).start()
         // The oldest claim goes first, so a long-running backend holds a bounded map. Its actor
         // still ends its lock.
-        if (!claims.has(address) && claims.size >= registeredLimit)
+        if (!claims.has(name) && claims.size >= registeredLimit)
           claims.delete(claims.keys().next().value!)
-        claims.set(address, actor)
+        claims.set(name, actor)
         // The lock of the instance's last transaction ends just after its send, so the next
         // transaction waits for that end, and keeps the protocol nonce.
         await waitFor(actor, (snapshot) => !snapshot.matches('releasing'))
@@ -687,10 +687,19 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               )
                 return fn(prepared, args)
               const sender = account.address.toLowerCase()
+              const chainId = prepared.chainId ?? prepared.chain?.id
               const concurrent = startSend(sender)
               const expiring = await (async () => {
                 if (concurrent) return true
-                if (!shared && !(await claimed(sender))) return false
+                if (!shared) {
+                  // Viem gives a transaction with a fee payer an expiring nonce of its own.
+                  if (prepared.feePayer) return false
+                  const claim = claimName(sender, chainId ?? chain.id)
+                  if (!(await claimed(claim))) return false
+                  // The node refuses an expiring nonce for a transaction that stays valid longer.
+                  const end = Date.now() / 1000 + expiringLimit
+                  if (Number(prepared.validBefore ?? 0) > end) return false
+                }
                 // A transaction that carries the key authorization keeps the protocol nonce. A
                 // concurrent one of another instance that carries it too then fails at its send,
                 // since the node never includes a second registration of the access key.
@@ -1161,10 +1170,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               senders_signed.delete(senders_signed.keys().next().value!)
             const address = account.address.toLowerCase()
             const { nonceKey } = transaction as { nonceKey?: unknown }
-            const protocol = nonceKey === undefined || nonceKey === 0n
-            senders_signed.set(signed, { address, protocol })
-            if (protocol)
-              claims.get(address)?.send({ type: 'transaction.signed' })
+            const claim =
+              (nonceKey === undefined || nonceKey === 0n) &&
+              transaction.chainId !== undefined
+                ? claimName(address, transaction.chainId)
+                : undefined
+            senders_signed.set(signed, { address, claim })
+            if (claim) claims.get(claim)?.send({ type: 'transaction.signed' })
             const { keyAuthorization } = transaction as {
               keyAuthorization?: KeyAuthorization.KeyAuthorization | undefined
             }
@@ -1387,8 +1399,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 .finally(() => {
                   if (!sender) return
                   endSend(sender.address)
-                  if (sender.protocol)
-                    claims.get(sender.address)?.send({ type: 'send.end' })
+                  if (sender.claim)
+                    claims.get(sender.claim)?.send({ type: 'send.end' })
                 })
                 .catch((error: unknown) => {
                   // Viem sends the transaction of a failed fill, unless the node reverted it, or
@@ -4846,6 +4858,17 @@ const turnLimit = 5_000
  */
 const sendLimit = 30_000
 
+/** How long a transaction of an expiring nonce may stay valid, in seconds, at most. */
+const expiringLimit = 300
+
+/**
+ * Returns the name of the Web Lock that claims the protocol nonce of the account `address` on the
+ * chain `chainId`. Each chain counts a nonce of its own.
+ */
+function claimName(address: string, chainId: number) {
+  return `tempo-id:nonce:${chainId}:${address}`
+}
+
 /**
  * How long a hold waits for the signature of a filled transaction, in milliseconds. A fill that no
  * signature follows, such as a preview of the transaction, then holds the next fill no longer.
@@ -5066,6 +5089,8 @@ declare namespace Prepare {
     chain?: { id: number } | undefined
     /** The chain ID of the request. */
     chainId?: number | undefined
+    /** The fee payer of the transaction, absent when the account pays the fee. */
+    feePayer?: unknown
     /** The key authorization that the transaction carries. Absent before the fill attaches one. */
     keyAuthorization?: unknown
     /** The nonce of the request, absent when the node fills it. */
@@ -5074,6 +5099,8 @@ declare namespace Prepare {
     nonceKey?: unknown
     /** The fields that the preparation fills. */
     parameters?: readonly string[] | undefined
+    /** The Unix seconds until which the transaction is valid, absent for no end. */
+    validBefore?: bigint | number | undefined
   }
 
   /** The arguments of the preparation hook of a chain. */
