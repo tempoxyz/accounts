@@ -356,7 +356,7 @@ export declare namespace authorize {
 }
 
 /** Milliseconds before {@link refresh} sends a refused refresh again. */
-const refreshRetryDelay = 1000
+export const refreshRetryDelay = 1000
 
 /**
  * Exchanges a refresh token for new tokens. Refresh tokens rotate, so store the new one.

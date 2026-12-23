@@ -1599,6 +1599,50 @@ describe('fetch', () => {
     )
   })
 
+  test('GET /session answers 503 and keeps the cookie, when the client assertion of a refresh rejects with a RequestError', async () => {
+    const store = Store.memory()
+    const accounts = instance({
+      clientAssertion: () =>
+        Promise.reject(
+          new Accounts.RequestError({
+            code: 'server_error',
+            message: 'The signer is unavailable.',
+            status: 503,
+          }),
+        ),
+      store,
+    })
+    const { id } = await accounts.backend.save({
+      session: Session.from({
+        ...session(),
+        expiresAt: 0,
+        refreshToken: 'refresh-token',
+      }),
+    })
+
+    const response = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/session`, {
+        headers: { cookie: `__Host-tempo-id.sid=${id}` },
+      }),
+    )
+
+    expect({
+      body: await response.json(),
+      cookies: response.headers.getSetCookie(),
+      kept: (await store.getItem(`tempo-id:session:${id}`)) !== undefined,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "body": {
+          "error": "temporarily_unavailable",
+        },
+        "cookies": [],
+        "kept": true,
+        "status": 503,
+      }
+    `)
+  })
+
   test('GET /session returns the session that another process stored on a shared store while the refresh received no response, and keeps the cookie', async () => {
     const store = Store.memory()
     const options = {
@@ -4582,7 +4626,10 @@ function masked(cookie: string) {
  * at a Tempo ID URL where nothing listens.
  */
 function instance(
-  options: Pick<Accounts.create.Options, 'accessKey' | 'clientSecret'> & {
+  options: Pick<
+    Accounts.create.Options,
+    'accessKey' | 'clientAssertion' | 'clientSecret'
+  > & {
     store?: Store.Store | undefined
   } = {},
 ) {

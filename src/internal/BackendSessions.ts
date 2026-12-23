@@ -530,33 +530,58 @@ export function create(
     Api.checkBound(auth, { accessToken: stored.accessToken })
 
     unknown.add(refreshToken)
-    // Whether a request with the token left, after its client assertion and DPoP proof.
+    // Whether Tempo ID may have received the token in a request that it did not refuse.
     let sent = false
-    const request = {
-      refreshToken,
-      sent() {
-        sent = true
-        return undefined
-      },
-    }
+    const send = () =>
+      Api.refresh(auth, {
+        refreshToken,
+        // It runs at the fetch, after the client assertion and the DPoP proof.
+        sent() {
+          sent = true
+          return undefined
+        },
+      })
     const outcome = await (async () => {
       try {
         // Another process that shares the store can refresh the same token at once. Tempo ID refuses
-        // the overlap, and replays the other's tokens to a retry, which `Actions.refresh` sends.
-        // Otherwise `refreshes` shares the only refresh of the session, so a refusal is final.
-        const tokens = shared
-          ? await Actions.refresh(auth, request)
-          : await Api.refresh(auth, request)
+        // the overlap, and replays the other's tokens to a retry. Otherwise
+        // `refreshes` shares the only refresh of the session, so a refusal is final.
+        const tokens = await send().catch(async (error: unknown) => {
+          if (
+            !shared ||
+            !sent ||
+            !(error instanceof RequestError) ||
+            error.code !== 'invalid_grant'
+          )
+            throw error
+          await new Promise((resolve) =>
+            setTimeout(resolve, Actions.refreshRetryDelay),
+          )
+          // A refusal rotated nothing, so a retry that sends no request keeps the session too.
+          sent = !keeps(error)
+          return await send()
+        })
         return { tokens }
       } catch (error) {
+        // A failed client assertion or DPoP proof sends no request, so the session stays for the
+        // next request. Another process can have replaced it meanwhile, and the read returns that.
+        if (!sent) {
+          unknown.delete(refreshToken)
+          const current = await read(id).catch(() => stored)
+          if (refreshTokenOf(current) !== refreshToken) return { current }
+          // A `RequestError` of the app's signer reads as an answer of Tempo ID, which can end the
+          // session, so it becomes the cause of a plain error.
+          throw error instanceof RequestError
+            ? new Error(error.message, { cause: error })
+            : error
+        }
         // A refused refresh token is revoked or expired, so the session ends.
         if (error instanceof RequestError && error.code === 'invalid_grant') {
           unknown.delete(refreshToken)
           return { tokens: undefined }
         }
-        // Any other refusal returns before a rotation, and a failed client assertion or DPoP proof
-        // sends no request, so the session stays for the next request.
-        if (!sent || (error instanceof RequestError && keeps(error))) {
+        // Any other refusal returns before a rotation, so the session stays for the next request.
+        if (error instanceof RequestError && keeps(error)) {
           unknown.delete(refreshToken)
           throw error
         }
@@ -569,7 +594,8 @@ export function create(
         throw error
       }
     })()
-    if ('current' in outcome) return outcome.current
+    // The session that replaced this one can need a refresh of its own.
+    if ('current' in outcome) return replacement(outcome.current)
     const { tokens } = outcome
     if (!tokens) return settle(undefined)
 
@@ -1305,8 +1331,8 @@ export declare namespace create {
      * `shared`, a refresh that Tempo ID refuses with `invalid_grant` goes once more after one second,
      * since another process can refresh the same token at once. A session whose access key
      * expired ends without a refresh, and returns `undefined`. If `clientAssertion`
-     * or the DPoP proof fails before the first request, the call rejects with its error and keeps the
-     * session. A refresh
+     * or the DPoP proof fails, also before that second request, the call rejects with its error and
+     * keeps the session. An `Accounts.RequestError` of it becomes the `cause` of a plain error. A refresh
      * without a response, or with a server error, ends the session and throws, since Tempo ID may
      * have rotated the refresh token and a second send would revoke the app's refresh tokens.
      */
