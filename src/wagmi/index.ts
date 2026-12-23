@@ -798,10 +798,10 @@ type ChosenOptions = {
 /** The options of the connector's `saved`. */
 type SavedOptions = {
   /**
-   * Whether the caller's call created the instance before `saved`, such as a `connect` with
-   * `chainId`, so the instance's first load is current. Defaults to `false`.
+   * Whether the caller's call started the instance's first read of the store before `saved`, such
+   * as a `connect` with `chainId`, so that read is current. Defaults to `false`.
    */
-  created?: boolean | undefined
+  current?: boolean | undefined
   /**
    * Whether the read renews a stored session whose access key expired, as wagmi's `reconnect`
    * does on a page of a first-party app. Defaults to `false`.
@@ -1156,8 +1156,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         // wagmi's `reconnect` calls `isAuthorized` first, which reads the store outside a
         // page, so a reconnect takes its session without a second read.
         if (isReconnecting) return await restored()
-        // The first `connect` creates the instance, here or in its `getChainId`, and its first
-        // load is current, so the store is read once.
+        // The first `connect` starts the instance's first read of the store, which is current, so
+        // the store is read once.
         const current = await saved(options)
         const instance = getInstance()
         // Over a session that {@link foreign} names, `connect` signs in again.
@@ -1995,26 +1995,22 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     /**
      * Returns the instance's session as {@link restored} does. Outside a page, no message tells the
      * instance of another context's change, such as another process's sign-in or sign-out on a
-     * shared store, so it reads the store again, unless the call came during the instance's first
-     * load, whose read is current. A page's other tabs send that message, so a page reads nothing
+     * shared store, so it reads the store again, unless the call started the instance's first read
+     * of the store, which is current. A page's other tabs send that message, so a page reads nothing
      * more. Nor does a `local` store with `connect`, such as `Store.memory`: no other process holds
      * its values, and every other instance on it posts each saved change through `connect`.
      */
     async function saved(
       options: SavedOptions = {},
     ): Promise<Session.Any | undefined> {
-      // A call that creates the instance, such as the `isAuthorized` of the first `reconnect`,
-      // starts its first load, whose read comes after the call starts, so it reads no more. A load
-      // that started before the call can miss another context's later change.
-      const created = instance === undefined
-      const { actor } = getInstance().session
-      const loading =
-        created && actor
-          ? !InternalSession.machines.loaded(actor.getSnapshot())
-          : false
+      // A call before the first read, such as the `isAuthorized` of the first `reconnect`, starts
+      // it, so it reads no more. A read that started before the call can miss another context's
+      // later change.
+      getInstance()
+      const current = options.current || context!.session.unread()
       const session = await restored(options)
       if (typeof document !== 'undefined') return session
-      if (loading || options.created) return session
+      if (current) return session
       const store = DefaultStore.get(context!.config.store)
       if (store?.local && store.connect) return session
       // A held session can be stale: another context can end it, or save one that replaces it.
@@ -2405,8 +2401,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           !config.chains.some((entry) => entry.id === chainId)
         )
           throw new ChainNotConfiguredError({ chainId })
-        // `restored` can create the instance, so the call records it first.
-        const created = instance === undefined
+        // `restored` can start the first read of the store, so the call records it first.
+        getInstance()
+        const current = context!.session.unread()
         const previous =
           chainId === undefined
             ? undefined
@@ -2431,7 +2428,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         const address = await (async () => {
           if (target !== undefined)
             await getInstance().switchChain({ chainId: target })
-          return connectInstance(parameters, { created })
+          return connectInstance(parameters, { current })
         })().catch(async (error: unknown) => {
           // A connection that fails, such as at a closed dialog, keeps the earlier chain, also in
           // the store, unless another switch, a new session, or a later call happened during it.
