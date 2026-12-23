@@ -2536,8 +2536,26 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       getProvider: (parameters = {}) =>
         settle(() => getProvider(parameters.chainId)),
       id: 'tempoId',
+      /**
+       * Returns whether the instance holds a session that wagmi's `reconnect` connects.
+       *
+       * wagmi drops an error of this call, and the instance throws the refusal of a redirect only
+       * once. The connector therefore emits a failed restore as wagmi's `error` before it throws.
+       * The user's denial arrives as `UserRejectedRequestError`, as `connect` throws it.
+       *
+       * @example
+       * ```ts
+       * connector.emitter.on('error', (event) => console.error(event.error))
+       * await reconnect(config)
+       * ```
+       */
       async isAuthorized() {
         const session = await saved({ renew: true })
+          .catch(rethrowRejection)
+          .catch((error: Error) => {
+            config.emitter.emit('error', { error })
+            throw error
+          })
         if (!session) return false
         return !foreign(session)
       },

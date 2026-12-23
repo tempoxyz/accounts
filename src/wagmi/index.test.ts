@@ -4147,6 +4147,89 @@ describe('tempoId', () => {
     `)
   })
 
+  test('emits the refusal of a redirect as the `error` of the connector at `reconnect`, once, and stays disconnected', async () => {
+    const refused = async (error: Accounts.RequestError) => {
+      let restores = 0
+      const config = createConfig({
+        chains: [tempo],
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              // As the callback of `redirect`, only the first restore throws the refusal.
+              Plugin.from({
+                hooks: {
+                  restore() {
+                    restores += 1
+                    if (restores > 1) return Promise.resolve()
+                    return Promise.reject(error)
+                  },
+                },
+                id: 'callback',
+              }),
+            ],
+            store: Store.memory(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports: { [tempo.id]: http('http://127.0.0.1:9') },
+      })
+      const errors: unknown[] = []
+      config.connectors[0]!.emitter.on('error', (event) => {
+        const { cause } = event.error
+        errors.push({
+          name: event.error.name,
+          reason: (cause instanceof Accounts.RequestError
+            ? cause
+            : (event.error as Accounts.RequestError)
+          ).reason,
+        })
+      })
+      await reconnect(config)
+      await reconnect(config)
+      return { errors, status: getConnection(config).status }
+    }
+
+    expect({
+      denied: await refused(
+        new Accounts.RequestError({
+          code: 'access_denied',
+          message: 'User denied access',
+          status: 0,
+        }),
+      ),
+      organization: await refused(
+        new Accounts.RequestError({
+          code: 'access_denied',
+          message: 'The user is not a member of the organization',
+          reason: 'organization_membership_required',
+          status: 0,
+        }),
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "denied": {
+          "errors": [
+            {
+              "name": "UserRejectedRequestError",
+              "reason": undefined,
+            },
+          ],
+          "status": "disconnected",
+        },
+        "organization": {
+          "errors": [
+            {
+              "name": "Accounts.RequestError",
+              "reason": "organization_membership_required",
+            },
+          ],
+          "status": "disconnected",
+        },
+      }
+    `)
+  })
+
   test('returns no accounts from `eth_accounts` and `getAccounts` on a denied restore, and still rejects on a server error', async () => {
     const makeConfig = (error: Accounts.RequestError) => {
       let restores = 0
