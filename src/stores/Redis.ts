@@ -24,8 +24,8 @@ import type * as Store from '../Store.js'
  * that share the database take each value once. `lock` holds the key `<key>:lock` with a lease of
  * 30 seconds, set to a token of the hold with `SET` and `NX`, renews the lease each 10 seconds
  * while the hold runs, until the lease ends 120 seconds after the hold starts, and releases it with
- * an `EVAL` that deletes only that token. The holds of a key on the returned store wait in memory, so
- * each sends one `SET`, and only a hold that waits for another process sends one each 10
+ * an `EVAL` that deletes only that token. The holds of a key on the stores of one `client` wait in
+ * memory, so each sends one `SET`, and only a hold that waits for another process sends one each 10
  * milliseconds. If an attempt gets no answer within 1 second, the next hold sends its own. A
  * crashed holder's lock expires within 30 seconds, and a hung holder's at about 120 seconds.
  * `update` reads with `GET` and writes with an `EVAL` that sets
@@ -100,13 +100,13 @@ export function create(client: create.Client): Store.Store {
     return typeof value === 'string' ? StoreValue.parse(value) : undefined
   }
 
-  // The holds of a key on this store wait in memory, so each takes the lock in Redis with one
-  // attempt, and only a hold that waits for another process polls. Each answer of Redis to the hold
-  // renews its turn: an attempt for `attemptLease`, and the lock and each renewal that Redis
-  // confirms until the lock in Redis expires, counted from the command's start. The release gets
-  // `attemptLease`. So a hold whose command gets no answer, or whose lock in Redis expired, frees
-  // the queue no later than Redis.
-  const queue = Lock.create()
+  // The holds of a key on the stores of the client wait in memory, so each takes the lock in Redis
+  // with one attempt, and only a hold that waits for another process polls. Each answer of Redis to
+  // the hold renews its turn: an attempt for `attemptLease`, and the lock and each renewal that
+  // Redis confirms until the lock in Redis expires, counted from the command's start. The release
+  // gets `attemptLease`. So a hold whose command gets no answer, or whose lock in Redis expired,
+  // frees the queue no later than Redis.
+  const { connect, queue } = shared(client)
 
   function lock<result>(
     key: string,
@@ -151,7 +151,8 @@ export function create(client: create.Client): Store.Store {
       while (true) {
         const at = performance.now()
         if ((await attempt()) === 'OK') return at
-        // The holds of the key on this store keep waiting while this hold polls for another process.
+        // The holds of the key on the stores of the client keep waiting while this hold polls for
+        // another process.
         options.renew(attemptLease)
         await new Promise((resolve) => setTimeout(resolve, 10))
         options.signal?.throwIfAborted()
@@ -181,8 +182,8 @@ export function create(client: create.Client): Store.Store {
             const left = Math.min(lease, deadline - Date.now())
             if (left <= 0) return
             // Only a renewal that Redis confirms during the hold renews the turn in memory, and one
-            // that finds the lock gone ends it, so the holds of the key on this store wait no
-            // longer than other processes. A client can return the integer reply as a string or
+            // that finds the lock gone ends it, so the holds of the key on the client's stores wait
+            // no longer than other processes. A client can return the integer reply as a string or
             // a `bigint`, and a reply of another shape renews nothing.
             void send(['EVAL', renew, '1', name, token, String(left)])
               .then((reply) => {
@@ -205,8 +206,8 @@ export function create(client: create.Client): Store.Store {
       return await fn()
     } finally {
       renewal.send({ type: 'hold.end' })
-      // The holds of the key on this store wait at most `attemptLease` for the answer to the
-      // release. Then the next hold sends its own attempt, which Redis refuses while the lock stays.
+      // The holds of the key on the client's stores wait at most `attemptLease` for the answer to
+      // the release. Then the next hold sends its own attempt, which Redis refuses while the lock stays.
       options.renew(Math.min(attemptLease, expiry - performance.now()))
       // A failed release leaves the lease, which expires within `lease`.
       await send(['EVAL', release, '1', name, token]).catch(() => undefined)
@@ -329,7 +330,7 @@ export function create(client: create.Client): Store.Store {
     // The instances on the stores of the client in this process hear the saved changes of each other
     // through it. A runtime without `WeakRef`, such as a Worker with a compatibility date before
     // 2025-05-05, has no `connect`, so its instances read sign-outs from Redis instead.
-    ...(typeof WeakRef === 'function' ? { connect: connection(client) } : {}),
+    ...(connect ? { connect } : {}),
     getItem,
     json: true,
     lock,
@@ -374,22 +375,30 @@ export function create(client: create.Client): Store.Store {
 }
 
 /**
- * The `connect` of each client, by the client object itself. The map holds no client that the app
+ * The memory of each client, by the client object itself. The map holds no client that the app
  * dropped, and reads or writes no property of a client, so no trap of a Proxy client runs.
  */
-const connections = new WeakMap<
-  create.Client,
-  NonNullable<Store.Store['connect']>
->()
+const states = new WeakMap<create.Client, ReturnType<typeof state>>()
 
 /**
- * Returns the `connect` of `client`, which each store of the same client object shares. Another
- * object, such as one from `Object.create(client)` or another Proxy of the same target, gets its own.
+ * Returns the memory of `client`, which each store of the same client object shares, such as the
+ * stores that an app creates for each request. Another object, such as one from
+ * `Object.create(client)` or another Proxy of the same target, gets its own.
  */
-function connection(client: create.Client) {
-  const connect = connections.get(client) ?? Broadcast.create()
-  connections.set(client, connect)
-  return connect
+function shared(client: create.Client) {
+  const current = states.get(client) ?? state()
+  states.set(client, current)
+  return current
+}
+
+/** Creates the memory of one client. */
+function state() {
+  return {
+    // The listeners of each key. A runtime without `WeakRef` holds no listener.
+    connect: typeof WeakRef === 'function' ? Broadcast.create() : undefined,
+    // The holds of each key, which wait in memory for the holds before them on the client's stores.
+    queue: Lock.create(),
+  }
 }
 
 /** The refusal of an `ioredis` Cluster client for a command whose keys occupy two hash slots. */
@@ -455,7 +464,7 @@ export declare namespace create {
   /**
    * A Redis client that sends a raw command, such as a `redis` client. For `ioredis`, pass
    * `{ sendCommand: (args) => client.call(...args) }`, and share that object between the stores of
-   * the app, so they share `connect`.
+   * the app, so they share `connect` and the holds of `lock` that wait in memory.
    *
    * A client object addresses one Redis database. A client that picks its database at each command,
    * such as from the tenant of the request, lets an instance read another tenant's session.
