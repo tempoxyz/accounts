@@ -2443,7 +2443,8 @@ export declare namespace mpp {
      * @throws {Accounts.AccessKeyRequiredError} As for `fetch`.
      * @throws {ChainError} For a tool whose every Tempo charge names another chain, before the access
      *   key signs.
-     * @throws {LimitError} As for `fetch`.
+     * @throws {LimitError} As for `fetch`, also for a failed paid call whose charge reverted since a
+     *   concurrent charge spent the access key's limit.
      * @throws {MaxAmountError} For a charge that costs more than `maxAmount`.
      * @throws {MaxAmountInvalidError} For a `maxAmount` that is no decimal amount of 0 or more.
      * @throws {MaxAmountPrecisionError} For a `maxAmount` of more than 6 decimals.
@@ -3521,20 +3522,29 @@ function create(options: {
    * Returns the receipt read of the transaction of a charge's credential, which reads the chain at
    * most once. A receipt records the registration that the transaction attached, since the chain
    * applies the key authorization of each transaction that it includes, also of one that reverts.
-   * So the next charge attaches no key authorization, which the node refuses. Returns `undefined`
-   * for a credential that names no transaction.
+   * So the next charge attaches no key authorization, which the node refuses. With
+   * `options.pushed`, it also reads the receipt of a transaction that the payer sent itself in
+   * `push` mode. Returns `undefined` for a credential that names no transaction.
    */
-  function receiptOf(serialized: string): Inclusion | undefined {
+  function receiptOf(
+    serialized: string,
+    options: {
+      /** Whether the access key signed each transaction that a credential names by its hash. */
+      pushed?: boolean | undefined
+    } = {},
+  ): Inclusion | undefined {
     const signed = transaction(serialized)
-    if (!signed) return undefined
+    const hash =
+      signed?.hash ?? (options.pushed ? pushedHash(serialized) : undefined)
+    if (!hash) return undefined
     const client = getClient({ chainId })
     let pending: Promise<Inclusion.Settled> | undefined
     const receipt: Inclusion = {
       read() {
-        pending ??= getTransactionReceipt(client, { hash: signed.hash }).then(
+        pending ??= getTransactionReceipt(client, { hash }).then(
           (value) => {
             // The receipt is the chain's own, so the registration needs no read to confirm it.
-            if (signed.keyAuthorization)
+            if (signed?.keyAuthorization)
               landed(signed.serialized, () => Promise.resolve(true))
             return { receipt: value }
           },
@@ -3603,29 +3613,30 @@ function create(options: {
 
   /**
    * Returns {@link LimitError} for a charge whose transaction landed and reverted since the limit
-   * that remains no longer covers it, such as after a concurrent charge of the same access key
-   * spent the limit between the fill and the broadcast. Only a failed response reads the receipt and
-   * the limit, in parallel. Returns `undefined` for a transaction that succeeded or that the chain
-   * holds no receipt of, for another credential, and after a failed read.
+   * that remained no longer covered it, such as after a concurrent charge of the same access key
+   * spent the limit between the fill and the broadcast. Only a failed response or tool call reads the
+   * receipt, and only a revert reads the limit. Returns `undefined` for a transaction that succeeded
+   * or that the chain holds no receipt of, for another credential, and after a failed read.
    */
   async function reverted(
-    receipt: Inclusion,
+    receipt: Inclusion | undefined,
     charge: { amount: bigint; token: Address.Address } | undefined,
   ) {
     // Without signed limits, the access key spends any amount, so a revert is not of a limit.
-    if (!keyed || !charge || !limits) return undefined
-    const client = getClient({ chainId })
-    const [settled, read] = await Promise.all([
-      receipt.read(),
-      Actions.accessKey
-        .getRemainingLimit(client, {
-          accessKey: keyed.accessKeyAddress,
-          account: keyed.address,
-          token: charge.token,
-        })
-        .catch(() => undefined),
-    ])
-    if (!failed(settled)) return undefined
+    if (!keyed || !receipt || !charge || !limits) return undefined
+    const settled = await receipt.read()
+    if (!('receipt' in settled) || settled.receipt.status !== 'reverted')
+      return undefined
+    // A charge after the revert can spend the limit too, and does not explain the revert. So the read
+    // names the block of the revert.
+    const read = await Actions.accessKey
+      .getRemainingLimit(getClient({ chainId }), {
+        accessKey: keyed.accessKeyAddress,
+        account: keyed.address,
+        blockNumber: settled.receipt.blockNumber,
+        token: charge.token,
+      })
+      .catch(() => undefined)
     if (!read || read.remaining >= charge.amount) return undefined
     return new LimitError({
       amount: formatUnits(charge.amount, 6),
@@ -3910,7 +3921,7 @@ function create(options: {
       // A concurrent charge of the access key can spend the limit after this charge's fill, so its
       // transaction lands and reverts, and the endpoint fails. The charge then rejects as one above
       // the limit that remains does before its signature.
-      const limited = receipt && (await reverted(receipt, call.charge))
+      const limited = await reverted(receipt, call.charge)
       if (limited) {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
@@ -4005,11 +4016,34 @@ function create(options: {
                   : undefined) ??
                 (await spent(error, { charge: current, mark: false })) ??
                 (await insufficient(error, { charge: current, signal })) ??
+                // A server can charge the call again, and a refusal of that charge is not the failure
+                // of the charge before it.
+                (credential && error === answer?.cause
+                  ? await Retry.abortable(
+                      reverted(
+                        receiptOf(credential, { pushed: true }),
+                        current,
+                      ),
+                      { signal },
+                    )
+                  : undefined) ??
                 refusal(error)
               )
             })
-          if (credential && result.receipt?.status === 'success')
+          if (!credential) return result
+          if (result.receipt?.status === 'success') {
             record(credential)
+            return result
+          }
+          // The MCP SDK's server answers a failed broadcast as a result. A concurrent charge can
+          // spend the limit after this charge's fill, so its transaction reverts, as for `fetch`.
+          const limited = result.isError
+            ? await Retry.abortable(
+                reverted(receiptOf(credential, { pushed: true }), current),
+                { signal },
+              )
+            : undefined
+          if (limited) throw limited
           return result
         },
       }
@@ -4190,9 +4224,16 @@ declare namespace Inclusion {
   type Settled = { error: unknown } | { receipt: TransactionReceipt }
 }
 
-/** Returns whether a settled receipt read shows a transaction that landed and reverted. */
-function failed(settled: Inclusion.Settled) {
-  return 'receipt' in settled && settled.receipt.status === 'reverted'
+/**
+ * Returns the hash of the transaction that a `push` charge's credential names. Returns `undefined`
+ * for any other credential.
+ */
+function pushedHash(serialized: string) {
+  const { payload } = Credential.deserialize<{
+    hash?: Hex.Hex | undefined
+    type: string
+  }>(serialized)
+  return payload.type === 'hash' ? payload.hash : undefined
 }
 
 /**
