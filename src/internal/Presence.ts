@@ -7,6 +7,7 @@
  * @module
  */
 import type { Config } from '../Accounts.js'
+import * as Api from './Api.js'
 import * as BackendCookie from './BackendCookie.js'
 import * as Login from './Login.js'
 
@@ -15,6 +16,43 @@ import * as Login from './Login.js'
  * another Tempo ID's host can be a public suffix, such as `vercel.app`, which takes none.
  */
 const tempo = 'id.tempo.xyz'
+
+/**
+ * Reads `GET /v1/auth/session` with the browser's session cookie, and returns whether the browser
+ * holds a Tempo ID session. The request follows no redirect, since a redirect would send the
+ * cookie's request to another origin. A timer of `Api.sessionTimeout` aborts the request and its
+ * body.
+ *
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the check receives no
+ *   response, such as offline, or the timer aborts it.
+ * @throws {Accounts.RequestError} When Tempo ID refuses the check.
+ *
+ * @example
+ * ```ts
+ * const signedIn = await Presence.check(auth)
+ * ```
+ */
+export async function check(auth: Config): Promise<boolean> {
+  const answered = Api.answered(auth, {
+    message:
+      'The authorization received no response. Check the connection, then authorize again.',
+  })
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), Api.sessionTimeout)
+  try {
+    const session = await Api.json<{ user: unknown }>(
+      await answered.fetch!(new URL('/v1/auth/session', auth.url), {
+        credentials: 'include',
+        redirect: 'manual',
+        signal: controller.signal,
+      }),
+    )
+    return Boolean(session.user)
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 /**
  * Returns what the page reads of the browser's Tempo ID session: `present` with a hint cookie,

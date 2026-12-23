@@ -6,6 +6,7 @@ import { Bytes, Hash } from 'ox'
 import { createActor } from 'xstate'
 import * as Broadcast from '../internal/Broadcast.js'
 import * as Clock from '../internal/Clock.js'
+import * as Lock from '../internal/Lock.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import type * as Store from '../Store.js'
 import * as Redis from './Redis.js'
@@ -37,7 +38,10 @@ class LockLostError extends Error {
  * index of a `sid` without losing each other's sessions, in a read and a write. `lock` holds a
  * row with a 30-second lease on the database's clock, and renews the lease each 10 seconds while the
  * hold runs, until the lease ends 120 seconds after the hold starts. So replicas that share the
- * table refresh a session's token once, also when the refresh outlasts the lease. `lock` passes
+ * table refresh a session's token once, also when the refresh outlasts the lease. The holds of a key
+ * on the stores of one `client` and table wait in memory, so each sends one attempt, and only a hold
+ * that waits for another replica sends one each 10 milliseconds. If an attempt gets no answer within
+ * 1 second, the next hold sends its own. `lock` passes
  * `fn` a check, which reads the lease in one write on the primary, and throws once the hold lost it.
  * `lock` then runs `fn` again under a new hold, up to 3 holds in all, and then rejects with the
  * check's error. A refusal of a refresh token under a hold whose check passes is final while the
@@ -93,6 +97,7 @@ export function create(
   const parts = name.split('.')
   const table = parts.map((part) => `"${part}"`).join('.')
   const index = `"${indexName(parts.at(-1) ?? name)}"`
+  const { connect, queue } = shared(client, { table })
 
   // The creation of the table, which the first query that finds no table starts, and which the
   // queries of the store that find no table share. A table that exists needs no `create`, so a role
@@ -139,14 +144,158 @@ export function create(
     }
   }
 
+  // Each replica holds its own client, so a lock in memory orders no other replica's runs, such as
+  // two refreshes of one session's token. The lock is a row whose value holds a token and a lease,
+  // which a hold takes only once no other lease holds it. One call runs in one turn of the queue in
+  // memory. A call that lost its turn or its lease ends, so `lock` waits in the queue again.
+  async function hold<result>(
+    key: string,
+    fn: (check: () => Promise<void>) => Promise<result>,
+    options: {
+      renew: (lease: number) => boolean
+      signal: AbortSignal | undefined
+    },
+  ): Promise<HoldOutcome<result>> {
+    const name = `${key}:lock`
+    // The lease uses the database's clock at execution, so clock skew between replicas and a wait
+    // for a pooled connection extend no lease. Its row has no `expires_at`, so the sweep of
+    // expired rows, which uses the replica's clock, never deletes a held lock.
+    const now = `(extract(epoch from clock_timestamp()) * 1000)::bigint`
+    // `limit` is the deadline of the hold on the database's clock, past which no renewal extends
+    // the lease.
+    const value = `json_build_object('limit', ${now} + $4::bigint, 'token', $2::text, 'until', ${now} + $3::bigint)::text`
+    // The end of the lease that the last confirmed statement set, at the latest, on the monotonic
+    // clock, which a step of the wall clock does not move.
+    let expiry = 0
+    // Each hold writes a token of its own, so a holder whose lease expired deletes no lock that
+    // another replica took since.
+    const token = crypto.randomUUID()
+    while (true) {
+      // A waiter that gave up takes no lock, and sends no further attempt.
+      options.signal?.throwIfAborted()
+      // A refused `on conflict do update` still locks the row of the holder. If the client of this
+      // replica runs inside a transaction, that lock blocks the release of the holder until the
+      // transaction ends. So the `update` takes only an expired lease, since it locks only the
+      // rows that match, and the insert does nothing on a conflict. One statement runs both, so
+      // each attempt of a waiter is one round trip. The insert runs only if the `update` took no
+      // row.
+      // A failed attempt can still have taken the lock, such as one whose reply the connection
+      // lost, so it gives the lock back before it rejects, and no later hold waits on its lease.
+      const at = performance.now()
+      const taken = await query(
+        `with updated as (update ${table} set value = ${value}, expires_at = null where key = $1 and coalesce((value::json->>'until')::bigint, 0) <= ${now} returning key), inserted as (insert into ${table} (key, value, expires_at) select $1, ${value}, null where not exists (select 1 from updated) on conflict (key) do nothing returning key) select key from updated union all select key from inserted`,
+        [name, token, lease, holdLimit],
+      ).catch(async (error: unknown) => {
+        await client
+          .query(
+            `delete from ${table} where key = $1 and value::json->>'token' = $2`,
+            [name, token],
+          )
+          .catch(() => undefined)
+        throw error
+      })
+      if (taken.rows.length > 0) {
+        expiry = at + lease
+        break
+      }
+      // The holds of the key on the stores of the client keep waiting while this hold polls for
+      // another replica. A hold whose turn ended sends no further attempt, since the next hold
+      // sends its own.
+      if (!options.renew(attemptLease)) return { type: 'turn.lost' }
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    // An attempt in flight at the abort can still take the lock, which then goes back at once, so
+    // a waiter that gave up runs no fn and holds no lock.
+    if (options.signal?.aborted) {
+      await client
+        .query(
+          `delete from ${table} where key = $1 and value::json->>'token' = $2`,
+          [name, token],
+        )
+        .catch(() => undefined)
+      options.signal.throwIfAborted()
+    }
+    options.renew(expiry - performance.now())
+    const deadline = expiry - lease + holdLimit
+    // A hold that runs longer than the lease, such as a slow refresh, renews it, so no other replica
+    // takes the lock and sends the same refresh token. The renewals follow those of `Store.redis`.
+    // Each renewal caps the lease at the deadline of the hold, and extends only a live lease, both
+    // on the database's clock when the query runs. So a renewal that waits for a pooled connection
+    // or a row lock neither passes the deadline nor revives an expired lease, and the lock of a
+    // hold that never settles expires at about 120 seconds.
+    const renewal = createActor(
+      Redis.machines.renewal.provide({
+        actions: {
+          // The timer of the next renewal does not wait on this one. A failed renewal leaves the
+          // lease, which the next renewal extends, or which expires.
+          renew: () => {
+            const at = performance.now()
+            // Only a renewal that the database confirms during the hold renews the turn in
+            // memory, and one that finds the lease gone ends it, so the holds of the key on the
+            // client's stores wait no longer than other replicas.
+            void client
+              .query(
+                `update ${table} set value = json_build_object('limit', (value::json->>'limit')::bigint, 'token', $2::text, 'until', least(${now} + $3::bigint, (value::json->>'limit')::bigint))::text where key = $1 and value::json->>'token' = $2 and (value::json->>'until')::bigint > ${now} returning key`,
+                [name, token, lease],
+              )
+              .then(({ rows }) => {
+                if (renewal.getSnapshot().status === 'done') return
+                if (rows.length > 0) expiry = Math.min(at + lease, deadline)
+                options.renew(rows.length > 0 ? expiry - performance.now() : 0)
+              })
+              .catch(() => undefined)
+          },
+        },
+      }),
+      // The renewals keep no process alive, as those of `Store.redis`.
+      { clock: Clock.unref },
+    ).start()
+    // The check reads the lease on the database's clock. A lease that ended never returns to the
+    // hold, since a renewal extends only a live lease and a new hold writes its own token. So a
+    // check that passes shows that no other replica held the lock since the hold started.
+    // The check is a write that changes no value, so a client that sends reads to a standby
+    // sends it to the primary, and it reads the latest lease.
+    // Only the error of this hold's check runs `fn` again. A nested hold's check, such as that of
+    // an outer lock, rejects the hold with its error, so no hold repeats `fn` without end.
+    let lost: LockLostError | undefined
+    const check = async () => {
+      const { rows } = await query(
+        `update ${table} set value = value where key = $1 and value::json->>'token' = $2 and (value::json->>'until')::bigint > ${now} returning key`,
+        [name, token],
+      )
+      if (rows.length > 0) return
+      // Each failed check throws the same error, so a later check keeps the replay.
+      lost ??= new LockLostError()
+      throw lost
+    }
+    try {
+      return { result: await fn(check), type: 'settled' }
+    } catch (error) {
+      if (lost !== undefined && error === lost)
+        return { error: lost, type: 'lease.lost' }
+      throw error
+    } finally {
+      renewal.send({ type: 'hold.end' })
+      // The holds of the key on the client's stores wait at most `attemptLease` for the answer
+      // to the release. Then the next hold sends its own attempt, which the database refuses
+      // while the lock stays.
+      options.renew(Math.min(attemptLease, expiry - performance.now()))
+      // A failed release leaves the lease, which expires within `lease`.
+      await client
+        .query(
+          `delete from ${table} where key = $1 and value::json->>'token' = $2`,
+          [name, token],
+        )
+        .catch(() => undefined)
+    }
+  }
+
   return {
     // The instances on the table in this process hear the saved changes of each other through it,
     // also through another store of the same client, such as one that each module of an app
     // creates. A runtime without `WeakRef` has no `connect`, so its instances read sign-outs from
     // the table instead.
-    ...(typeof WeakRef === 'function'
-      ? { connect: connection(client, { table }) }
-      : {}),
+    ...(connect ? { connect } : {}),
     async getItem(key) {
       const { rows } = await query(
         `select value from ${table} where key = $1 and (expires_at is null or expires_at > $2)`,
@@ -156,122 +305,29 @@ export function create(
       return row ? StoreValue.parse(row.value) : undefined
     },
     json: true,
-    // Each replica holds its own client, so a lock in memory orders no other replica's runs, such
-    // as two refreshes of one session's token. The lock is a row whose value holds a token and a
-    // lease, which a hold takes only once no other lease holds it.
+    // The holds of a key on the stores of the client wait in memory, so each takes the lock row
+    // with one attempt, and only a hold that waits for another replica polls. Each answer of the
+    // database to the hold renews its turn: an attempt for `attemptLease`, and the lock and each
+    // renewal that the database confirms until the lease ends, counted from the statement's start.
+    // The release gets `attemptLease`. So a hold whose statement gets no answer, or whose lease
+    // ended, frees the queue no later than the database.
+    // A hold that lost its lease runs `fn` again under a new hold, as `Store.file` does after a
+    // takeover, so a step that calls the check repeats instead of failing. After `holdAttempts`
+    // holds, the call rejects with the check's error, so a callback that outlasts each lease ends.
+    // Each hold waits in memory for a turn of its own.
     async lock(key, fn, options) {
-      const name = `${key}:lock`
-      // The lease uses the database's clock at execution, so clock skew between replicas and a wait
-      // for a pooled connection extend no lease. Its row has no `expires_at`, so the sweep of
-      // expired rows, which uses the replica's clock, never deletes a held lock.
-      const now = `(extract(epoch from clock_timestamp()) * 1000)::bigint`
-      // `limit` is the deadline of the hold on the database's clock, past which no renewal extends
-      // the lease.
-      const value = `json_build_object('limit', ${now} + $4::bigint, 'token', $2::text, 'until', ${now} + $3::bigint)::text`
-      // A hold that lost its lease runs `fn` again under a new hold, as `Store.file` does after a
-      // takeover, so a step that calls the check repeats instead of failing. After `holdAttempts`
-      // holds, the call rejects with the check's error, so a callback that outlasts each lease ends.
-      let attempts = 0
+      const signal = options?.signal
+      let holds = 0
       while (true) {
-        attempts += 1
-        // Each hold writes a token of its own, so a holder whose lease expired deletes no lock that
-        // another replica took since.
-        const token = crypto.randomUUID()
-        while (true) {
-          // A waiter that gave up takes no lock, and sends no further attempt.
-          options?.signal?.throwIfAborted()
-          // A refused `on conflict do update` still locks the row of the holder. If the client of this
-          // replica runs inside a transaction, that lock blocks the release of the holder until the
-          // transaction ends. So the `update` takes only an expired lease, since it locks only the
-          // rows that match, and the insert does nothing on a conflict. One statement runs both, so
-          // each attempt of a waiter is one round trip. The insert runs only if the `update` took no
-          // row.
-          // A failed attempt can still have taken the lock, such as one whose reply the connection
-          // lost, so it gives the lock back before it rejects, and no later hold waits on its lease.
-          const taken = await query(
-            `with updated as (update ${table} set value = ${value}, expires_at = null where key = $1 and coalesce((value::json->>'until')::bigint, 0) <= ${now} returning key), inserted as (insert into ${table} (key, value, expires_at) select $1, ${value}, null where not exists (select 1 from updated) on conflict (key) do nothing returning key) select key from updated union all select key from inserted`,
-            [name, token, lease, holdLimit],
-          ).catch(async (error: unknown) => {
-            await client
-              .query(
-                `delete from ${table} where key = $1 and value::json->>'token' = $2`,
-                [name, token],
-              )
-              .catch(() => undefined)
-            throw error
-          })
-          if (taken.rows.length > 0) break
-          await new Promise((resolve) => setTimeout(resolve, 10))
-        }
-        // An attempt in flight at the abort can still take the lock, which then goes back at once, so
-        // a waiter that gave up runs no fn and holds no lock.
-        if (options?.signal?.aborted) {
-          await client
-            .query(
-              `delete from ${table} where key = $1 and value::json->>'token' = $2`,
-              [name, token],
-            )
-            .catch(() => undefined)
-          options.signal.throwIfAborted()
-        }
-        // A hold that runs longer than the lease, such as a slow refresh, renews it, so no other replica
-        // takes the lock and sends the same refresh token. The renewals follow those of `Store.redis`.
-        // Each renewal caps the lease at the deadline of the hold, and extends only a live lease, both
-        // on the database's clock when the query runs. So a renewal that waits for a pooled connection
-        // or a row lock neither passes the deadline nor revives an expired lease, and the lock of a
-        // hold that never settles expires at about 120 seconds.
-        const renewal = createActor(
-          Redis.machines.renewal.provide({
-            actions: {
-              // The timer of the next renewal does not wait on this one. A failed renewal leaves the
-              // lease, which the next renewal extends, or which expires.
-              renew: () => {
-                void client
-                  .query(
-                    `update ${table} set value = json_build_object('limit', (value::json->>'limit')::bigint, 'token', $2::text, 'until', least(${now} + $3::bigint, (value::json->>'limit')::bigint))::text where key = $1 and value::json->>'token' = $2 and (value::json->>'until')::bigint > ${now}`,
-                    [name, token, lease],
-                  )
-                  .catch(() => undefined)
-              },
-            },
-          }),
-          // The renewals keep no process alive, as those of `Store.redis`.
-          { clock: Clock.unref },
-        ).start()
-        // The check reads the lease on the database's clock. A lease that ended never returns to the
-        // hold, since a renewal extends only a live lease and a new hold writes its own token. So a
-        // check that passes shows that no other replica held the lock since the hold started.
-        // The check is a write that changes no value, so a client that sends reads to a standby
-        // sends it to the primary, and it reads the latest lease.
-        // Only the error of this hold's check runs `fn` again. A nested hold's check, such as that of
-        // an outer lock, rejects the hold with its error, so no hold repeats `fn` without end.
-        let lost: LockLostError | undefined
-        const check = async () => {
-          const { rows } = await query(
-            `update ${table} set value = value where key = $1 and value::json->>'token' = $2 and (value::json->>'until')::bigint > ${now} returning key`,
-            [name, token],
-          )
-          if (rows.length > 0) return
-          // Each failed check throws the same error, so a later check keeps the replay.
-          lost ??= new LockLostError()
-          throw lost
-        }
-        try {
-          return await fn(check)
-        } catch (error) {
-          if (lost !== undefined && error === lost && attempts < holdAttempts)
-            continue
-          throw error
-        } finally {
-          renewal.send({ type: 'hold.end' })
-          // A failed release leaves the lease, which expires within `lease`.
-          await client
-            .query(
-              `delete from ${table} where key = $1 and value::json->>'token' = $2`,
-              [name, token],
-            )
-            .catch(() => undefined)
-        }
+        const outcome = await queue(
+          key,
+          (_, renew) => hold(key, fn, { renew, signal }),
+          { lease: attemptLease, signal },
+        )
+        if (outcome.type === 'settled') return outcome.result
+        if (outcome.type === 'turn.lost') continue
+        holds += 1
+        if (holds === holdAttempts) throw outcome.error
       }
     },
     async removeItem(key) {
@@ -413,21 +469,33 @@ const holdLimit = 120_000
  */
 const holdAttempts = 3
 
+/** How the turn of a hold ended: `fn` settled, its check found no lease, or the queue passed it on. */
+type HoldOutcome<result> =
+  | { error: LockLostError; type: 'lease.lost' }
+  | { result: result; type: 'settled' }
+  | { type: 'turn.lost' }
+
 /**
- * The property of a client that holds the `connect` of each of its tables, by the quoted table name.
+ * Milliseconds that the holds of a key on the stores of one client wait in memory for an answer to
+ * the attempt of the hold before them, after which the next hold sends an attempt of its own.
+ */
+const attemptLease = 1_000
+
+/**
+ * The property of a client that holds the memory of each of its tables, by the quoted table name.
  * The client owns the registry, so a client that the app drops frees it.
  */
 const connections = Symbol('postgres.connections')
 
 /**
- * Returns the `connect` of `options.table` of `client`, which each store of the pair shares. A
- * client that holds no new property, such as a frozen wrapper or a Proxy that forwards reads to
- * another object, gives each store its own `connect`.
+ * Returns the memory of `options.table` of `client`, which each store of the pair shares, such as
+ * the stores that an app creates for each request. A client that holds no new property, such as a
+ * frozen wrapper or a Proxy that forwards reads to another object, gives each store its own.
  */
-function connection(client: create.Client, options: { table: string }) {
+function shared(client: create.Client, options: { table: string }) {
   const { table } = options
   const owner = client as {
-    [connections]?: Map<string, NonNullable<Store.Store['connect']>>
+    [connections]?: Map<string, ReturnType<typeof state>>
   }
   // `Reflect.defineProperty` reports a refusal instead of throwing. A configurable property lets a
   // Proxy's `get` trap return another value without breaking the Proxy's invariants.
@@ -437,10 +505,21 @@ function connection(client: create.Client, options: { table: string }) {
       value: new Map(),
     })
   const tables = owner[connections]
-  if (!tables) return Broadcast.create()
-  const connect = tables.get(table) ?? Broadcast.create()
-  tables.set(table, connect)
-  return connect
+  if (!tables) return state()
+  const current = tables.get(table) ?? state()
+  tables.set(table, current)
+  return current
+}
+
+/** Creates the memory of one table of a client. */
+function state() {
+  return {
+    // The listeners of each key. A runtime without `WeakRef` holds no listener, so its instances
+    // read sign-outs from the table instead.
+    connect: typeof WeakRef === 'function' ? Broadcast.create() : undefined,
+    // The holds of each key, which wait in memory for the holds before them on the client's stores.
+    queue: Lock.create(),
+  }
 }
 
 /**
@@ -478,7 +557,7 @@ export declare namespace create {
    * The cast is necessary, since `sql.unsafe` takes a mutable array of its own parameter type.
    *
    * Create such a wrapper once and pass the same object to each store, since the stores of one
-   * object share `connect`.
+   * object share `connect` and the holds of `lock` that wait in memory.
    */
   type Client = {
     /** Runs `text` with the positional `values`, and resolves with the rows. */

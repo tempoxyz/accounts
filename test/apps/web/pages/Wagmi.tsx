@@ -2,7 +2,8 @@
  * The wagmi page of the web test app, at `/wagmi/`: a wagmi app whose wallet is Tempo ID. Each
  * control runs one hook of wagmi, and shows its outcome as the other pages do. "Connect" signs in
  * through the dialog, and "Connect with an access key" requests an access key of its own. The
- * "Send OUSD" form sends a transfer with the hook of `wagmi/tempo`, and "Disconnect" signs out.
+ * "Send OUSD" form sends a transfer with the hook of `wagmi/tempo`, "Send 70 and 80 OUSD at once"
+ * sends two transfers in one transaction, and "Disconnect" signs out.
  * "Sign out of the instance" signs out with the instance's own action, with no call to wagmi.
  *
  * The config holds the `tempoId` connector, which creates its own instance. With `plugin=1` in the
@@ -19,9 +20,11 @@ import { tempoId, wagmi } from 'accounts/wagmi'
 import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import { http, parseUnits } from 'viem'
-import { Addresses } from 'viem/tempo'
+import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
+import { Actions, Addresses } from 'viem/tempo'
 import { tempoDevnet, tempoLocalnet } from 'viem/tempo/chains'
 import {
+  type Config,
   type Connector,
   createConfig,
   useChainId,
@@ -29,6 +32,7 @@ import {
   useConnection,
   useConnectors,
   useDisconnect,
+  useSendTransactionSync,
   useSignMessage,
   useSwitchChain,
   WagmiProvider,
@@ -116,6 +120,8 @@ function Page(props: Page.Props) {
   const connect = useConnect()
   const disconnect = useDisconnect()
   const send = Hooks.token.useTransferSync()
+  const sendBatch =
+    useSendTransactionSync<Config<readonly [typeof tempoLocalnet]>>()
   const sign = useSignMessage()
   const switchChain = useSwitchChain()
   const { outcomes, run } = App.useOutcomes()
@@ -134,6 +140,18 @@ function Page(props: Page.Props) {
     Proof: async () => {
       const { session } = await instance()
       return { accessToken: await session.accessToken() }
+    },
+    'Send 70 and 80 OUSD at once': async () => {
+      const to = privateKeyToAddress(generatePrivateKey())
+      const calls = ['70', '80'].map((amount) =>
+        Actions.token.transfer.call({
+          amount: parseUnits(amount, 6),
+          to,
+          token: Addresses.ousd,
+        }),
+      )
+      const receipt = await sendBatch.mutateAsync({ calls })
+      return { status: receipt.status, to }
     },
     Session: async () => {
       const { session } = await instance()

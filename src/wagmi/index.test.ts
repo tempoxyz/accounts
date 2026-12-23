@@ -4147,6 +4147,205 @@ describe('tempoId', () => {
     `)
   })
 
+  test('emits the refusal of a redirect as the `error` of the connector at `reconnect`, once, and stays disconnected', async () => {
+    const refused = async (error: Accounts.RequestError) => {
+      let restores = 0
+      const config = createConfig({
+        chains: [tempo],
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              // As the callback of `redirect`, only the first restore throws the refusal.
+              Plugin.from({
+                hooks: {
+                  restore() {
+                    restores += 1
+                    if (restores > 1) return Promise.resolve()
+                    return Promise.reject(error)
+                  },
+                },
+                id: 'callback',
+              }),
+            ],
+            store: Store.memory(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports: { [tempo.id]: http('http://127.0.0.1:9') },
+      })
+      const errors: unknown[] = []
+      config.connectors[0]!.emitter.on('error', (event) => {
+        const { cause } = event.error
+        errors.push({
+          name: event.error.name,
+          reason: (cause instanceof Accounts.RequestError
+            ? cause
+            : (event.error as Accounts.RequestError)
+          ).reason,
+        })
+      })
+      await reconnect(config)
+      await reconnect(config)
+      return { errors, status: getConnection(config).status }
+    }
+
+    expect({
+      denied: await refused(
+        new Accounts.RequestError({
+          code: 'access_denied',
+          message: 'User denied access',
+          status: 0,
+        }),
+      ),
+      organization: await refused(
+        new Accounts.RequestError({
+          code: 'access_denied',
+          message: 'The user is not a member of the organization',
+          reason: 'organization_membership_required',
+          status: 0,
+        }),
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "denied": {
+          "errors": [
+            {
+              "name": "UserRejectedRequestError",
+              "reason": undefined,
+            },
+          ],
+          "status": "disconnected",
+        },
+        "organization": {
+          "errors": [
+            {
+              "name": "Accounts.RequestError",
+              "reason": "organization_membership_required",
+            },
+          ],
+          "status": "disconnected",
+        },
+      }
+    `)
+  })
+
+  test('emits the refusal of a restore as one `error` for concurrent `isAuthorized` calls, as an `Error` for a value that is none, and as itself for an `AbortError` of the store', async () => {
+    const refused = async (reason: unknown, count: number) => {
+      let reads = 0
+      let reject: ((reason: unknown) => void) | undefined
+      // As the callback of `redirect`, every restore of the page shares one result.
+      const restored = new Promise<void>((_, fail) => {
+        reject = fail
+      })
+      const config = createConfig({
+        chains: [tempo],
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              Plugin.from({
+                hooks: {
+                  restore() {
+                    reads += 1
+                    return restored
+                  },
+                },
+                id: 'callback',
+              }),
+            ],
+            store: Store.memory(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports: { [tempo.id]: http('http://127.0.0.1:9') },
+      })
+      const connector = config.connectors[0]!
+      const errors: unknown[] = []
+      connector.emitter.on('error', ({ error }) => {
+        errors.push({
+          cause: error === reason ? 'none' : error.cause === reason,
+          error: error instanceof Error,
+          name: error.name,
+        })
+      })
+      const calls = Promise.allSettled(
+        Array.from({ length: count }, () => connector.isAuthorized()),
+      )
+      await expect.poll(() => reads > 0).toBe(true)
+      reject!(reason)
+      const results = await calls
+      const emitted = [...errors]
+      // The refusal of a later restore is a new error, also where its value equals the first.
+      await connector.isAuthorized().catch(() => undefined)
+      return {
+        errors: emitted,
+        later: errors.length - emitted.length,
+        results: results.map(({ status }) => status),
+      }
+    }
+
+    expect({
+      aborted: await refused(
+        new DOMException('The transaction was aborted.', 'AbortError'),
+        1,
+      ),
+      denied: await refused(
+        new Accounts.RequestError({
+          code: 'access_denied',
+          message: 'User denied access',
+          status: 0,
+        }),
+        2,
+      ),
+      value: await refused('refused', 2),
+    }).toMatchInlineSnapshot(`
+      {
+        "aborted": {
+          "errors": [
+            {
+              "cause": "none",
+              "error": true,
+              "name": "AbortError",
+            },
+          ],
+          "later": 1,
+          "results": [
+            "rejected",
+          ],
+        },
+        "denied": {
+          "errors": [
+            {
+              "cause": true,
+              "error": true,
+              "name": "UserRejectedRequestError",
+            },
+          ],
+          "later": 1,
+          "results": [
+            "rejected",
+            "rejected",
+          ],
+        },
+        "value": {
+          "errors": [
+            {
+              "cause": true,
+              "error": true,
+              "name": "Error",
+            },
+          ],
+          "later": 1,
+          "results": [
+            "rejected",
+            "rejected",
+          ],
+        },
+      }
+    `)
+  })
+
   test('returns no accounts from `eth_accounts` and `getAccounts` on a denied restore, and still rejects on a server error', async () => {
     const makeConfig = (error: Accounts.RequestError) => {
       let restores = 0
@@ -4553,11 +4752,77 @@ describe('tempoId', () => {
 })
 
 describe('wagmi', () => {
+  test('reads the shared `Store.file` once at the first `reconnect` or `connect` of a process with a held session, also with `chainId`', async () => {
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const path = Path.join(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+      'store.json',
+    )
+    const file = Store.file(path)
+    await file.setItem(key, await (await sessionStore()).getItem(key))
+    const reads: string[] = []
+    const store = Store.from({
+      ...file,
+      async getItem(name) {
+        if (name === key) reads.push(name)
+        return file.getItem(name)
+      },
+    })
+    /** Returns the reads of the session and the status after `action` on a new instance. */
+    async function readsOf(action: (config: wagmi.Config) => Promise<unknown>) {
+      const accounts = Accounts.create({
+        clientId: 'https://app.example.com',
+        plugins: [wagmi()],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      reads.length = 0
+
+      await action(accounts.wagmi)
+
+      return {
+        reads: reads.length,
+        status: getConnection(accounts.wagmi).status,
+      }
+    }
+
+    const results = {
+      connect: await readsOf((config) =>
+        connect(config, { connector: config.connectors[0]! }),
+      ),
+      connectWithChainId: await readsOf((config) =>
+        connect(config, {
+          chainId: tempo.id,
+          connector: config.connectors[0]!,
+        }),
+      ),
+      reconnect: await readsOf((config) => reconnect(config)),
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "connect": {
+          "reads": 1,
+          "status": "connected",
+        },
+        "connectWithChainId": {
+          "reads": 1,
+          "status": "connected",
+        },
+        "reconnect": {
+          "reads": 1,
+          "status": "connected",
+        },
+      }
+    `)
+  })
+
   test("sends the session's access token on the owner's account read without a `viem` plugin", async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()
     await store.setItem(
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      'tempo-id:session:["http://127.0.0.1:9","client_test",42431]',
       {
         state: {
           session: Session.from({
@@ -4574,7 +4839,7 @@ describe('wagmi', () => {
     const requests: string[] = []
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         requests.push(

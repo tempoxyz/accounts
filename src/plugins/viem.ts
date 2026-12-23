@@ -250,13 +250,13 @@ export declare namespace RetryClosedError {
  * transaction of the session after a synchronous send, such as `token.transferSync`, and of a
  * restored or refreshed session, then attaches no key authorization that the node refuses. A client
  * of a session, such as `accounts.viem({ session })` on a new instance of a backend, starts the
- * read of the mark in `store`, and its first transaction waits for that read. A fill that the node
- * refuses for a spent limit or a call outside the scopes keeps the mark, since the chain holds the
- * access key. Any other refused fill without the authorization deletes it. If the node refuses
- * such a fill because the chain does not hold the access key, such as after a reset of a local
- * chain, the transaction fills once more with the key authorization, and sends. A sign-out, or a sign-in with another access key,
- * deletes the mark of each access key that leaves the instance's session, since the instance never
- * reads it again.
+ * read of the mark in `store`, and its first transaction waits for that read. Only a refusal of
+ * a fill, an estimate, or a send because the chain does not hold the access key, such as after a
+ * reset of a local chain, deletes the mark. After such a refusal of a fill, the transaction fills
+ * once more with the key authorization, and sends. After such a refusal of an estimate or a send, the
+ * next transaction attaches it. Any other failure keeps the mark. A sign-out, or a sign-in with
+ * another access key, deletes the mark of each access key that leaves the instance's session, since
+ * the instance never reads it again.
  *
  * `accessKey.revoke` and `accessKey.updateLimit`, and their `Sync` forms, are Viem's own, and need
  * the account's owner as `account`, since the chain refuses keychain changes from an access key.
@@ -266,7 +266,8 @@ export declare namespace RetryClosedError {
  * On a page, a transaction of the session's access key that the node refuses for a low balance, a
  * spent limit, or an access key that the chain does not hold shows Tempo ID's screen that fixes it,
  * then sends again, unless `retry` turns it off. An expired access key first renews through the
- * browser's Tempo ID session, with no screen, while the session's status is `reauthorizing`. With
+ * browser's Tempo ID session, with no screen, while the session's status is `reauthorizing`. If the
+ * session's account names a passkey as its owner, the screen shows at once in that status. With
  * that retry, the node receives no transaction of
  * an expired access key that this app holds. Outside a page, a transaction of an access key that
  * this app holds on the client's chain, and that expired, rejects before the node receives it, with
@@ -456,8 +457,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The signed transactions that attach a key authorization, by their serialized form, with the
       // registration that each makes once it lands.
       const attaching = new Map<string, Registration>()
+      // The signed transactions whose authorization a mark kept off, by their serialized form, with
+      // the name of that mark, so a refused send drops a stale mark.
+      const omitting = new Map<string, string>()
       // The registrations whose mark kept the authorization off a fill, by chain, account, and
-      // access key, so a refused fill drops a stale mark, such as after a reset of a local chain.
+      // access key, so a refused request drops a stale mark, such as after a reset of a local chain.
       const unattached = new Set<string>()
       // The registrations whose authorization a fill carried and the node refused as registered, so
       // Viem's recovery reads the authorization again, and removes it from the fill.
@@ -1135,6 +1139,19 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               })
               if (hold !== undefined)
                 actor?.send({ hold, type: 'transaction.signed' })
+            } else {
+              const name = registrationName({
+                accessKey: (account as Account.AccessKeyAccount)
+                  .accessKeyAddress,
+                address: account.address,
+                chainId: Number(transaction.chainId),
+              })
+              if (unattached.has(name)) {
+                // A transaction that is signed but never sent stays, so the oldest goes first.
+                if (omitting.size >= registeredLimit)
+                  omitting.delete(omitting.keys().next().value!)
+                omitting.set(signed, name)
+              }
             }
             return signed
           },
@@ -1236,8 +1253,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   ? senders_signed.get(signed)
                   : undefined
               if (sender) senders_signed.delete(signed as string)
-              const fill = (() => {
-                if (args.method !== 'eth_fillTransaction') return undefined
+              // The mark that kept the authorization off this fill, estimate, or send.
+              const omitted = (() => {
+                if (sends.has(args.method) && typeof signed === 'string') {
+                  const name = omitting.get(signed)
+                  omitting.delete(signed)
+                  return name
+                }
+                if (!prepares.has(args.method)) return undefined
                 const request = signed as
                   | {
                       from?: unknown
@@ -1312,12 +1335,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
                 .catch((error: unknown) => {
                   // Viem sends the transaction of a failed fill, unless the node reverted it, or
-                  // refused its authorization as registered. Its signature then takes the hold.
+                  // refused its authorization as registered or revoked. Its signature then takes the
+                  // hold.
                   if (
                     held &&
                     !signal?.aborted &&
                     !reverted(error) &&
-                    !refusedWith(error, { name: 'KeyAlreadyExists' })
+                    !refusedWith(error, { name: 'KeyAlreadyExists' }) &&
+                    !refusedWith(error, { name: 'KeyAlreadyRevoked' })
                   ) {
                     handOff(carried!, unfilledName(carried!), held.hold)
                     held.settle('fill.done')
@@ -1335,20 +1360,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     const held = carrying.get(registration.name)
                     if (held) held.kept = true
                   }
-                  // A refused fill without the authorization can mean that the chain no longer
-                  // holds the access key, so its mark goes, and a later fill attaches it again. A
-                  // spent limit or a call outside the scopes shows that the chain holds the access
-                  // key. The chain checks limits and scopes only for an access key that it holds,
-                  // so its mark stays. A revoked access key never registers again, so its mark
-                  // stays too: Viem's own preparation would attach the authorization, which the
-                  // node refuses as `KeyAlreadyExists`, and the retry would not see the revocation.
-                  if (
-                    fill &&
-                    !refusedWith(error, { name: 'SpendingLimitExceeded' }) &&
-                    !refusedWith(error, { name: 'CallNotAllowed' }) &&
-                    !refusedWith(error, { name: 'KeyAlreadyRevoked' })
-                  )
-                    forget(fill)
+                  // Only a refusal for an access key that the chain does not hold shows that the mark
+                  // is stale, so a later transaction attaches the authorization again. Any other
+                  // failure, such as a refusal of the relay route, a lost connection, a low balance, or
+                  // a spent limit, does not show this, so the mark stays. A relay route can refuse the
+                  // fill before the node reads it, so the estimate and the send drop the mark too.
+                  if (omitted && refusedWith(error, { name: 'KeyNotFound' }))
+                    forget(omitted)
                   // A fill that carried the authorization of a registered access key, such as one
                   // that another transaction of the session registered meanwhile, is refused.
                   // Viem's recovery then reads the authorization, and removes it from the fill.
@@ -1373,16 +1391,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 }
                 held.settle('fill.done')
               }
-              // Only a successful receipt shows that the chain applied the authorization. An
-              // asynchronous send's receipt arrives with a later read.
+              // A receipt shows that the chain applied the authorization, also a reverted one: the
+              // chain registers the access key before it runs the calls, such as for a transfer whose
+              // fee spends the rest of its limit. An asynchronous send's receipt arrives with a later
+              // read.
               if (
                 registration &&
                 args.method === 'eth_sendRawTransactionSync'
               ) {
-                if (
-                  (result as { status?: unknown } | undefined)?.status === '0x1'
-                )
-                  mark(registration)
+                if (included(result)) mark(registration)
                 else fail(registration)
               } else if (registration && typeof result === 'string') {
                 if (landing.size >= registeredLimit)
@@ -1397,8 +1414,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   : undefined
               if (landed) {
                 landing.delete((signed as string).toLowerCase())
-                if ((result as { status?: unknown }).status === '0x1')
-                  mark(landed)
+                if (included(result)) mark(landed)
                 else fail(landed)
               }
               return result
@@ -2371,7 +2387,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             : undefined
         /** Renews the access key, or signs in on Tempo ID's page, and commits the new session. */
         const renew = async () => {
-          const request = renewal
+          // Tempo ID refuses the headless request for an account that only passkeys own, so the retry
+          // sends none, and signs in on the page at once.
+          const headlessly =
+            renewal &&
+            onChain &&
+            Retry.headless({ accessKey: onChain, session: before })
+          const request = headlessly
             ? import('../internal/Actions.js')
                 .then((Actions) =>
                   Actions.authorize(config, {
@@ -4312,8 +4334,9 @@ export declare namespace viem {
          * sign-in, the retry compares the refused amount with its token's whole limit. It takes the
          * amount and token of Viem's `AccessKeySpendingLimitExceededError`, or, without that error,
          * the TIP-20 `transfer` or `transferWithMemo` of a transaction request of one call, such as
-         * one that `transferSync` of `wagmi/tempo` sends, or else the call's own `amount` and
-         * `token`, such as those of `token.transferSync`. For an amount above the whole limit that
+         * one that `transferSync` of `wagmi/tempo` sends, or the sum of a batch whose every call is
+         * such a transfer of one token, or else the call's own `amount` and `token`, such as those of
+         * `token.transferSync`. For an amount above the whole limit that
          * Viem's error or such a transfer names, the new access key's limit of the token is the old
          * limit plus the amount, so the old limit still pays the fees. For a named amount
          * of a `USD` token within 0.1 of the whole limit, which the fees can take, the new limit is
@@ -4840,6 +4863,15 @@ function refused(error: unknown, options: { refusals: WeakSet<Error> }) {
   )
     if (cause instanceof Error && options.refusals.has(cause)) return true
   return false
+}
+
+/**
+ * Returns whether `value`, the result of a send or of a receipt read, is the receipt of a
+ * transaction that the chain included, with the status `0x1` or the status `0x0` of a revert.
+ */
+function included(value: unknown) {
+  const { status } = (value ?? {}) as { status?: unknown }
+  return status === '0x1' || status === '0x0'
 }
 
 /**

@@ -1438,9 +1438,10 @@ export function create(options: create.Options): create.ReturnType {
    * ended. In the token mode, a request without the cookie reads the SIWE session of its bearer
    * token. A refresh with a 408 or 429 status, or a refused redirect, keeps the session, so the route
    * answers 503 `temporarily_unavailable` and keeps the cookie for the next request. A refresh
-   * without a response, or with a 5xx status, ends the session, so the route returns `null` and
-   * deletes the cookie. Any other refusal, such as `invalid_dpop_proof`, repeats at each read, so
-   * the route ends the session as `POST /logout` does, returns `null`, and deletes the cookie.
+   * without a response, or with a 5xx status, goes again after one and three more seconds. If none is
+   * answered, the session ends, so the route returns `null` and deletes the cookie. Any other
+   * refusal, such as `invalid_dpop_proof`, repeats at each read, so the route ends the session as
+   * `POST /logout` does, returns `null`, and deletes the cookie.
    */
   async function session(request: Request) {
     const cookie = BackendCookie.get(request, {

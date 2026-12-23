@@ -518,6 +518,117 @@ describe('examples/wagmi', () => {
   })
 })
 
+describe('examples/backend', () => {
+  test('answers a payment of a session after its first payment failed, since each request creates its instance', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const privateKey = Secp256k1.randomPrivateKey()
+    // The chain does not hold the access key yet, so each transaction attaches its key authorization.
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
+      chainId: 42431n,
+      expiry: Math.floor(Date.now() / 1000) + 86_400,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const session = {
+      accessKey: {
+        account: Address.fromPublicKey(
+          Secp256k1.getPublicKey({ privateKey: owner }),
+        ),
+        chainId: 42431,
+        keyAuthorization: KeyAuthorization.toRpc(
+          KeyAuthorization.from(authorization, { signature }),
+        ),
+        privateKey,
+      },
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    }
+    // The Worker of the example, with a route that saves a session in its Durable Objects.
+    const output = await Esbuild.build({
+      bundle: true,
+      conditions: ['src', 'workerd', 'worker', 'browser'],
+      external: ['cloudflare:workers'],
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'browser',
+      stdin: {
+        contents: [
+          "import { Accounts, Sessions } from 'accounts/cloudflare'",
+          "import { backend } from 'accounts/plugins'",
+          "import app, { SESSIONS } from './worker.ts'",
+          'export { SESSIONS }',
+          'export default {',
+          '  async fetch(request, env, context) {',
+          "    if (new URL(request.url).pathname !== '/session') return app.fetch(request, env, context)",
+          '    const accounts = Accounts.create({',
+          "      chain: 'testnet',",
+          '      clientId: env.APP_URL,',
+          '      plugins: [backend({ sessions: Sessions.durableObject(env.SESSIONS) })],',
+          '    })',
+          '    return Response.json(await accounts.backend.save({ session: await request.json() }))',
+          '  },',
+          '}',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: Path.join(examples, 'backend'),
+      },
+      write: false,
+    })
+    // Each request to the chain receives 401 at once, so a fill fails fast, and no transaction signs.
+    const miniflare = new Miniflare(
+      convertV4MiniflareOptions({
+        bindings: { APP_URL: 'http://localhost:5191' },
+        compatibilityDate: '2026-10-01',
+        compatibilityFlags: ['nodejs_compat'],
+        durableObjects: {
+          SESSIONS: { className: 'SESSIONS', useSQLite: true },
+        },
+        modules: true,
+        outboundService: () =>
+          Response.json({ error: 'unauthorized' }, { status: 401 }),
+        script: output.outputFiles[0]!.text,
+      }),
+    )
+    onTestFinished(() => miniflare.dispose())
+    const { id } = (await (
+      await miniflare.dispatchFetch('http://localhost:5191/session', {
+        body: JSON.stringify(session),
+        method: 'POST',
+      })
+    ).json()) as { id: string }
+
+    // A payment that waits on an earlier request's hold never answers, so the test then times out.
+    const pay = async () => {
+      const response = await miniflare.dispatchFetch(
+        'http://localhost:5191/pay',
+        {
+          headers: {
+            cookie: `__Host-tempo-id.sid=${id}`,
+            origin: 'http://localhost:5191',
+          },
+          method: 'POST',
+        },
+      )
+      await response.body?.cancel()
+      return response.status
+    }
+    const first = await pay()
+    const second = await pay()
+
+    expect([first, second]).toMatchInlineSnapshot(`
+      [
+        500,
+        500,
+      ]
+    `)
+  }, 60_000)
+})
+
 describe('examples/* (Workers)', () => {
   test('bundles none of the default plugins of the root entry in a Worker that names its plugins', async () => {
     // Each example with a Wrangler configuration is a Worker, whose `main` names its entry.

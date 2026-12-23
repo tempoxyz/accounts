@@ -71,6 +71,32 @@ describe('Actions.account.connection', () => {
     `)
   })
 
+  test('throws `server_error` with the response status, not a TypeError, for a success response without access keys', async () => {
+    const errors = await malformed((auth) =>
+      AccountActions.connection(auth, { accessToken: 'token' }),
+    )
+
+    expect(errors).toMatchInlineSnapshot(`
+      {
+        ""ok"": {
+          "code": "server_error",
+          "error": [Accounts.RequestError: Invalid response: the response holds no list of \`accessKeys\`. Check the instance's \`url\`, then retry the request.],
+          "status": 200,
+        },
+        "null": {
+          "code": "server_error",
+          "error": [Accounts.RequestError: Invalid response: the response holds no list of \`accessKeys\`. Check the instance's \`url\`, then retry the request.],
+          "status": 200,
+        },
+        "{}": {
+          "code": "server_error",
+          "error": [Accounts.RequestError: Invalid response: the response holds no list of \`accessKeys\`. Check the instance's \`url\`, then retry the request.],
+          "status": 200,
+        },
+      }
+    `)
+  })
+
   test('follows no redirect', async () => {
     const { auth, requests } = recording()
 
@@ -107,6 +133,30 @@ describe('Actions.account.connections', () => {
         "code": "server_error",
         "error": [Accounts.RequestError: The read of the connections received no response. Check the connection, and read the connections again.],
         "status": 0,
+      }
+    `)
+  })
+
+  test('throws `server_error` with the response status, not a TypeError, for a success response without connections', async () => {
+    const errors = await malformed((auth) => AccountActions.connections(auth))
+
+    expect(errors).toMatchInlineSnapshot(`
+      {
+        ""ok"": {
+          "code": "server_error",
+          "error": [Accounts.RequestError: Invalid response: the response holds no list of \`connections\`. Check the instance's \`url\`, then retry the request.],
+          "status": 200,
+        },
+        "null": {
+          "code": "server_error",
+          "error": [Accounts.RequestError: Invalid response: the response holds no list of \`connections\`. Check the instance's \`url\`, then retry the request.],
+          "status": 200,
+        },
+        "{}": {
+          "code": "server_error",
+          "error": [Accounts.RequestError: Invalid response: the response holds no list of \`connections\`. Check the instance's \`url\`, then retry the request.],
+          "status": 200,
+        },
       }
     `)
   })
@@ -171,6 +221,32 @@ describe('Actions.account.get', () => {
         "code": "server_error",
         "error": [Accounts.RequestError: The account read received no response. Check the connection, and read the account again.],
         "status": 0,
+      }
+    `)
+  })
+
+  test('throws `server_error` with the response status, not a TypeError, for a success response without accounts', async () => {
+    const errors = await malformed((auth) =>
+      AccountActions.get(auth, { accessToken: 'token' }),
+    )
+
+    expect(errors).toMatchInlineSnapshot(`
+      {
+        ""ok"": {
+          "code": "server_error",
+          "error": [Accounts.RequestError: Invalid response: the response holds no list of \`tempo\`. Check the instance's \`url\`, then retry the request.],
+          "status": 200,
+        },
+        "null": {
+          "code": "server_error",
+          "error": [Accounts.RequestError: Invalid response: the response holds no list of \`tempo\`. Check the instance's \`url\`, then retry the request.],
+          "status": 200,
+        },
+        "{}": {
+          "code": "server_error",
+          "error": [Accounts.RequestError: Invalid response: the response holds no list of \`tempo\`. Check the instance's \`url\`, then retry the request.],
+          "status": 200,
+        },
       }
     `)
   })
@@ -866,6 +942,27 @@ describe('machines.select', () => {
     ).toBe(status)
   })
 })
+
+/**
+ * Runs `read` against success responses of a proxy at `url`, whose JSON is none of Tempo ID's.
+ * Returns each error that it throws, by the body of its response.
+ */
+async function malformed(read: (auth: Accounts.Config) => Promise<unknown>) {
+  const errors: Record<string, unknown> = {}
+  for (const body of ['{}', 'null', '"ok"']) {
+    const auth = Accounts.from({
+      clientId: 'client_test',
+      fetch: () => Promise.resolve(new Response(body)),
+      url: 'http://127.0.0.1:9',
+    })
+    const error = await read(auth).catch((error: unknown) => error)
+    errors[body] =
+      error instanceof Accounts.RequestError
+        ? { code: error.code, error, status: error.status }
+        : error
+  }
+  return errors
+}
 
 function recording() {
   const requests: string[] = []
