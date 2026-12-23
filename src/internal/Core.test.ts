@@ -669,6 +669,107 @@ describe('getSession', () => {
     `)
   })
 
+  test('returns the renewed session to a `session.fetch` that starts at `reauthorizing`, for a function `reauthorize` as for `true`', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url ?? '/', 'http://127.0.0.1')
+      if (pathname === '/me' || pathname === '/v1/authorize')
+        requests.push(
+          `${request.method} ${pathname} ${request.headers.authorization}`,
+        )
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify(
+          pathname === '/v1/authorize'
+            ? {
+                tokens: {
+                  access_token: 'access-new',
+                  expires_in: 3600,
+                  id_token: `e30.${Base64.fromString(
+                    JSON.stringify({
+                      aud: 'tempo-example-web',
+                      email: 'user@example.com',
+                      exp: Math.floor(Date.now() / 1000) + 600,
+                      iss: url,
+                      sub: 'user_1',
+                    }),
+                    { pad: false, url: true },
+                  )}.sig`,
+                  refresh_token: 'refresh-new',
+                },
+                type: 'tokens',
+              }
+            : {},
+        ),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.closeAllConnections()
+      return new Promise<void>((resolve) => server.close(() => resolve()))
+    })
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+
+    /** Fetches at `reauthorizing`, as a component that renders the expired session does. */
+    async function restore(reauthorize: 'function' | true) {
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify([url, 'tempo-example-web', 42431])}`,
+        {
+          state: {
+            session: await expired({ accessToken: 'old', expiresIn: 60_000 }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        redirectUri: 'https://app.example/',
+        store,
+        url,
+      })
+      const fetched = new Promise<number | string>((resolve) => {
+        accounts.session.status.subscribe((status) => {
+          if (status.status !== 'reauthorizing') return
+          accounts.session.fetch({ url: `${url}/me` }).then(
+            (response) => resolve(response.status),
+            (error: Error) => resolve(error.name),
+          )
+        })
+      })
+      await accounts.session.get({
+        reauthorize:
+          reauthorize === true
+            ? true
+            : async () => {
+                const { upgradeAvailable: _, ...session } =
+                  (await accounts.authorize({ passkey: 'skip' }))!
+                return session
+              },
+      })
+      return await fetched
+    }
+
+    expect({
+      function: await restore('function'),
+      true: await restore(true),
+    }).toMatchInlineSnapshot(`
+      {
+        "function": 200,
+        "true": 200,
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /v1/authorize undefined",
+        "GET /me Bearer access-new",
+        "POST /v1/authorize undefined",
+        "GET /me Bearer access-new",
+      ]
+    `)
+  })
+
   test('reads the stored session once for a call with `reauthorize` after a read emptied an expired session', async () => {
     const memory = Store.memory()
     const name =

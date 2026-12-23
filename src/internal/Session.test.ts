@@ -472,6 +472,32 @@ describe('machines.session', () => {
       `)
     })
 
+    test('reads authorized once no authorization runs or one sets the session, and not while a callback inside one runs', () => {
+      const actor = createActor(machines.session).start()
+      const authorized: boolean[] = []
+
+      actor.send({ type: 'authorize.start' })
+      authorized.push(machines.authorized(actor.getSnapshot()))
+      actor.send({ type: 'delegate.start' })
+      authorized.push(machines.authorized(actor.getSnapshot()))
+      actor.send({ type: 'delegate.end' })
+      actor.send({ type: 'authorize.end' })
+      authorized.push(machines.authorized(actor.getSnapshot()))
+      actor.send({ type: 'authorize.start' })
+      actor.send({ type: 'load' })
+      actor.send({ session: renewed, type: 'set' })
+      authorized.push(machines.authorized(actor.getSnapshot()))
+
+      expect(authorized).toMatchInlineSnapshot(`
+        [
+          false,
+          false,
+          true,
+          true,
+        ]
+      `)
+    })
+
     test("reads no idle while an authorization's `before` runs, keeping the status, and through its authorization", () => {
       const actor = createActor(machines.session).start()
       actor.send({ type: 'load' })

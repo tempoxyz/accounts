@@ -3438,7 +3438,10 @@ export function create(options: create.Options): create.ReturnType {
     },
     async idle() {
       if (!actor || machines.idle(actor.getSnapshot())) return false
-      await waitFor(actor, machines.idle)
+      // A call that starts before a callback of an authorization cannot come from it, so it waits
+      // for that authorization too.
+      const nested = actor.getSnapshot().context.delegations > 0
+      await waitFor(actor, nested ? machines.idle : machines.authorized)
       return true
     },
     lapsed: () => !!actor && machines.lapsed(actor.getSnapshot()),
@@ -4307,8 +4310,8 @@ export declare namespace create {
     contended: () => Promise<boolean>
     /**
      * Runs `fn`, a callback inside an authorization, such as a function `reauthorize` or a plugin's
-     * `restore` hook. While it runs, `idle` waits for that authorization no more, so a call in `fn`
-     * that waits for `idle` never waits for itself.
+     * `restore` hook. A call of `idle` that starts while it runs waits for that authorization no
+     * more, so a call in `fn` that waits for `idle` never waits for itself.
      */
     delegate: <value>(fn: () => Promise<value>) => Promise<value>
     /**
@@ -4343,8 +4346,9 @@ export declare namespace create {
      */
     hydrate: () => void
     /**
-     * Resolves once every authorization that runs now settles, except one per callback that
-     * `delegate` runs, with whether it waited. Never rejects.
+     * Resolves once every authorization that runs now settles, or one sets the session, with whether
+     * it waited. A call while a callback that `delegate` runs is in progress can come from it, so it
+     * waits for one authorization less per callback. Never rejects.
      */
     idle: () => Promise<boolean>
     /**
@@ -7491,11 +7495,6 @@ export namespace machines {
   }
 
   /**
-   * Returns whether a read of the session waits for no authorization: the session is set, such as
-   * by one of several authorizations, or every authorization in progress waits for a callback inside
-   * it, which can make the read, or none runs.
-   */
-  /**
    * Returns whether a load reads the store for the kept expired session no more: an authorization
    * in progress read it at the current version.
    */
@@ -7564,12 +7563,28 @@ export namespace machines {
     type ReturnType = boolean
   }
 
-  export function idle(snapshot: machines.session.Snapshot) {
+  /**
+   * Returns whether a read of the session that started before any callback inside an authorization
+   * waits no more: the session is set, or no authorization runs.
+   */
+  export function authorized(snapshot: machines.session.Snapshot) {
+    const { authorizations, preflights } = snapshot.context
     // An authorization's `before` can lead to an authorization that sets a session.
-    if (snapshot.context.preflights > 0) return false
-    if (snapshot.matches('signedIn')) return true
-    const { authorizations, delegations } = snapshot.context
-    return authorizations <= delegations
+    if (preflights > 0) return false
+    return snapshot.matches('signedIn') || authorizations === 0
+  }
+
+  /**
+   * Returns whether a read of the session waits for no authorization: the session is set, such as
+   * by one of several authorizations, or every authorization in progress waits for a callback inside
+   * it, which can make the read, or none runs.
+   */
+  export function idle(snapshot: machines.session.Snapshot) {
+    const { authorizations, delegations, preflights } = snapshot.context
+    return (
+      machines.authorized(snapshot) ||
+      (preflights === 0 && authorizations <= delegations)
+    )
   }
 
   /**
