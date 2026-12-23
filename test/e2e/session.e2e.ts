@@ -1326,7 +1326,7 @@ test.describe('a browser that blocks the storage of the app', () => {
     // Chromium reads the site settings of a profile at its launch, so the test launches its own
     // browser. The setting is the one that a user saves with "On-device site data" set to "Don't
     // allow" for the app's origin.
-    context: async ({ channel, headless, launchOptions }, use) => {
+    context: async ({ channel, headless, launchOptions }, use, info) => {
       const folder = await fs.mkdtemp(
         path.join(os.tmpdir(), 'accounts-e2e-blocked-'),
       )
@@ -1350,9 +1350,19 @@ test.describe('a browser that blocks the storage of the app', () => {
         ...launchOptions,
         ...(channel ? { channel } : {}),
         headless,
+        // Playwright records only the contexts that it creates, and the proof needs a video.
+        recordVideo: { dir: info.outputPath('videos') },
       })
+      // The profile opens a blank page of its own, so the videos start at the test's page.
+      const pages: Page[] = []
+      context.on('page', (page) => pages.push(page))
       await use(context)
       await context.close()
+      for (const page of pages) {
+        const file = await page.video()?.path()
+        if (file)
+          await info.attach('video', { contentType: 'video/webm', path: file })
+      }
       await fs.rm(folder, { force: true, recursive: true })
     },
   })
@@ -1400,27 +1410,89 @@ test.describe('a browser that blocks the storage of the app', () => {
       },
     )
 
-  blocked('signs in with a popup', async ({ code, email, page }) => {
+  blocked('signs in with a popup', async ({ capture, code, email, page }) => {
     await page.goto(`${Apps.web.url}${Apps.web.paths.popup}`)
-    await expect(page.locator('#status')).toHaveText('signedOut')
-    const window = await Playwright.popup(page, {
-      open: () => Playwright.start(page, { name: 'Sign in' }),
-    })
-    await Playwright.signIn(window, { code, email })
 
-    const session = await Playwright.outcome(page, { name: 'Sign in' })
-    expect(session).toMatchObject({ state: 'fulfilled', value: { email } })
-    await expect(page.locator('#status')).toHaveText('signedIn')
+    await test.step('shows the signed-out page', async () => {
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await capture('signed-out')
+    })
+
+    await test.step('signs in on the page of the popup', async () => {
+      const window = await Playwright.popup(page, {
+        open: () => Playwright.start(page, { name: 'Sign in' }),
+      })
+      await Playwright.signIn(window, { code, email })
+
+      const session = await Playwright.outcome(page, { name: 'Sign in' })
+      expect(session).toMatchObject({ state: 'fulfilled', value: { email } })
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('signed-in')
+    })
   })
 
-  blocked('rejects a redirect before it leaves the page', async ({ page }) => {
-    const redirect = `${Apps.web.url}${Apps.web.paths.redirect}`
-    await page.goto(redirect)
+  // The popup's callback page of an isolated page reads the sign-in's item from the origin's storage.
+  blocked(
+    'rejects a popup of an isolated page before it opens',
+    async ({ capture, page }) => {
+      await page.goto(`${Apps.web.url}${Apps.web.paths.isolated}`)
 
-    expect(await Playwright.run(page, { name: 'Sign in' })).toMatchObject({
-      state: 'rejected',
-      value: { name: 'Accounts.RequestError', code: 'invalid_request' },
+      await test.step('rejects the sign-in, and opens no popup', async () => {
+        expect(await Playwright.run(page, { name: 'Sign in' })).toMatchObject({
+          state: 'rejected',
+          value: { code: 'invalid_request', name: 'Accounts.RequestError' },
+        })
+        // The context holds the profile's blank page and the test's page.
+        expect(page.context().pages()).toHaveLength(2)
+        await capture('rejected')
+      })
+    },
+  )
+
+  blocked(
+    'rejects a redirect before it leaves the page',
+    async ({ capture, page }) => {
+      const redirect = `${Apps.web.url}${Apps.web.paths.redirect}`
+      await page.goto(redirect)
+
+      await test.step('rejects the sign-in, and stays on the page', async () => {
+        expect(await Playwright.run(page, { name: 'Sign in' })).toMatchObject({
+          state: 'rejected',
+          value: { code: 'invalid_request', name: 'Accounts.RequestError' },
+        })
+        expect(page.url()).toBe(redirect)
+        await capture('rejected')
+      })
+    },
+  )
+
+  // A page load would lose the owner key, and the account's funds with it.
+  blocked('creates no local account', async ({ capture, page }) => {
+    await page.goto(url)
+
+    await test.step('rejects the account before it creates an owner key', async () => {
+      expect(
+        await Playwright.run(page, { name: 'Create a local account' }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: { name: 'Plugins.local.StoreRequiredError' },
+      })
+      await capture('rejected')
     })
-    expect(page.url()).toBe(redirect)
+  })
+
+  // A guest account from before the block stays in IndexedDB, which the page cannot reach.
+  blocked('disconnects no guest account', async ({ capture, page }) => {
+    await page.goto(url)
+
+    await test.step('rejects the removal of the key pair', async () => {
+      expect(
+        await Playwright.run(page, { name: 'Disconnect the guest account' }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: { message: expect.stringContaining('denies the page storage') },
+      })
+      await capture('rejected')
+    })
   })
 })

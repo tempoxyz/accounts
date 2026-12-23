@@ -44,6 +44,7 @@ import {
 import * as Popup from '../internal/Popup.js'
 import * as PopupWindow from '../internal/PopupWindow.js'
 import * as Sheet from '../internal/Sheet.js'
+import * as SiteStorage from '../internal/SiteStorage.js'
 import type { Store } from '../Store.js'
 import * as Funding from './funding.js'
 import type * as redirect from './redirect.js'
@@ -564,6 +565,16 @@ async function authorize<
             code: 'server_error',
             message:
               'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.',
+            status: 0,
+          })
+        // The page severs the popup's opener, so the popup's callback page reads the sign-in's item,
+        // which a store of this page cannot pass to it. The sign-in would never end.
+        if (crossOriginOpenerPolicy && SiteStorage.replaces(auth.store))
+          throw new RequestError({
+            code: 'invalid_request',
+            field: 'store',
+            message:
+              "Invalid store: the browser denies the page storage, which a page with `Cross-Origin-Opener-Policy: same-origin` needs for the popup's callback. Allow the site's data in the browser, or sign in on a page without the header.",
             status: 0,
           })
         const entry = machines.entry(actor.getSnapshot())

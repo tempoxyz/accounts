@@ -387,6 +387,8 @@ export declare namespace coverage {
  * Forgets the instance's guest account: removes its key pair from the store. The next guest session
  * creates a new guest account. The funds of the forgotten guest account stay on its address, and no
  * key signs for it again. The instance's session stays as it is, so call it after a sign-out.
+ * @throws {Error} For an instance without `store` where the browser denies the page storage, such as
+ *   for a user who blocks the site's data. A key pair from before the block stays in IndexedDB.
  *
  * @example
  * ```ts
@@ -397,6 +399,10 @@ export declare namespace coverage {
  */
 export async function disconnect(auth: Config): Promise<void> {
   const store = GuestKey.storeOf(auth)
+  if (SiteStorage.replaces(store))
+    throw new Error(
+      "The browser denies the page storage, so the guest account stays in it. Allow the site's data in the browser, then try again.",
+    )
   const key = GuestKey.keyOf(auth)
   // The removal waits for a creation in progress, which would otherwise save the key pair after it.
   await exclusive(store, { key }, () => store.removeItem(key))

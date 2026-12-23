@@ -1,9 +1,24 @@
 /**
- * Tells whether the browser denies the page its storage, and returns the page's Web Locks, which
- * the browser denies with it.
+ * Tells whether the browser denies the page its storage. Returns the store that an instance uses
+ * there, and the page's Web Locks, which the browser denies with the storage.
  * @module
  */
 /* istanbul ignore file -- Only a browser denies storage. */
+import type { Store } from '../Store.js'
+import * as Memory from '../stores/Memory.js'
+
+/** Marks a store that {@link create} returned. */
+const fallback = Symbol('siteStorage.fallback')
+
+/**
+ * Returns a store in memory for an instance without `store` where the browser denies the page
+ * storage. Returns `undefined` elsewhere. The app chose no store that a page load empties, so
+ * {@link replaces} tells it from the app's own `Store.memory()`.
+ */
+export function create(): Store | undefined {
+  if (!denied()) return undefined
+  return Object.assign(Memory.create(), { [fallback]: true })
+}
 
 /**
  * Returns whether the browser denies the page storage, such as for a user who blocks the site's
@@ -19,6 +34,11 @@ export function denied() {
   } catch {
     return true
   }
+}
+
+/** Returns whether `store` replaces the default store of an instance, as {@link create} returns it. */
+export function replaces(store: Store | undefined) {
+  return store !== undefined && fallback in store
 }
 
 /**

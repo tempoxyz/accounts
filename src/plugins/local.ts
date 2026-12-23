@@ -13,6 +13,7 @@ import * as DefaultStore from '../internal/DefaultStore.js'
 import * as Lock from '../internal/Lock.js'
 import * as Node from '../internal/Node.js'
 import * as Request from '../internal/Request.js'
+import * as SiteStorage from '../internal/SiteStorage.js'
 import * as Permissions from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -60,13 +61,18 @@ export class SharedStoreError extends Error {
   }
 }
 
-/** Thrown outside a browser without `store`, where the instance has nowhere to keep the owner key. */
+/**
+ * Thrown for an instance without `store` that has nowhere to keep the owner key: outside a browser,
+ * or where the browser denies the page storage, such as for a user who blocks the site's data.
+ */
 export class StoreRequiredError extends Error {
   override readonly name = 'Plugins.local.StoreRequiredError'
 
-  constructor() {
+  constructor(options: { denied?: boolean | undefined } = {}) {
     super(
-      'The instance has no store for the owner key. Pass `store`, such as `Store.file(...)`, to `Accounts.create`.',
+      options.denied
+        ? "The browser denies the page storage, so a page load would lose the owner key. Allow the site's data in the browser, then try again."
+        : 'The instance has no store for the owner key. Pass `store`, such as `Store.file(...)`, to `Accounts.create`.',
     )
   }
 }
@@ -156,6 +162,9 @@ export function local(options: local.Options = {}) {
       function store(): Store {
         const store = DefaultStore.get(context.config.store)
         if (!store) throw new StoreRequiredError()
+        // The account can hold funds, which a page load would lose with the key.
+        if (SiteStorage.replaces(store))
+          throw new StoreRequiredError({ denied: true })
         // A store that keeps JSON for other parties to read, such as a database, keeps no private key.
         if (store.json && !store.private) throw new SharedStoreError()
         return store
@@ -346,7 +355,8 @@ export function local(options: local.Options = {}) {
          * @throws {ExistsError} While the store already holds an owner key.
          * @throws {Accounts.RequestError} `invalid_expiry`, `expiry_passed`, or another refusal of the
          *   access key's permissions, as every sign-in throws it. The store keeps no owner key.
-         * @throws {StoreRequiredError} Outside a browser without `store`.
+         * @throws {StoreRequiredError} Without `store`, outside a browser or where the browser denies the
+         *   page storage.
          * @throws {SharedStoreError} For a store that other parties read.
          *
          * @example
