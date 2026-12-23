@@ -18,6 +18,7 @@ import type { Store } from '../Store.js'
 import * as TempoAccount from './TempoAccount.js'
 import * as Api from './Api.js'
 import * as Callback from './Callback.js'
+import * as Clock from './Clock.js'
 import * as InternalSession from './Session.js'
 import { authorizeUrl } from './Request.js'
 import * as Verifier from './Verifier.js'
@@ -156,7 +157,8 @@ export function operations() {
  * replicas that share `store` need session affinity, so each session reaches one process, since
  * `end` orders itself only against the refreshes of its own instance. If `store` has `lock`, as
  * `Store.file`, `Store.memory`, and `Store.redis` do, the instances on `store` refresh a session one
- * at a time, so they send one refresh, and writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
+ * at a time, so they send one refresh. With `shared`, a waiting instance returns the refreshed
+ * session without the lock. Writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
  * lands only over the index it read, so no session drops out either. A refresh then writes its
  * tokens only over the session it read, so an `end` of another process keeps the session ended.
  * Without either, instances that share `store` can lose a `link` that runs at the same time as another write to the same index, so
@@ -350,22 +352,56 @@ export function create(
    * Refreshes the session under the store's `lock`, so instances on the store, such as processes on
    * one `Store.file`, send one refresh: the later reads the tokens of the first, and sends none. If
    * the lock rejects before the refresh, such as a folder that refuses the lock file, the refresh
-   * runs without it.
+   * runs without it. On a shared store, a call that waits for the lock also reads the session each
+   * {@link waitInterval}. It leaves the wait once another instance refreshed the session, so the
+   * waiting calls return together, and take no lock in turn.
    */
   async function exclusive(id: string, refused?: string) {
     // Without the lock, another process that shares the store can refresh the session meanwhile.
     const alone = !shared
     if (!store.lock) return refresh(id, { alone, refused })
     let started = false
-    return await store
-      .lock(refreshKey(id), () => {
-        started = true
-        return refresh(id, { alone: true, refused })
-      })
-      .catch((error: unknown) => {
-        if (started) throw error
-        return refresh(id, { alone, refused })
-      })
+    let refreshed: Stored | undefined
+    const waiting = new AbortController()
+
+    /** Ends the wait for the lock once another instance refreshed the session. */
+    async function watch() {
+      const over = () => started || waiting.signal.aborted
+      while (!over()) {
+        await new Promise((resolve) => {
+          Clock.unref.setTimeout(resolve, waitInterval)
+        })
+        if (over()) return
+        // A failed read leaves the call waiting for the lock.
+        const stored = await read(id).catch(() => undefined)
+        if (over()) return
+        if (!stored || !usable(stored)) continue
+        if (stored.method !== 'siwe' && stored.accessToken === refused) continue
+        refreshed = stored
+        waiting.abort()
+      }
+    }
+    if (shared) void watch()
+
+    try {
+      // The call returns once the store's wait settles. An attempt in flight at the abort can still
+      // take the lock, and a Worker that already answered its request would never release it.
+      return await store.lock(
+        refreshKey(id),
+        () => {
+          started = true
+          return refresh(id, { alone: true, refused })
+        },
+        { signal: waiting.signal },
+      )
+    } catch (error) {
+      if (started) throw error
+      if (refreshed) return refreshed
+      started = true
+      return await refresh(id, { alone, refused })
+    } finally {
+      waiting.abort()
+    }
   }
 
   /**
@@ -1406,7 +1442,8 @@ export declare namespace create {
     /**
      * Returns the session, after a refresh if its access token expires within 30 seconds. A SIWE
      * session returns until its expiry, without a refresh. Instances on a store with `lock` refresh
-     * one at a time through it, so they send one refresh. With
+     * one at a time through it, so they send one refresh. With `shared`, a call that waits for the
+     * lock returns the session once another instance refreshed it, without a hold of its own. With
      * `shared`, a refresh that Tempo ID refuses with `invalid_grant` goes once more after one second,
      * since another process can refresh the same token at once. A session whose access key
      * expired ends without a refresh, and returns `undefined`. If `clientAssertion`
@@ -1797,6 +1834,9 @@ const base64url = { pad: false, url: true } as const
 
 /** Maximum comparisons before a session expiry defers to a later request. */
 const expiryAttempts = 3
+
+/** How often a call that waits for the refresh lock reads the session, in milliseconds. */
+const waitInterval = 50
 
 /**
  * The waits before each resend of a refresh that Tempo ID did not answer, in milliseconds, all within

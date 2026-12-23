@@ -1252,6 +1252,140 @@ describe('BackendSessions.create', () => {
     `)
   }, 60_000)
 
+  test('returns the refreshed session to each waiting replica while the refreshing replica still holds the lock', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const holds: string[] = []
+    // Each replica holds a client of its own, so no replica waits in the memory of another.
+    const connect = () => {
+      let open = 0
+      const store = Store.postgres({
+        async query(text, values) {
+          open += 1
+          return await database
+            .query(text, [...values])
+            .finally(() => (open -= 1))
+        },
+      })
+      return { open: () => open, store }
+    }
+    const { store: peer } = connect()
+    const { id } = await expired(replica(peer))
+    const waiting = Promise.withResolvers<void>()
+    const order: string[] = []
+    let reading: Promise<unknown> | undefined
+
+    await peer.lock!(`tempo-id:refresh:${id}`, async () => {
+      let asked = 0
+      reading = Promise.all(
+        Array.from({ length: 3 }, async () => {
+          const { open, store } = connect()
+          const session = await replica({
+            ...store,
+            lock(key, fn, options) {
+              asked += 1
+              if (asked === 3) waiting.resolve()
+              return store.lock!(
+                key,
+                (check) => {
+                  holds.push(key)
+                  return fn(check)
+                },
+                options,
+              )
+            },
+          }).get({ id })
+          // A query in flight could take the lock after the request that waited for it ended.
+          order.push(
+            `read ${session && 'accessToken' in session && session.accessToken}, ${open()} open queries`,
+          )
+        }),
+      )
+      await waiting.promise
+      const key = `tempo-id:session:${id}`
+      const stored = (await peer.getItem(key)) as Record<string, unknown>
+      await peer.setItem(key, {
+        ...stored,
+        accessToken: 'access-token-2',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-token-2',
+      })
+      // The hold ends without the reads after a bound, so a read that needs the lock still settles.
+      await Promise.race([
+        reading,
+        new Promise((resolve) => setTimeout(resolve, 3_000)),
+      ])
+      order.push('release')
+    })
+    await reading
+
+    expect({ holds: holds.length, order }).toMatchInlineSnapshot(`
+      {
+        "holds": 0,
+        "order": [
+          "read access-token-2, 0 open queries",
+          "read access-token-2, 0 open queries",
+          "read access-token-2, 0 open queries",
+          "release",
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('waits for the lock while the store holds the access token that an API refused', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    const store = Store.memory()
+    const sessions = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store,
+    })
+    const { id } = await sessions.save({
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+    const key = `tempo-id:session:${id}`
+    const reread = Promise.withResolvers<void>()
+    let reads = 0
+    const waiter = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store: {
+        ...store,
+        getItem(name) {
+          // The first read precedes the wait, and the later ones run during it.
+          if (name === key && ++reads === 3) reread.resolve()
+          return store.getItem(name)
+        },
+      },
+    })
+    let reading: Promise<Record<string, string> | undefined> | undefined
+
+    await store.lock!(`tempo-id:refresh:${id}`, async () => {
+      reading = waiter.headers({
+        id,
+        method: 'GET',
+        refused: 'access-token',
+        url: 'https://api.example.com',
+      }) as typeof reading
+      await reread.promise
+    })
+
+    expect({ headers: await reading, sent: issuer.sent })
+      .toMatchInlineSnapshot(`
+      {
+        "headers": {
+          "authorization": "Bearer access-token-2",
+        },
+        "sent": [
+          "refresh-token",
+        ],
+      }
+    `)
+  }, 30_000)
+
   test('sends the refresh token no second time once another replica ended the session', async () => {
     const issuer = await rotating({ unanswered: ['503'] })
     const store = Store.memory()
