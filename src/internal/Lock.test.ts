@@ -390,8 +390,7 @@ describe('create', () => {
       async (_, renew) => {
         await expect.poll(() => queues.get('key')?.waiters.size).toBe(1)
         // The holder learns that its lock is gone, then renews again before the waiter resumes.
-        renew(0)
-        renew(60_000)
+        calls.push(`held ${renew(60_000)}, ${renew(0)}, ${renew(60_000)}`)
         await end.promise
         calls.push('first ended')
       },
@@ -411,6 +410,7 @@ describe('create', () => {
 
     expect(calls).toMatchInlineSnapshot(`
       [
+        "held true, false, false",
         "second",
         "first ended",
       ]

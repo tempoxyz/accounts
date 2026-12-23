@@ -1487,73 +1487,155 @@ describe('Store.postgres', () => {
     `)
   })
 
-  test('behavior: instances on two stores of one client wait for the refresh lock in memory, so each takes it with one attempt', async () => {
+  test('behavior: the holds of a key on three stores of one client wait in memory, so each sends one attempt', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())
-    // Each attempt to take a lock, the statement that updates an expired lease or inserts the lock.
     let attempts = 0
-    const client = {
-      query: (text: string, values: readonly unknown[]) => {
-        if (text.startsWith('with updated as')) attempts++
+    const client: Postgres.create.Client = {
+      query(text, values) {
+        if (text.startsWith('with updated as')) attempts += 1
         return database.query(text, [...values])
       },
     }
-    // `fetch` records each request, and answers the refresh with new tokens after 300 milliseconds.
-    const requests: string[] = []
-    const accounts = Accounts.create({
-      clientId: 'https://app.example.com',
-      async fetch(input, init) {
-        const token = new URLSearchParams(String(init?.body)).get(
-          'refresh_token',
-        )
-        requests.push(`${new URL(String(input)).pathname} ${token}`)
-        await new Promise((resolve) => setTimeout(resolve, 300))
-        return Response.json({
-          access_token: 'access-token-1',
-          expires_in: 3600,
-          refresh_token: 'refresh-token-1',
-          token_type: 'Bearer',
-        })
-      },
-      url: 'http://127.0.0.1:9',
-    })
-    // Three instances: two on one store, and one on another store of the client, such as a store
-    // that each request of one process creates.
-    const store = Postgres.create(client)
-    const instances = [store, store, Postgres.create(client)].map((entry) =>
-      BackendSessions.create(accounts.config, { shared: true, store: entry }),
+    const stores = [client, client, client].map((entry) =>
+      Postgres.create(entry),
     )
-    const { id } = await instances[0]!.save({
-      session: Session.from({
-        accessToken: 'access-token',
-        expiresAt: Date.now() - 1000,
-        refreshToken: 'refresh-token',
-        user: { email: 'user@example.com', id: 'user_1' },
-      }),
-    })
+    // The table exists, so no attempt runs again after its creation.
+    await stores[0]!.setItem('setup', 'value')
+    const waiting: number[] = []
 
-    const sessions = await Promise.all(
-      instances.map((instance) => instance.get({ id })),
-    )
-
-    expect({
-      accessTokens: sessions.map((session) =>
-        session?.method === 'tempo-id' ? session.accessToken : undefined,
+    const results = await Promise.all(
+      stores.map((store, index) =>
+        store.lock!('key', async () => {
+          if (index === 0) {
+            await pollAsReplica(database)
+            waiting.push(attempts)
+          }
+          return index
+        }),
       ),
-      attempts,
-      requests,
-    }).toMatchInlineSnapshot(`
+    )
+
+    expect({ attempts, results, waiting }).toMatchInlineSnapshot(`
       {
-        "accessTokens": [
-          "access-token-1",
-          "access-token-1",
-          "access-token-1",
-        ],
         "attempts": 3,
-        "requests": [
-          "/oauth2/token refresh-token",
+        "results": [
+          0,
+          1,
+          2,
+        ],
+        "waiting": [
+          1,
         ],
       }
+    `)
+  })
+
+  test('behavior: a renewed hold keeps the next hold of the key on the client waiting in memory', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    let attempts = 0
+    let renewals = 0
+    const store = Postgres.create({
+      async query(text, values) {
+        if (text.startsWith('with updated as')) attempts += 1
+        const result = await database.query(text, [...values])
+        if (text.includes('least(')) renewals += 1
+        return result
+      },
+    })
+
+    // The table exists, so no attempt runs again after its creation.
+    await store.setItem('setup', 'value')
+
+    // The first renewal runs 10 seconds after the start of the hold.
+    const first = store.lock!('key', async () => {
+      await expect
+        .poll(() => renewals, { interval: 200, timeout: 15_000 })
+        .toBe(1)
+      await pollAsReplica(database)
+      return attempts
+    })
+    const second = store.lock!('key', () => Promise.resolve(attempts))
+
+    expect(await Promise.all([first, second])).toMatchInlineSnapshot(`
+      [
+        1,
+        2,
+      ]
+    `)
+  }, 30_000)
+
+  test('behavior: a hold whose late attempt finds the lock taken waits in memory again', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const connection = Promise.withResolvers<void>()
+    let answered = false
+    let attempts = 0
+    // The first attempt waits for a connection until the second hold has the lock.
+    const store = Postgres.create({
+      async query(text, values) {
+        if (!text.startsWith('with updated as'))
+          return database.query(text, [...values])
+        attempts += 1
+        if (attempts > 1) return database.query(text, [...values])
+        await connection.promise
+        const result = await database.query(text, [...values])
+        answered = true
+        return result
+      },
+    })
+    // The table exists, so no attempt runs again after its creation.
+    await store.setItem('setup', 'value')
+    const events: string[] = []
+
+    const first = store.lock!('key', () =>
+      Promise.resolve(events.push(`first after ${attempts} attempts`)),
+    )
+    const second = store.lock!('key', async () => {
+      connection.resolve()
+      await expect.poll(() => answered).toBe(true)
+      await pollAsReplica(database)
+      events.push(`second after ${attempts} attempts`)
+    })
+    await Promise.all([first, second])
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "second after 2 attempts",
+        "first after 3 attempts",
+      ]
+    `)
+  })
+
+  test('behavior: a hold that lost its lease runs again after the hold of the key that waits on the client', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const events: string[] = []
+
+    const first = store.lock!('key', async (check) => {
+      events.push('first')
+      // The lease ends on the first run, as for a callback that outlasts it.
+      if (events.length === 1)
+        await database.query(
+          `update tempo_id_store set value = json_build_object('limit', 0, 'token', value::json->>'token', 'until', 0)::text where key = 'key:lock'`,
+        )
+      await check!()
+    })
+    const second = store.lock!('key', () =>
+      Promise.resolve(events.push('second')),
+    )
+    await Promise.all([first, second])
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "first",
+        "second",
+        "first",
+      ]
     `)
   })
 
@@ -2292,4 +2374,22 @@ async function instance(store: Store.Store) {
   })
   await accounts.session.get()
   return { accounts, context: contexts[0]! }
+}
+
+/** Polls for the held lock of 'key' as another replica, and gives up after five attempts. */
+async function pollAsReplica(database: PGlite) {
+  const controller = new AbortController()
+  let attempts = 0
+  const replica = Postgres.create({
+    query(text, values) {
+      attempts += 1
+      return database.query(text, [...values])
+    },
+  })
+  const wait = replica.lock!('key', () => Promise.resolve('taken'), {
+    signal: controller.signal,
+  }).catch(() => 'gave up')
+  await expect.poll(() => attempts).toBeGreaterThanOrEqual(5)
+  controller.abort()
+  expect(await wait).toBe('gave up')
 }
