@@ -756,6 +756,10 @@ export type Accounts<
        *   page, the read sends the session cookie instead.
        * @throws {SignedOutError} Outside a page, when the session ends during the refresh, such as
        *   at a sign-out in another context. `cause` holds the read's refusal.
+       * @throws {RequestError} With `rejected` and status 400, when the client ID names a third-party
+       *   app, such as an origin. Tempo ID returns the account only to a first-party app, so the call
+       *   sends no account read. Sign in with an access key on the chain, and read
+       *   `session.accessKey.account`.
        * @throws {RequestError} When Tempo ID refuses the session's access token, and the refresh
        *   after it fails without an end of the session, with the refresh's error, as
        *   `session.refresh` throws it, such as `server_error` with status 0 for a refresh without
@@ -2615,7 +2619,8 @@ export function create<
    * browser knows whether the `Lax` cookie reaches Tempo ID from it. A cross-origin page then sends one
    * CORS preflight. A DPoP token that the instance's key does not bind, such as in a worker that
    * shares the page's session without its DPoP key, leaves the read to the cookie, as does a page whose
-   * session holds no live access token. Returns `undefined` then, and on a page without a session.
+   * session holds no live access token. Returns `undefined` then, on a page without a session, and
+   * for the session of a third-party client ID, whose read sends no request.
    * Outside a page, an instance without a session throws `SignedOutError` after one load of the
    * session, and sends no account read. The load revokes an expired session's refresh token.
    */
@@ -2634,6 +2639,8 @@ export function create<
     // reaches it.
     if (Session.guest(current)) throw new GuestSessionError()
     if (Session.local(current)) throw new LocalSessionError()
+    // Tempo ID refuses the read of a third-party app with any token, so the call refreshes none.
+    if (ClientId.thirdParty(config.clientId)) return undefined
     if (
       page !== undefined &&
       Api.unbound(config, { accessToken: current.accessToken })

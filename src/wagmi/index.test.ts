@@ -4623,7 +4623,7 @@ describe('wagmi', () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()
     await store.setItem(
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      'tempo-id:session:["http://127.0.0.1:9","client_test",42431]',
       {
         state: {
           session: Session.from({
@@ -4640,7 +4640,7 @@ describe('wagmi', () => {
     const requests: string[] = []
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         requests.push(
