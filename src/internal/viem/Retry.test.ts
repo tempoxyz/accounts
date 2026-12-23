@@ -454,6 +454,60 @@ describe('refused', () => {
     `)
   })
 
+  test('returns the sum of the TIP-20 transfers of a batch of one token', () => {
+    const calls = [70_000_000n, 80_000_000n].map((amount) => {
+      const { data, to } = Actions.token.transfer.call({
+        amount,
+        to: accessKey,
+        token: pathUsd,
+      })
+      return { data, to }
+    })
+
+    expect(
+      Retry.refused(new Error('Execution reverted.'), {
+        parameters: { calls },
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "amount": 150000000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test('returns undefined for a batch of transfers of two tokens, of a transfer and another call, or of no call', () => {
+    const transfer = Actions.token.transfer.call({
+      amount: 70_000_000n,
+      to: accessKey,
+      token: pathUsd,
+    })
+    const other = Actions.token.transfer.call({
+      amount: 80_000_000n,
+      to: accessKey,
+      token: '0x20c0000000000000000000000000000000000001',
+    })
+    const approve = Actions.token.approve.call({
+      amount: 80_000_000n,
+      spender: accessKey,
+      token: pathUsd,
+    })
+
+    expect(
+      [[transfer, other], [transfer, approve], []].map((calls) =>
+        Retry.refused(new Error('Execution reverted.'), {
+          parameters: { calls },
+        }),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        undefined,
+        undefined,
+        undefined,
+      ]
+    `)
+  })
+
   test("returns undefined for a transfer from another account, which spends none of the access key's limit", () => {
     const { data, to } = Actions.token.transfer.call({
       amount: 150_000_000n,

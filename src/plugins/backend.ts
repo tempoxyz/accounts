@@ -1147,7 +1147,10 @@ export declare namespace backend {
         tag?: string | undefined
       },
     ) => Promise<Session.TempoId>
-    /** Revokes the session's refresh token, then deletes the session, or only deletes it. */
+    /**
+     * Revokes the session's refresh token, then deletes the session, or only deletes it. Also ends a
+     * SIWE sign-in in progress under the ID, so its `save` stores no session.
+     */
     end: (options: end.Parameters) => Promise<void>
     /** Returns the session, after a refresh if necessary, or `undefined` without one. */
     get: (options: { id: string }) => Promise<Session.Cookie | undefined>
@@ -1180,7 +1183,10 @@ export declare namespace backend {
           options: BackendSessions.link.Options,
         ) => Promise<BackendSessions.link.ReturnType | void>)
       | undefined
-    /** Stores a session from a sign-in without a redirect, such as a SIWE session. */
+    /**
+     * Stores a session from a sign-in without a redirect, such as a SIWE session. Throws
+     * `Accounts.PendingNotFoundError` for a SIWE session whose sign-in an `end` ended.
+     */
     save: (options: {
       id: string
       session: save.Session

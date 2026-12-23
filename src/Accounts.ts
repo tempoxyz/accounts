@@ -36,7 +36,6 @@ import * as Handler from './internal/Handler.js'
 import type { Dpop } from './internal/Dpop.js'
 import * as Api from './internal/Api.js'
 import * as BackendCookie from './internal/BackendCookie.js'
-import * as Callback from './internal/Callback.js'
 import * as Chains from './internal/Chains.js'
 import * as ClientId from './internal/ClientId.js'
 import * as CliStore from './internal/CliStore.js'
@@ -763,6 +762,8 @@ export type Accounts<
        *   a response.
        * @throws {RequestError} With `server_error` and status 0, when the read receives no
        *   response, such as offline. `cause` holds the platform's error. Read the account again.
+       * @throws {RequestError} With `server_error` and the HTTP response status, when the response
+       *   holds no list of accounts, such as a page of a proxy at `url`. Check `url`.
        * @throws {RequestError} When Tempo ID refuses the read, with one of these `reason` values,
        *   which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
        *   - `session_required`: The read sends the session cookie, and the browser holds no Tempo
@@ -1049,6 +1050,8 @@ export type Accounts<
        *   `session.refresh` throws it.
        * @throws {RequestError} With `server_error` and status 0, when the read receives no
        *   response, such as offline. `cause` holds the platform's error. Read the connection again.
+       * @throws {RequestError} With `server_error` and the HTTP response status, when the response
+       *   holds no list of access keys, such as a page of a proxy at `url`. Check `url`.
        *
        * @example
        * ```ts
@@ -1726,7 +1729,12 @@ export type Accounts<
      * sign-in of the instance that commits before the logout starts, such as during the
      * revocation, holds the Tempo ID session, so the sign-out sends no logout. The
      * store holds a signed-out mark of the logout until its answer, so a reload of the page during
-     * the logout authorizes nothing. A logout that ends the Tempo ID session then clears the mark.
+     * the logout authorizes nothing. On a page or in a browser worker, a logout that ends the Tempo
+     * ID session then clears the mark. Elsewhere, the mark stays until the next sign-in, since a
+     * system browser keeps its Tempo ID session. A guest session starts no Tempo ID session, so it
+     * keeps the mark. A sign-in of another context during the logout clears it too. If that sign-in
+     * commits before the mark lands, only a store with `update` clears it, once the store holds the
+     * sign-in's session at the logout's end. Otherwise, the mark stays until the next sign-in.
      * After a reload during the logout, the mark stays until the next sign-in, since the page
      * cannot know whether the logout ended the Tempo ID session. The instance's other tabs empty
      * their session at once, also a tab whose store is local, such as `Store.memory`, which then
@@ -2497,6 +2505,7 @@ export function create<
     session: {
       authorize: session.authorize,
       change: session.change,
+      delegating: session.delegating,
       discard: session.discard,
       emptied: session.emptied,
       ended: session.ended,
@@ -2563,6 +2572,7 @@ export function create<
       status: session.status,
       stored: session.stored,
       unmark: session.unmark,
+      unread: session.unread,
     },
   }
 
@@ -4177,10 +4187,7 @@ export function create<
             // runs no authorization, so the status shows no `pending` that no request follows.
             const unauthorized =
               typeof reauthorize !== 'function' &&
-              (ClientId.thirdParty(context.config.clientId) ||
-                (Api.page() === undefined &&
-                  (context.config.redirectUri === undefined ||
-                    Callback.native(context.config.redirectUri))))
+              !Api.reauthorizes(context.config)
             // An authorization that runs now, such as `accounts.authorize` beside a sign-in, sets
             // the session that the read returns, so a read without a session waits for it, in place
             // of a second authorization.

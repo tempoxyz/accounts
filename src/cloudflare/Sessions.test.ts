@@ -655,6 +655,48 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
+  test("behavior: an end ends a SIWE sign-in in its object, also through a Worker of another Tempo ID, or a sign-out through a Worker of another DPoP key than the object's `config`", async () => {
+    const key = await jwk()
+
+    const result = await run([
+      "const sessions = (url) => Sessions.durableObject(namespace)({ clientId: 'app', scope: 'openid', url })",
+      "const [own, other] = [sessions('http://127.0.0.1:9'), sessions('http://127.0.0.1:10')]",
+      'const scoped = Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      `  dpop: await dpop(${JSON.stringify(key)}),`,
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      "  redirectUri: 'https://app.example.com/callback',",
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'const now = Date.now()',
+      "const session = { address: '0x0000000000000000000000000000000000000001', chainId: 42431, expiresAt: now + 3600000, issuedAt: now, message: 'message', method: 'siwe' }",
+      "for (const id of ['session_1', 'session_2', 'session_3']) {",
+      "  await own.issue({ challenge: { expiresAt: now + 600000, message: 'message' }, id })",
+      '  await own.take({ id })',
+      '}',
+      // The Worker of another Tempo ID ends the first sign-in, and the Worker of another DPoP key signs out of the second.
+      "await other.end({ id: 'session_1' })",
+      "const origin = 'https://app.example.com'",
+      "const logout = await scoped.handler.fetch(new Request(`${origin}/api/auth/logout`, { headers: { cookie: '__Host-tempo-id.siwe=session_2', origin }, method: 'POST' }))",
+      // The Worker of another Tempo ID saves the third sign-in, which reaches the object's sessions of that Tempo ID.
+      'const save = (sessions, id) => sessions.save({ id, session }).then((saved) => saved.id, (e) => e.name)',
+      "return Response.json({ logout: logout.status, saves: [await save(own, 'session_1'), await save(own, 'session_2'), await save(other, 'session_3')] })",
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "logout": 204,
+        "saves": [
+          "Accounts.PendingNotFoundError",
+          "Accounts.PendingNotFoundError",
+          "session_3",
+        ],
+      }
+    `)
+  })
+
   test('behavior: keeps a session whose tokens Tempo ID issued after the `issuedAt` of `end` without `sid`', async () => {
     const result = await run([
       'const issuedAt = 1800000000000',

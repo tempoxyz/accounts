@@ -1774,7 +1774,8 @@ export function mpp(options: mpp.Options = {}) {
        * Returns a session manager of a fixed session, which pays nothing once its access key expires,
        * as the fixed session's `fetch` does. Its requests, streams, and top-ups then throw
        * `Accounts.SignedOutError` before any request, and its access key signs nothing. `close`
-       * still settles the channel at the amount that the access key signed for.
+       * still settles the channel at the amount that the access key signed for, if no request,
+       * top-up, or read of a stream of the manager is in progress.
        */
       function expiring(options: {
         overrides: mpp.Overrides
@@ -1788,17 +1789,21 @@ export function mpp(options: mpp.Options = {}) {
         }
         // The calls of `close` in progress, whose final voucher the access key signs.
         const closing = { count: 0 }
-        // The voucher requests of the manager's streams that it answers. mppx answers one also during
-        // a `close`, so the check refuses its voucher once the access key expires.
-        const answering = { count: 0 }
-        const manager = payer(overrides, {
-          check: () => {
-            if (closing.count === 0 || answering.count > 0) check()
-          },
-          // A session manager sends each request through one prover, which mppx reads at each send,
-          // so the prover keeps no `retry`, and a streamed body has no copy in memory.
-          resend: false,
-        }).session(answered(parameters, { answering }))
+        // The calls of the manager that can sign another credential, as `counted` counts them. mppx
+        // signs one also during a `close`, so the check refuses each signature once the access key
+        // expires.
+        const paying = { count: 0 }
+        const manager = counted(
+          payer(overrides, {
+            check: () => {
+              if (closing.count === 0 || paying.count > 0) check()
+            },
+            // A session manager sends each request through one prover, which mppx reads at each
+            // send, so the prover keeps no `retry`, and a streamed body has no copy in memory.
+            resend: false,
+          }).session(answered(parameters, { paying })),
+          { paying },
+        )
         // The manager's getters read its own state, so the guard inherits them.
         return Object.create(manager, {
           close: {
@@ -1849,7 +1854,8 @@ export function mpp(options: mpp.Options = {}) {
        * instance's sign-out, so a payment that a request started before it, such as a voucher that a
        * stream requests, signs nothing. A new access key of the same user, such as a limit's
        * renewal, keeps the manager paying with its own access key, which the chain still holds.
-       * `close` still settles the channel at the amount that the access key signed for.
+       * `close` still settles the channel at the amount that the access key signed for, if no
+       * request, top-up, or read of a stream of the manager is in progress.
        */
       function guarded(options: {
         /** The caller read the store just before, so the first request reads it no more. */
@@ -1926,17 +1932,21 @@ export function mpp(options: mpp.Options = {}) {
         // The calls of `close` in progress. Their final voucher signs the amount spent, so the access
         // key signs for them.
         const closing = { count: 0 }
-        // The voucher requests of the manager's streams that it answers. mppx answers one also during
-        // a `close`, so the check refuses its voucher once the session ends.
-        const answering = { count: 0 }
-        const manager = payer(overrides, {
-          check: () => {
-            if (closing.count === 0 || answering.count > 0) check()
-          },
-          // A session manager sends each request through one prover, which mppx reads at each send,
-          // so the prover keeps no `retry`, and a streamed body has no copy in memory.
-          resend: false,
-        }).session(answered(parameters, { answering }))
+        // The calls of the manager that can sign another credential, as `counted` counts them. mppx
+        // signs one also during a `close`, so the check refuses each signature once the session
+        // ends.
+        const paying = { count: 0 }
+        const manager = counted(
+          payer(overrides, {
+            check: () => {
+              if (closing.count === 0 || paying.count > 0) check()
+            },
+            // A session manager sends each request through one prover, which mppx reads at each
+            // send, so the prover keeps no `retry`, and a streamed body has no copy in memory.
+            resend: false,
+          }).session(answered(parameters, { paying })),
+          { paying },
+        )
         // The manager keeps its access key, so only a deposit resolves a failure of its channel's
         // open or top-up, which the manager signs again at the next call.
         const funded = <value>(
@@ -2479,6 +2489,10 @@ export declare namespace mpp {
      * since no access key limits bound its deposit. After a sign-out, its `close()` still signs the
      * final voucher of an open channel.
      *
+     * Once the session ends or the access key expires, `close()` signs only while no request,
+     * top-up, or read of a stream of the manager is in progress. Otherwise it throws
+     * `Accounts.SignedOutError`. An abort of each one before `close()` lets it settle the channel.
+     *
      * The manager pays only on the payer's chain. `allowedChainIds` may narrow that policy;
      * it must include the payer's chain. HTTP and SSE select a matching-chain offer. A session
      * offer without a chain uses the payer chain. `close()` preserves dependency errors, including
@@ -2669,16 +2683,16 @@ function messaged(store: Store.Store | undefined) {
 }
 
 /**
- * Returns `parameters` of a session manager whose WebSocket counts in `answering` each voucher
+ * Returns `parameters` of a session manager whose WebSocket counts in `paying` each voucher
  * request of the endpoint while mppx answers it, so the manager's check reads which signatures
  * answer one. Without a WebSocket implementation, the manager opens no stream, so it returns
  * `parameters` as they are.
  */
 function answered(
   parameters: Parameters<mpp.Payer['session']>[0],
-  options: { answering: { count: number } },
+  options: { paying: { count: number } },
 ): Parameters<mpp.Payer['session']>[0] {
-  const { answering } = options
+  const { paying } = options
   const WebSocket = parameters?.webSocket ?? globalThis.WebSocket
   if (!WebSocket) return parameters
   const requests = (event: Event) => {
@@ -2718,13 +2732,13 @@ function answered(
       const wrappers = this.#wrappers[phase(options)]
       const answer = listener as (this: WebSocket, event: Event) => unknown
       const done = () => {
-        answering.count -= 1
+        paying.count -= 1
       }
       const wrapper =
         wrappers.get(listener) ??
         ((event: Event) => {
           if (!requests(event)) return answer.call(this, event)
-          answering.count += 1
+          paying.count += 1
           // mppx answers a voucher request in an async listener, which signs before it settles.
           try {
             void Promise.resolve(answer.call(this, event)).then(done, done)
@@ -2774,6 +2788,60 @@ function answered(
     has: (_, key) => own(key) || Reflect.has(source, key),
     ownKeys: () => [...new Set([...Reflect.ownKeys(source), 'webSocket'])],
   })
+}
+
+/**
+ * Returns `manager`, which counts in `options.paying` each request, stream, top-up, and WebSocket
+ * call until it settles, and each read of a stream. mppx signs each credential but the final
+ * voucher of `close` within one of them, so the manager's check reads which signatures `close`
+ * does not make.
+ */
+function counted(
+  manager: mpp.SessionManager,
+  options: { paying: { count: number } },
+): mpp.SessionManager {
+  const { paying } = options
+  const count = async <value>(fn: () => Promise<value>) => {
+    paying.count += 1
+    try {
+      return await fn()
+    } finally {
+      paying.count -= 1
+    }
+  }
+  // The manager's getters read its own state, so the wrapper inherits them.
+  return Object.create(manager, {
+    fetch: {
+      value: (...args: Parameters<mpp.SessionManager['fetch']>) =>
+        count(() => manager.fetch(...args)),
+    },
+    sse: {
+      value: async (...args: Parameters<mpp.SessionManager['sse']>) => {
+        const stream = await count(() => manager.sse(...args))
+        // mppx answers each voucher request of the stream within the read that receives it.
+        return (async function* () {
+          const iterator = stream[Symbol.asyncIterator]()
+          try {
+            while (true) {
+              const result = await count(() => iterator.next())
+              if (result.done) return
+              yield result.value
+            }
+          } finally {
+            await iterator.return?.()
+          }
+        })()
+      },
+    },
+    topUp: {
+      value: (...args: Parameters<mpp.SessionManager['topUp']>) =>
+        count(() => manager.topUp(...args)),
+    },
+    ws: {
+      value: (...args: Parameters<mpp.SessionManager['ws']>) =>
+        count(() => manager.ws(...args)),
+    },
+  }) as mpp.SessionManager
 }
 
 /**

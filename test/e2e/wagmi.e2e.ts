@@ -1,7 +1,7 @@
 /**
  * Tests the wagmi page of the web test app: a wagmi app whose wallet is Tempo ID. The cases cover
  * the `tempoId` connector, which signs in through the dialog at wagmi's `connect`, the reads of the
- * chain before the deposit page of an unfunded transfer, a transfer with the hook of `wagmi/tempo`, a message that the access key signs, the connection after a reload, the
+ * chain before the deposit page of an unfunded transfer, a transfer with the hook of `wagmi/tempo`, a batch of transfers above the limit, a message that the access key signs, the connection after a reload, the
  * disconnection, a dialog that the user closes, a switch to a second chain of the config, and the
  * config of the `wagmi` plugin over the app's own instance, also its stored connection after a reload.
  * @module
@@ -18,6 +18,10 @@ import * as Web from '../Web.js'
 
 /** The message that the page's "Sign a message" control signs. */
 const message = 'Sign in to the wagmi page'
+
+/** The message of the error of a revocation without an answer, which the wagmi example shows. */
+const unanswered =
+  'The revocation received no response. Check the connection, and sign out again.'
 
 /**
  * Connects wagmi on the wagmi page with a sign-in of `email` through the dialog, and funds the
@@ -214,6 +218,45 @@ test.describe('wagmi', () => {
       })
     })
 
+    test('requests a limit that covers the sum of a batch above the limit, and sends the batch after one approval', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const account = await connect(page, { capture, code, email })
+
+      await test.step('sends 1 OUSD within the limit of 100', async () => {
+        const transfer = await Playwright.send(page, {
+          amount: '1',
+          to: privateKeyToAddress(generatePrivateKey()),
+        })
+
+        expect(transfer.state).toBe('fulfilled')
+        await capture('sent within the limit')
+      })
+
+      await test.step('sends 70 and 80 OUSD in one transaction after one approval of a limit of 250', async () => {
+        const name = 'Send 70 and 80 OUSD at once'
+        await Playwright.start(page, { name })
+        const dialog = await Playwright.dialog(page)
+        await expect(Playwright.grant(dialog)).toContainText(['Spend $250'])
+        await capture('new limit')
+        await Playwright.approve(dialog)
+        const batch = await Playwright.outcome(page, { name })
+
+        expect(batch).toMatchObject({
+          state: 'fulfilled',
+          value: { status: 'success' },
+        })
+        expect(
+          await Chain.balance({ address: batch.value.to, token: Chain.ousd }),
+        ).toBe(150_000_000n)
+        await expect(page.locator('#account')).toHaveText(account)
+        await capture('sent')
+      })
+    })
+
     test('restores the wagmi example without showing the sign-in button', async ({
       capture,
       code,
@@ -242,6 +285,105 @@ test.describe('wagmi', () => {
           ),
         ).toBe(0)
         await capture('restored example')
+      })
+    })
+
+    test('shows the error of a disconnection offline in the wagmi example, and disconnects at the retry', async ({
+      capture,
+      code,
+      context,
+      email,
+      errors,
+      page,
+    }) => {
+      const account = await connect(page, { capture, code, email, fund: false })
+
+      await test.step('shows the error of the disconnection, and stays connected', async () => {
+        await page.goto(Web.url({ example: '1', path: Apps.web.paths.wagmi }))
+        await expect(page.getByText(`Tempo Account ${account}`)).toBeVisible()
+        // The browser's offline event pauses a mutation of TanStack Query's default network mode.
+        await context.setOffline(true)
+
+        await page.getByRole('button', { name: 'Disconnect' }).click()
+
+        await expect(page.getByText(unanswered)).toBeVisible()
+        await expect(page.getByText(`Tempo Account ${account}`)).toBeVisible()
+        await expect(
+          page.getByRole('button', { name: 'Disconnect' }),
+        ).toBeEnabled()
+        // The browser logs each load that failed offline, such as the revocation.
+        expect(new Set(errors.splice(0))).toEqual(
+          new Set(['Failed to load resource: net::ERR_INTERNET_DISCONNECTED']),
+        )
+        await capture('disconnection offline')
+      })
+
+      await test.step('disconnects at the retry', async () => {
+        await context.setOffline(false)
+
+        await page.getByRole('button', { name: 'Disconnect' }).click()
+
+        await expect(
+          page.getByRole('button', { name: 'Connect with Tempo' }),
+        ).toBeVisible()
+        await capture('disconnected at the retry')
+      })
+    })
+
+    test('drops the error of a failed disconnection in the wagmi example at a connection of another account', async ({
+      capture,
+      code,
+      context,
+      email,
+      errors,
+      page,
+    }) => {
+      const account = await connect(page, { capture, code, email, fund: false })
+      const other = `accounts-test+${crypto.randomUUID()}@example.org`
+
+      await test.step('shows the error of a disconnection offline', async () => {
+        await page.goto(Web.url({ example: '1', path: Apps.web.paths.wagmi }))
+        await expect(page.getByText(`Tempo Account ${account}`)).toBeVisible()
+        await context.setOffline(true)
+
+        await page.getByRole('button', { name: 'Disconnect' }).click()
+
+        await expect(page.getByText(unanswered)).toBeVisible()
+        await context.setOffline(false)
+        // The browser logs each load that failed offline, such as the revocation.
+        expect(new Set(errors.splice(0))).toEqual(
+          new Set(['Failed to load resource: net::ERR_INTERNET_DISCONNECTED']),
+        )
+        await capture('disconnection offline')
+      })
+
+      const second =
+        await test.step('connects another account in another tab', async () => {
+          const tab = await context.newPage()
+          await tab.goto(Web.url({ path: Apps.web.paths.wagmi }))
+          // The failed disconnection ended the stored session, which only the example's wagmi holds.
+          await expect(status(tab)).toHaveText('disconnected')
+          // Tempo ID shows its sign-in form only to a browser without its session, and the app holds no
+          // cookie.
+          await context.clearCookies()
+
+          await Playwright.start(tab, { name: 'Connect' })
+          await Playwright.signIn(await Playwright.dialog(tab), {
+            code,
+            email: other,
+          })
+          const connected = await Playwright.outcome(tab, { name: 'Connect' })
+
+          expect(connected.state).toBe('fulfilled')
+          await capture('connected in the other tab', tab)
+          const address: `0x${string}` = connected.value.accounts[0]
+          return address
+        })
+
+      await test.step('shows the other account, and no error of the last one', async () => {
+        await expect(page.getByText(`Tempo Account ${second}`)).toBeVisible()
+        await expect(page.getByText(unanswered)).toHaveCount(0)
+        await capture('other account')
       })
     })
 

@@ -17,7 +17,9 @@ import type * as Accounts from '../Accounts.js'
 import { RequestError } from '../Accounts.js'
 import type * as AccessKey from './AccessKey.js'
 import type { Authorization } from './Authorization.js'
+import * as Callback from './Callback.js'
 import * as Claim from './Claim.js'
+import * as ClientId from './ClientId.js'
 import * as Dpop from './Dpop.js'
 import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
@@ -155,6 +157,34 @@ export function redirectRefused(error: unknown): boolean {
     error.code === 'redirect_refused' &&
     error.status === 0
   )
+}
+
+/**
+ * Returns the list that the JSON of a success response holds under `options.field`. Throws
+ * `server_error` with `options.status` for a body without it, such as from a proxy at the instance's
+ * `url`. The refusal quotes none of the response.
+ */
+export function list<value>(
+  body: unknown,
+  options: list.Options,
+): readonly value[] {
+  const { field, status } = options
+  const value = (body as Record<string, unknown> | null)?.[field]
+  if (Array.isArray(value)) return value
+  throw new RequestError({
+    code: 'server_error',
+    message: `Invalid response: the response holds no list of \`${field}\`. Check the instance's \`url\`, then retry the request.`,
+    status,
+  })
+}
+
+export declare namespace list {
+  type Options = {
+    /** The member of the body that holds the list. */
+    field: string
+    /** The HTTP status of the response. */
+    status: number
+  }
 }
 
 /** An OAuth error response, with Tempo ID's extension members. */
@@ -897,6 +927,22 @@ export function page(): string | undefined {
   } catch {
     return undefined
   }
+}
+
+/**
+ * Returns whether `session.get` with `reauthorize: true` authorizes the browser's Tempo ID session
+ * for `config`: a first-party app on a page, or outside a page with a web `redirectUri`.
+ */
+export function reauthorizes(
+  config: Pick<Accounts.Config, 'clientId' | 'redirectUri'>,
+): boolean {
+  // A third-party app signs in only on an approval page.
+  if (ClientId.thirdParty(config.clientId)) return false
+  if (page() !== undefined) return true
+  // Outside a page, only a redirect URI with a web origin can serve as the redirect URI.
+  return (
+    config.redirectUri !== undefined && !Callback.native(config.redirectUri)
+  )
 }
 
 /**

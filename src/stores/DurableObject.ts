@@ -2,6 +2,7 @@
  * A store in a Durable Object's storage, as `Store.durableObject` returns it.
  * @module
  */
+import * as Broadcast from '../internal/Broadcast.js'
 import * as Expiry from '../internal/Expiry.js'
 import * as Lock from '../internal/Lock.js'
 import type * as Store from '../Store.js'
@@ -12,13 +13,12 @@ import type * as Store from '../Store.js'
  * Object of its own. An entry with an expiry sets the object's alarm to the earliest expiry, and
  * the object's `alarm` handler calls the returned `alarm`, which deletes the expired entries. A
  * read skips an expired entry before the alarm runs. Workerd has no Web Locks, so the store holds a
- * `lock` and a `connect` in memory: the instances on one store send one refresh, and a sign-out of
- * one empties the session of the others at once. The store sets `local`, since only the object
- * reads its storage, so an instance's `session.refresh` that Tempo ID refuses throws after one
- * request. The store sets `durable`, since the object's storage keeps each value after a restart of
+ * `lock` and a `connect` in memory, which the stores of one `storage` share: the instances on them
+ * send one refresh, and a sign-out of one empties the session of the others at once. The store
+ * sets `local`, since only the object reads its storage, so an instance's `session.refresh` that
+ * Tempo ID refuses throws after one request. The store sets `durable`, since the object's storage keeps each value after a restart of
  * the object. A Durable Object's storage refuses a `CryptoKey`, so the store keeps a guest account's
- * key pair as a P256 private key, and the `dpop` plugin its private key as a JWK. Create one store
- * for each object, such as in a field of its class.
+ * key pair as a P256 private key, and the `dpop` plugin its private key as a JWK.
  *
  * @example
  * ```ts
@@ -36,32 +36,9 @@ import type * as Store from '../Store.js'
  * ```
  */
 export function create(storage: create.Storage): create.ReturnType {
-  // Runs the reads and writes of the alarm one at a time, so no call sets it from a stale read.
-  const alarms = Lock.create()
-  // Runs the `removeItem`, `setItem`, and `takeItem` calls of each key one at a time.
-  const writes = Lock.create()
-
-  // The listeners of each key. A `WeakRef` holds no instance that the app dropped, such as one
-  // that the object creates for each request.
-  const listeners = new Map<string, Set<WeakRef<(message: unknown) => void>>>()
-
-  /** Delivers each message posted at a key to the other listeners of that key. */
-  function connect(key: string, listener: (message: unknown) => void) {
-    const set =
-      listeners.get(key) ?? new Set<WeakRef<(message: unknown) => void>>()
-    listeners.set(key, set)
-    // Each connection and each post drops the references of collected listeners.
-    for (const ref of set) if (!ref.deref()) set.delete(ref)
-    set.add(new WeakRef(listener))
-    // The function holds `listener`, so the instance that holds the function keeps its listener.
-    return (message: unknown) => {
-      for (const ref of set) {
-        const peer = ref.deref()
-        if (!peer) set.delete(ref)
-        else if (peer !== listener) queueMicrotask(() => peer(message))
-      }
-    }
-  }
+  // The stores of one storage share these, such as the stores that a handler creates for each
+  // request.
+  const { alarms, connect, lock, writes } = shared(storage)
 
   return {
     alarm() {
@@ -98,7 +75,7 @@ export function create(storage: create.Storage): create.ReturnType {
     // The instances in the object hear each other's saved changes through it. A Worker with a
     // compatibility date before 2025-05-05 has no `WeakRef`, so its instances read sign-outs from
     // the store instead.
-    ...(typeof WeakRef === 'function' ? { connect } : {}),
+    ...(connect ? { connect } : {}),
     // The object's storage keeps each value after a restart of the object, so the `dpop` plugin
     // keeps its private key there, and the next start refreshes the session.
     durable: true,
@@ -112,7 +89,7 @@ export function create(storage: create.Storage): create.ReturnType {
     // Only the object reads its storage, so a refusal of a refresh token is final.
     local: true,
     // The instances in the object order their refreshes and `sid` index writes through it.
-    lock: Lock.create(),
+    lock,
     async removeItem(key) {
       await writes(key, () =>
         storage.delete([`${valuePrefix}${key}`, `${expiryPrefix}${key}`]),
@@ -204,6 +181,33 @@ export declare namespace create {
     alarm: () => Promise<void>
     /** Reads the value at `key` and deletes it in one step. Of concurrent calls, one receives it. */
     takeItem: (key: string) => Promise<unknown>
+  }
+}
+
+/**
+ * The memory of each storage, by the storage object itself. The map holds no storage of an object
+ * that the runtime evicted.
+ */
+const states = new WeakMap<create.Storage, ReturnType<typeof state>>()
+
+/** Returns the memory of a storage, which the stores of the same storage object share. */
+function shared(storage: create.Storage) {
+  const current = states.get(storage) ?? state()
+  states.set(storage, current)
+  return current
+}
+
+/** Creates the memory of one storage. */
+function state() {
+  return {
+    // Runs the reads and writes of the alarm one at a time, so no call sets it from a stale read.
+    alarms: Lock.create(),
+    // The listeners of each key. A `WeakRef` holds no instance that the app dropped, such as one
+    // that the object creates for each request.
+    connect: typeof WeakRef === 'function' ? Broadcast.create() : undefined,
+    lock: Lock.create(),
+    // Runs the `removeItem`, `setItem`, and `takeItem` calls of each key one at a time.
+    writes: Lock.create(),
   }
 }
 

@@ -246,6 +246,12 @@ export type Context = {
      */
     change: (options?: ChangeOptions) => Change
     /**
+     * Returns whether a callback inside an authorization is in progress, such as a plugin's
+     * `restore` hook or a function `reauthorize`. A call in it that waits for the authorization
+     * around it never settles. Absent, no callback is in progress.
+     */
+    delegating?: (() => boolean) | undefined
+    /**
      * Revokes the refresh token of `session`, which no change saved, such as a renewal that a retry
      * discards, beside the caller. It ends no Tempo ID session. It waits for a sign-out with
      * `everywhere` of the instance, and sends nothing during another instance's logout, or after a
@@ -420,6 +426,12 @@ export type Context = {
      * such as `redirect.login`. The instance keeps its own copy until the page leaves. Never rejects.
      */
     unmark: () => Promise<void>
+    /**
+     * Returns whether no read of the stored session started yet, and no change set the session. The
+     * caller's next `load` or `session.get` then starts the read, so it returns the store's latest
+     * copy, and the caller needs no `reload`.
+     */
+    unread: () => boolean
   }
 }
 

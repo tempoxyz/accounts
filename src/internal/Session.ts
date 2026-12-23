@@ -382,13 +382,14 @@ export function create(options: create.Options): create.ReturnType {
   // The lock in memory of `exclusive` without Web Locks, for a store with a `lock` of its own. It
   // orders the runs of the instance first, and holds a run alone if the store's lock rejects.
   const fallback = store?.lock ? Lock.create() : undefined
-  // A browser's tabs share the store, so each saved change tells the instance's other tabs, which
-  // read the store again. Another tab's sign-out then empties this one's session at once, and its
-  // access key stops signing.
+  // A browser's tabs and workers share the store, so each saved change tells the instance's other
+  // tabs and workers, which read the store again. Another tab's sign-out then empties this one's
+  // session at once, and its access key stops signing. A worker has no `document`, and the default
+  // store, IndexedDB, has no `connect`, so a worker hears a sign-out only through the channel.
   const channel =
     enabled &&
     writes &&
-    typeof document !== 'undefined' &&
+    (typeof document !== 'undefined' || 'WorkerGlobalScope' in globalThis) &&
     typeof BroadcastChannel !== 'undefined'
       ? new BroadcastChannel(`${name}:session`)
       : undefined
@@ -2147,18 +2148,60 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * Writes the mark of the logout `id` in progress, under a key of its own, so its end deletes no
-   * signed-out mark that another context writes meanwhile. The same write deletes the signed-out
-   * mark, since the logout ends the Tempo ID session. A failed write fails nothing.
+   * signed-out mark that another context writes meanwhile. In a browser, the same write deletes the
+   * signed-out mark, since the logout sends the browser's cookies and ends its Tempo ID session.
+   * Elsewhere, it writes `id` as the signed-out mark, since the logout sends no cookie of a system
+   * browser, whose Tempo ID session stays. A failed write fails nothing.
    */
-  async function markLogout(id: string) {
+  async function markLogout(id: string, options: { browser: boolean }) {
+    const key = `${name}:signed-out`
     await Promise.all([
-      (async () => store?.setItem(`${name}:signed-out:logout`, id))().catch(
+      (async () => store?.setItem(`${key}:logout`, id))().catch(
         () => undefined,
       ),
-      (async () => store?.removeItem(`${name}:signed-out`))().catch(
-        () => undefined,
-      ),
+      (async () =>
+        options.browser
+          ? store?.removeItem(key)
+          : store?.setItem(key, id))().catch(() => undefined),
     ])
+  }
+
+  /**
+   * Deletes the mark of the logout `id` that ended outside a browser, where the signed-out mark of
+   * {@link markLogout} stays. Another context's sign-in deletes both marks at its commit, and that
+   * write can land before the writes of {@link markLogout}. The logout emptied the session, and a
+   * failed erase rejects it. So a session in the store is a sign-in's that committed since, whose
+   * state wins, and the signed-out mark clears. A guest session starts no Tempo ID session, and its
+   * commit keeps the mark, so the mark stays. It clears only while it holds `id`, in the
+   * conditional write of the store's `update`, so the mark of a newer sign-out stays. A store
+   * without `update` keeps the mark until the next sign-in. A failed read or write fails nothing.
+   *
+   * The sign-in's deletion of the mark and its save of the session are two writes. If the deletion
+   * lands before {@link markLogout} writes the mark, and the save lands after the read here, the mark
+   * stays beside the session until the next sign-in. A later sign-in of the `redirect` plugin then
+   * requests `prompt=login`.
+   */
+  async function unmarkLogout(id: string) {
+    const key = `${name}:signed-out`
+    await (async () => {
+      // The session is read beside the mark of the logout, so the check adds no round trip. It
+      // follows the logout's answer, so it shows a sign-in that saved its session meanwhile. A store
+      // without `update` keeps the mark, so it reads no session.
+      const [logout, session] = await Promise.all([
+        store?.getItem(`${key}:logout`),
+        store?.update ? read() : undefined,
+      ])
+      await Promise.all([
+        // Another logout that started since holds the mark of its own, and ends it itself.
+        logout === id ? store?.removeItem(`${key}:logout`) : undefined,
+        session && !Session.guest(session)
+          ? store?.update?.(key, (value) => ({
+              result: undefined,
+              value: value === id ? undefined : value,
+            }))
+          : undefined,
+      ])
+    })().catch(() => undefined)
   }
 
   /**
@@ -2951,8 +2994,11 @@ export function create(options: create.Options): create.ReturnType {
           const issued = context()
           // The mark clears beside the save, and before any later sign-out sets it, so a sign-out
           // that starts during the save keeps its mark. The instance holds the session already.
+          // A guest session starts no Tempo ID session, so the mark of a sign-out stays, and the next
+          // sign-in still requests `prompt=login`.
           const clears =
             !!session &&
+            !Session.guest(session) &&
             !options.update &&
             machines.clears({ current: context(), started })
           if (clears) actor.send({ type: 'change.commit' })
@@ -3302,6 +3348,8 @@ export function create(options: create.Options): create.ReturnType {
         actor.send({ type: 'delegate.end' })
       }
     },
+    delegating: () =>
+      actor !== undefined && actor.getSnapshot().context.delegations > 0,
     discard(session) {
       // A logout since the call can have ended the token, and a second revocation counts as a reuse.
       if (actor) void revokeUnsaved(session, context())
@@ -3422,13 +3470,17 @@ export function create(options: create.Options): create.ReturnType {
         await marking
         return context().marked
       }
-      const [stored, logout] = await Promise.all(
+      const marks = await Promise.all(
         [`${name}:signed-out`, `${name}:signed-out:logout`].map((key) =>
-          (async () => store?.getItem(key))().catch(() => undefined),
+          (async () => store?.getItem(key))().then(
+            (value) => value === true || typeof value === 'string',
+            () => false,
+          ),
         ),
       )
-      // A logout in progress marks the store with its ID.
-      return stored === true || typeof logout === 'string'
+      // A logout in progress marks the store with its ID, as does a logout outside a browser after
+      // its end.
+      return marks.includes(true)
     },
     signOut(options = {}) {
       // A sign-out in progress ends the session that this call ends too, unless a change followed
@@ -3458,7 +3510,10 @@ export function create(options: create.Options): create.ReturnType {
       // another context wrote since. React Native's shim provides `getRandomValues` only, which
       // `Bytes.random` needs.
       const logout = everywhere ? Bytes.toHex(Bytes.random(16)) : undefined
-      const marked = logout ? markLogout(logout) : mark(true)
+      // A page or a browser worker sends the browser's cookies with the logout. A server runtime
+      // with `WorkerGlobalScope`, such as workerd, has no `location`, so `Api.page` excludes it.
+      const browser = Api.page() !== undefined
+      const marked = logout ? markLogout(logout, { browser }) : mark(true)
       const run: Promise<string | undefined> = (async () => {
         await previous?.catch(() => undefined)
         // The run resolves with the sign-in page, so a call that joins it, such as a second click
@@ -3489,8 +3544,10 @@ export function create(options: create.Options): create.ReturnType {
         // The logout ended the Tempo ID session, so its mark clears, unless a sign-out without
         // `everywhere` set the instance's own since. A reload during the logout drops this step,
         // so its mark stays until the next sign-in, since no context knows whether the logout ended
-        // the Tempo ID session.
-        if (logout && !holdsMark()) await unmark(logout)
+        // the Tempo ID session. Outside a browser, the signed-out mark of `markLogout` stays until
+        // the next sign-in, since a system browser keeps its Tempo ID session.
+        if (logout && !holdsMark())
+          await (browser ? unmark(logout) : unmarkLogout(logout))
         return signInUrl
       })().finally(() => {
         // Each run follows the one before it, so the runs finish in the order that they started.
@@ -3520,6 +3577,7 @@ export function create(options: create.Options): create.ReturnType {
       return () => subscription.unsubscribe()
     },
     unmark: () => mark(false),
+    unread: () => !!actor && hydrating === undefined && context().version === 0,
     async waitAuthorization() {
       const locks = (
         globalThis.navigator as { locks?: LockManager } | undefined
@@ -4179,6 +4237,11 @@ export declare namespace create {
      */
     delegate: <value>(fn: () => Promise<value>) => Promise<value>
     /**
+     * Returns whether a callback that `delegate` runs is in progress, such as a plugin's `restore`
+     * hook. A call in it that waits for the authorization around it never settles.
+     */
+    delegating: () => boolean
+    /**
      * Revokes the refresh token of `session`, which no change saved, such as a renewal that a retry
      * discards, beside the caller. It ends no Tempo ID session. It waits for a sign-out with
      * `everywhere` of the instance, and sends nothing during another context's logout, or after a
@@ -4353,6 +4416,12 @@ export declare namespace create {
      * such as `redirect.login`. The instance's own copy stays until the page leaves.
      */
     unmark: () => Promise<void>
+    /**
+     * Returns whether no read of the stored session started yet, and no change set the session. The
+     * caller's next `load` or `session.get` then starts the read, so it returns the store's latest
+     * copy, and the caller needs no `reload`.
+     */
+    unread: () => boolean
     /**
      * Waits for the authorization of another instance on the store, such as another tab's renewal,
      * then reads the store and resolves its session. The wait ends after `authorizeWait`. It is no
@@ -4872,7 +4941,10 @@ export namespace machines {
         checked: undefined,
         authorizations: args.context.authorizations + 1,
       })),
-      /** Clears the signed-out mark after a change committed a session that is no update. */
+      /**
+       * Clears the signed-out mark after a change committed a session that is no update and no guest
+       * session.
+       */
       commit: assign({ marked: false }),
       /** Counts an authorization's `before` that started. */
       preflight: assign((args) => ({
@@ -5593,7 +5665,10 @@ export namespace machines {
           type: 'authorize.start'
         }
       | {
-          /** A change that is no update committed a session, which clears the signed-out mark. */
+          /**
+           * A change that is no update committed a session that is no guest session, which clears the
+           * signed-out mark.
+           */
           type: 'change.commit'
         }
       | {
@@ -7157,15 +7232,6 @@ export namespace machines {
     }
 
     type ReturnType = Session.Any | undefined
-  }
-
-  /**
-   * Returns whether the instance's first load of the stored session ended, or a change set the
-   * session first. Until then, the load's read is the current one, so a caller reads the store no
-   * more.
-   */
-  export function loaded(snapshot: machines.session.Snapshot): boolean {
-    return snapshot.context.loaded
   }
 
   /**

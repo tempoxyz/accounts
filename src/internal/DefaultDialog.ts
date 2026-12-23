@@ -12,7 +12,7 @@ import {
   setup,
   waitFor,
 } from 'xstate'
-import { SupersededError } from '../Accounts.js'
+import { type Accounts, SupersededError } from '../Accounts.js'
 import type { Permissions } from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import type { dialog, Handoff } from '../plugins/dialog.js'
@@ -98,6 +98,8 @@ export function plugin(): Dialog {
   // Pre-load `signIn` and `signMessage` actors awaiting the dialog chunk, so a later call replaces
   // them and a sign-out or another user's sign-in cancels session-scoped sign-ins.
   const waiting = new Set<Pending>()
+  // The instance, once `extend` runs, whose `session.get` renews an expired session in `session`.
+  let instance: Accounts | undefined
 
   /** Consumes the handoff prepared for the synchronously-invoked loaded dialog action. */
   const takeHandoff = () => {
@@ -413,7 +415,29 @@ export function plugin(): Dialog {
         // dialog shows a Tempo ID session, not a `local` plugin's or a guest session beside it, as
         // the loaded plugin does.
         session: async () => {
-          const stored = await context.session.load()
+          // A call that starts while a callback inside an authorization runs, such as a plugin's
+          // `restore` hook, can run in that callback, which the renewal waits for. A call that
+          // starts before it cannot, so only such a call waits for the renewal.
+          const nested = context.session.delegating?.() === true
+          const live = await context.session.load({ expired: 'keep' })
+          if (live) return Session.tempoId(live) ? live : null
+          // An expired access key renews from the browser's Tempo ID session, as the loaded plugin
+          // renews it, so the page shows no sign-in. A renewal in progress holds the expired
+          // session in `renewing`, and `session.get` waits for it.
+          const expired = context.session.get() ?? context.session.renewing()
+          // Where `session.get` authorizes nothing, its `restore` hooks run outside an authorization,
+          // so a call in one would wait for itself, and the call renews nothing either.
+          const renews =
+            expired !== undefined &&
+            Session.tempoId(expired) &&
+            !nested &&
+            Api.reauthorizes(context.config)
+          const stored =
+            renews && instance
+              ? await instance.session
+                  .get({ reauthorize: true })
+                  .catch(() => context.session.load())
+              : await context.session.load()
           return stored && Session.tempoId(stored) ? stored : null
         },
         signIn: (async (parameters?: dialog.signIn.Parameters) => {
@@ -586,7 +610,8 @@ export function plugin(): Dialog {
     },
     // The loaded plugin adds no member, so its `extend` runs once the module loads, and this one
     // adds none either.
-    extend(instance, context) {
+    extend(accounts, context) {
+      instance = accounts
       // The instance can be created outside a browser, such as on a server that renders the page.
       if (!browser) return {}
 
@@ -604,7 +629,7 @@ export function plugin(): Dialog {
             // The loaded plugin reads the instance's session again after its read, such as at the
             // end of an authorization in progress, so an earlier read decides only the first step.
             loaded.extend?.(
-              instance,
+              accounts,
               read
                 ? {
                     ...context,

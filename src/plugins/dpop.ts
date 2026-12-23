@@ -31,8 +31,9 @@ const key = 'tempo-id:dpop'
  *
  * An entry that holds no DPoP key, such as one that a store serialized, is replaced by a new DPoP
  * key, and a session that the old one bound cannot refresh. Outside a browser, a `private` store, or a
- * `local` store that is `durable`, that refuses a `CryptoKey`, such as `Store.file` or
- * `Store.durableObject`, keeps the private key as a JWK instead, as it keeps the session's refresh token and access keys.
+ * `local` store that is `durable`, such as `Store.file` or `Store.durableObject`, keeps the private
+ * key as a JWK, as it keeps the session's refresh token and access keys. The first call writes it
+ * once.
  * Each later call imports it as non-extractable, so the next run of a CLI, or the next start of a
  * Durable Object, refreshes its session. A store of the process, such as `Store.memory`, keeps no
  * private key. A shared store, such as
@@ -98,28 +99,23 @@ export async function dpop(options: dpop.Options = {}) {
       if (restored === failed) return await Dpop.create()
       if (restored) return restored
 
-      // JSON has no form of a `CryptoKey`, so outside a browser a JSON store that keeps the DPoP
-      // key, such as `Store.file`, receives the JWK pair at once.
-      if (store.json && typeof indexedDB === 'undefined')
+      // Outside a browser, a store that keeps the DPoP key receives the JWK pair at once: JSON has
+      // no form of a `CryptoKey`, as in `Store.file`, and a Durable Object's storage refuses one.
+      // Only its user reads the file, and only the object reads its storage, so each keeps the
+      // private key beside the refresh token, and the next run, or the next start of the object,
+      // refreshes the tokens that the DPoP key bound. The factory thus generates one DPoP key, and
+      // writes it once.
+      if (keeps(store) && typeof indexedDB === 'undefined')
         return await exported(store)
 
+      // A shared store, such as a database, keeps no private key, since one read of it would then
+      // yield both the token and its proof. A store of the process, such as `Store.memory`, keeps no
+      // DPoP key across runs, so it keeps no private key either. A page keeps no private key in a
+      // form that a script can read. A refused write, such as on a full quota, leaves a DPoP key for
+      // the page only, so the app still loads.
       const created = await Dpop.create()
-      // A refused write, such as on a full quota, leaves a DPoP key for the page only, so the app
-      // still loads.
-      const saved = await store.setItem(key, created).then(
-        () => true,
-        () => false,
-      )
-      // Outside a browser, `Store.file` and `Store.durableObject` refuse a `CryptoKey`. Only its
-      // user reads the file, and only the object reads its storage, so each keeps the private key as
-      // a JWK, beside the refresh token, and the next run, or the next start of the object,
-      // refreshes the tokens that the DPoP key bound. A shared store, such as a database, keeps no
-      // private key, since one read of it would then yield both the token and its proof. A store of
-      // the process, such as `Store.memory`, keeps no DPoP key across runs, so it keeps no private
-      // key either. A page keeps no private key in a form that a script can read.
-      if (saved || !keeps(store) || typeof indexedDB !== 'undefined')
-        return created
-      return await exported(store)
+      await store.setItem(key, created).catch(() => undefined)
+      return created
     }
     // The lock's name is no entry of the store, so a store that locks each entry never waits for
     // the lock that its caller holds. The `lock` of a `private` store spans its processes, such as
