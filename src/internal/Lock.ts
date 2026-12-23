@@ -162,7 +162,8 @@ export function create(queues = new Map<string, Queue>()): create.ReturnType {
               lease < queue.longest
             )
               wakeWaiters(queue)
-            return turn.lease?.getSnapshot().status !== 'done'
+            // A release takes the call off the head of the queue, also for a call without a lease.
+            return queue.head === turn
           })
         }
         // A Worker's time is sampled per request. No waiter arms a timer beyond the full lease.

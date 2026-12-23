@@ -417,6 +417,26 @@ describe('create', () => {
     `)
   })
 
+  test('returns from a renewal whether a call without a lease still holds the lock', async () => {
+    const lock = Lock.create()
+    const renewals: boolean[] = []
+    const first = lock('key', async (_, renew) => {
+      renewals.push(renew(60_000), renew(0))
+      await second
+      renewals.push(renew(60_000))
+    })
+    const second = lock('key', () => Promise.resolve())
+    await first
+
+    expect(renewals).toMatchInlineSnapshot(`
+      [
+        true,
+        false,
+        false,
+      ]
+    `)
+  })
+
   test('rejects without a wait for a signal that already aborted', async () => {
     const lock = Lock.create()
     const controller = new AbortController()
