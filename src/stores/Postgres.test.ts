@@ -1701,10 +1701,13 @@ describe('Store.postgres', () => {
       Promise.resolve(performance.now() - start),
     )
 
-    // Tempo ID replays the tokens for 30 seconds, and a refresh sends the token again for 20.
-    expect({ replayed: waited < 20_000 }).toMatchInlineSnapshot(`
+    // Tempo ID replays the tokens for 30 seconds, of which the refresh needs some to send the token.
+    // A refresh in flight waits up to 25 seconds, and no other replica takes its lock until then.
+    expect({ replayed: waited < 28_500, waited: waited > 25_000 })
+      .toMatchInlineSnapshot(`
       {
         "replayed": true,
+        "waited": true,
       }
     `)
   }, 60_000)

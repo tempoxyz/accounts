@@ -36,8 +36,8 @@ class LockLostError extends Error {
  * `delete … returning`, so replicas that share the table take each value once. `update` writes only
  * if the row still holds the value it read, so replicas that share the table write the logout
  * index of a `sid` without losing each other's sessions, in a read and a write. `lock` holds a
- * row with a 15-second lease on the database's clock, and renews the lease each 5 seconds while the
- * hold runs, until the lease ends 120 seconds after the hold starts. So replicas that share the
+ * row with a 27-second lease on the database's clock, and renews the lease each 9 seconds while the
+ * hold runs, until the lease ends 117 seconds after the hold starts. So replicas that share the
  * table refresh a session's token once, also when the refresh outlasts the lease. The holds of a key
  * on the stores of one `client` and table wait in memory, so each sends one attempt, and only a hold
  * that waits for another replica sends one each 10 milliseconds. If an attempt gets no answer within
@@ -46,8 +46,8 @@ class LockLostError extends Error {
  * `lock` then runs `fn` again under a new hold, up to 3 holds in all, and then rejects with the
  * check's error. A refusal of a refresh token under a hold whose check passes is final while the
  * table holds the refresh's own record of the pending rotation, so the refresh sends no retry. A crashed
- * holder's lock expires within 15 seconds, and a hung holder's at about 120 seconds. If the holder
- * crashed after Tempo ID answered its refresh within 5 seconds, the next refresh thus still receives
+ * holder's lock expires within 27 seconds, and a hung holder's at about 117 seconds. If the holder
+ * crashed after Tempo ID answered its refresh within 9 seconds, the next refresh thus still receives
  * the new tokens, which Tempo ID returns again for 30 seconds. A slower answer renews the lease, so
  * the lock can outlast them. The instances on
  * one table hear each other's saved changes in memory through `connect`, also through another store
@@ -225,7 +225,7 @@ export function create(
     // Each renewal caps the lease at the deadline of the hold, and extends only a live lease, both
     // on the database's clock when the query runs. So a renewal that waits for a pooled connection
     // or a row lock neither passes the deadline nor revives an expired lease, and the lock of a
-    // hold that never settles expires at about 120 seconds.
+    // hold that never settles expires at about 117 seconds.
     const renewal = createActor(
       Redis.machines.renewal.provide({
         actions: {
@@ -456,11 +456,13 @@ export function create(
 
 /**
  * How long a hold of `lock` keeps the lock without a renewal, in milliseconds, unless it releases
- * it first. A holder renews it each third of the lease while its `fn` runs. The lease is shorter than
- * `replayWindow` in `Session.ts`, so a refresh that waited for the lock of a holder that crashed before
- * its first renewal still recovers the tokens of the holder's rotation.
+ * it first. A holder renews it each third of the lease while its `fn` runs. The lease is longer
+ * than `refreshTimeout` in `Api.ts`, so no other replica sends the token of a refresh in flight, also if
+ * each renewal fails. It is shorter than the 30 seconds in which a rotated token returns the same
+ * tokens, so a refresh that waited for the lock of a holder that crashed before its first renewal
+ * still recovers them.
  */
-const lease = 15_000
+const lease = 27_000
 
 /**
  * Milliseconds after the start of a hold past which no renewal extends its lease, so a hold whose
