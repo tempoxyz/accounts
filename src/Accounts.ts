@@ -61,7 +61,6 @@ import type * as React from './react/index.js'
 import * as Session from './Session.js'
 import * as SignIn from './internal/SignIn.js'
 import * as SignOut from './internal/SignOut.js'
-import * as SignOutListeners from './internal/SignOutListeners.js'
 import type { Store } from './Store.js'
 import type * as TempoAccount from './internal/TempoAccount.js'
 
@@ -2275,6 +2274,13 @@ export function create<
       () => undefined,
     )
   }
+  // A plugin adds one for a wait of its own, also where another plugin builds its actions and runs
+  // none of its hooks.
+  const signOutListeners = new Set<() => void>()
+  /** Runs the listeners of the instance's sign-outs, once one emptied the session. */
+  const runSignOutListeners = () => {
+    for (const listener of signOutListeners) listener()
+  }
   const session = InternalSession.create({
     chainId: chain.get,
     enabled,
@@ -2282,6 +2288,7 @@ export function create<
     guest: config.guest === true,
     loadChain: chain.load,
     name,
+    onEmptied: runSignOutListeners,
     onMoved: readMoved,
     async onSignIn(session) {
       for (const plugin of plugins)
@@ -2290,7 +2297,7 @@ export function create<
     async onSignOut() {
       // The preloaded payment frame shows the payment of the session that loaded it.
       discardPay()
-      SignOutListeners.run(context.config)
+      runSignOutListeners()
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     },
     onUnanswered(error) {
@@ -2522,6 +2529,12 @@ export function create<
         return loaded
       },
       name,
+      onSignOut(listener) {
+        signOutListeners.add(listener)
+        return () => {
+          signOutListeners.delete(listener)
+        }
+      },
       reads: session.reads,
       recover: (options) => recover(options),
       // A refresh after a refusal joins a refresh in progress, and `session.accessToken` joins it,
@@ -4696,11 +4709,6 @@ export function create<
           await plugin.hooks?.beforeSignOut?.(context)
       })()
       before.catch(() => undefined)
-      // The listeners run once the session empties, before the revocation's answer, also when a hook
-      // or the sign-out rejects. The wait starts after the session's sign-out does, and never rejects.
-      void Promise.resolve()
-        .then(() => session.emptied())
-        .then(() => SignOutListeners.run(context.config))
       // The hooks settle before `signOut` settles, also when the session's sign-out rejects. A call
       // that joins a sign-out in progress receives the sign-in page of its logout.
       // The function catches a synchronous throw too, so the hooks settle before it rejects.

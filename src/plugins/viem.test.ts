@@ -531,7 +531,7 @@ describe('viem', () => {
     `)
   })
 
-  test('rejects a retry with SignedOutError at a sign-out while its device grant waits for the approval, before the revocation has an answer, also beside a plugin whose hook rejects, and for a client that another plugin builds', async () => {
+  test('rejects a retry with SignedOutError at a sign-out while its device grant waits for the approval, before the revocation has an answer, also beside a plugin whose hook rejects, for a client that another plugin builds, and while a sign-out with `everywhere` waits for the first', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const
     const revocations: Http.ServerResponse[] = []
     const tempoId = Http.createServer((request, response) => {
@@ -557,6 +557,8 @@ describe('viem', () => {
         }
         if (request.url === '/oauth2/revoke') {
           revocations.push(response)
+          // Only the first revocation stays without an answer. A later sign-out sends it again.
+          if (revocations.length > 1) response.destroy()
           return
         }
         response.writeHead(404)
@@ -586,10 +588,14 @@ describe('viem', () => {
     })
 
     /** Signs out of an instance with `plugins` while its transfer waits for the approval. */
-    async function interrupt(plugins: readonly Plugin.Option[]) {
+    async function interrupt(
+      plugins: readonly Plugin.Option[],
+      options: { clientId?: string; everywhere?: boolean } = {},
+    ) {
+      const { clientId = 'cli:acme-example', everywhere = false } = options
       const store = Store.memory()
       await store.setItem(
-        `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`,
+        `tempo-id:session:${JSON.stringify([url, clientId, 42431])}`,
         {
           state: {
             session: Session.from({
@@ -610,7 +616,7 @@ describe('viem', () => {
       const codes: string[] = []
       const accounts = Accounts.create({
         chain: 42431,
-        clientId: 'cli:acme-example',
+        clientId,
         plugins: [
           device({ onCode: (code) => void codes.push(code.userCode) }),
           ...plugins,
@@ -633,9 +639,13 @@ describe('viem', () => {
       await expect.poll(() => codes, { timeout: 5_000 }).toEqual(['ABCD-EFGH'])
       revocations.length = 0
       const signedOut = accounts.signOut().catch((reason: unknown) => reason)
+      const later = everywhere
+        ? accounts.signOut({ everywhere }).catch((reason: unknown) => reason)
+        : undefined
       const transaction = await sent
       await expect.poll(() => revocations.length).toBe(1)
       revocations[0]!.destroy()
+      await later
 
       return { signOut: await signedOut, transaction }
     }
@@ -665,6 +675,10 @@ describe('viem', () => {
         }),
         viem({ transport }),
       ]),
+      waiting: await interrupt([viem({ transport })], {
+        clientId: 'example',
+        everywhere: true,
+      }),
     }).toMatchInlineSnapshot(`
       {
         "default": {
@@ -679,9 +693,13 @@ describe('viem', () => {
           "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
           "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
         },
+        "waiting": {
+          "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+          "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        },
       }
     `)
-  })
+  }, 20_000)
 
   test('starts the device funding retry with the reverted required balance when the RPC balance read fails', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const

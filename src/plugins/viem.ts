@@ -63,7 +63,6 @@ import * as InternalSession from '../internal/Session.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as GuestKey from '../internal/GuestKey.js'
 import * as SignIn from '../internal/SignIn.js'
-import * as SignOutListeners from '../internal/SignOutListeners.js'
 import type { Payment } from '../internal/Payment.js'
 import * as ViemSettings from '../internal/ViemSettings.js'
 import * as Retry from '../internal/viem/Retry.js'
@@ -2724,9 +2723,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           leave()
         }
         actor.send({ type: 'call.join' })
-        const unlisten = state
-          ? SignOutListeners.listen(config, end)
-          : undefined
+        const unlisten = state ? context.session.onSignOut(end) : undefined
         signal?.addEventListener('abort', leave, { once: true })
         try {
           const snapshot = await Promise.race([

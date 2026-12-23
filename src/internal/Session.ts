@@ -356,6 +356,7 @@ export function create(options: create.Options): create.ReturnType {
     enabled,
     loadChain,
     name,
+    onEmptied,
     onMoved,
     onSignIn,
     onSignOut,
@@ -3654,6 +3655,7 @@ export function create(options: create.Options): create.ReturnType {
       deferredSuccessors.size > 0 ? new Set(rotated.keys()) : undefined
     rotated.clear()
     const emptied = settle(writes?.flush())
+    onEmptied?.()
 
     // The revocation waits for the lock that a refresh holds, so it revokes the refresh token that
     // is current, never one that a refresh rotated. A refresh in another tab can save its rotated
@@ -4118,6 +4120,11 @@ export declare namespace create {
     loadChain?: (() => Promise<void>) | undefined
     /** The key of the saved session in `store`. */
     name: string
+    /**
+     * Runs once a sign-out of this instance empties the session, before its revocation, also while a
+     * later sign-out waits for this one.
+     */
+    onEmptied?: (() => void) | undefined
     /**
      * Runs after a change sets a session without an access key that a switch overtook, whose
      * account the change dropped, so the instance reads the account on its chain.
