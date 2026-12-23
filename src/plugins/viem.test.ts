@@ -1164,20 +1164,8 @@ describe('viem', () => {
     )
   })
 
-  test('raises the limit of a short-lived access key for at most 10 minutes, not the default day, at the retry of a spent limit', async () => {
-    const store = Store.memory()
-    const owner = Secp256k1.randomPrivateKey()
-    const token = Tokens.ousd(4217).address
-    // The sign-in requested an access key of 2 minutes, of which 1 minute is left.
-    const accessKey = {
-      ...createAccessKey({
-        chainId: 4217,
-        expiry: 60,
-        limits: [{ limit: 10_000_000n, token }],
-        owner,
-      }),
-      lifetime: 120,
-    }
+  test('requests a new access key at a retry for the old lifetime or expiry, and for at least the time that the approval and the deposit can take', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
     const requested: (number | undefined)[] = []
     const tempoId = Http.createServer((request, response) => {
       let body = ''
@@ -1200,71 +1188,147 @@ describe('viem', () => {
     )
     const url =
       'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
-    await store.setItem(
-      'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 4217]),
-      {
-        state: {
-          session: Session.from({
-            accessKey,
-            accessToken: 'access-token',
-            expiresAt: Date.now() + 60 * 60 * 1000,
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
-      },
-    )
-    const accounts = Accounts.create({
-      chain: 4217,
-      clientId: 'cli:acme-example',
-      plugins: [
-        device({ onCode: () => {} }),
-        viem({
-          // The node refuses each transaction for the access key's spent limit.
-          transport: custom({
-            request(args) {
-              if (args.method === 'eth_chainId')
-                return Promise.resolve('0x1079')
-              return Promise.reject(
-                Object.assign(
-                  new Error(
-                    'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
-                  ),
-                  { code: 3, data: '0x8a9e71ea' },
-                ),
-              )
-            },
-          }),
+    const refusals = {
+      balance: Object.assign(new Error('execution reverted'), {
+        code: 3,
+        data: encodeErrorResult({
+          abi: Abis.tip20,
+          args: [1_000_000n, 3_000_000n, token],
+          errorName: 'InsufficientBalance',
         }),
-      ],
-      store,
-      url,
-    })
-    await accounts.session.get()
-
-    const before = Math.floor(Date.now() / 1000)
-    await accounts
-      .pay({
-        amount: '20',
-        to: '0x000000000000000000000000000000000000dEaD',
-        token: 'ousd',
-      })
-      .catch(() => undefined)
-    const after = Math.floor(Date.now() / 1000)
-
-    // The new access key lives at most 10 minutes, the time that the approval can take.
-    expect(
-      requested.map((expiry) =>
-        expiry === undefined
-          ? 'none'
-          : expiry >= before + 600 && expiry <= after + 600
-            ? 'now + 10 minutes'
-            : expiry - before,
+      }),
+      limit: Object.assign(
+        new Error(
+          'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+        ),
+        { code: 3, data: '0x8a9e71ea' },
       ),
-    ).toMatchInlineSnapshot(`
-      [
-        "now + 10 minutes",
-      ]
+    }
+
+    /** Returns the minutes until the expiry that the retry requests for an access key. */
+    async function minutes(options: {
+      /** The seconds until the old access key's expiry. */
+      expiry: number
+      lifetime: number
+      refusal: keyof typeof refusals
+    }) {
+      const { expiry, lifetime, refusal } = options
+      requested.length = 0
+      const store = Store.memory()
+      await store.setItem(
+        'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
+        {
+          state: {
+            session: Session.from({
+              accessKey: {
+                ...createAccessKey({
+                  chainId: 42431,
+                  expiry,
+                  limits: [{ limit: 10_000_000n, token }],
+                  owner: Secp256k1.randomPrivateKey(),
+                }),
+                lifetime,
+              },
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: () => {} }),
+          viem({
+            transport: custom(
+              {
+                request(args: { method: string }) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0xa5bf')
+                  if (args.method === 'eth_call')
+                    return Promise.reject(new Error('rpc unavailable'))
+                  return Promise.reject(refusals[refusal])
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store,
+        url,
+      })
+      await accounts.session.get()
+      const now = Date.now() / 1000
+      await accounts.viem
+        .sendTransactionSync({
+          ...Actions.token.transfer.call({
+            amount: 3_000_000n,
+            to: '0x00000000000000000000000000000000000000b0',
+            token,
+          }),
+          feeToken: token,
+        })
+        .catch(() => undefined)
+      return requested.map((value) =>
+        value === undefined ? 'none' : Math.round((value - now) / 60),
+      )
+    }
+
+    expect({
+      'deposit, 15 minutes left': await minutes({
+        expiry: 15 * 60,
+        lifetime: 2 * 60 * 60,
+        refusal: 'balance',
+      }),
+      'deposit, 25 minutes left': await minutes({
+        expiry: 25 * 60,
+        lifetime: 2 * 60 * 60,
+        refusal: 'balance',
+      }),
+      'deposit, lifetime of 2 minutes': await minutes({
+        expiry: 60,
+        lifetime: 120,
+        refusal: 'balance',
+      }),
+      'limit, 15 minutes left': await minutes({
+        expiry: 15 * 60,
+        lifetime: 2 * 60 * 60,
+        refusal: 'limit',
+      }),
+      'limit, lifetime of 2 minutes': await minutes({
+        expiry: 60,
+        lifetime: 120,
+        refusal: 'limit',
+      }),
+      'limit, lifetime that ended before the response': await minutes({
+        expiry: 60,
+        lifetime: -5,
+        refusal: 'limit',
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "deposit, 15 minutes left": [
+          120,
+        ],
+        "deposit, 25 minutes left": [
+          25,
+        ],
+        "deposit, lifetime of 2 minutes": [
+          21,
+        ],
+        "limit, 15 minutes left": [
+          15,
+        ],
+        "limit, lifetime of 2 minutes": [
+          11,
+        ],
+        "limit, lifetime that ended before the response": [
+          11,
+        ],
+      }
     `)
   })
 
