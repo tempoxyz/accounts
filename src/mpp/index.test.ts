@@ -2671,6 +2671,7 @@ describe('mpp', () => {
           "requests": [
             "fill",
             "paid call",
+            "getKey",
             "receipt",
             "getRemainingLimitWithPeriod",
           ],
@@ -2725,6 +2726,7 @@ describe('mpp', () => {
         "requests": [
           "fill",
           "paid call",
+          "getKey",
         ],
       }
     `)
@@ -7451,6 +7453,99 @@ describe('mpp', () => {
     `)
   })
 
+  test.each(['error', 'result'] as const)(
+    'calls an MCP tool once more without the key authorization once another transaction registered its access key, after a failure as its %s',
+    async (tool) => {
+      const { credentials, status } = await registration({ other: true, tool })
+
+      expect({ credentials, status }).toMatchInlineSnapshot(`
+        {
+          "credentials": [
+            true,
+            false,
+          ],
+          "status": 200,
+        }
+      `)
+    },
+  )
+
+  test.each(['error', 'result'] as const)(
+    'calls an MCP tool once for a charge whose own transaction registered its access key, after a failure as its %s',
+    async (tool) => {
+      const { credentials, status } = await registration({ other: false, tool })
+
+      expect({ credentials, status }).toMatchInlineSnapshot(`
+        {
+          "credentials": [
+            true,
+          ],
+          "status": 500,
+        }
+      `)
+    },
+  )
+
+  test.each(['error', 'result'] as const)(
+    'calls an MCP tool once and rejects with Accounts.SignedOutError once another user signs in during the log read, after a failure as its %s',
+    async (tool) => {
+      const { calls, status } = await registration({
+        during: 'sign-in',
+        other: true,
+        tool,
+      })
+
+      expect({ calls, status }).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "unpaid",
+            "paid",
+          ],
+          "status": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        }
+      `)
+    },
+  )
+
+  test.each(['error', 'result'] as const)(
+    "calls an MCP tool once and rejects with the abort's reason once the call's signal aborts during the log read, after a failure as its %s",
+    async (tool) => {
+      const { calls, status } = await registration({
+        during: 'abort',
+        other: true,
+        tool,
+      })
+
+      expect({ calls, status }).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "unpaid",
+            "paid",
+          ],
+          "status": [Error: The user left the page.],
+        }
+      `)
+    },
+  )
+
+  test("calls an MCP tool once for a call that holds the app's own credential, once another transaction registered its access key", async () => {
+    const { calls, status } = await registration({
+      other: true,
+      own: true,
+      tool: 'result',
+    })
+
+    expect({ calls, status }).toMatchInlineSnapshot(`
+      {
+        "calls": [
+          "unpaid",
+          "paid",
+        ],
+        "status": 500,
+      }
+    `)
+  })
+
   test("returns the endpoint's failure once the node answers a registration log whose transaction hash is no string", async () => {
     const result = await registration({ malformed: true, other: true })
 
@@ -8181,14 +8276,24 @@ async function collision(options: {
  * 500 to its first credential. The chain registers the access key through the first credential's
  * transaction, or with `options.other` through another transaction before it, which refuses the
  * first credential's. The node finds no receipt of any transaction. Its log read takes the range
- * that the request names, up to its latest block where the request names none.
+ * that the request names, up to its latest block where the request names none. With `options.tool`,
+ * one call of an MCP tool of the endpoint replaces the `fetch`.
  */
 async function registration(options: {
+  /**
+   * What happens during the log read: an abort of the tool call, after which the node never answers,
+   * or a sign-in of another user on the store of the payer's instance.
+   */
+  during?: 'abort' | 'sign-in' | undefined
   /** Whether the height read reaches a node behind the block of the registration. */
   lag?: boolean | undefined
   /** Whether each registration log names a number as its transaction hash. */
   malformed?: boolean | undefined
   other: boolean
+  /** Whether the `_meta` of the tool call holds a credential of the app. */
+  own?: boolean | undefined
+  /** How the MCP tool answers a failure of the endpoint. Absent, the payer sends a `fetch`. */
+  tool?: 'error' | 'result' | undefined
 }) {
   const token = '0x20c0000000000000000000000000000000000000'
   const owner = Secp256k1.randomPrivateKey()
@@ -8209,9 +8314,13 @@ async function registration(options: {
     fromBlock?: string | undefined
     toBlock?: string | undefined
   }[] = []
+  const controller = new AbortController()
+  // Processes share the store, without messages between them.
+  const store = Store.from({ ...Store.memory(), local: false })
+  if (options.during === 'sign-in')
+    await store.setItem(name, { state: { session: fixed }, version: 0 })
   const transport = custom(
     {
-      // oxlint-disable-next-line typescript/require-await
       async request(args: { method: string; params?: unknown }) {
         const [first] = (args.params ?? []) as [Record<string, unknown>]
         if (args.method === 'eth_chainId') return '0xa5bf'
@@ -8250,6 +8359,15 @@ async function registration(options: {
             toBlock?: Hex.Hex | undefined
           }
           ranges.push({ fromBlock, toBlock })
+          if (options.during === 'abort') {
+            controller.abort(new Error('The user left the page.'))
+            return new Promise(() => undefined)
+          }
+          if (options.during === 'sign-in')
+            await store.setItem(name, {
+              state: { session: session({ expiry: 3600 }) },
+              version: 0,
+            })
           // The node caps a log read at 1,000 blocks, as many providers do.
           if (BigInt(toBlock ?? head) - BigInt(fromBlock ?? 0) + 1n > 1_000n)
             throw new Error('The range exceeds 1,000 blocks.')
@@ -8317,11 +8435,69 @@ async function registration(options: {
     chain: 42431,
     clientId: 'https://app.example.com',
     plugins: [viem({ transport }), mpp({ fetch })],
+    store,
     url: 'http://127.0.0.1:9',
   })
 
-  const response = await accounts
-    .mpp({ session: fixed })
+  // Whether each call that the tool received holds a credential of the payer.
+  const calls: ('paid' | 'unpaid')[] = []
+  const payer = accounts.mpp(
+    options.during === 'sign-in' ? {} : { session: fixed },
+  )
+  if (options.tool) {
+    // The tool relays each call to the endpoint, with the credential of `_meta` in its header.
+    const client = {
+      async callTool(params: { _meta?: Record<string, unknown> | undefined }) {
+        const credential = params._meta?.['org.paymentauth/credential'] as
+          | Credential.Credential
+          | undefined
+        // The server takes no credential of the app, so it charges the call.
+        const paid = !!credential && credential.challenge.id !== 'own'
+        calls.push(paid ? 'paid' : 'unpaid')
+        const response = await fetch('http://mpp.test/paid', {
+          headers: paid
+            ? { Authorization: Credential.serialize(credential) }
+            : {},
+        })
+        if (response.status === 402)
+          throw Object.assign(new Error('Payment Required'), {
+            code: -32042,
+            data: { challenges: [Challenge.fromResponse(response)] },
+          })
+        const text = await response.text()
+        if (!response.ok && options.tool === 'error')
+          throw Object.assign(new Error(text), { code: -32603 })
+        return {
+          content: [{ text, type: 'text' as const }],
+          isError: !response.ok,
+        }
+      },
+    }
+    const status = await payer
+      .mcp(client)
+      .callTool(
+        {
+          ...(options.own
+            ? {
+                _meta: {
+                  'org.paymentauth/credential': { challenge: { id: 'own' } },
+                },
+              }
+            : {}),
+          arguments: {},
+          name: 'fortune',
+        },
+        undefined,
+        { signal: controller.signal },
+      )
+      .then(
+        (result) => (result.isError ? 500 : 200),
+        (error: { code?: number | undefined }) =>
+          error.code === -32603 ? 500 : error,
+      )
+    return { calls, credentials, ranges, status }
+  }
+  const response = await payer
     .fetch('http://mpp.test/paid')
     .catch((error: unknown) => error)
 
