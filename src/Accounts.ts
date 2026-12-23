@@ -52,6 +52,7 @@ import type * as KeySet from './internal/KeySet.js'
 import type * as Payment from './internal/Payment.js'
 import * as PaymentFields from './internal/PaymentFields.js'
 import * as PopupWindow from './internal/PopupWindow.js'
+import * as Presence from './internal/Presence.js'
 import * as ViemSettings from './internal/ViemSettings.js'
 import type { Permissions } from './Permissions.js'
 import * as Plugin from './Plugin.js'
@@ -756,12 +757,18 @@ export type Accounts<
        *   page, the read sends the session cookie instead.
        * @throws {SignedOutError} Outside a page, when the session ends during the refresh, such as
        *   at a sign-out in another context. `cause` holds the read's refusal.
+       * @throws {RequestError} With `rejected` and status 400, when the client ID names a third-party
+       *   app, such as an origin. Tempo ID returns the account only to a first-party app, so the call
+       *   sends no account read. Sign in with an access key on the chain, and read
+       *   `session.accessKey.account`.
        * @throws {RequestError} When Tempo ID refuses the session's access token, and the refresh
        *   after it fails without an end of the session, with the refresh's error, as
        *   `session.refresh` throws it, such as `server_error` with status 0 for a refresh without
        *   a response.
        * @throws {RequestError} With `server_error` and status 0, when the read receives no
        *   response, such as offline. `cause` holds the platform's error. Read the account again.
+       * @throws {RequestError} With `server_error` and the HTTP response status, when the response
+       *   holds no list of accounts, such as a page of a proxy at `url`. Check `url`.
        * @throws {RequestError} When Tempo ID refuses the read, with one of these `reason` values,
        *   which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
        *   - `session_required`: The read sends the session cookie, and the browser holds no Tempo
@@ -1048,6 +1055,8 @@ export type Accounts<
        *   `session.refresh` throws it.
        * @throws {RequestError} With `server_error` and status 0, when the read receives no
        *   response, such as offline. `cause` holds the platform's error. Read the connection again.
+       * @throws {RequestError} With `server_error` and the HTTP response status, when the response
+       *   holds no list of access keys, such as a page of a proxy at `url`. Check `url`.
        *
        * @example
        * ```ts
@@ -2247,6 +2256,42 @@ export function create<
       throw error
     }))
 
+  /**
+   * Starts the check of the browser's Tempo ID session for an authorization that sends one, beside
+   * the load of `Core`, so the check waits for no chunk. Returns `undefined` where the authorization
+   * sends none, or can refuse before any request.
+   */
+  function checkBeside(
+    parameters: Pick<Core.authorize.Parameters, 'check' | 'hint'>,
+    held: Session.Any | undefined,
+  ) {
+    // An authorization with a held session sends no check by default, and returns that session
+    // where it is for a resource. A renewal can refuse for its access key.
+    if (held ?? context.session.renewing()) return undefined
+    if (parameters.check === false) return undefined
+    // Tempo ID refuses the headless authorization of a third-party app, and `Core` refuses the one
+    // of an instance with a resource, also with an empty entry, so it counts each entry.
+    const { resource = [], store } = config
+    if (ClientId.thirdParty(config.clientId)) return undefined
+    if (typeof resource === 'string' || resource.length > 0) return undefined
+    // A page's store with `json` holds no generated access key, so `Core` can refuse the call.
+    if (store?.json && typeof indexedDB !== 'undefined') return undefined
+    const auth = Api.grantConfig(config)
+    // The hint cookies replace the check, unless the call names `check`.
+    const presence =
+      parameters.check === undefined
+        ? Presence.read(auth, { hint: parameters.hint })
+        : undefined
+    // A page with handoff states sends the authorization alone.
+    if (presence || Object.keys(Login.header(auth.url)).length > 0)
+      return undefined
+    const signedIn = Presence.check(auth)
+    // The authorization reads the result once `Core` loads. A failed load reads none, so the
+    // rejection is handled here too.
+    void signedIn.catch(() => undefined)
+    return { signedIn, url: auth.url }
+  }
+
   let accountActions: Promise<typeof import('./actions/account.js')> | undefined
   let loadedAccountActions: typeof import('./actions/account.js') | undefined
   /** Loads `actions/account` on demand. */
@@ -2568,6 +2613,7 @@ export function create<
       status: session.status,
       stored: session.stored,
       unmark: session.unmark,
+      unread: session.unread,
     },
   }
 
@@ -2610,7 +2656,8 @@ export function create<
    * browser knows whether the `Lax` cookie reaches Tempo ID from it. A cross-origin page then sends one
    * CORS preflight. A DPoP token that the instance's key does not bind, such as in a worker that
    * shares the page's session without its DPoP key, leaves the read to the cookie, as does a page whose
-   * session holds no live access token. Returns `undefined` then, and on a page without a session.
+   * session holds no live access token. Returns `undefined` then, on a page without a session, and
+   * for the session of a third-party client ID, whose read sends no request.
    * Outside a page, an instance without a session throws `SignedOutError` after one load of the
    * session, and sends no account read. The load revokes an expired session's refresh token.
    */
@@ -2629,6 +2676,8 @@ export function create<
     // reaches it.
     if (Session.guest(current)) throw new GuestSessionError()
     if (Session.local(current)) throw new LocalSessionError()
+    // Tempo ID refuses the read of a third-party app with any token, so the call refreshes none.
+    if (ClientId.thirdParty(config.clientId)) return undefined
     if (
       page !== undefined &&
       Api.unbound(config, { accessToken: current.accessToken })
@@ -3293,14 +3342,16 @@ export function create<
         // `session.status` observe it at once.
         session.authorize(
           async () => {
-            await context.session.load()
+            const held = await context.session.load()
             const change = context.session.change({ restore: true })
+            const checked = checkBeside(parameters ?? {}, held)
             const Core = await loadCore().catch((error: unknown) =>
               Api.unloaded(error, { noun: 'authorization' }),
             )
             const result = await Core.runAuthorize(context, {
               ...parameters,
               change,
+              checked,
               renew: accessKey_option === undefined && merged.account !== false,
             })
             if (result instanceof RequestError) throw result
@@ -4222,11 +4273,15 @@ export function create<
                 typeof reauthorize === 'object' ? reauthorize : {}
               return async () => {
                 const change = context.session.change({ restore: true })
+                const checked = checkBeside(
+                  authorizeParameters,
+                  context.session.get(),
+                )
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'authorization' }),
                 )
-                // A sign-out or sign-in while `Core` loaded overtakes the restore before any
-                // request, without erasing the sign-out mark.
+                // A sign-out or sign-in while `Core` loaded overtakes the restore before the
+                // authorization's request, without erasing the sign-out mark.
                 if (change.overtaken()) {
                   if (await session.signedOut()) return undefined
                   await change.check()
@@ -4239,6 +4294,7 @@ export function create<
                   passkey: 'skip',
                   ...authorizeParameters,
                   change,
+                  checked,
                   keep,
                   restore: true,
                   renew:

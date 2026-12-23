@@ -16,7 +16,13 @@
  * ```
  * @module
  */
-import { Challenge, Credential, Expires, Receipt } from 'mppx'
+import {
+  Challenge,
+  Credential,
+  Expires,
+  Mcp as PaymentMcp,
+  Receipt,
+} from 'mppx'
 import { Mppx, Transport as MppxTransport, tempo } from 'mppx/client'
 import * as TempoId from 'mppx/extensions/identity/tempo'
 import { McpClient } from 'mppx/mcp/client'
@@ -50,10 +56,12 @@ import * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
 import * as FeeAllowance from '../internal/FeeAllowance.js'
 import * as Charge from '../internal/mpp/Charge.js'
+import * as Init from '../internal/mpp/Init.js'
 import * as Payer from '../internal/mpp/Payer.js'
 import * as PaymentSession from '../internal/mpp/PaymentSession.js'
 import * as SessionManager from '../internal/mpp/SessionManager.js'
 import { attach, settings } from '../internal/ViemSettings.js'
+import * as Signal from '../internal/Signal.js'
 import * as Retry from '../internal/viem/Retry.js'
 import * as Token from '../internal/viem/Token.js'
 import * as Accounts from '../Accounts.js'
@@ -107,10 +115,10 @@ export declare namespace BalanceError {
 
 /**
  * A challenge names another chain than the payer's, so the payer signs nothing and no dialog opens:
- * a session or subscription challenge on another chain, or a 402 response whose every Tempo charge is on
- * another chain. The payer's chain is the chain of the session's access key, or the instance's
+ * a session or subscription challenge on another chain, or a 402 response or MCP tool whose every Tempo
+ * charge is on another chain. The payer's chain is the chain of the session's access key, or the instance's
  * chain for a named `account`. Without a chain, charge and subscription challenges name Tempo
- * testnet; session challenges use the payer chain.
+ * testnet. Session challenges and the charges of an MCP tool use the payer chain.
  */
 export class ChainError extends Error {
   override readonly name = 'mpp.ChainError'
@@ -625,7 +633,7 @@ export function mpp(options: mpp.Options = {}) {
               const { signal } = request!
               // An abort during the read of the response starts no refresh, and the caller gets
               // the response, as from the hook of mppx.
-              const refused = await Retry.abortable(
+              const refused = await Signal.abortable(
                 Api.refusesToken(response),
                 { signal },
               ).catch(() => false)
@@ -634,7 +642,7 @@ export function mpp(options: mpp.Options = {}) {
               // the refresh never rotates the refresh token of a later session, such as of a
               // sign-in of another user.
               if (context.session.get()?.accessToken === refusedToken) {
-                const recovered = await Retry.abortable(
+                const recovered = await Signal.abortable(
                   context.session
                     .recover({ last: true, refusedToken, requestedAt })
                     .then(
@@ -657,7 +665,7 @@ export function mpp(options: mpp.Options = {}) {
                 return response
               if (signal.aborted) {
                 response.body?.cancel().catch(() => {})
-                throw Retry.aborted(signal)
+                throw Signal.aborted(signal)
               }
               adoptionResent.add(request!)
               response.body?.cancel().catch(() => {})
@@ -1061,9 +1069,9 @@ export function mpp(options: mpp.Options = {}) {
         // refresh, as `session.fetch` does. The refresh continues for other calls. An aborted
         // signal starts no read, whose rejection no caller would handle.
         const read = async (signal?: AbortSignal) => {
-          if (signal?.aborted) throw Retry.aborted(signal)
+          if (signal?.aborted) throw Signal.aborted(signal)
           if (ended()) throw new Accounts.SignedOutError()
-          const accessToken = await Retry.abortable(
+          const accessToken = await Signal.abortable(
             instance.session.accessToken(),
             { signal },
           )
@@ -1109,7 +1117,7 @@ export function mpp(options: mpp.Options = {}) {
                 // read. An aborted request goes out in no case. It rejects with the abort's reason
                 // and cancels its body, as `fetch` does, so a streamed body releases its source.
                 if (request.signal.aborted) {
-                  const reason = Retry.aborted(request.signal)
+                  const reason = Signal.aborted(request.signal)
                   request.body?.cancel(reason).catch(() => {})
                   throw reason
                 }
@@ -1177,12 +1185,12 @@ export function mpp(options: mpp.Options = {}) {
               nonces.set(new URL(request.url).origin, nonce)
               // The wrapper sent this request again with a nonce already.
               if (nonceResent.has(request)) return undefined
-              if (request.signal.aborted) throw Retry.aborted(request.signal)
+              if (request.signal.aborted) throw Signal.aborted(request.signal)
               return {}
             }
             // An abort during the read of the response starts no refresh. The hook reads a copy, so
             // it returns no decision, and the caller gets the response and its body, as from fetch.
-            const refused = await Retry.abortable(Api.refusesToken(response), {
+            const refused = await Signal.abortable(Api.refusesToken(response), {
               signal: request.signal,
             }).catch(() => false)
             if (!refused) return undefined
@@ -1201,7 +1209,7 @@ export function mpp(options: mpp.Options = {}) {
             // refresh token no more. The wrapper refreshes once more at a refusal of those tokens.
             if (started.accessToken === sent) {
               const requestedAt = requested.get(request)
-              const recovery = await Retry.abortable(
+              const recovery = await Signal.abortable(
                 (requestedAt === undefined
                   ? instance.session
                       .refresh()
@@ -1220,7 +1228,7 @@ export function mpp(options: mpp.Options = {}) {
             if (!latest.accessToken || latest.accessToken === sent)
               return undefined
             // An aborted request does not go again.
-            if (request.signal.aborted) throw Retry.aborted(request.signal)
+            if (request.signal.aborted) throw Signal.aborted(request.signal)
             return {}
           },
         } satisfies ReturnType<typeof TempoId.Client.prover>
@@ -1325,7 +1333,7 @@ export function mpp(options: mpp.Options = {}) {
             turn: registrations.turn,
             verify: async (options) => {
               if (reads)
-                await Retry.abortable(
+                await Signal.abortable(
                   context.session.reload().catch(() => undefined),
                   { signal: options.signal },
                 )
@@ -1440,7 +1448,7 @@ export function mpp(options: mpp.Options = {}) {
             if (error instanceof Accounts.SignedOutError) throw error
           }
           if (reads)
-            await Retry.abortable(
+            await Signal.abortable(
               context.session.reload().catch(() => undefined),
               { signal: options.signal },
             )
@@ -1653,14 +1661,14 @@ export function mpp(options: mpp.Options = {}) {
        */
       async function load(options: { signal?: AbortSignal | undefined } = {}) {
         const { signal } = options
-        if (signal?.aborted) throw Retry.aborted(signal)
+        if (signal?.aborted) throw Signal.aborted(signal)
         // Other calls share the first read. An abort ends only this request's wait.
-        const empty = await Retry.abortable(PaymentSession.empty(context), {
+        const empty = await Signal.abortable(PaymentSession.empty(context), {
           signal,
         })
         if (empty || context.session.get()) return
         if (messaged(instance.config.store)) return
-        await Retry.abortable(
+        await Signal.abortable(
           context.session.reload({ hooks: true }).catch(() => undefined),
           { signal: options.signal },
         )
@@ -1675,7 +1683,7 @@ export function mpp(options: mpp.Options = {}) {
           fetch: async (input, request) => {
             // The request sends, and decides whether it can send again, from one read of its
             // `init`, so a getter that answers another body later decides nothing.
-            const init = request && membersOf(request)
+            const init = request && Init.membersOf(request)
             if (!overrides.session && !overrides.account)
               await load({ signal: SessionManager.signalOf(input, init) })
             // A fixed session signs for a backend, which shows no screen.
@@ -1919,11 +1927,11 @@ export function mpp(options: mpp.Options = {}) {
           // A call that aborts still spends the exemption, so the next call reads the store.
           const exempt = fresh
           fresh = false
-          if (signal?.aborted) throw Retry.aborted(signal)
+          if (signal?.aborted) throw Signal.aborted(signal)
           check()
           if (messaged(instance.config.store)) return
           if (exempt) return
-          await Retry.abortable(
+          await Signal.abortable(
             context.session.reload().catch(() => undefined),
             { signal },
           )
@@ -2434,11 +2442,16 @@ export declare namespace mpp {
      * for no new access key, and shows no deposit page, so `retry` does not apply.
      *
      * Another instance on the same `store` can register the access key during a charge, so the chain
-     * refuses the charge for good. The caller then sends the failed call once more.
+     * refuses the charge for good. The caller then checks the session again and sends the failed call
+     * once more. A server that runs the tool before the chain includes the charge can run it twice.
+     * A call whose `_meta` already holds a credential sends no second time.
      *
      * @throws {Accounts.SignedOutError} As for `fetch`.
      * @throws {Accounts.AccessKeyRequiredError} As for `fetch`.
-     * @throws {LimitError} As for `fetch`.
+     * @throws {ChainError} For a tool whose every Tempo charge names another chain, before the access
+     *   key signs.
+     * @throws {LimitError} As for `fetch`, also for a failed paid call whose charge reverted since a
+     *   concurrent charge spent the access key's limit.
      * @throws {MaxAmountError} For a charge that costs more than `maxAmount`.
      * @throws {MaxAmountInvalidError} For a `maxAmount` that is no decimal amount of 0 or more.
      * @throws {MaxAmountPrecisionError} For a `maxAmount` of more than 6 decimals.
@@ -3247,7 +3260,7 @@ function create(options: {
     const { challenge, signal } = options
     const signing = checked(account, {
       check: () => {
-        if (signal?.aborted) throw Retry.aborted(signal)
+        if (signal?.aborted) throw Signal.aborted(signal)
         if (challenge.expires) Expires.assert(challenge.expires, challenge.id)
       },
     })
@@ -3291,7 +3304,7 @@ function create(options: {
         return { ...operation }
       })()
       // A hook can wait on the user, such as for a confirmation, so an abort rejects at once.
-      await Retry.abortable(
+      await Signal.abortable(
         (async () =>
           hook({
             account: info.account.address,
@@ -3380,7 +3393,7 @@ function create(options: {
       // its transaction, so the request's own account reads the signal and the expiry, as `signer`
       // describes. A retry of the same challenge reuses its credential, as mppx's own credential
       // does, and an abort refuses the reuse too.
-      if (request.signal?.aborted) throw Retry.aborted(request.signal)
+      if (request.signal?.aborted) throw Signal.aborted(request.signal)
       request.credential ??= createCredential({
         account: signer(account, { challenge, signal: request.signal }),
       })
@@ -3516,20 +3529,29 @@ function create(options: {
    * Returns the receipt read of the transaction of a charge's credential, which reads the chain at
    * most once. A receipt records the registration that the transaction attached, since the chain
    * applies the key authorization of each transaction that it includes, also of one that reverts.
-   * So the next charge attaches no key authorization, which the node refuses. Returns `undefined`
-   * for a credential that names no transaction.
+   * So the next charge attaches no key authorization, which the node refuses. With
+   * `options.pushed`, it also reads the receipt of a transaction that the payer sent itself in
+   * `push` mode. Returns `undefined` for a credential that names no transaction.
    */
-  function receiptOf(serialized: string): Inclusion | undefined {
+  function receiptOf(
+    serialized: string,
+    options: {
+      /** Whether the access key signed each transaction that a credential names by its hash. */
+      pushed?: boolean | undefined
+    } = {},
+  ): Inclusion | undefined {
     const signed = transaction(serialized)
-    if (!signed) return undefined
+    const hash =
+      signed?.hash ?? (options.pushed ? pushedHash(serialized) : undefined)
+    if (!hash) return undefined
     const client = getClient({ chainId })
     let pending: Promise<Inclusion.Settled> | undefined
     const receipt: Inclusion = {
       read() {
-        pending ??= getTransactionReceipt(client, { hash: signed.hash }).then(
+        pending ??= getTransactionReceipt(client, { hash }).then(
           (value) => {
             // The receipt is the chain's own, so the registration needs no read to confirm it.
-            if (signed.keyAuthorization)
+            if (signed?.keyAuthorization)
               landed(signed.serialized, () => Promise.resolve(true))
             return { receipt: value }
           },
@@ -3598,29 +3620,30 @@ function create(options: {
 
   /**
    * Returns {@link LimitError} for a charge whose transaction landed and reverted since the limit
-   * that remains no longer covers it, such as after a concurrent charge of the same access key
-   * spent the limit between the fill and the broadcast. Only a failed response reads the receipt and
-   * the limit, in parallel. Returns `undefined` for a transaction that succeeded or that the chain
-   * holds no receipt of, for another credential, and after a failed read.
+   * that remained no longer covered it, such as after a concurrent charge of the same access key
+   * spent the limit between the fill and the broadcast. Only a failed response or tool call reads the
+   * receipt, and only a revert reads the limit. Returns `undefined` for a transaction that succeeded
+   * or that the chain holds no receipt of, for another credential, and after a failed read.
    */
   async function reverted(
-    receipt: Inclusion,
+    receipt: Inclusion | undefined,
     charge: { amount: bigint; token: Address.Address } | undefined,
   ) {
     // Without signed limits, the access key spends any amount, so a revert is not of a limit.
-    if (!keyed || !charge || !limits) return undefined
-    const client = getClient({ chainId })
-    const [settled, read] = await Promise.all([
-      receipt.read(),
-      Actions.accessKey
-        .getRemainingLimit(client, {
-          accessKey: keyed.accessKeyAddress,
-          account: keyed.address,
-          token: charge.token,
-        })
-        .catch(() => undefined),
-    ])
-    if (!failed(settled)) return undefined
+    if (!keyed || !receipt || !charge || !limits) return undefined
+    const settled = await receipt.read()
+    if (!('receipt' in settled) || settled.receipt.status !== 'reverted')
+      return undefined
+    // A charge after the revert can spend the limit too, and does not explain the revert. So the read
+    // names the block of the revert.
+    const read = await Actions.accessKey
+      .getRemainingLimit(getClient({ chainId }), {
+        accessKey: keyed.accessKeyAddress,
+        account: keyed.address,
+        blockNumber: settled.receipt.blockNumber,
+        token: charge.token,
+      })
+      .catch(() => undefined)
     if (!read || read.remaining >= charge.amount) return undefined
     return new LimitError({
       amount: formatUnits(charge.amount, 6),
@@ -3672,11 +3695,18 @@ function create(options: {
   }
 
   /**
-   * Returns {@link ChainError} for a request whose 402 response offers Tempo charges only on other
+   * Returns {@link ChainError} for a request or tool call that offers Tempo charges only on other
    * chains, so mppx selected no offer. Returns `undefined` for any other request, such as one whose
    * selected subscription failed, so its own error stays.
    */
-  function elsewhere(call: Turn) {
+  function elsewhere(
+    call: Turn,
+    options: {
+      /** The chain of an offer that names none. Defaults to Tempo testnet. */
+      fallback?: number | undefined
+    } = {},
+  ) {
+    const { fallback = tempoModerato.id } = options
     // A payer of the payment page alone also pays charges, so it reads the offers too.
     if (!(account || pay) || !call.offers) return undefined
     // An offer whose chain is not a number names no chain that the payer can compare.
@@ -3686,7 +3716,7 @@ function create(options: {
         const details = offer.request.methodDetails as
           | { chainId?: unknown }
           | undefined
-        if (details?.chainId === undefined) return tempoModerato.id
+        if (details?.chainId === undefined) return fallback
         return typeof details.chainId === 'number' ? details.chainId : undefined
       })
     if (chains.includes(undefined)) return undefined
@@ -3820,7 +3850,7 @@ function create(options: {
     const read =
       balances.length === 1
         ? undefined
-        : await Retry.abortable(
+        : await Signal.abortable(
             Actions.token
               .getBalance(getClient({ chainId }), {
                 account: owner,
@@ -3847,7 +3877,7 @@ function create(options: {
       // No charge makes a malformed `maxAmount` valid, so the payer refuses it before any request.
       if (maxAmount !== undefined) assertMaxAmount(maxAmount)
       // The charge sends, and decides whether it can send again, from one read of its `init`.
-      const init = request && membersOf(request)
+      const init = request && Init.membersOf(request)
       const call: Turn = {}
       const tracked = { ...init, [turnOf]: call }
       // A credential that the endpoint did not answer with success can still land, such as a
@@ -3859,7 +3889,7 @@ function create(options: {
           if (!call.sent) call.end?.()
           // Viem wraps the reason of an abort before a signature in its own error.
           const signal = SessionManager.signalOf(input, init)
-          if (signal?.aborted && !call.sent) throw Retry.aborted(signal)
+          if (signal?.aborted && !call.sent) throw Signal.aborted(signal)
           throw (
             elsewhere(call) ??
             (await spent(error, { charge: call.charge, mark: marks })) ??
@@ -3898,7 +3928,7 @@ function create(options: {
       // A concurrent charge of the access key can spend the limit after this charge's fill, so its
       // transaction lands and reverts, and the endpoint fails. The charge then rejects as one above
       // the limit that remains does before its signature.
-      const limited = receipt && (await reverted(receipt, call.charge))
+      const limited = await reverted(receipt, call.charge)
       if (limited) {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
@@ -3918,20 +3948,35 @@ function create(options: {
           let credentials = 0
           // The charge of the call, which a spent limit's refusal names.
           let current: ReturnType<typeof charged>
+          // The tool's latest answer, whose offers mppx selects from.
+          let answer: Answer | undefined
           // mppx creates the credential without the call's signal, so the call's own account reads
           // it and the expiry, as `signer` describes.
           const signal = options?.signal
           // mppx replaces the `callTool` of the client that it wraps, so it wraps a copy of the
           // method, and the app's client stays unchanged.
           const paid = McpClient.wrap(
-            { callTool: client.callTool.bind(client) },
+            {
+              callTool: async (
+                ...parameters: Parameters<typeof client.callTool>
+              ) => {
+                try {
+                  const result = await client.callTool(...parameters)
+                  answer = answerOfResult(result)
+                  return result
+                } catch (error) {
+                  answer = answerOfError(error)
+                  throw error
+                }
+              },
+            },
             {
               methods: charge.map((method) => ({
                 ...method,
                 createCredential: async (
                   parameters: Parameters<typeof method.createCredential>[0],
                 ) => {
-                  if (signal?.aborted) throw Retry.aborted(signal)
+                  if (signal?.aborted) throw Signal.aborted(signal)
                   credential = await method.createCredential({
                     ...parameters,
                     context: {
@@ -3968,12 +4013,17 @@ function create(options: {
           // Another instance on the store can register the access key while this charge carries its
           // key authorization, so the server's broadcast fails. The first transaction never lands
           // then, so the call sends once more, without the key authorization. Only a call that sent
-          // one credential sends again, as for `fetch`.
-          const resends = async () =>
-            credential !== undefined &&
-            credentials === 1 &&
-            !signal?.aborted &&
-            (await superseded(credential))
+          // one credential sends again, as for `fetch`. A credential of the app's own counts too.
+          const resends = async () => {
+            if (credential === undefined || credentials !== 1) return false
+            if (params._meta?.[PaymentMcp.credentialMetaKey] !== undefined)
+              return false
+            if (!(await Signal.abortable(superseded(credential), { signal })))
+              return false
+            // The session can end during the reads, so the call checks it again before it sends.
+            await verify?.({ signal })
+            return true
+          }
           const result = await send()
             .then(
               // The MCP SDK's server answers a failed broadcast as a result.
@@ -3990,15 +4040,49 @@ function create(options: {
             )
             .catch(async (error: unknown) => {
               // Viem wraps the reason of an abort before a signature in its own error.
-              if (signal?.aborted) throw Retry.aborted(signal)
+              if (signal?.aborted) throw Signal.aborted(signal)
+              // mppx's error for offers that no method pays names the answer as its `cause`. Any other
+              // error is of the client or the app, so it stays.
+              const unselected =
+                error instanceof Error &&
+                answer !== undefined &&
+                error.cause === answer.cause
               throw (
+                // Once the access key signed a charge, a later charge's chain is not the failure. mppx
+                // signs a charge without a chain on the payer's chain.
+                (!credential && unselected
+                  ? elsewhere({ offers: answer?.offers }, { fallback: chainId })
+                  : undefined) ??
                 (await spent(error, { charge: current, mark: false })) ??
                 (await insufficient(error, { charge: current, signal })) ??
+                // A server can charge the call again, and a refusal of that charge is not the failure
+                // of the charge before it.
+                (credential && error === answer?.cause
+                  ? await Signal.abortable(
+                      reverted(
+                        receiptOf(credential, { pushed: true }),
+                        current,
+                      ),
+                      { signal },
+                    )
+                  : undefined) ??
                 refusal(error)
               )
             })
-          if (credential && result.receipt?.status === 'success')
+          if (!credential) return result
+          if (result.receipt?.status === 'success') {
             record(credential)
+            return result
+          }
+          // The MCP SDK's server answers a failed broadcast as a result. A concurrent charge can
+          // spend the limit after this charge's fill, so its transaction reverts, as for `fetch`.
+          const limited = result.isError
+            ? await Signal.abortable(
+                reverted(receiptOf(credential, { pushed: true }), current),
+                { signal },
+              )
+            : undefined
+          if (limited) throw limited
           return result
         },
       }
@@ -4140,6 +4224,34 @@ function create(options: {
   return created
 }
 
+/** The latest answer of an MCP tool, with the offers that mppx reads from it. */
+type Answer = {
+  /** The error or result of the tool, which mppx sets as the `cause` of its own error. */
+  cause: unknown
+  /** The offers of the answer. Absent for an answer that asks for no payment. */
+  offers: readonly Challenge.Challenge[] | undefined
+}
+
+/** Returns the answer of an MCP tool that threw, whose offers are in the error's `data`. */
+function answerOfError(cause: unknown): Answer {
+  return {
+    cause,
+    offers: McpClient.isPaymentRequiredError(cause)
+      ? cause.data.challenges
+      : undefined,
+  }
+}
+
+/** Returns the answer of an MCP tool that resolved, whose offers are in the result's `_meta`. */
+function answerOfResult(cause: {
+  _meta?: Record<string, unknown> | undefined
+}): Answer {
+  const required = cause._meta?.[PaymentMcp.paymentRequiredMetaKey] as
+    | { challenges?: readonly Challenge.Challenge[] | undefined }
+    | undefined
+  return { cause, offers: required?.challenges }
+}
+
 /** The receipt read of a charge's transaction, which settles once. */
 type Inclusion = {
   /** Reads the receipt, once. A later call returns the same read. */
@@ -4151,9 +4263,16 @@ declare namespace Inclusion {
   type Settled = { error: unknown } | { receipt: TransactionReceipt }
 }
 
-/** Returns whether a settled receipt read shows a transaction that landed and reverted. */
-function failed(settled: Inclusion.Settled) {
-  return 'receipt' in settled && settled.receipt.status === 'reverted'
+/**
+ * Returns the hash of the transaction that a `push` charge's credential names. Returns `undefined`
+ * for any other credential.
+ */
+function pushedHash(serialized: string) {
+  const { payload } = Credential.deserialize<{
+    hash?: Hex.Hex | undefined
+    type: string
+  }>(serialized)
+  return payload.type === 'hash' ? payload.hash : undefined
 }
 
 /**
@@ -4196,117 +4315,6 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
   if (init?.body !== undefined && init.body !== null)
     return Api.resendable(init.body as RequestInit['body'])
   return !(input instanceof Request && input.body instanceof ReadableStream)
-}
-
-/**
- * The members of a `RequestInit` that `Request` or the runtime's `fetch` reads, also where a proxy
- * lists none of them. A read of one that throws rejects the request, as `fetch` does, so a
- * `dispatcher` that throws never sends through the default one. They read in the order of the
- * dictionary that `Request` reads, as a getter can answer from a member read before it.
- */
-const requestMembers = [
-  'body',
-  'cache',
-  'credentials',
-  'dispatcher',
-  'duplex',
-  'headers',
-  'integrity',
-  'keepalive',
-  'method',
-  'mode',
-  'priority',
-  'redirect',
-  'referrer',
-  'referrerPolicy',
-  'signal',
-  'window',
-] as const
-
-/**
- * Returns the members of `init` for a copy of it. A spread drops inherited and non-enumerable
- * members, such as the `method` and `body` of the request, or a refusal of a payment method in
- * `Accept-Payment`. The copy reads each member that `Request` reads once, as `fetch` does, so a
- * getter that answers differently on each read gives the copy one value. It also takes each other
- * member that a spread takes, and each other data member of `init` and its prototypes, such as the
- * `cf` option of the runtime's `fetch`. It calls no inherited getter outside
- * them, since `fetch` reads none, and a getter of a `Request` subclass can throw.
- */
-function membersOf(init: RequestInit | undefined): RequestInit {
-  const members: Record<PropertyKey, unknown> = {}
-  if (!init) return members
-
-  const read = new Set<PropertyKey>()
-  // The members that read `undefined`, which the copy keeps only where `init` holds them.
-  const absent = new Set<PropertyKey>()
-  // A key such as `__proto__` is a member of the copy, not its prototype.
-  const define = (key: PropertyKey, value: unknown) =>
-    Object.defineProperty(members, key, {
-      configurable: true,
-      enumerable: true,
-      value,
-      writable: true,
-    })
-  const copy = (key: PropertyKey, value: unknown) => {
-    read.add(key)
-    if (value === undefined) absent.add(key)
-    else define(key, value)
-  }
-  for (const key of requestMembers)
-    // A getter reads with `init` as its receiver, as `Request` reads it.
-    copy(key, (init as Record<PropertyKey, unknown>)[key])
-  // A proxy can give a cycle of prototypes, so the walk visits each object once.
-  const visited = new Set<object>()
-  for (
-    let object: object | null = init;
-    object && object !== Object.prototype && !visited.has(object);
-    object = prototypeOf(object)
-  ) {
-    visited.add(object)
-    for (const key of Reflect.ownKeys(object)) {
-      if (key === 'constructor') continue
-      const own = object === init
-      if (read.has(key)) {
-        // An own member of `init` that reads `undefined` stays in the copy, as a spread keeps it,
-        // so it shadows a member of `Object.prototype`, such as a `dispatcher` that `Request`
-        // would read there.
-        if (
-          own &&
-          absent.has(key) &&
-          Reflect.getOwnPropertyDescriptor(object, key)?.enumerable
-        )
-          define(key, undefined)
-        continue
-      }
-      const descriptor = Reflect.getOwnPropertyDescriptor(object, key)
-      // A spread reads each own enumerable member of `init`, a getter too.
-      if (own && descriptor?.enumerable) {
-        const value = (init as Record<PropertyKey, unknown>)[key]
-        copy(key, value)
-        if (value === undefined) define(key, undefined)
-      }
-      // A nearer accessor shadows a data member of a farther prototype.
-      else if (!descriptor || !('value' in descriptor)) read.add(key)
-      // A data member reads through `init`, so a proxy can answer it as `fetch` would read it. The
-      // copy skips one that throws, since `fetch` reads no inherited member outside `Request`'s.
-      else {
-        read.add(key)
-        try {
-          copy(key, (init as Record<PropertyKey, unknown>)[key])
-        } catch {}
-      }
-    }
-  }
-  return members
-}
-
-/** Returns the prototype of `object`, or `null` when a proxy refuses to give it. */
-function prototypeOf(object: object): object | null {
-  try {
-    return Object.getPrototypeOf(object)
-  } catch {
-    return null
-  }
 }
 
 /**

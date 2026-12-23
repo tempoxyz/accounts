@@ -17,6 +17,12 @@ const organizationRefusals = [
 /** An organization ID, `org_` and 24 base62 characters, as a refusal's description names it. */
 const organizationId = /\borg_[0-9A-Za-z]{24}\b/
 
+/**
+ * The start of the `error_description` of a `temporarily_unavailable` callback, which Tempo ID's page
+ * returns without a `reason` when its redemption of the code exceeds a rate limit.
+ */
+const rateLimitRefusal = 'Too many token requests: '
+
 /** The default port of each web scheme, which a WHATWG `URL` leaves out of the host. */
 const webPorts: Record<string, string> = { http: ':80', https: ':443' }
 
@@ -297,6 +303,8 @@ export declare namespace checkState {
  * Tempo ID for an organization returns its `reason`: `organization_app_access_required`,
  * `organization_membership_required`, or `sso_required`. It has the `field` `organization`, and
  * `meta.organization` if the description names one. {@link denied} thus reads it as no user's denial.
+ * A `temporarily_unavailable` whose description starts as a refused redemption of Tempo ID's page
+ * returns the `reason` `rate_limited`.
  */
 export function error(url: URL, options: error.Options) {
   const code = parameter(url, { ...options, name: 'error' })
@@ -319,6 +327,10 @@ export function error(url: URL, options: error.Options) {
         ? messages[code as keyof typeof messages]
         : `Refused callback: \`${code}\`, without a description. Start the request again.`),
     ...(code === 'access_denied' ? organizationRefusal(description) : {}),
+    ...(code === 'temporarily_unavailable' &&
+    description?.startsWith(rateLimitRefusal)
+      ? { reason: 'rate_limited' as const }
+      : {}),
     status: 0,
     uri: parameter(url, { ...options, name: 'error_uri' }),
   })
