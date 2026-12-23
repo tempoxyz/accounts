@@ -71,7 +71,7 @@ describe('fromSession', () => {
   test("reads the account of an expired parked access key's chain for its owner, not the session's account of the instance's chain", async () => {
     const config = Accounts.from({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       url: 'http://127.0.0.1:9',
     })
     // The session switched to 42431, without an access key there, and holds 42431's account. Its

@@ -513,6 +513,45 @@ describe('Callback.error', () => {
       ]
     `)
   })
+
+  test("returns `rate_limited` for a redemption of Tempo ID's page that exceeded a rate limit, and no `reason` for another unavailable service", () => {
+    const descriptions = [
+      'Too many token requests: the rate limit is reached. Retry the sign-in later.',
+      'The service is unavailable. Try again later.',
+      undefined,
+    ]
+
+    const errors = descriptions.map((description) => {
+      const url = new URL('https://app.example/callback')
+      url.searchParams.set('error', 'temporarily_unavailable')
+      if (description) url.searchParams.set('error_description', description)
+      url.searchParams.set('state', 's')
+      return Callback.error(url, {
+        redirectUri: 'https://app.example/callback',
+      })
+    })
+
+    expect(errors.map((error) => [error?.code, error?.reason, error?.status]))
+      .toMatchInlineSnapshot(`
+      [
+        [
+          "temporarily_unavailable",
+          "rate_limited",
+          0,
+        ],
+        [
+          "temporarily_unavailable",
+          undefined,
+          0,
+        ],
+        [
+          "temporarily_unavailable",
+          undefined,
+          0,
+        ],
+      ]
+    `)
+  })
 })
 
 describe('Callback.received', () => {

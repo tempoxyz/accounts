@@ -1705,6 +1705,184 @@ describe('mpp', () => {
     10_000,
   )
 
+  test.each(['expiry', 'signOut'] as const)(
+    'signs neither the final voucher of `close` nor a voucher that an SSE stream requests during `close` while the stream reads, and signs the final voucher once no read is in progress, after the session ends by %s',
+    async (kind) => {
+      const held = session({ expiry: kind === 'expiry' ? 2 : 3600 })
+      const { challenge, channelId, channelStore } = await channel(
+        held.accessKey!,
+      )
+      // The endpoint records the action of each credential. It streams the body that the test writes,
+      // and holds its response to each credential of `close` until the test releases it.
+      const actions: string[] = []
+      const body =
+        Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>()
+      const released = Promise.withResolvers<void>()
+      const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        if (!request.headers.has('authorization'))
+          return new Response(null, {
+            headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+            status: 402,
+          })
+        const { action } = Credential.fromRequest<{ action: string }>(
+          request,
+        ).payload
+        actions.push(action)
+        if (action === 'close') await released.promise
+        if (request.method === 'POST') return new Response(null)
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start: (controller) => body.resolve(controller),
+          }),
+          { headers: { 'Content-Type': 'text/event-stream' } },
+        )
+      }) as typeof globalThis.fetch
+      const store = Store.memory()
+      const accounts = instance({ fetch, store })
+      const parameters = { channelStore }
+      const manager = await (async () => {
+        if (kind === 'expiry')
+          return accounts.mpp({ session: held }).session(parameters)
+        await store.setItem(name, { state: { session: held }, version: 0 })
+        await accounts.session.get()
+        return accounts.mpp.session(parameters)
+      })()
+      const stream = await manager.sse('https://mpp.test/stream')
+      // The stream reads while the session ends and `close` runs.
+      const read = stream[Symbol.asyncIterator]()
+        .next()
+        .catch((error: unknown) => error)
+
+      if (kind === 'signOut') await accounts.signOut()
+      if (kind === 'expiry')
+        await expect
+          .poll(() => AccessKey.expired(held.accessKey!), { timeout: 4_000 })
+          .toBe(true)
+      const settled: unknown[] = []
+      const closed = manager
+        .close()
+        .catch((error: unknown) => error)
+        .then((result) => settled.push(result))
+      // The `close` settles, or its credential reaches the endpoint, which holds its response.
+      await expect
+        .poll(
+          () => settled.length + actions.filter((a) => a === 'close').length,
+        )
+        .toBe(1)
+      // The endpoint requests a larger voucher, then ends the stream.
+      const controller = await body.promise
+      controller.enqueue(
+        new TextEncoder().encode(
+          Tip1034.Precompile.Protocol.formatNeedVoucherEvent({
+            acceptedCumulative: '1000000',
+            channelId,
+            deposit: '10000000',
+            requiredCumulative: '2000000',
+          }),
+        ),
+      )
+      controller.close()
+      const result = await read
+      released.resolve()
+      await closed
+      // No read of the stream is in progress, so `close` signs its final voucher.
+      const reclosed = await manager.close().catch((error: unknown) => error)
+
+      expect({ actions, closed: settled[0], read: result, reclosed })
+        .toMatchInlineSnapshot(`
+          {
+            "actions": [
+              "voucher",
+              "close",
+            ],
+            "closed": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+            "read": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+            "reclosed": undefined,
+          }
+        `)
+    },
+    10_000,
+  )
+
+  test('signs neither the final voucher of `close` nor a credential for the challenge that a request receives during `close` while the request is in progress, and signs the final voucher once no request is in progress, after a sign-out', async () => {
+    const held = session({ expiry: 3600 })
+    const { challenge, channelStore, next } = await channel(held.accessKey!)
+    // The endpoint records the action of each credential. It holds the second paid request, and its
+    // response to each credential of `close`, until the test releases them.
+    const actions: string[] = []
+    const released = {
+      close: Promise.withResolvers<void>(),
+      request: Promise.withResolvers<void>(),
+    }
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      if (!request.headers.has('authorization'))
+        return new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+          status: 402,
+        })
+      const { action } = Credential.fromRequest<{ action: string }>(
+        request,
+      ).payload
+      actions.push(action)
+      if (action === 'close') await released.close.promise
+      if (actions.length !== 2) return new Response(null)
+      // The endpoint refuses the second paid request with a new challenge.
+      await released.request.promise
+      return new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(next) },
+        status: 402,
+      })
+    }) as typeof globalThis.fetch
+    const store = Store.memory()
+    const accounts = instance({ fetch, store, transport: fill() })
+    await store.setItem(name, { state: { session: held }, version: 0 })
+    await accounts.session.get()
+    const manager = accounts.mpp.session({ channelStore })
+    await manager.fetch('https://mpp.test/content')
+    // The second paid request is in progress while the session ends and `close` runs.
+    const requested = manager
+      .fetch('https://mpp.test/content')
+      .catch((error: unknown) => error)
+    await expect.poll(() => actions.length).toBe(2)
+
+    await accounts.signOut()
+    const settled: unknown[] = []
+    const closed = manager
+      .close()
+      .catch((error: unknown) => error)
+      .then((result) => settled.push(result))
+    // The `close` settles, or its credential reaches the endpoint, which holds its response.
+    await expect
+      .poll(() => settled.length + actions.filter((a) => a === 'close').length)
+      .toBe(1)
+    released.request.resolve()
+    const result = await requested
+    released.close.resolve()
+    await closed
+    // No request is in progress, so `close` signs its final voucher.
+    const reclosed = await manager.close().catch((error: unknown) => error)
+
+    expect({
+      actions,
+      closed: settled[0],
+      reclosed,
+      requested: result instanceof Response ? result.status : result,
+    }).toMatchInlineSnapshot(`
+      {
+        "actions": [
+          "voucher",
+          "voucher",
+          "close",
+        ],
+        "closed": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "reclosed": undefined,
+        "requested": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
   test('registers a `message` listener of a stream once per phase, and removes it, on the WebSocket of a session manager', async () => {
     const held = session({ expiry: 3600 })
     const peer = await stream(held.accessKey!)
@@ -2474,6 +2652,92 @@ describe('mpp', () => {
         ],
       }
     `)
+  })
+
+  test.each(['error', 'result'] as const)(
+    "rejects an MCP tool call whose charge reverts once a concurrent charge spent the access key's limit with mpp.LimitError, after a failure as its %s",
+    async (failure) => {
+      const { error, requests } = await collision({ failure })
+
+      expect(error).toBeInstanceOf(LimitError)
+      expect({
+        amount: (error as LimitError).amount,
+        limit: (error as LimitError).limit,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "amount": "3",
+          "limit": "2",
+          "requests": [
+            "fill",
+            "paid call",
+            "receipt",
+            "getRemainingLimitWithPeriod",
+          ],
+        }
+      `)
+    },
+  )
+
+  test.each(['error', 'result'] as const)(
+    "rejects an MCP tool call whose charge in `push` mode reverts once a concurrent charge spent the access key's limit with mpp.LimitError, after a failure as its %s",
+    async (failure) => {
+      const { error, requests } = await collision({ failure, mode: 'push' })
+
+      expect(error).toBeInstanceOf(LimitError)
+      expect({
+        amount: (error as LimitError).amount,
+        limit: (error as LimitError).limit,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "amount": "3",
+          "limit": "2",
+          "requests": [
+            "fill",
+            "send",
+            "paid call",
+            "receipt",
+            "getRemainingLimitWithPeriod",
+          ],
+        }
+      `)
+    },
+  )
+
+  test('keeps the failure of an MCP tool call whose charge reverts within the limit, once a later charge spent the limit', async () => {
+    const { error } = await collision({ failure: 'error', later: true })
+
+    expect(error).toMatchInlineSnapshot(
+      `[Error: An internal payment error occurred.]`,
+    )
+  })
+
+  test("keeps the refusal of an MCP tool's second charge, once a concurrent charge spent the limit of the first one", async () => {
+    const { error, requests } = await collision({ failure: 'charge' })
+
+    expect({
+      name: (error as Error).name,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "name": "PaymentExpiredError",
+        "requests": [
+          "fill",
+          "paid call",
+        ],
+      }
+    `)
+  })
+
+  test("rejects an MCP tool call with the abort's reason once its signal aborts during the receipt read of a failed charge", async () => {
+    const controller = new AbortController()
+    const { error } = await collision({
+      controller,
+      failure: 'result',
+    })
+
+    expect(error).toMatchInlineSnapshot(`[Error: The user left the page.]`)
   })
 
   test("signs and sends no charge of a request in `push` mode once the request's signal aborts during the charge's preparation", async () => {
@@ -3437,6 +3701,191 @@ describe('mpp', () => {
         ],
         "error": true,
         "message": "The charge is on chain 4217, but the payer acts on chain 42431. Pay on chain 42431.",
+      }
+    `)
+  })
+
+  test.each(['error', 'result'] as const)(
+    'rejects an MCP tool call whose only charge names another chain with mpp.ChainError, before the access key signs, for a charge in its %s',
+    async (answer) => {
+      const challenge = Challenge.fromMethod(Methods.charge, {
+        id: 'charge',
+        realm: 'mcp.test',
+        request: {
+          amount: '0.01',
+          chainId: 4217,
+          currency: '0x20c0000000000000000000000000000000000000',
+          decimals: 6,
+          recipient: '0x00000000000000000000000000000000000000aa',
+        },
+      })
+      // Whether each call carries a credential.
+      const credentials: boolean[] = []
+      const client = {
+        callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+          credentials.push(
+            params._meta?.['org.paymentauth/credential'] !== undefined,
+          )
+          const data = { challenges: [challenge] }
+          if (answer === 'error')
+            return Promise.reject(
+              Object.assign(new Error('Payment Required'), {
+                code: -32042,
+                data,
+              }),
+            )
+          return Promise.resolve({
+            _meta: { 'org.paymentauth/payment-required': data },
+            content: [],
+            isError: true,
+          })
+        },
+      }
+
+      const error = await instance()
+        .mpp({ session: session({ expiry: 3600 }) })
+        .mcp(client)
+        .callTool({ arguments: {}, name: 'fortune' })
+        .catch((error: unknown) => error)
+
+      expect({ credentials, error }).toMatchInlineSnapshot(`
+        {
+          "credentials": [
+            false,
+          ],
+          "error": [mpp.ChainError: The charge is on chain 4217, but the payer acts on chain 42431. Pay on chain 42431.],
+        }
+      `)
+    },
+  )
+
+  test('rejects an MCP tool call with the error of the client, whose cause carries a charge on another chain', async () => {
+    const failure = new Error('The adapter failed.', {
+      cause: {
+        _meta: {
+          'org.paymentauth/payment-required': { challenges: [offer(4217)] },
+        },
+        content: [],
+      },
+    })
+
+    const error = await instance()
+      .mpp({ session: session({ expiry: 3600 }) })
+      .mcp({ callTool: () => Promise.reject(failure) })
+      .callTool({ arguments: {}, name: 'fortune' })
+      .catch((error: unknown) => error)
+
+    expect(error).toBe(failure)
+  })
+
+  test("rejects an MCP tool call whose charge names no chain with the error of mppx, once the app's order declines the charge", async () => {
+    const error = await instance({ chain: 4217 })
+      .mpp({
+        orderChallenges: () => [],
+        session: session({ chainId: 4217, expiry: 3600 }),
+      })
+      .mcp({
+        callTool: () =>
+          Promise.reject(
+            Object.assign(new Error('Payment Required'), {
+              code: -32042,
+              data: { challenges: [offer()] },
+            }),
+          ),
+      })
+      .callTool({ arguments: {}, name: 'fortune' })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Error: No compatible payment method. Server offers: tempo.charge. Client has: tempo.charge]`,
+    )
+  })
+
+  test('rejects an MCP tool call for the charge in the metadata of its result, beside another charge in the fields of an error', async () => {
+    const error = await instance()
+      .mpp({ session: session({ expiry: 3600 }) })
+      .mcp({
+        callTool: () =>
+          Promise.resolve({
+            _meta: {
+              'org.paymentauth/payment-required': { challenges: [offer(4217)] },
+            },
+            code: -32042,
+            content: [],
+            data: { challenges: [offer(42431)] },
+            message: 'Payment Required',
+          }),
+      })
+      .callTool({ arguments: {}, name: 'fortune' })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[mpp.ChainError: The charge is on chain 4217, but the payer acts on chain 42431. Pay on chain 42431.]`,
+    )
+  })
+
+  test('rejects an MCP tool call whose paid call names another chain with the error of mppx, since the access key signed a charge', async () => {
+    const charge = (chainId: number) =>
+      Challenge.fromMethod(Methods.charge, {
+        id: 'charge',
+        realm: 'mcp.test',
+        request: {
+          amount: '0.01',
+          chainId,
+          currency: '0x20c0000000000000000000000000000000000000',
+          decimals: 6,
+          recipient: '0x00000000000000000000000000000000000000aa',
+        },
+      })
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(args: { method: string; params?: unknown }) {
+          if (args.method !== 'eth_fillTransaction')
+            throw new Error(`The node does not answer ${args.method}.`)
+          const [transaction] = args.params as [Record<string, unknown>]
+          return {
+            tx: {
+              ...transaction,
+              chainId: '0xa5bf',
+              gas: '0x30d40',
+              maxFeePerGas: '0x4a817c800',
+              maxPriorityFeePerGas: '0x1',
+              type: '0x76',
+            },
+          }
+        },
+      },
+      { retryCount: 0 },
+    )
+    // Whether each call carries a credential.
+    const credentials: boolean[] = []
+    const client = {
+      callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+        const paid = params._meta?.['org.paymentauth/credential'] !== undefined
+        credentials.push(paid)
+        return Promise.reject(
+          Object.assign(new Error('Payment Required'), {
+            code: -32042,
+            data: { challenges: [charge(paid ? 4217 : 42431)] },
+          }),
+        )
+      },
+    }
+
+    const error = await instance({ transport })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .mcp(client)
+      .callTool({ arguments: {}, name: 'fortune' })
+      .catch((error: unknown) => error)
+
+    expect({ credentials, error }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+          true,
+        ],
+        "error": [Error: No compatible payment method. Server offers: tempo.charge. Client has: tempo.charge],
       }
     `)
   })
@@ -7375,6 +7824,64 @@ async function stream(accessKey: NonNullable<Session.Session['accessKey']>) {
   }
 }
 
+/**
+ * Returns a channel store that holds an open channel of `accessKey` to `https://mpp.test`, with a
+ * deposit of 10, and the session challenge of the endpoint, which charges 1 for each unit. `next`
+ * is a challenge of the same request with another ID, as the endpoint issues for a later request.
+ */
+async function channel(accessKey: NonNullable<Session.Session['accessKey']>) {
+  const chainId = 42431
+  const escrow = Tip1034.Precompile.Protocol.tip20ChannelEscrow
+  const token = '0x20c0000000000000000000000000000000000000'
+  const descriptor = {
+    authorizedSigner: Address.fromPublicKey(
+      Secp256k1.getPublicKey({ privateKey: accessKey.privateKey! }),
+    ),
+    expiringNonceHash: Bytes.toHex(Bytes.random(32)),
+    operator: '0x0000000000000000000000000000000000000000',
+    payee: '0x00000000000000000000000000000000000000aa',
+    payer: accessKey.account,
+    salt: Bytes.toHex(Bytes.random(32)),
+    token,
+  } as const
+  const channelId = Tip1034.Precompile.Channel.computeId({
+    ...descriptor,
+    chainId,
+    escrow,
+  })
+  const channelStore = Tip1034.Client.createChannelStore()
+  await channelStore.set({
+    chainId,
+    channelId,
+    cumulativeAmount: 0n,
+    deposit: 10_000_000n,
+    descriptor,
+    escrow,
+    opened: true,
+    origin: 'https://mpp.test',
+  })
+  const request = {
+    amount: '1',
+    chainId,
+    currency: token,
+    decimals: 6,
+    recipient: descriptor.payee,
+    sessionProtocol: 'v2',
+    unitType: 'request',
+  } as const
+  const challenge = Challenge.fromMethod(Methods.session, {
+    id: 'channel',
+    realm: 'mpp.test',
+    request,
+  })
+  const next = Challenge.fromMethod(Methods.session, {
+    id: 'next',
+    realm: 'mpp.test',
+    request,
+  })
+  return { challenge, channelId, channelStore, next }
+}
+
 /** Returns a transport of a node that answers only the fill of each charge's transaction. */
 function fill() {
   return custom(
@@ -7497,6 +8004,176 @@ function session(options: {
     expiresAt: Date.now() + 60 * 60 * 1000,
     user: { email: 'user@example.com', id: 'user_1' },
   })
+}
+
+/** Returns an MCP tool's charge of 0.01 on a chain, or on no named chain. */
+function offer(chainId?: number) {
+  return Challenge.fromMethod(Methods.charge, {
+    id: 'charge',
+    realm: 'mcp.test',
+    request: {
+      amount: '0.01',
+      ...(chainId !== undefined ? { chainId } : {}),
+      currency: '0x20c0000000000000000000000000000000000000',
+      decimals: 6,
+      recipient: '0x00000000000000000000000000000000000000aa',
+    },
+  })
+}
+
+/**
+ * Returns the outcome of an MCP tool call whose charge of 3 lands in block 1 and reverts, beside a
+ * concurrent charge of 3 of the access key's limit of 5, and the requests of the node and the tool.
+ */
+async function collision(options: {
+  /** Aborts at the receipt read, which the node then never answers. */
+  controller?: AbortController | undefined
+  /** How the tool answers the paid call. A `charge` is an expired second one. */
+  failure: 'charge' | 'error' | 'result'
+  /** Whether the concurrent charge lands after block 1, so another reason reverts the charge. */
+  later?: boolean | undefined
+  mode?: 'pull' | 'push' | undefined
+}) {
+  const token = '0x20c0000000000000000000000000000000000000'
+  const fixed = session({
+    expiry: 3600,
+    limits: [{ limit: 5_000_000n, token }],
+  })
+  const accessKey = fixed.accessKey!.keyAuthorization.keyId as Address.Address
+  const requests: string[] = []
+  const receipt = (transactionHash: string) => ({
+    blockHash: `0x${'11'.repeat(32)}`,
+    blockNumber: '0x1',
+    contractAddress: null,
+    cumulativeGasUsed: '0x1',
+    effectiveGasPrice: '0x1',
+    from: fixed.accessKey!.account,
+    gasUsed: '0x1',
+    logs: [],
+    logsBloom: `0x${'00'.repeat(256)}`,
+    status: '0x0',
+    to: token,
+    transactionHash,
+    transactionIndex: '0x0',
+    type: '0x76',
+  })
+  const transport = custom(
+    {
+      // oxlint-disable-next-line typescript/require-await
+      async request(args: { method: string; params?: unknown }) {
+        const [first, block] = (args.params ?? []) as [
+          Record<string, unknown>,
+          string | undefined,
+        ]
+        if (args.method === 'eth_chainId') return '0xa5bf'
+        if (args.method === 'eth_fillTransaction') {
+          requests.push('fill')
+          return {
+            tx: {
+              ...first,
+              chainId: '0xa5bf',
+              gas: '0x30d40',
+              maxFeePerGas: '0x4a817c800',
+              maxPriorityFeePerGas: '0x1',
+              type: '0x76',
+            },
+          }
+        }
+        if (args.method === 'eth_sendRawTransactionSync') {
+          requests.push('send')
+          return receipt(Hash.keccak256(first as unknown as Hex.Hex))
+        }
+        if (args.method === 'eth_getTransactionReceipt') {
+          requests.push('receipt')
+          if (options.controller) {
+            options.controller.abort(new Error('The user left the page.'))
+            return new Promise(() => undefined)
+          }
+          return receipt(first as unknown as string)
+        }
+        if (args.method !== 'eth_call')
+          throw new Error(`The node does not answer ${args.method}.`)
+        const { functionName } = decodeFunctionData({
+          abi: Abis.accountKeychain,
+          data: first.data as Hex.Hex,
+        })
+        requests.push(functionName)
+        if (functionName === 'getKey')
+          return encodeFunctionResult({
+            abi: Abis.accountKeychain,
+            functionName,
+            result: {
+              enforceLimits: true,
+              expiry: BigInt(fixed.accessKey!.keyAuthorization.expiry!),
+              isRevoked: false,
+              keyId: accessKey,
+              signatureType: 0,
+            },
+          })
+        // The concurrent charge spent 3 of the limit of 5.
+        const covers = options.later && block === '0x1'
+        return encodeFunctionResult({
+          abi: Abis.accountKeychain,
+          functionName: 'getRemainingLimitWithPeriod',
+          result: [covers ? 5_000_000n : 2_000_000n, 0n],
+        })
+      },
+    },
+    { retryCount: 0 },
+  )
+  // The tool answers a call without a credential with a charge of 3, and a paid call with the
+  // failure of its broadcast. The MCP SDK's server answers it as a result, and another server
+  // as an error.
+  const charge = (expires?: string) =>
+    Object.assign(new Error('Payment Required'), {
+      code: -32042,
+      data: {
+        challenges: [
+          Challenge.fromMethod(Methods.charge, {
+            ...(expires !== undefined ? { expires } : {}),
+            id: 'charge',
+            realm: 'mcp.test',
+            request: {
+              amount: '3',
+              chainId: 42431,
+              currency: token,
+              decimals: 6,
+              recipient: '0x00000000000000000000000000000000000000aa',
+            },
+          }),
+        ],
+      },
+    })
+  const client = {
+    callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+      if (params._meta?.['org.paymentauth/credential'] === undefined)
+        return Promise.reject(charge())
+      requests.push('paid call')
+      if (options.failure === 'charge')
+        return Promise.reject(charge('2020-01-01T00:00:00Z'))
+      const text = 'An internal payment error occurred.'
+      if (options.failure === 'error')
+        return Promise.reject(Object.assign(new Error(text), { code: -32603 }))
+      return Promise.resolve({
+        content: [{ text, type: 'text' as const }],
+        isError: true,
+      })
+    },
+  }
+
+  const error = await instance({ transport })
+    .mpp({
+      session: fixed,
+      ...(options.mode ? { mode: options.mode } : {}),
+    })
+    .mcp(client)
+    .callTool(
+      { arguments: {}, name: 'fortune' },
+      undefined,
+      options.controller ? { signal: options.controller.signal } : undefined,
+    )
+    .catch((error: unknown) => error)
+  return { error, requests }
 }
 
 /**

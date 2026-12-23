@@ -1346,7 +1346,6 @@ test.describe('access keys', () => {
       capture,
       code,
       email,
-      errors,
       page,
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
@@ -1372,12 +1371,18 @@ test.describe('access keys', () => {
       })
 
       await test.step('shows reauthorizing during the renewal of the transfer, then signedIn', async () => {
+        // Only the passkey signs the access key, so the approval opens with no other request.
+        const authorizations: string[] = []
+        page.on('request', (request) => {
+          if (request.url() === `${TempoId.url}/v1/authorize`)
+            authorizations.push(request.method())
+        })
         await Playwright.submit(page, { amount: '1', to: recipient })
         await Playwright.approve(await Playwright.dialog(page))
         const transfer = await Playwright.outcome(page, { name: 'Send OUSD' })
 
         expect(transfer.state).toBe('fulfilled')
-        expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
+        expect(authorizations).toEqual([])
         await expect(page.locator('#history')).toHaveText(
           'pending signedOut signedIn signedOut reauthorizing signedIn',
         )

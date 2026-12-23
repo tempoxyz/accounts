@@ -7,8 +7,10 @@ import * as Accounts from '../Accounts.js'
 import type { mpp } from '../mpp/index.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
+import * as Init from './mpp/Init.js'
 import * as PaymentSession from './mpp/PaymentSession.js'
 import * as SessionManager from './mpp/SessionManager.js'
+import * as Signal from './Signal.js'
 
 /** The MPP plugin, with its default options. */
 export type Mpp = ReturnType<typeof mpp>
@@ -72,24 +74,37 @@ export function plugin(): Mpp {
         // loaded payer reads the session only after the import, so a sign-out, and a sign-in of
         // another user, during the first load would otherwise pay the call with the later session.
         // The instance reads its stored session first, so a call before that read holds it too. A
-        // fixed session or a named account pays without the instance's session.
-        const call = async () => {
+        // fixed session or a named account pays without the instance's session. Other calls share
+        // the read and the import, so an abort of the signal ends only this call's wait.
+        const call = async (options: { signal: AbortSignal | undefined }) => {
+          const { signal } = options
+          if (signal?.aborted) throw Signal.aborted(signal)
           const own = !overrides?.session && !overrides?.account
-          if (own && (await PaymentSession.empty(context)))
+          if (
+            own &&
+            (await Signal.abortable(PaymentSession.empty(context), { signal }))
+          )
             throw PaymentSession.signedOut(context)
           const held = own ? context.session.get() : undefined
           const started = ends
-          const payer = await get()
+          const payer = await Signal.abortable(get(), { signal })
           // Only an end counts: a chain switch replaces the access key of the same session, which
           // still pays.
           if (held && ends !== started) throw new Accounts.SignedOutError()
           return payer
         }
         return {
-          fetch: async (input, init) => (await call()).fetch(input, init),
+          fetch: async (input, request) => {
+            // The wait and the payment read one copy of `init`, so a getter gives both one signal.
+            const init = request && Init.membersOf(request)
+            const signal = SessionManager.signalOf(input, init)
+            return (await call({ signal })).fetch(input, init)
+          },
           mcp: (client) => ({
-            callTool: async (...args) =>
-              (await call()).mcp(client).callTool(...args),
+            callTool: async (params, resultSchema, options) => {
+              const payer = await call({ signal: options?.signal })
+              return payer.mcp(client).callTool(params, resultSchema, options)
+            },
           }),
           session: (parameters) => {
             // A manager created with a session pays with that session alone, as the loaded plugin's

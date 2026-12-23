@@ -1,19 +1,52 @@
-/** Resolves release versions and notes from real commits in temporary git repositories. @module */
+/**
+ * Resolves release versions and notes from real commits in temporary git repositories, and checks
+ * real packs that `tar` writes.
+ *
+ * @module
+ */
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Zlib from 'node:zlib'
 
 import { afterEach, describe, expect, test } from 'vite-plus/test'
 
 import * as Release from './release.ts'
 
+const packs: string[] = []
 const repositories: string[] = []
 
 afterEach(() => {
-  for (const cwd of repositories.splice(0))
+  for (const cwd of [...packs.splice(0), ...repositories.splice(0)])
     Fs.rmSync(cwd, { force: true, recursive: true })
 })
+
+/** Writes a gzipped pack with one entry per manifest, in order, and returns its path. */
+function pack(
+  entries: readonly (readonly [path: string, manifest: object])[],
+): string {
+  const cwd = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'ds-pack-'))
+  packs.push(cwd)
+  const tar = Path.join(cwd, 'pack.tar')
+  // `tar -r` appends each entry, also one whose path an earlier entry holds.
+  for (const [index, [path, manifest]] of entries.entries()) {
+    const root = Path.join(cwd, String(index))
+    Fs.mkdirSync(Path.join(root, Path.dirname(path)), { recursive: true })
+    Fs.writeFileSync(Path.join(root, path), JSON.stringify(manifest))
+    ChildProcess.execFileSync('tar', [
+      index === 0 ? '-cf' : '-rf',
+      tar,
+      '-C',
+      root,
+      path,
+    ])
+  }
+
+  const file = Path.join(cwd, 'accounts.tgz')
+  Fs.writeFileSync(file, Zlib.gzipSync(Fs.readFileSync(tar)))
+  return file
+}
 
 /** Creates a repository whose commits have fixed identities and times, so their SHAs are stable. */
 function repository() {
@@ -320,6 +353,76 @@ describe('previous', () => {
     ).toMatchInlineSnapshot(`"1.20261118190100.0-aaaa1111"`)
     expect(Release.previous(times, { latest: '0.21.1' })).toMatchInlineSnapshot(
       `undefined`,
+    )
+  })
+})
+
+describe('verify', () => {
+  const version = '1.2.20261118190000'
+
+  test('accepts a pack of the version with no publishConfig', async () => {
+    const file = pack([['package/package.json', { name: 'accounts', version }]])
+
+    await expect(
+      Release.verify({ pack: file, version }),
+    ).resolves.toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('refuses a pack of another package or version', async () => {
+    const other = pack([['package/package.json', { name: 'other', version }]])
+    const older = pack([
+      ['package/package.json', { name: 'accounts', version: '1.2.0' }],
+    ])
+
+    await expect(
+      Release.verify({ pack: other, version }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: The pack holds other@1.2.20261118190000, not accounts@1.2.20261118190000.]`,
+    )
+    await expect(
+      Release.verify({ pack: older, version }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: The pack holds accounts@1.2.0, not accounts@1.2.20261118190000.]`,
+    )
+  })
+
+  test('refuses a pack whose manifest holds a publishConfig', async () => {
+    const file = pack([
+      [
+        'package/package.json',
+        {
+          name: 'accounts',
+          publishConfig: { proxy: 'http://127.0.0.1:9' },
+          version,
+        },
+      ],
+    ])
+
+    await expect(
+      Release.verify({ pack: file, version }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: The pack holds a publishConfig, which npm reads as its configuration. Remove publishConfig from package.json.]`,
+    )
+  })
+
+  test('reads the manifest of the last entry that npm extracts to package.json', async () => {
+    // npm removes the first directory of each entry, so `other/package.json` replaces the manifest.
+    const file = pack([
+      ['package/package.json', { name: 'accounts', version }],
+      [
+        'other/package.json',
+        {
+          name: 'accounts',
+          publishConfig: { proxy: 'http://127.0.0.1:9' },
+          version,
+        },
+      ],
+    ])
+
+    await expect(
+      Release.verify({ pack: file, version }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: The pack holds a publishConfig, which npm reads as its configuration. Remove publishConfig from package.json.]`,
     )
   })
 })

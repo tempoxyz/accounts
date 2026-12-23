@@ -18,7 +18,7 @@ import { createSiweMessage, parseSiweMessage } from 'viem/siwe'
 import { Actions } from 'viem/tempo'
 import type * as AccessTokenModule from '../AccessToken.js'
 import type * as Accounts from '../Accounts.js'
-import { RequestError } from '../Accounts.js'
+import { PendingNotFoundError, RequestError } from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import * as Api from '../internal/Api.js'
 import * as BackendOperations from '../internal/BackendOperations.js'
@@ -649,9 +649,12 @@ function server(options: siwe.Options) {
          * it names the zero address.
          * Spends the challenge first, so it verifies once, also when a check fails. The session
          * lasts `lifetime`. It does not end the session that the browser held before, which
-         * `POST /auth/siwe/verify` does.
+         * `POST /auth/siwe/verify` does. An `end` of `id` before the save of the session, such as
+         * at `POST /auth/logout`, ends the sign-in, so it stores no session. The sign-in lives in the
+         * store, so an `end` of another process that shares it ends the sign-in too.
          * @throws {InvalidError} For a sign-in that does not verify, with the `reason` `challenge`,
-         *   `message`, or `signer`.
+         *   `message`, or `signer`. With the `reason` `challenge` also for a sign-in that an `end`
+         *   of `id` ended, or whose challenge expired before the save of its session.
          *
          * @example
          * ```ts
@@ -741,7 +744,12 @@ function server(options: siwe.Options) {
             message,
             method: 'siwe' as const,
           }
-          await sessions.save({ id, session })
+          // An `end` of `id` during the verification, such as a sign-out, ended the sign-in.
+          await sessions.save({ id, session }).catch((error: unknown) => {
+            if (error instanceof PendingNotFoundError)
+              throw new InvalidError({ reason: 'challenge' })
+            throw error
+          })
           return { ...session, id }
         },
         /**

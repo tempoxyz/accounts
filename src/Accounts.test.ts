@@ -67,6 +67,136 @@ describe('account.get', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('rejects with `rejected`, and sends no request, for a third-party client ID with a session', async () => {
+    const clientIds = [
+      'https://app.example.com',
+      'app_01JZ8Q4N6T0W3X5Y7Z9A1B2C3D',
+      'cli:acme-deploy',
+    ]
+
+    const results = await Promise.all(
+      clientIds.map(async (clientId) => {
+        const memory = Store.memory()
+        await memory.setItem(
+          `tempo-id:session:["http://127.0.0.1:9","${clientId}",42431]`,
+          {
+            state: {
+              session: Session.from({
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                refreshToken: 'refresh-token',
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+        const requests: string[] = []
+        const accounts = Accounts.create({
+          chain: 42431,
+          clientId,
+          fetch: (input, init) => {
+            requests.push(
+              `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+            )
+            return globalThis.fetch(input, init)
+          },
+          store: memory,
+          url: 'http://127.0.0.1:9',
+        })
+        const error = await accounts.account.get().then(
+          () => undefined,
+          (error: Accounts.RequestError) => error,
+        )
+        return {
+          clientId,
+          message: error?.message,
+          reason: error?.reason,
+          requests,
+          session: accounts.session.status.get().status,
+          status: error?.status,
+        }
+      }),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "clientId": "https://app.example.com",
+          "message": "Account read refused: the client ID names a third-party app, which reads no account. Sign in with an access key on the chain, and read \`session.accessKey.account\`.",
+          "reason": "rejected",
+          "requests": [],
+          "session": "signedIn",
+          "status": 400,
+        },
+        {
+          "clientId": "app_01JZ8Q4N6T0W3X5Y7Z9A1B2C3D",
+          "message": "Account read refused: the client ID names a third-party app, which reads no account. Sign in with an access key on the chain, and read \`session.accessKey.account\`.",
+          "reason": "rejected",
+          "requests": [],
+          "session": "signedIn",
+          "status": 400,
+        },
+        {
+          "clientId": "cli:acme-deploy",
+          "message": "Account read refused: the client ID names a third-party app, which reads no account. Sign in with an access key on the chain, and read \`session.accessKey.account\`.",
+          "reason": "rejected",
+          "requests": [],
+          "session": "signedIn",
+          "status": 400,
+        },
+      ]
+    `)
+  })
+
+  test('rejects with `rejected`, and sends no refresh, for a third-party client ID whose access token expired', async () => {
+    const memory = Store.memory()
+    await memory.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() - 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      store: memory,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.account.get().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error,
+    )
+
+    expect({
+      reason: error?.reason,
+      requests,
+      status: error?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "reason": "rejected",
+        "requests": [],
+        "status": 400,
+      }
+    `)
+  })
+
   test('throws SignedOutError outside a page without a session, from the `fetch` of an authorization that waits for the read', async () => {
     const reads: unknown[] = []
     const requests: string[] = []
@@ -175,12 +305,11 @@ describe('account.get', () => {
 
   test('refreshes once when Tempo ID refuses the live access token, and signs out when it refuses the refresh token too', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       // The user's Tempo ID session ended elsewhere, so Tempo ID refuses both tokens.
       fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
@@ -244,13 +373,12 @@ describe('account.get', () => {
 
   test('refreshes once more, and signs out, when Tempo ID refuses the tokens that another context received during the read too, and their refresh token', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     const user = { email: 'user@example.com', id: 'user_1' }
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         const { pathname } = new URL(request.url)
@@ -336,13 +464,12 @@ describe('account.get', () => {
 
   test('refreshes once more, and signs out, when Tempo ID refuses the tokens that a third context received during the second read too, and their refresh token', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     const user = { email: 'user@example.com', id: 'user_1' }
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         const { pathname } = new URL(request.url)
@@ -446,8 +573,7 @@ describe('account.get', () => {
 
   test('refreshes once more for a later refusal of the access token that a refresh after an earlier refusal replaced with the tokens of another context, when Tempo ID refuses them', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     const user = { email: 'user@example.com', id: 'user_1' }
     let release = () => {}
@@ -456,7 +582,7 @@ describe('account.get', () => {
     })
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         const { pathname } = new URL(request.url)
@@ -554,14 +680,13 @@ describe('account.get', () => {
 
   test('throws SignedOutError at each of two overlapping reads that Tempo ID refuses, after one refresh', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     // The reads of the account, which answer at their release.
     const reads: (() => void)[] = []
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       // The user's Tempo ID session ended elsewhere, so Tempo ID refuses both tokens.
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
@@ -628,13 +753,12 @@ describe('account.get', () => {
 
   test('throws SignedOutError, and reads no account of another user, when another context signs in another user during the refused read', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     let release = () => {}
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         const { pathname } = new URL(request.url)
@@ -719,13 +843,12 @@ describe('account.get', () => {
 
   test('throws SignedOutError, and reads no account without a token, when another context signs out during the refused read', async () => {
     const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_test",42431]'
     const requests: string[] = []
     let release = () => {}
     const accounts = Accounts.create({
       chain: 42431,
-      clientId: 'https://app.example.com',
+      clientId: 'client_test',
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         const { pathname } = new URL(request.url)
@@ -784,6 +907,135 @@ describe('account.get', () => {
 })
 
 describe('authorize', () => {
+  test('sends the session check of a visitor without a session beside the load of the authorization, before its first step', async () => {
+    const steps: string[] = []
+    // Nothing listens at the URL, so the session check rejects with `server_error`.
+    const accounts = Accounts.create({
+      // The authorization reads the instance's access key first, once its module loaded.
+      accessKey: () => {
+        steps.push('accessKey')
+        return { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] }
+      },
+      chain: 42431,
+      clientId: 'client_test',
+      fetch: (input, init) => {
+        steps.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      redirectUri: 'https://app.example.com/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const code = await accounts.authorize().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.code,
+    )
+
+    expect({ code, steps }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "steps": [
+          "GET /v1/auth/session",
+          "accessKey",
+        ],
+      }
+    `)
+  })
+
+  test('sends the session check of a call with `check: true` beside the load of the authorization, and none with `check: false` or an instance with `resource`', async () => {
+    const authorize = async (
+      parameters: { check: boolean },
+      resource?: readonly string[],
+    ) => {
+      const steps: string[] = []
+      const accounts = Accounts.create({
+        accessKey: () => {
+          steps.push('accessKey')
+          return { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] }
+        },
+        chain: 42431,
+        clientId: 'client_test',
+        fetch: (input, init) => {
+          steps.push(
+            `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+          )
+          return globalThis.fetch(input, init)
+        },
+        redirectUri: 'https://app.example.com/callback',
+        resource,
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+      })
+      const code = await accounts.authorize(parameters).then(
+        () => undefined,
+        (error: Accounts.RequestError) => error.code,
+      )
+      return { code, steps }
+    }
+
+    expect({
+      check: await authorize({ check: true }),
+      // The authorization counts each entry of the list, also an empty one.
+      resource: await authorize({ check: true }, Array(1)),
+      skip: await authorize({ check: false }),
+    }).toMatchInlineSnapshot(`
+      {
+        "check": {
+          "code": "server_error",
+          "steps": [
+            "GET /v1/auth/session",
+            "accessKey",
+          ],
+        },
+        "resource": {
+          "code": "interaction_required",
+          "steps": [],
+        },
+        "skip": {
+          "code": "server_error",
+          "steps": [
+            "accessKey",
+            "POST /v1/authorize",
+          ],
+        },
+      }
+    `)
+  })
+
+  test('checks the session at the `url` of the authorization, after a change of `url` during the load of its module', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      fetch: (input) => {
+        const { origin, pathname } = new URL(String(input))
+        requests.push(`${origin}${pathname}`)
+        // The first request goes out before the module loads.
+        accounts.config.url = 'https://second.example.com'
+        const user =
+          origin === 'https://second.example.com' ? { id: 'user_1' } : null
+        return Promise.resolve(Response.json({ user }))
+      },
+      redirectUri: 'https://app.example.com/callback',
+      store: Store.memory(),
+      url: 'https://first.example.com',
+    })
+
+    // The response of the authorization holds no tokens, so the call rejects after its request.
+    await accounts.authorize({ accessKey: false }).catch(() => undefined)
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "https://first.example.com/v1/auth/session",
+        "https://second.example.com/v1/auth/session",
+        "https://second.example.com/v1/authorize",
+      ]
+    `)
+  })
+
   test('rejects with `rejected`, and sends no request, for a third-party client ID', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({
@@ -16794,6 +17046,74 @@ describe('signOut', () => {
       ]
     `)
   })
+  test('ends the session of an instance in a worker at a sign-out of another context on its store', async () => {
+    // Each instance stands for a browser worker on the origin's store, which has no `connect`, as
+    // IndexedDB. A worker has no `document`, so only the channel tells it of the other's sign-out.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          'globalThis.WorkerGlobalScope = class {}',
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const memory = Store.memory()',
+          'const store = Store.from({',
+          '  getItem: (key) => memory.getItem(key),',
+          '  removeItem: (key) => memory.removeItem(key),',
+          '  setItem: (key, value) => memory.setItem(key, value),',
+          '})',
+          'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\', {',
+          "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          'const fetch = async () => new Response(null, { status: 200 })',
+          'const create = async () => {',
+          "  const accounts = Accounts.create({ chain: 1337, clientId: 'tempo-wallet', fetch, store, url: 'http://127.0.0.1:9' })",
+          '  await accounts.session.get()',
+          '  return accounts',
+          '}',
+          'const a = await create()',
+          'const b = await create()',
+          'const before = b.session.status.get().status',
+          "const signedOut = until(b, (snapshot) => snapshot.matches('signedOut'))",
+          'await a.signOut()',
+          'await signedOut',
+          'console.log(JSON.stringify({ after: b.session.status.get().status, before, session: (await b.session.get()) ?? null }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "after": "signedOut",
+        "before": "signedIn",
+        "session": null,
+      }
+    `)
+  }, 20_000)
   test("ends another tab's session on a local store only once its logout with `everywhere` succeeded", async () => {
     // Each instance stands for a tab with its own `Store.memory`, as on a page, so a tab's sign-out
     // cannot empty the other's session. A logout that Tempo ID refuses revoked no token, so the
@@ -17951,6 +18271,285 @@ describe('signOut', () => {
       }
     `)
   }, 20_000)
+
+  test('drops the signed-out mark after a logout with `everywhere` that Tempo ID answered in a browser worker, as on a page', async () => {
+    // The instance stands for a browser worker. It has no `document`, but its requests send the
+    // browser's cookies, so its logout ends the browser's Tempo ID session, as a page's does. A
+    // browser worker has `WorkerGlobalScope` and the `location` of its script.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          'globalThis.WorkerGlobalScope = class {}',
+          "globalThis.location = new URL('https://app.example/worker.js')",
+          'const name = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          'const store = Store.memory()',
+          'await store.setItem(name, {',
+          "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          'const requests = []',
+          '// Tempo ID answers the revocation and the logout.',
+          'const fetch = async (input, init) => {',
+          '  requests.push(new URL(new Request(input, init).url).pathname)',
+          '  return Response.json({})',
+          '}',
+          "const accounts = Accounts.create({ chain: 1337, clientId: 'tempo-wallet', fetch, store, url: 'http://127.0.0.1:9' })",
+          'await accounts.session.get()',
+          'await accounts.signOut({ everywhere: true })',
+          'const [logout, marked] = await Promise.all([store.getItem(`${name}:signed-out:logout`), store.getItem(`${name}:signed-out`)])',
+          'console.log(JSON.stringify({ logout: logout ?? null, marked: marked ?? null, requests }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "logout": null,
+        "marked": null,
+        "requests": [
+          "/oauth2/revoke",
+          "/v1/auth/logout",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  /**
+   * Runs a sign-out with `everywhere` outside a browser, during which another process on the shared
+   * store signs in, and returns the store's marks and the other process's session after it. Each
+   * process stands for one on a shared store without `connect`, such as a CLI's.
+   */
+  async function signOutDuringSignIn(options: {
+    /**
+     * Runs after the sign-out reads the store's session after its logout, and before it clears the
+     * signed-out mark, with the other process's instance.
+     */
+    afterRead?:
+      | ((other: { signOut: () => Promise<unknown> }) => Promise<unknown>)
+      | undefined
+    /** The session that the other process commits. Defaults to a session of Tempo ID. */
+    commit?: Session.Any | undefined
+    /** The keys of the sign-out's marks whose writes land after the other process's sign-in. */
+    held: readonly string[]
+    /** Whether the store has `update`. */
+    update: boolean
+  }) {
+    const key = 'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",42431]'
+    const memory = Store.memory()
+    const waiting = new Set(options.held.map((suffix) => key + suffix))
+    const held: (() => void)[] = []
+    // Once the sign-out's marks land, its read of the store's session after the logout waits for
+    // `afterRead`.
+    let gate: 'armed' | 'off' | 'reading' = 'off'
+    const reads: (() => void)[] = []
+    const store = Store.from({
+      async getItem(name) {
+        if (gate === 'armed' && name === key + ':signed-out:logout')
+          gate = 'reading'
+        if (gate !== 'reading' || name !== key) return memory.getItem(name)
+        gate = 'off'
+        const value = await memory.getItem(name)
+        await new Promise<void>((resolve) => reads.push(resolve))
+        return value
+      },
+      removeItem: (name) => memory.removeItem(name),
+      async setItem(name, value, options) {
+        if (waiting.delete(name))
+          await new Promise<void>((resolve) => held.push(resolve))
+        return memory.setItem(name, value, options)
+      },
+      ...(options.update
+        ? { update: (name, fn) => memory.update!(name, fn) }
+        : {}),
+    })
+    await memory.setItem(key, {
+      state: {
+        session: Session.from({ ...session(), refreshToken: 'refresh-token' }),
+      },
+      version: 0,
+    })
+    const requests: string[] = []
+    /** Returns an instance whose `test.commit` commits a session. */
+    const instance = (store: Store.Store) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'tempo-wallet',
+        // Tempo ID answers the revocations and the logout.
+        fetch: (input, init) => {
+          requests.push(new URL(new Request(input, init).url).pathname)
+          return Promise.resolve(Response.json({}))
+        },
+        guest: true,
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({
+              async commit(session: Session.Any) {
+                await context.session.change().commit(session)
+              },
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = instance(store)
+    const other = instance(
+      Store.from({
+        getItem: (name) => memory.getItem(name),
+        removeItem: (name) => memory.removeItem(name),
+        setItem: (name, value, options) => memory.setItem(name, value, options),
+      }),
+    )
+    await Promise.all([accounts.session.get(), other.session.get()])
+
+    const signedOut = accounts.signOut({ everywhere: true })
+    await expect
+      .poll(() => [held.length, requests.length])
+      .toEqual([options.held.length, 2])
+    await other.test.commit(options.commit ?? session())
+    if (options.afterRead) gate = 'armed'
+    for (const release of held) release()
+    if (options.afterRead) {
+      await expect.poll(() => reads.length).toBe(1)
+      await options.afterRead(other)
+      reads[0]!()
+    }
+    await signedOut
+
+    const [logout, marked, stored] = await Promise.all([
+      memory.getItem(key + ':signed-out:logout'),
+      memory.getItem(key + ':signed-out'),
+      other.session.get(),
+    ])
+    return {
+      logout: logout ?? null,
+      // A logout outside a browser writes its ID as the mark.
+      marked: typeof marked === 'string' ? 'logout' : (marked ?? null),
+      requests,
+      signedIn: !!stored,
+    }
+  }
+
+  test('clears the signed-out mark of a logout with `everywhere` outside a browser after a sign-in of another process during it, whose commit lands first, only on a store with `update`', async () => {
+    // The runs share the lock of the session's key, so they run in turn.
+    const update = await signOutDuringSignIn({
+      held: [':signed-out'],
+      update: true,
+    })
+    const plain = await signOutDuringSignIn({
+      held: [':signed-out'],
+      update: false,
+    })
+
+    // Without `update`, a read and a removal of the mark can drop a newer sign-out's mark, so the
+    // mark stays until the next sign-in.
+    expect({ plain, update }).toMatchInlineSnapshot(`
+      {
+        "plain": {
+          "logout": null,
+          "marked": "logout",
+          "requests": [
+            "/oauth2/revoke",
+            "/v1/auth/logout",
+          ],
+          "signedIn": true,
+        },
+        "update": {
+          "logout": null,
+          "marked": null,
+          "requests": [
+            "/oauth2/revoke",
+            "/v1/auth/logout",
+          ],
+          "signedIn": true,
+        },
+      }
+    `)
+  })
+
+  test('clears the signed-out mark of a logout with `everywhere` outside a browser after a sign-in of another process during it, whose commit lands before both marks', async () => {
+    const result = await signOutDuringSignIn({
+      held: [':signed-out', ':signed-out:logout'],
+      update: true,
+    })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "logout": null,
+        "marked": null,
+        "requests": [
+          "/oauth2/revoke",
+          "/v1/auth/logout",
+        ],
+        "signedIn": true,
+      }
+    `)
+  })
+
+  test('keeps the signed-out mark of a logout with `everywhere` outside a browser after a guest session of another process during it', async () => {
+    const result = await signOutDuringSignIn({
+      commit: Session.from({
+        address: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        kind: 'guest',
+        publicKey: '0x04',
+        revision: 1,
+      }),
+      // The signed-out mark lands before the guest session, and the logout reads the guest session.
+      held: [':signed-out:logout'],
+      update: true,
+    })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "logout": null,
+        "marked": "logout",
+        "requests": [
+          "/oauth2/revoke",
+          "/v1/auth/logout",
+        ],
+        "signedIn": true,
+      }
+    `)
+  })
+
+  test('keeps the signed-out mark of a sign-out without `everywhere` that lands while a logout with `everywhere` outside a browser clears its own mark after a sign-in', async () => {
+    const result = await signOutDuringSignIn({
+      // The other process signs out after the logout read its session.
+      afterRead: (other) => other.signOut(),
+      held: [':signed-out'],
+      update: true,
+    })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "logout": null,
+        "marked": true,
+        "requests": [
+          "/oauth2/revoke",
+          "/v1/auth/logout",
+        ],
+        "signedIn": false,
+      }
+    `)
+  })
 
   test("revokes a token that a caller discards while another tab's logout, which Tempo ID refused, holds the lock", async () => {
     // A refused logout revoked no token, so the discard revokes the token once the lock frees.

@@ -4,13 +4,16 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Consumers from 'node:stream/consumers'
 import { Base64 } from 'ox'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
+import * as WorkersKv from '../stores/WorkersKv.js'
 import * as BackendSessions from './BackendSessions.js'
 
 describe('BackendSessions.create', () => {
@@ -508,7 +511,13 @@ describe('BackendSessions.create', () => {
       ),
     )
     const now = Date.now()
+    await own!.issue({
+      challenge: { expiresAt: now + 600_000, message: 'message' },
+      id: 'session_1',
+    })
+    await own!.take({ id: 'session_1' })
     const { id } = await own!.save({
+      id: 'session_1',
       session: {
         address: '0x0000000000000000000000000000000000000001',
         chainId: 42431,
@@ -649,6 +658,901 @@ describe('BackendSessions.create', () => {
       ]
     `)
   })
+  test('stores no SIWE session that an end of its ID ended after the take of its challenge, and keeps one that an end with a `sid` met', async () => {
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        url: 'http://127.0.0.1:9',
+      }).config,
+      { store: Store.memory() },
+    )
+    const ids = ['session_1', 'session_2']
+    const now = Date.now()
+    const session = {
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 42431,
+      expiresAt: now + 3_600_000,
+      issuedAt: now,
+      message: 'message',
+      method: 'siwe',
+    } as const
+    await Promise.all(
+      ids.map((id) =>
+        sessions.issue({
+          challenge: { expiresAt: now + 600_000, message: 'message' },
+          id,
+        }),
+      ),
+    )
+    await Promise.all(ids.map((id) => sessions.take({ id })))
+
+    // A sign-out ends the first sign-in during its verification. A logout token of another `sid` meets the second.
+    await Promise.all([
+      sessions.end({ id: 'session_1' }),
+      sessions.end({ id: 'session_2', revoke: false, sid: 'sid_1' }),
+    ])
+    const saves = await Promise.all(
+      ids.map((id) =>
+        sessions.save({ id, session }).then(
+          (saved) => saved.id,
+          (error: Error) => error.name,
+        ),
+      ),
+    )
+
+    expect({
+      saves,
+      stored: await Promise.all(
+        ids.map(async (id) => (await sessions.get({ id }))?.method),
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "saves": [
+          "Accounts.PendingNotFoundError",
+          "session_2",
+        ],
+        "stored": [
+          undefined,
+          "siwe",
+        ],
+      }
+    `)
+  })
+
+  test('stores a SIWE session that another process saves after the take of its challenge, and none that an end of another process or its expiry ended, also on a store without `update`', async () => {
+    const config = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    }).config
+    const ids = ['session_1', 'session_2', 'session_3', 'session_4']
+    const now = Date.now()
+    const expiresAt = [now + 600_000, now + 600_000, now + 600_000, now + 200]
+    const session = {
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 42431,
+      expiresAt: now + 3_600_000,
+      issuedAt: now,
+      message: 'message',
+      method: 'siwe',
+    } as const
+    /**
+     * Returns the outcome of each save on `store`. The two instances hold operations of their own,
+     * as two processes or a new Durable Object do.
+     */
+    async function run(store: Store.Store) {
+      const [own, other] = [
+        BackendSessions.create(config, { store }),
+        BackendSessions.create(config, { store }),
+      ]
+      await Promise.all(
+        ids.map((id, index) =>
+          own.issue({
+            challenge: { expiresAt: expiresAt[index]!, message: 'message' },
+            id,
+          }),
+        ),
+      )
+      await Promise.all(ids.map((id) => own.take({ id })))
+      // The other process ends the second sign-in, and reads the ID of the third.
+      await other.end({ id: 'session_2' })
+      const read = await other.get({ id: 'session_3' })
+      await expect.poll(() => Date.now() > expiresAt[3]!).toBe(true)
+
+      // The other process saves the first sign-in, and this one the rest.
+      const saves = await Promise.all(
+        [other, own, own, own].map((sessions, index) =>
+          sessions.save({ id: ids[index]!, session }).then(
+            (saved) => saved.id,
+            (error: Error) => error.name,
+          ),
+        ),
+      )
+      return { read: read?.method ?? null, saves }
+    }
+    const { update: _, ...memory } = Store.memory()
+
+    const results = await Promise.all([
+      run(Store.memory()),
+      run(Store.from(memory)),
+    ])
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "read": null,
+          "saves": [
+            "session_1",
+            "Accounts.PendingNotFoundError",
+            "session_3",
+            "Accounts.PendingNotFoundError",
+          ],
+        },
+        {
+          "read": null,
+          "saves": [
+            "session_1",
+            "Accounts.PendingNotFoundError",
+            "session_3",
+            "Accounts.PendingNotFoundError",
+          ],
+        },
+      ]
+    `)
+  })
+
+  test('stores the SIWE session of a challenge that an earlier release issued, and none whose challenge an earlier release took', async () => {
+    const store = Store.memory()
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        url: 'http://127.0.0.1:9',
+      }).config,
+      { store },
+    )
+    const ids = ['session_1', 'session_2', 'session_3']
+    const now = Date.now()
+    const challenge = { expiresAt: now + 600_000, message: 'message' }
+    const session = {
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 42431,
+      expiresAt: now + 3_600_000,
+      issuedAt: now,
+      message: 'message',
+      method: 'siwe',
+    } as const
+    // An earlier release issued the first two challenges, without their sign-ins.
+    await Promise.all(
+      ['session_1', 'session_2'].map((id) =>
+        store.setItem(`tempo-id:challenge:${id}`, challenge, {
+          expiresAt: challenge.expiresAt,
+        }),
+      ),
+    )
+    await sessions.issue({ challenge, id: 'session_3' })
+    // This release takes the first challenge, and an earlier release the others.
+    await Promise.all([
+      sessions.take({ id: 'session_1' }),
+      store.takeItem!('tempo-id:challenge:session_2'),
+      store.takeItem!('tempo-id:challenge:session_3'),
+    ])
+
+    const saves = await Promise.all(
+      ids.map((id) =>
+        sessions.save({ id, session }).then(
+          (saved) => saved.id,
+          (error: Error) => error.name,
+        ),
+      ),
+    )
+
+    expect(saves).toMatchInlineSnapshot(`
+      [
+        "session_1",
+        "Accounts.PendingNotFoundError",
+        "session_3",
+      ]
+    `)
+  })
+
+  test('writes each key of a SIWE sign-in once on Workers KV, which refuses a second write of a key within a second, also for a challenge that an earlier release issued', async () => {
+    const miniflare = new Miniflare(
+      convertV4MiniflareOptions({
+        kvNamespaces: ['STORE'],
+        modules: true,
+        script: 'export default { fetch: () => new Response() }',
+      }),
+    )
+    onTestFinished(() => miniflare.dispose())
+    const kv: WorkersKv.create.Namespace =
+      await miniflare.getKVNamespace('STORE')
+    const writes: string[] = []
+    // Each step runs within a second, as a verification right after its challenge, so the namespace
+    // refuses any second write of a key, as KV does.
+    const store = WorkersKv.create({
+      async delete(key) {
+        writes.push(`delete ${key}`)
+        await kv.delete(key)
+      },
+      getWithMetadata: <metadata>(key: string, type: 'text') =>
+        kv.getWithMetadata<metadata>(key, type),
+      async put(key, value, options) {
+        if (writes.includes(`put ${key}`))
+          throw new Error('KV PUT failed: 429 Too Many Requests')
+        writes.push(`put ${key}`)
+        await kv.put(key, value, options)
+      },
+    })
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        url: 'http://127.0.0.1:9',
+      }).config,
+      { store },
+    )
+    const ids = ['session_1', 'session_2']
+    const now = Date.now()
+    const challenge = { expiresAt: now + 600_000, message: 'message' }
+    const session = {
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 42431,
+      expiresAt: now + 3_600_000,
+      issuedAt: now,
+      message: 'message',
+      method: 'siwe',
+    } as const
+    // This release issues the first challenge, and an earlier release the second.
+    await Promise.all([
+      sessions.issue({ challenge, id: 'session_1' }),
+      store.setItem('tempo-id:challenge:session_2', challenge, {
+        expiresAt: challenge.expiresAt,
+      }),
+    ])
+
+    await Promise.all(ids.map((id) => sessions.take({ id })))
+    const saves = await Promise.all(
+      ids.map((id) =>
+        sessions.save({ id, session }).then(
+          (saved) => saved.id,
+          (error: Error) => error.message,
+        ),
+      ),
+    )
+
+    expect({
+      saves,
+      stored: await Promise.all(
+        ids.map(async (id) => (await sessions.get({ id }))?.method),
+      ),
+      writes: writes.toSorted(),
+    }).toMatchInlineSnapshot(`
+      {
+        "saves": [
+          "session_1",
+          "session_2",
+        ],
+        "stored": [
+          "siwe",
+          "siwe",
+        ],
+        "writes": [
+          "delete tempo-id:challenge:session_1",
+          "delete tempo-id:challenge:session_2",
+          "put tempo-id:challenge:session_1",
+          "put tempo-id:challenge:session_2",
+          "put tempo-id:session:session_1",
+          "put tempo-id:session:session_2",
+          "put tempo-id:siwe:session_1",
+          "put tempo-id:siwe:session_2",
+        ],
+      }
+    `)
+  })
+
+  test('stores a Tempo ID session under an ID whose SIWE sign-in an end ended', async () => {
+    const sessions = BackendSessions.create(
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        url: 'http://127.0.0.1:9',
+      }).config,
+      { store: Store.memory() },
+    )
+    await sessions.issue({
+      challenge: { expiresAt: Date.now() + 600_000, message: 'message' },
+      id: 'session_1',
+    })
+    await sessions.take({ id: 'session_1' })
+    await sessions.end({ id: 'session_1' })
+
+    const saved = await sessions
+      .save({
+        id: 'session_1',
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      })
+      .then(
+        (saved) => saved.id,
+        (error: Error) => error.name,
+      )
+
+    expect(saved).toMatchInlineSnapshot(`"session_1"`)
+  })
+
+  test('keeps a session whose client assertion fails before its refresh reaches Tempo ID', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token-2',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-2',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const stores = {
+      memory: { store: Store.memory() },
+      postgres: {
+        shared: true,
+        store: Store.postgres({
+          query: (text, values) => database.query(text, [...values]),
+        }),
+      },
+    }
+
+    const results: Record<string, unknown> = {}
+    for (const [name, options] of Object.entries(stores)) {
+      // The signer of the app fails for the first assertion, and then recovers.
+      let signed = 0
+      const { config } = Accounts.create({
+        clientAssertion() {
+          signed++
+          return signed === 1
+            ? Promise.reject(new Error('The signer is unavailable.'))
+            : Promise.resolve('assertion')
+        },
+        clientId: 'app',
+        url: `http://127.0.0.1:${port}`,
+      })
+      const sessions = BackendSessions.create(config, options)
+      const { id } = await sessions.save({
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now(),
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      })
+      requests.length = 0
+      const error = await sessions.get({ id }).catch((error: Error) => error)
+      const sent = requests.length
+      const session = await sessions.get({ id })
+      results[name] = {
+        accessToken:
+          session && 'accessToken' in session ? session.accessToken : undefined,
+        error: (error as Error).message,
+        sent,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "memory": {
+          "accessToken": "access-token-2",
+          "error": "The signer is unavailable.",
+          "sent": 0,
+        },
+        "postgres": {
+          "accessToken": "access-token-2",
+          "error": "The signer is unavailable.",
+          "sent": 0,
+        },
+      }
+    `)
+  }, 60_000)
+
+  test('keeps a session whose client assertion fails at the retry of a refused refresh', async () => {
+    const issuer = await refusing()
+    const store = Store.memory()
+    const sessions = BackendSessions.create(
+      issuer.auth((signed) =>
+        signed === 2
+          ? Promise.reject(new Error('The signer is unavailable.'))
+          : Promise.resolve('assertion'),
+      ),
+      { shared: true, store },
+    )
+    const { id } = await expired(sessions)
+
+    const error = await sessions.get({ id }).catch((error: Error) => error)
+    const session = await sessions.get({ id })
+
+    expect({
+      accessToken: session && 'accessToken' in session && session.accessToken,
+      error: (error as Error).message,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-2",
+        "error": "The signer is unavailable.",
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+        ],
+      }
+    `)
+  })
+
+  test('returns the session that another process stored while the client assertion of a refresh failed', async () => {
+    const issuer = await refusing()
+    const store = Store.memory()
+    const b = BackendSessions.create(
+      issuer.auth(() => Promise.resolve('assertion')),
+      { shared: true, store },
+    )
+    const a = BackendSessions.create(
+      issuer.auth(async () => {
+        await b.save({
+          id,
+          session: Session.from({
+            accessToken: 'access-token-b',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token-b',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        })
+        throw new Error('The signer is unavailable.')
+      }),
+      { shared: true, store },
+    )
+    const { id } = await expired(a)
+
+    const session = await a.get({ id })
+
+    expect({
+      accessToken: session && 'accessToken' in session && session.accessToken,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-b",
+        "sent": [],
+      }
+    `)
+  })
+
+  test('keeps a session whose client assertion rejects with a RequestError, as the cause of a plain error', async () => {
+    const issuer = await refusing()
+    const results: unknown[] = []
+    for (const [code, status] of [
+      ['invalid_grant', 400],
+      ['server_error', 503],
+    ] as const) {
+      const sessions = BackendSessions.create(
+        issuer.auth(() =>
+          Promise.reject(
+            new Accounts.RequestError({
+              code,
+              message: 'The signer is unavailable.',
+              status,
+            }),
+          ),
+        ),
+        { store: Store.memory() },
+      )
+      const { id } = await expired(sessions)
+      const read = () =>
+        sessions.get({ id }).catch((error: Error) => ({
+          cause: (error.cause as Accounts.RequestError | undefined)?.status,
+          request: error instanceof Accounts.RequestError,
+        }))
+      results.push([await read(), await read()])
+    }
+
+    expect({ results, sent: issuer.sent }).toMatchInlineSnapshot(`
+      {
+        "results": [
+          [
+            {
+              "cause": 400,
+              "request": false,
+            },
+            {
+              "cause": 400,
+              "request": false,
+            },
+          ],
+          [
+            {
+              "cause": 503,
+              "request": false,
+            },
+            {
+              "cause": 503,
+              "request": false,
+            },
+          ],
+        ],
+        "sent": [],
+      }
+    `)
+  })
+
+  test('returns the tokens that Tempo ID rotated behind an unanswered refresh, from a resend', async () => {
+    const issuer = await rotating({ unanswered: ['503'] })
+    const sessions = BackendSessions.create(issuer.auth, {
+      store: Store.memory(),
+    })
+    const { id } = await expired(sessions)
+
+    const reads = await Promise.all([
+      sessions.get({ id }),
+      sessions.get({ id }),
+    ])
+
+    expect({
+      reads: reads.map(
+        (session) => session && 'accessToken' in session && session.accessToken,
+      ),
+      sent: issuer.sent,
+      stored: !!(await sessions.get({ id })),
+    }).toMatchInlineSnapshot(`
+      {
+        "reads": [
+          "access-token-2",
+          "access-token-2",
+        ],
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+        ],
+        "stored": true,
+      }
+    `)
+  })
+
+  test('returns the rotated tokens from a resend on a store that replicas share, after a dropped response and a refusal of the overlap', async () => {
+    const issuer = await rotating({ unanswered: ['drop', 'invalid_grant'] })
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const sessions = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store,
+    })
+    const { id } = await expired(sessions)
+
+    const session = await sessions.get({ id })
+
+    expect({
+      accessToken: session && 'accessToken' in session && session.accessToken,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-2",
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+          "refresh-token",
+        ],
+      }
+    `)
+  }, 60_000)
+
+  test('sends the refresh token no second time once another replica ended the session', async () => {
+    const issuer = await rotating({ unanswered: ['503'] })
+    const store = Store.memory()
+    const a = BackendSessions.create(issuer.auth, { shared: true, store })
+    const b = BackendSessions.create(issuer.auth, { shared: true, store })
+    const { id } = await expired(a)
+
+    const reading = a.get({ id })
+    await issuer.received
+    await b.end({ id, revoke: false })
+
+    expect({ read: await reading, sent: issuer.sent }).toMatchInlineSnapshot(`
+      {
+        "read": undefined,
+        "sent": [
+          "refresh-token",
+        ],
+      }
+    `)
+  })
+
+  test('ends the session, and throws the unanswered error, when no resend is answered', async () => {
+    const issuer = await rotating({ unanswered: ['503', 'drop', '503'] })
+    const sessions = BackendSessions.create(issuer.auth, {
+      store: Store.memory(),
+    })
+    const { id } = await expired(sessions)
+
+    const error = await sessions.get({ id }).catch((error: unknown) => error)
+
+    expect({
+      read: await sessions.get({ id }),
+      sent: issuer.sent,
+      status: (error as Accounts.RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "read": undefined,
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+          "refresh-token",
+        ],
+        "status": 503,
+      }
+    `)
+  }, 30_000)
+
+  test('sends a refused refresh again when the store read before the resend fails', async () => {
+    const issuer = await rotating({ unanswered: ['invalid_grant'] })
+    const memory = Store.memory()
+    let failures = 1
+    const store = Store.from({
+      ...memory,
+      getItem(key) {
+        // The read between the refusal and the resend.
+        if (issuer.sent.length === 1 && failures-- > 0)
+          throw new Error('The store is unavailable.')
+        return memory.getItem(key)
+      },
+    })
+    const sessions = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store,
+    })
+    const { id } = await expired(sessions)
+
+    const session = await sessions.get({ id }).catch((error: Error) => error)
+
+    expect({
+      accessToken: session && 'accessToken' in session && session.accessToken,
+      failures,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-2",
+        "failures": 0,
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+        ],
+      }
+    `)
+  })
+
+  test('sends no refresh token again after its resends are refused and the store fails to delete the session', async () => {
+    const issuer = await rotating({
+      unanswered: ['503', 'invalid_grant', 'invalid_grant'],
+    })
+    const { update: _, ...memory } = Store.memory()
+    let failures = 1
+    const sessions = BackendSessions.create(issuer.auth, {
+      store: Store.from({
+        ...memory,
+        removeItem(key) {
+          if (issuer.sent.length === 3 && failures-- > 0)
+            throw new Error('The store is unavailable.')
+          return memory.removeItem(key)
+        },
+      }),
+    })
+    const { id } = await expired(sessions)
+
+    const error = await sessions.get({ id }).catch((error: Error) => error)
+    const read = await sessions.get({ id })
+
+    expect({
+      message: (error as Error).message,
+      read,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "message": "The store is unavailable.",
+        "read": undefined,
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+          "refresh-token",
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('counts the lifetime of the tokens of a resend from the first send', async () => {
+    const issuer = await rotating({ unanswered: ['503'] })
+    const sessions = BackendSessions.create(issuer.auth, {
+      store: Store.memory(),
+    })
+    const { id } = await expired(sessions)
+
+    const reading = sessions.get({ id })
+    await issuer.received
+    const receivedAt = Date.now()
+    const session = await reading
+
+    expect({
+      sent: issuer.sent.length,
+      within: session!.expiresAt <= receivedAt + 3_600_000,
+    }).toMatchInlineSnapshot(`
+      {
+        "sent": 2,
+        "within": true,
+      }
+    `)
+  })
+
+  test('refreshes a session that replaced another during an unanswered refresh, once its access token expired', async () => {
+    const issuer = await rotating({ unanswered: ['503'] })
+    const store = Store.memory()
+    const a = BackendSessions.create(issuer.auth, { shared: true, store })
+    const b = BackendSessions.create(issuer.auth, { shared: true, store })
+    const { id } = await expired(a)
+
+    const reading = a.get({ id })
+    await issuer.received
+    await b.save({
+      id,
+      session: Session.from({
+        accessToken: 'access-token-b',
+        expiresAt: Date.now(),
+        refreshToken: 'refresh-token-b',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+    const session = await reading
+
+    expect({
+      accessToken: session && 'accessToken' in session && session.accessToken,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-2",
+        "sent": [
+          "refresh-token",
+          "refresh-token-b",
+        ],
+      }
+    `)
+  })
+
+  test('sends an unanswered refresh once on a shared store without `lock`', async () => {
+    const issuer = await rotating({ unanswered: ['503'] })
+    const { lock: _, ...memory } = Store.memory()
+    const sessions = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store: Store.from(memory),
+    })
+    const { id } = await expired(sessions)
+
+    const error = await sessions.get({ id }).catch((error: unknown) => error)
+
+    expect({
+      read: await sessions.get({ id }),
+      sent: issuer.sent,
+      status: (error as Accounts.RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "read": undefined,
+        "sent": [
+          "refresh-token",
+        ],
+        "status": 503,
+      }
+    `)
+  })
+
+  test('calls the signer of the app once for a refresh whose client assertion fails with a server error', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    let signed = 0
+    const { config } = Accounts.create({
+      clientAssertion() {
+        signed++
+        return Promise.reject(
+          new Accounts.RequestError({
+            code: 'server_error',
+            message: 'The signer is unavailable.',
+            status: 503,
+          }),
+        )
+      },
+      clientId: 'app',
+      url: String(issuer.auth.url),
+    })
+    const sessions = BackendSessions.create(config, { store: Store.memory() })
+    const { id } = await expired(sessions)
+
+    const error = await sessions.get({ id }).catch((error: Error) => error)
+
+    expect({
+      message: (error as Error).message,
+      sent: issuer.sent,
+      signed,
+    }).toMatchInlineSnapshot(`
+      {
+        "message": "The signer is unavailable.",
+        "sent": [],
+        "signed": 1,
+      }
+    `)
+  })
+
+  test('sends the refresh token no second time once another replica ended the session during the client assertion of the resend', async () => {
+    const issuer = await rotating({ unanswered: ['503'] })
+    const store = Store.memory()
+    const signing = Promise.withResolvers<void>()
+    const ended = Promise.withResolvers<void>()
+    let signed = 0
+    const { config } = Accounts.create({
+      async clientAssertion() {
+        signed++
+        if (signed === 2) {
+          signing.resolve()
+          await ended.promise
+        }
+        return 'assertion'
+      },
+      clientId: 'app',
+      url: String(issuer.auth.url),
+    })
+    const a = BackendSessions.create(config, { shared: true, store })
+    const b = BackendSessions.create(config, { shared: true, store })
+    const { id } = await expired(a)
+
+    const reading = a.get({ id })
+    await signing.promise
+    await b.end({ id, revoke: false })
+    ended.resolve()
+
+    expect({ read: await reading, sent: issuer.sent }).toMatchInlineSnapshot(`
+      {
+        "read": undefined,
+        "sent": [
+          "refresh-token",
+        ],
+      }
+    `)
+  })
+
+  test('ends the session at the deadline of its refresh when a resend stalls', async () => {
+    const issuer = await rotating({ unanswered: ['503', 'stall'] })
+    const sessions = BackendSessions.create(issuer.auth, {
+      store: Store.memory(),
+    })
+    const { id } = await expired(sessions)
+
+    const error = await sessions.get({ id }).catch((error: unknown) => error)
+
+    expect({
+      read: await sessions.get({ id }),
+      sent: issuer.sent,
+      status: (error as Accounts.RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "read": undefined,
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+        ],
+        "status": 0,
+      }
+    `)
+  }, 35_000)
 })
 
 describe('BackendSessions.issuedAt', () => {
@@ -686,4 +1590,114 @@ function replica(store: Store.Store) {
     url: 'http://127.0.0.1:9',
   })
   return BackendSessions.create(accounts.config, { shared: true, store })
+}
+
+/**
+ * Starts a token endpoint that refuses the first refresh with `invalid_grant`, and rotates at each
+ * later one. `auth` returns a configuration whose signer receives the count of its calls.
+ */
+async function refusing() {
+  const sent: string[] = []
+  const server = Http.createServer((request, response) => {
+    void Consumers.text(request).then((body) => {
+      sent.push(String(new URLSearchParams(body).get('refresh_token')))
+      const refused = sent.length === 1
+      response.writeHead(refused ? 400 : 200, {
+        'content-type': 'application/json',
+      })
+      response.end(
+        JSON.stringify(
+          refused
+            ? { error: 'invalid_grant' }
+            : {
+                access_token: 'access-token-2',
+                expires_in: 3600,
+                refresh_token: 'refresh-token-2',
+                token_type: 'Bearer',
+              },
+        ),
+      )
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () => new Promise<void>((resolve) => server.close(() => resolve())),
+  )
+  const { port } = server.address() as AddressInfo
+  return {
+    auth(sign: (signed: number) => Promise<string>) {
+      let signed = 0
+      return Accounts.create({
+        clientAssertion: () => sign(++signed),
+        clientId: 'app',
+        url: `http://127.0.0.1:${port}`,
+      }).config
+    },
+    sent,
+  }
+}
+
+/**
+ * Starts an issuer that rotates `refresh-token` at its first request, and replays the rotated tokens
+ * to each later one. It answers the first requests as `unanswered` lists: `503` as a proxy does,
+ * `drop` with a closed connection, `invalid_grant` as during an overlap, and `stall` never.
+ */
+async function rotating(options: {
+  unanswered: readonly ('503' | 'drop' | 'invalid_grant' | 'stall')[]
+}) {
+  const sent: string[] = []
+  const received = Promise.withResolvers<void>()
+  const server = Http.createServer((request, response) => {
+    void Consumers.text(request).then((body) => {
+      const answer = options.unanswered[sent.length]
+      sent.push(String(new URLSearchParams(body).get('refresh_token')))
+      received.resolve()
+      if (answer === 'stall') return
+      if (answer === 'drop') {
+        request.socket.destroy()
+        return
+      }
+      const status =
+        answer === '503' ? 503 : answer === 'invalid_grant' ? 400 : 200
+      response.writeHead(status, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify(
+          status === 200
+            ? {
+                access_token: 'access-token-2',
+                expires_in: 3600,
+                refresh_token: 'refresh-token-2',
+                token_type: 'Bearer',
+              }
+            : { error: status === 400 ? 'invalid_grant' : 'server_error' },
+        ),
+      )
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      }),
+  )
+  const { port } = server.address() as AddressInfo
+  const auth = Accounts.create({
+    clientId: 'https://app.example.com',
+    url: `http://127.0.0.1:${port}`,
+  }).config
+  return { auth, received: received.promise, sent }
+}
+
+/** Saves a session whose access token expired, with the refresh token `refresh-token`. */
+function expired(sessions: BackendSessions.create.ReturnType) {
+  return sessions.save({
+    session: Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now(),
+      refreshToken: 'refresh-token',
+      user: { email: 'user@example.com', id: 'user_1' },
+    }),
+  })
 }

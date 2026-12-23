@@ -162,7 +162,7 @@ const relayScript = `(() => {
  * | `POST /login` | Starts a sign-in in the dialog, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and returns `{ url }` |
  * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo`. A silent sign-in of the user of the cookie's session keeps that session, and ends the new one. Answers 503 `temporarily_unavailable`, and keeps the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
  * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB, and 503 `temporarily_unavailable`, keeping the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
- * | `POST /logout` | Ends the session and each sign-in in progress, deletes their cookies, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
+ * | `POST /logout` | Ends the session and each sign-in in progress, also a SIWE sign-in, deletes their cookies, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
  * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended. If the session store fails, answers 503 `temporarily_unavailable` and keeps the cookie |
  * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` for 10 minutes, and returns `{ message }` |
  * | `POST /siwe`, `POST /siwe/verify` | With `siwe`, verifies `{ address, message, signature }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method } }` |
@@ -394,18 +394,9 @@ export function create(options: create.Options): create.ReturnType {
       BackendCookie.get(request, { name: BackendCookie.names.siwe, scope }) !==
         undefined ||
       (!navigation(request) && grantOf(request) !== undefined)
-    /**
-     * Returns whether the response deletes the session cookie, since no later request reads a session
-     * from it. The store can keep a session that Tempo ID refuses at each read, such as with
-     * `invalid_dpop_proof`, so it ends first, as `GET /session` ends it.
-     */
-    const ends = async () => {
-      if (!id || signingIn()) return false
-      if (read !== undefined && !(read instanceof RequestError)) return false
-      if (read && BackendSessions.keeps(read))
-        await backend.end({ id }).catch(() => undefined)
-      return true
-    }
+    // Only a cookie that names no session goes. A refused read, such as one with `invalid_dpop_proof`,
+    // can come from the configuration of the app, so its session and cookie stay for a later read.
+    const ended = id !== undefined && read === undefined && !signingIn()
     // A session of another organization, or of none, is no member's session, so the request signs in
     // for `organization` as a browser without a session does, and the new session replaces it.
     const member =
@@ -565,7 +556,7 @@ export function create(options: create.Options): create.ReturnType {
     // reads the cookie's session. A session of another organization ends first, and the request
     // repeats at its own path without its cookie, so the route never reads a refused session.
     const leaveSignedOut = async (): Promise<authenticate.ReturnType> => {
-      if (await ends())
+      if (ended)
         return {
           // No shared cache keeps the page, since it would delete the cookies of other browsers.
           headers: new Headers({
@@ -637,7 +628,7 @@ export function create(options: create.Options): create.ReturnType {
       return leaveSignedOut()
     if (!navigation(request)) {
       const headers = new Headers({ 'cache-control': 'no-store' })
-      if (await ends()) headers.set('set-cookie', deletion())
+      if (ended) headers.set('set-cookie', deletion())
       return {
         response: Response.json(
           {
@@ -1326,11 +1317,12 @@ export function create(options: create.Options): create.ReturnType {
    * the plugin's `origin`. A request with both the cookie and a bearer token ends the cookie's
    * session, and needs the app's own origin.
    *
-   * The route also ends each sign-in in progress, and deletes its cookie. Thus no callback of a
-   * sign-in that started before the sign-out signs the browser in again.
+   * The route also ends each sign-in in progress, also a SIWE sign-in, and deletes its cookie. Thus
+   * no callback or SIWE verification of a sign-in that started before the sign-out signs the browser
+   * in again.
    *
-   * If a revocation or the store fails for any session that the route ends, the route answers 503
-   * `temporarily_unavailable`. It deletes the cookies anyway.
+   * If a revocation or the store fails for any session or sign-in that the route ends, the route
+   * answers 503 `temporarily_unavailable`. It deletes the cookies anyway.
    */
   async function logout(request: Request) {
     const cookie = BackendCookie.get(request, {
@@ -1378,12 +1370,25 @@ export function create(options: create.Options): create.ReturnType {
     if (entries.length > 0)
       for (const cookie of pendingCookies(request, { entries: [], scope }))
         headers.append('set-cookie', cookie)
+    // A SIWE sign-in in progress ends too. The end of its ID deletes the sign-in, so a verification
+    // during or after the sign-out stores no session, also on another process that shares the store.
+    const challenge = BackendCookie.get(request, {
+      name: BackendCookie.names.siwe,
+      scope,
+    })
+    if (challenge)
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({ name: BackendCookie.names.siwe, scope }),
+      )
     // The cookies go either way. A failed revocation, store, or Durable Object call keeps a session
     // in the store until it expires, and the 503 reports it, also for the session of a sign-in that
     // a callback the sign-out overtook stored.
     // A concurrent callback can leave the legacy pending cookie with the session's own ID.
     const ids = new Set(entries.map((entry) => entry.id))
     if (id) ids.add(id)
+    if (challenge) ids.add(challenge)
+    // A custom adapter's synchronous throw fails the end as a rejection does, so the cookies go.
     const ended = await Promise.all(
       Array.from(ids, async (session) => {
         try {
@@ -1458,9 +1463,10 @@ export function create(options: create.Options): create.ReturnType {
    * ended. In the token mode, a request without the cookie reads the SIWE session of its bearer
    * token. A refresh with a 408 or 429 status, or a refused redirect, keeps the session, so the route
    * answers 503 `temporarily_unavailable` and keeps the cookie for the next request. A refresh
-   * without a response, or with a 5xx status, ends the session, so the route returns `null` and
-   * deletes the cookie. Any other refusal, such as `invalid_dpop_proof`, repeats at each read, so
-   * the route ends the session as `POST /logout` does, returns `null`, and deletes the cookie.
+   * without a response, or with a 5xx status, goes again after one and three more seconds. If none is
+   * answered, the session ends, so the route returns `null` and deletes the cookie. Any other
+   * refusal, such as `invalid_dpop_proof`, repeats at each read, so the route ends the session as
+   * `POST /logout` does, returns `null`, and deletes the cookie.
    */
   async function session(request: Request) {
     const cookie = BackendCookie.get(request, {

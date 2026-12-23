@@ -17,8 +17,9 @@ export type Store = {
    * the function that posts a message to them. Each listener receives each message in a later
    * microtask. The store holds no listener of an instance that the app dropped. An instance's
    * session posts each saved change through it, so another instance's sign-out empties its session
-   * at once. On a page, the instance posts the change to other tabs through a `BroadcastChannel` too.
-   * `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` of `accounts/cloudflare`, the store of `accounts/expo`, and the default store of a `cli:` client ID set it. Absent, an instance outside a page reads another's sign-out only from
+   * at once. On a page or in a browser worker, the instance posts the change to its other tabs and
+   * workers through a `BroadcastChannel` too.
+   * `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` of `accounts/cloudflare`, the store of `accounts/expo`, and the default store of a `cli:` client ID set it. Absent, an instance outside a page or a browser worker reads another's sign-out only from
    * the store. Without `WeakRef`, `Store.memory` omits it.
    */
   connect?:
@@ -115,8 +116,9 @@ export type Store = {
    * again and runs `fn` again, so `fn` must have no side effects. A `value` of `undefined`
    * deletes the entry. The `backend` plugin writes the logout index of each `sid` with it, so
    * concurrent sign-ins of one `sid` on different processes keep each session, in the round trips
-   * of a read and a write. The `redirect` plugin removes its sign-out flag with it, so where `update`
-   * is one conditional write, a newer flag of another instance stays. On a `local` store, the plugin
+   * of a read and a write. The `siwe` plugin replaces each sign-in in progress with its session
+   * through it, so a sign-out of another process ends the sign-in or its session. The `redirect`
+   * plugin removes its sign-out flag with it, so where `update` is one conditional write, a newer flag of another instance stays. On a `local` store, the plugin
    * also writes the email of each sign-in with it, so a refresh writes no email that the store holds. Absent, the plugin keeps the
    * flag, except in IndexedDB, the default store in a browser, and stores the flag that the sign-in
    * answered, so a later sign-in through `open` asks for a new login only for a newer flag. The guest account's first key pair lands with it, so a stale holder of the lock never replaces a saved one, as does each guest session's revision, so each start ranks later. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, and the store of `accounts/expo` set it.

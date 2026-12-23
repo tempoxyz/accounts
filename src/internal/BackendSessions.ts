@@ -18,6 +18,7 @@ import type { Store } from '../Store.js'
 import * as TempoAccount from './TempoAccount.js'
 import * as Api from './Api.js'
 import * as Callback from './Callback.js'
+import * as InternalSession from './Session.js'
 import { authorizeUrl } from './Request.js'
 import * as Verifier from './Verifier.js'
 
@@ -118,13 +119,14 @@ export function operations() {
   const saving = new Map<string, Promise<unknown>>()
   // One refresh for each session ID, which concurrent reads of that session await.
   const refreshes = new Map<string, Promise<Stored | undefined>>()
-  // Refresh tokens sent without a known outcome. Tempo ID may have rotated each, so a second send
+  // Refresh tokens sent without a known outcome. Tempo ID may have rotated each, so a later refresh
   // can be a reuse, which revokes every refresh token of the app for the user.
   const unknown = new Set<string>()
   // Refresh tokens that `end` revoked but whose session the store kept, as during an outage. A retry
   // of `end` or a refresh sends none of them again, and a later deletion releases each.
   const revoked = new Set<string>()
-  // The `take` call in progress for each challenge's key, so a concurrent `take` finds it spent.
+  // The `take` call in progress for each challenge's key, so a concurrent `take` finds it spent, or
+  // fails with it.
   const taking = new Map<string, Promise<Challenge | undefined>>()
   // The last write in progress to the index of each `sid`: a `link`, `close`, or `unlink`. Each
   // rewrites the index, so each waits for the one before it. The store's `lock` also orders the
@@ -320,10 +322,11 @@ export function create(
    * session that an earlier release stored names `accessKey` as `key`, and `accessKeys` as `keys`.
    * Under a value that is no session ID, only a session counts, which an earlier release stored
    * under a custom ID. Any other entry reads as absent, such as the session of an instance that
-   * shares the store.
+   * shares the store. A SIWE sign-in in progress reads as absent too.
    */
   function parse(id: string, value: unknown): Stored | undefined {
     if (!sessionIdPattern.test(id) && !holdsSession(value)) return undefined
+    if (signingIn(value)) return undefined
 
     const stored = value as
       | (Stored & {
@@ -350,16 +353,18 @@ export function create(
    * runs without it.
    */
   async function exclusive(id: string, refused?: string) {
-    if (!store.lock) return refresh(id, { refused })
+    // Without the lock, another process that shares the store can refresh the session meanwhile.
+    const alone = !shared
+    if (!store.lock) return refresh(id, { alone, refused })
     let started = false
     return await store
       .lock(refreshKey(id), () => {
         started = true
-        return refresh(id, { refused })
+        return refresh(id, { alone: true, refused })
       })
       .catch((error: unknown) => {
         if (started) throw error
-        return refresh(id, { refused })
+        return refresh(id, { alone, refused })
       })
   }
 
@@ -438,21 +443,120 @@ export function create(
   }
 
   /**
+   * Sends the refresh token of the session `id`, and again after a send without an answer, within the
+   * 30 seconds in which Tempo ID replays the tokens of a rotation. Returns no `tokens` for a refused
+   * refresh token, and `current` once the store holds another session, or none, before a resend.
+   * Returns `unsent`, the error of an attempt that sent no request, such as a failed client assertion,
+   * when no earlier send went unanswered.
+   * Throws the error of the unanswered send when no resend is answered. Unless the refresh runs
+   * `alone`, another process can have started the window earlier, so an unanswered send is final.
+   */
+  async function exchange(options: {
+    alone: boolean
+    id: string
+    refreshToken: string
+  }) {
+    const { alone, id, refreshToken } = options
+    // The start of the first fetch, which can start the replay window. A change of the system's time
+    // never moves it.
+    let sentAt: number | undefined
+    let refusal: RequestError | undefined
+    let unanswered: RequestError | undefined
+    const changed = Symbol('changed')
+    const expired = (at: number) =>
+      sentAt !== undefined && at - sentAt > InternalSession.replayWindow
+
+    for (const delay of resendDelays) {
+      let dispatchedAt: number | undefined
+      const result = await Api.refresh(auth, {
+        // Another process can end or replace the session before a resend, which revokes the token.
+        // The read follows the client assertion, so a slow signer hides no such change. A failed
+        // read shows none, so the resend goes.
+        async prepare() {
+          if (sentAt === undefined) return
+          const stored = await read(id).then(
+            (current) => ({ current }),
+            () => undefined,
+          )
+          if (stored && refreshTokenOf(stored.current) !== refreshToken)
+            throw { current: stored.current, tag: changed }
+        },
+        refreshToken,
+        sent() {
+          // A slow client assertion or read of a resend can pass the window, so the check runs at
+          // the fetch.
+          const now = performance.now()
+          if (expired(now)) throw unanswered ?? refusal
+          sentAt ??= now
+          dispatchedAt = now
+          // Every send waits until one deadline after the first fetch, so a stalled send settles.
+          return sentAt + Api.refreshTimeout - now
+        },
+      }).then(
+        (tokens) => ({ tokens }),
+        (error: unknown) => ({ error }),
+      )
+      if ('tokens' in result) {
+        const { tokens } = result
+        // A resend can return the tokens of an earlier send, so their lifetime counts from the first.
+        const waited = (dispatchedAt ?? 0) - (sentAt ?? 0)
+        return { tokens: { ...tokens, expiresAt: tokens.expiresAt - waited } }
+      }
+
+      const { error } = result
+      if ((error as { tag?: unknown } | null)?.tag === changed) {
+        unknown.delete(refreshToken)
+        return { current: (error as { current: Stored | undefined }).current }
+      }
+      // The window of a refused token passed before its resend, so the refusal is final.
+      if (error === refusal) return { tokens: undefined }
+      // An attempt that sent no request, such as one whose client assertion failed, goes once. A
+      // refusal before it rotated nothing, so only an unanswered send leaves the outcome unknown.
+      if (dispatchedAt === undefined && !unanswered) return { unsent: error }
+      if (dispatchedAt === undefined || !(error instanceof RequestError))
+        throw unanswered ?? error
+      // A server error carries no answer, also with `invalid_grant`.
+      const refuses = keeps(error) && error.code === 'invalid_grant'
+      if (!keeps(error)) unanswered = error
+      // Tempo ID refuses the token while its rotation runs: one of an unanswered send, or one of
+      // another process that shares the store. Without either, a refusal is final.
+      const resend = refuses
+        ? !!unanswered || (shared && !refusal)
+        : alone && !!unanswered && transient(error)
+      if (refuses) refusal = error
+      if (
+        !resend ||
+        delay === undefined ||
+        expired(performance.now() + delay)
+      ) {
+        if (refuses) return { tokens: undefined }
+        throw unanswered ?? error
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay))
+    }
+    throw new Error('Unreachable.')
+  }
+
+  /**
    * Refreshes the session's access token unless it is still valid. It reads the session again, since
    * a read before this refresh started can hold a refresh token that an earlier refresh rotated. A
    * session that still holds `refused`, an access token that an API refused, refreshes while fresh.
    */
   async function refresh(
     id: string,
-    options: { attempt?: number | undefined; refused?: string | undefined },
+    options: {
+      alone: boolean
+      attempt?: number | undefined
+      refused?: string | undefined
+    },
   ): Promise<Stored | undefined> {
-    const { attempt = 1, refused } = options
+    const { alone, attempt = 1, refused } = options
     // Replicas may disagree on every read. Release the refresh lock rather than retry forever.
     function replacement(current: Stored | undefined) {
       if (!current || usable(current)) return current
       if (attempt >= expiryAttempts)
         throw new Error('Session expiry could not confirm the stored session.')
-      return refresh(id, { attempt: attempt + 1, refused })
+      return refresh(id, { alone, attempt: attempt + 1, refused })
     }
 
     const stored = await read(id)
@@ -530,26 +634,15 @@ export function create(
     unknown.add(refreshToken)
     const outcome = await (async () => {
       try {
-        // Another process that shares the store can refresh the same token at once. Tempo ID refuses
-        // the overlap, and replays the other's tokens to a retry, which `Actions.refresh` sends.
-        // Otherwise `refreshes` shares the only refresh of the session, so a refusal is final.
-        const tokens = shared
-          ? await Actions.refresh(auth, { refreshToken })
-          : await Api.refresh(auth, { refreshToken })
-        return { tokens }
+        return await exchange({ alone, id, refreshToken })
       } catch (error) {
-        // A refused refresh token is revoked or expired, so the session ends.
-        if (error instanceof RequestError && error.code === 'invalid_grant') {
-          unknown.delete(refreshToken)
-          return { tokens: undefined }
-        }
         // Any other refusal returns before a rotation, so the session stays for the next request.
         if (error instanceof RequestError && keeps(error)) {
           unknown.delete(refreshToken)
           throw error
         }
-        // Without a response, or after a server error, Tempo ID may have rotated the token, so the
-        // session ends without a second send. A session that replaced it during the refresh, such as
+        // Tempo ID answered no send, and may have rotated the token. A send after its replay window
+        // is a reuse, so the session ends. A session that replaced it during the refresh, such as
         // another process's refresh on a shared store, stays, and the read returns it.
         const current = await settle(undefined)
         unknown.delete(refreshToken)
@@ -557,9 +650,33 @@ export function create(
         throw error
       }
     })()
-    if ('current' in outcome) return outcome.current
+    // A failed client assertion or DPoP proof sends no request, so the session stays for the next
+    // request. Another process can have replaced it meanwhile, and the read returns that.
+    if ('unsent' in outcome) {
+      const { unsent } = outcome
+      unknown.delete(refreshToken)
+      const current = await read(id).catch(() => stored)
+      if (refreshTokenOf(current) !== refreshToken) return replacement(current)
+      // A `RequestError` of the app's signer reads as an answer of Tempo ID, which can end the
+      // session, so it becomes the cause of a plain error. A request timeout or a rate limit keeps
+      // the session as such an answer too, so callers receive it as it is.
+      if (
+        !(unsent instanceof RequestError) ||
+        (keeps(unsent) && transient(unsent))
+      )
+        throw unsent
+      throw new Error(unsent.message, { cause: unsent })
+    }
+    // The session that replaced this one can need a refresh of its own.
+    if ('current' in outcome) return replacement(outcome.current)
     const { tokens } = outcome
-    if (!tokens) return settle(undefined)
+    // A refused refresh token is revoked or expired, so the session ends.
+    if (!tokens) {
+      // If the deletion fails, `unknown` keeps the token unsent, and the next read deletes the session.
+      const current = await settle(undefined)
+      unknown.delete(refreshToken)
+      return current
+    }
 
     const { idToken: _, ...rest } = tokens
     const { renewed: __, ...base } = stored
@@ -959,9 +1076,8 @@ export function create(
           // ended marker in place of the session: no tokens, no access key, already expired, and dropped by
           // the store within `pendingLifetime`. A read or a retry finds nothing to send. Only when the
           // store refuses that write too does the token stay in `revoked`, so no call sends it again.
-          await store
-            .removeItem(sessionKey(id))
-            .catch(async (error: unknown) => {
+          await Promise.all([
+            store.removeItem(sessionKey(id)).catch(async (error: unknown) => {
               if (refreshable) {
                 const written = await store
                   .setItem(
@@ -976,7 +1092,12 @@ export function create(
                 if (!written && refreshToken) revoked.add(refreshToken)
               }
               throw error
-            })
+            }),
+            // Without `update`, a SIWE sign-in in progress under the ID has a key of its own.
+            options.sid === undefined && !store.update
+              ? store.removeItem(signInKey(store, id))
+              : undefined,
+          ])
           // The session is gone, so no call sends its refresh token again.
           if (refreshToken) revoked.delete(refreshToken)
           // Once the session is gone, the index of its `sid` drops its ID. An end of a logout token
@@ -1032,9 +1153,20 @@ export function create(
     async issue(options) {
       const { expiresAt } = options.challenge
       // A challenge that no one takes stays until its expiry, so a store that expires entries deletes it.
-      await store.setItem(challengeKey(options), options.challenge, {
-        expiresAt,
-      })
+      if (options.name !== undefined) {
+        await store.setItem(challengeKey(options), options.challenge, {
+          expiresAt,
+        })
+        return
+      }
+      // The sign-in lives under the key of its session, or without `update`, a key of its own. An
+      // `end` of the ID deletes it, also in another process. The challenge names it, so `take`
+      // writes none.
+      const challenge: StoredChallenge = { ...options.challenge, signIn: true }
+      await Promise.all([
+        store.setItem(challengeKey(options), challenge, { expiresAt }),
+        store.setItem(signInKey(store, options.id), signInEntry, { expiresAt }),
+      ])
     },
     async link(options) {
       const { id, sid } = options
@@ -1092,11 +1224,30 @@ export function create(
         // The save revokes no replaced refresh token. Nothing holds that token any more, and Tempo ID
         // reads a second revocation of a token as reuse, which revokes the user's other sessions.
         const { session } = options
-        const stored = siwe(session)
-          ? { ...session, owner: { clientId: owner.clientId } }
-          : { ...tagged(toStored(session), options.tag), owner }
-        await store.setItem(sessionKey(id), stored, lifetime(stored))
-        return 'sid' in stored ? stored.sid : undefined
+        if (!siwe(session)) {
+          const stored = { ...tagged(toStored(session), options.tag), owner }
+          await store.setItem(sessionKey(id), stored, lifetime(stored))
+          return stored.sid
+        }
+        // A SIWE session replaces its sign-in in progress, which an `end` of the ID deletes, such as
+        // a sign-out. With `update`, the check and the write form one step, so an `end` of another
+        // process lands before the check or deletes the session. Without it, they are two calls.
+        const stored = { ...session, owner: { clientId: owner.clientId } }
+        const update = store.update?.bind(store)
+        // A custom store's `update` can throw before it returns a promise, so the call runs in one.
+        if (update)
+          await Promise.resolve().then(() =>
+            update(sessionKey(id), (value) => {
+              if (!signingIn(value)) throw new PendingNotFoundError()
+              return { ...lifetime(stored), result: undefined, value: stored }
+            }),
+          )
+        else {
+          const value = await store.getItem(signInKey(store, id))
+          if (!signingIn(value)) throw new PendingNotFoundError()
+          await store.setItem(sessionKey(id), stored, lifetime(stored))
+        }
+        return undefined
       })().finally(() => {
         // A later save of the ID holds the entry, and `end` waits for that one.
         if (saving.get(id) === saved) saving.delete(id)
@@ -1123,23 +1274,28 @@ export function create(
     },
     take(options) {
       const key = challengeKey(options)
-      // Only the first of concurrent calls reads the challenge, so each challenge verifies once.
-      if (taking.has(key))
-        return taking
-          .get(key)!
-          .catch(() => undefined)
-          .then(() => undefined)
+      // Only the first of concurrent calls reads the challenge, so each challenge verifies once. If
+      // that read fails, each call fails, since the store can still hold the challenge.
+      if (taking.has(key)) return taking.get(key)!.then(() => undefined)
       const taken = (async () => {
         // The challenge is spent before any check, so a failed check spends it too. A store with
         // `takeItem` spends it in one step, so processes that share the store take it once.
-        const challenge = (await (async () => {
+        const stored = (await (async () => {
           if (store.takeItem) return store.takeItem(key)
           const value = await store.getItem(key)
           if (value !== undefined) await store.removeItem(key)
           return value
-        })()) as Challenge | undefined
-        if (!challenge) return undefined
-        return challenge.expiresAt > Date.now() ? challenge : undefined
+        })()) as StoredChallenge | undefined
+        if (!stored || stored.expiresAt <= Date.now()) return undefined
+        const { signIn: issued, ...challenge } = stored
+        // A challenge of an earlier release has no sign-in in progress, so the take writes it, under a
+        // key that `save` does not write without `update`. An `end` of the ID before this write does
+        // not end the sign-in.
+        if (options.name === undefined && !issued)
+          await store.setItem(signInKey(store, options.id), signInEntry, {
+            expiresAt: challenge.expiresAt,
+          })
+        return challenge
       })().finally(() => taking.delete(key))
       taking.set(key, taken)
       return taken
@@ -1233,7 +1389,8 @@ export declare namespace create {
      * `Accounts.RequestError` and keeps the session if the revocation fails. With `revoke: false`,
      * deletes the session without a request. Without `sid`, then drops the session's ID from the
      * index of its `sid` if `store` has `lock` or `update`. A failed write of the index keeps the
-     * entry, and the end resolves.
+     * entry, and the end resolves. Without `sid`, also ends the SIWE sign-in in progress under `id`,
+     * so its `save` stores no session.
      */
     end: (options: end.Options) => Promise<void>
     /**
@@ -1252,9 +1409,15 @@ export declare namespace create {
      * one at a time through it, so they send one refresh. With
      * `shared`, a refresh that Tempo ID refuses with `invalid_grant` goes once more after one second,
      * since another process can refresh the same token at once. A session whose access key
-     * expired ends without a refresh, and returns `undefined`. A refresh
-     * without a response, or with a server error, ends the session and throws, since Tempo ID may
-     * have rotated the refresh token and a second send would revoke the app's refresh tokens.
+     * expired ends without a refresh, and returns `undefined`. If `clientAssertion`
+     * or the DPoP proof fails before Tempo ID may have rotated the token, the call rejects with its
+     * error and keeps the session. An `Accounts.RequestError` of it becomes the `cause` of a plain
+     * error, except one with status 408 or 429. A refresh
+     * without a response, or with a server error, goes again after one and three more seconds, since
+     * Tempo ID replays the tokens of a rotation for 30 seconds. If none is answered, the session ends
+     * and the call throws, since a later send would revoke the app's refresh tokens. With `shared` and
+     * a store without `lock`, the session ends without a resend, since another process can have
+     * rotated the token earlier.
      */
     get: (options: get.Options) => Promise<get.ReturnType>
     /**
@@ -1267,7 +1430,10 @@ export declare namespace create {
     ) => Promise<Record<string, string> | undefined>
     /**
      * Stores a challenge of the session `id`, with an `expiresAt` of the challenge's expiry: the
-     * challenge of a SIWE sign-in, or with `name`, an approval of the session.
+     * challenge of a SIWE sign-in, or with `name`, an approval of the session. A SIWE sign-in also
+     * stores the sign-in in progress under `id` until the same expiry: under the key of the session,
+     * which `save` replaces, or if `store` has no `update`, under a key of its own, so `save`
+     * writes the session's key once.
      */
     issue: (options: issue.Options) => Promise<void>
     /**
@@ -1285,7 +1451,10 @@ export declare namespace create {
      * Stores a session from a sign-in without a redirect, such as an emailed code on the backend, or
      * a SIWE sign-in, under `id` or a new session ID, and returns the ID. Throws
      * `Accounts.RequestError` with `invalid_request` and the `field` `id`, and stores nothing, for an
-     * `id` that is no session ID.
+     * `id` that is no session ID. Throws {@link PendingNotFoundError}, and stores nothing, for a SIWE
+     * session without its sign-in in progress under `id`: an `end` of `id` ended it, such as at a
+     * sign-out, or its challenge expired. If `store` has `update`, the check and the write form one
+     * step. Otherwise an `end` of another process between them keeps the session.
      */
     save: (options: save.Options) => Promise<save.ReturnType>
     /**
@@ -1297,7 +1466,9 @@ export declare namespace create {
     start: (options?: start.Options) => Promise<start.ReturnType>
     /**
      * Deletes the challenge that `issue` stored, and returns it. Returns `undefined` if the challenge
-     * never existed, expired, or another call took it, also a concurrent one.
+     * never existed, expired, or another call took it. A concurrent call shares the outcome of the
+     * first call's read: `undefined`, or its error. For a SIWE challenge that an earlier release
+     * issued, also stores the sign-in in progress under `id`, as `issue` does.
      */
     take: (options: take.Options) => Promise<Challenge | undefined>
     /**
@@ -1626,6 +1797,13 @@ const base64url = { pad: false, url: true } as const
 
 /** Maximum comparisons before a session expiry defers to a later request. */
 const expiryAttempts = 3
+
+/**
+ * The waits before each resend of a refresh that Tempo ID did not answer, in milliseconds, all within
+ * the 30 seconds in which a rotated token returns the same tokens. The first also precedes the resend
+ * of a refusal on a store that processes share. `undefined` ends the resends.
+ */
+const resendDelays = [1_000, 3_000, undefined] as const
 
 /**
  * A session ID: 1 to 128 characters of URL-safe Base64's alphabet. The name of an instance's own
@@ -1972,8 +2150,8 @@ function viewTempoId(stored: StoredTempoId, id: string): BackendSession {
 /**
  * Returns whether a session stays after its refresh throws `error`: a refusal with a 4xx status, or a
  * refused redirect, which sent no refresh token on. Without a response, or after a 5xx status, Tempo
- * ID may have rotated the refresh token, so the refresh ends the session. A session that replaced it
- * during the refresh stays, and the read returns it without an error.
+ * ID may have rotated the refresh token, so the refresh ends the session once its resends fail too.
+ * A session that replaced it during the refresh stays, and the read returns it without an error.
  *
  * @example
  * ```ts
@@ -2160,4 +2338,44 @@ function challengeKey(options: take.Options) {
   return name === undefined
     ? `tempo-id:challenge:${id}`
     : `tempo-id:approval:${id}:${name}`
+}
+
+/** A challenge in progress, as `store` holds it. */
+type StoredChallenge = Challenge & {
+  /**
+   * Whether `issue` stored the sign-in in progress under the key of the session. Absent for an
+   * approval, and in a challenge of an earlier release.
+   */
+  signIn?: true | undefined
+}
+
+/**
+ * A SIWE sign-in in progress, as `store` holds it under {@link signInKey}, from `issue` until `save`
+ * replaces it or it expires. A release that reads it as a session reads an ended session, since
+ * `expiresAt` is 0.
+ */
+type StoredSignIn = {
+  /** Always 0. */
+  expiresAt: 0
+  /** Marks the entry as a sign-in in progress. */
+  signIn: true
+}
+
+/** The entry of each SIWE sign-in in progress. */
+const signInEntry: StoredSignIn = { expiresAt: 0, signIn: true }
+
+/**
+ * The key of the SIWE sign-in in progress of the session `id` in `store`: the key of the session,
+ * which `save` replaces through `update` in one step. Without `update`, `save` writes the session in
+ * a call of its own, and Workers KV refuses a second write of a key within a second, such as a
+ * verification within a second of its challenge. So the sign-in has a key of its own, and `save`
+ * writes the session's key once, and leaves the sign-in to expire with its challenge.
+ */
+function signInKey(store: Store, id: string) {
+  return store.update ? sessionKey(id) : `tempo-id:siwe:${id}`
+}
+
+/** Returns whether `value`, the store's entry under {@link signInKey}, is a sign-in in progress. */
+function signingIn(value: unknown): value is StoredSignIn {
+  return (value as { signIn?: unknown } | null | undefined)?.signIn === true
 }

@@ -2517,6 +2517,156 @@ describe('redirect', () => {
     `)
   })
 
+  test('opens no silent sign-in, and requests prompt=login, after a sign-out with everywhere that Tempo ID answered, of an instance without the plugin', async () => {
+    // The store holds the user's session. The logout sends the app's cookies, not the system
+    // browser's, so the browser keeps its Tempo ID session.
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","example-mobile",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const prompts: (string | null)[] = []
+    const requests: string[] = []
+    const options = {
+      chain: 42431,
+      clientId: 'example-mobile',
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } as const
+    const other = Accounts.create({
+      ...options,
+      // Tempo ID answers the revocation and the logout.
+      fetch: (input, init) => {
+        const { pathname } = new URL(new Request(input, init).url)
+        requests.push(pathname)
+        return Promise.resolve(Response.json({}))
+      },
+      plugins: [],
+    })
+    await other.session.get()
+
+    // The instance with the plugin starts after the sign-out, such as after a restart of the app.
+    const signedOut = await other.signOut({ everywhere: true }).then(
+      () => 'resolved',
+      (error: unknown) => (error as Error).name,
+    )
+    const accounts = Accounts.create({
+      ...options,
+      plugins: [
+        redirect({
+          // The user closes the system browser, so no code reaches the app.
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+    })
+    const silent = await accounts.redirect.signIn({ prompt: 'none' })
+    await accounts.redirect.signIn({ accessKey: false })
+
+    expect({ prompts, requests, signedOut, silent }).toMatchInlineSnapshot(`
+      {
+        "prompts": [
+          "login",
+        ],
+        "requests": [
+          "/oauth2/revoke",
+          "/v1/auth/logout",
+        ],
+        "signedOut": "resolved",
+        "silent": undefined,
+      }
+    `)
+  })
+
+  test('keeps the signed-out mark of a sign-out with everywhere, of an instance without the plugin, after a guest selection', async () => {
+    // The logout sends the app's cookies, not the system browser's, so the browser keeps its Tempo
+    // ID session. A guest selection signs in to no Tempo ID session.
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","example-mobile",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const prompts: (string | null)[] = []
+    const options = {
+      chain: 42431,
+      clientId: 'example-mobile',
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } as const
+    const other = Accounts.create({
+      ...options,
+      // Tempo ID answers the revocation and the logout.
+      fetch: () => Promise.resolve(Response.json({})),
+      plugins: [],
+    })
+    await other.session.get()
+    await other.signOut({ everywhere: true })
+    const accounts = Accounts.create({
+      ...options,
+      guest: true,
+      plugins: [
+        redirect({
+          // The first sign-in selects "Continue as guest". The user closes the system browser at
+          // each later one, so no code reaches the app.
+          open(url, options) {
+            const params = new URL(url).searchParams
+            prompts.push(params.get('prompt'))
+            if (prompts.length > 1) return Promise.resolve(undefined)
+            return Promise.resolve(
+              `${options.redirectUri}?guest=1&state=${params.get('state')}`,
+            )
+          },
+        }),
+      ],
+    })
+
+    const guest = await accounts.redirect.signIn({ accessKey: false })
+    const silent = await accounts.redirect.signIn({
+      accessKey: false,
+      prompt: 'none',
+    })
+    await accounts.redirect.signIn({ accessKey: false })
+
+    expect({
+      guest: !!guest && Session.guest(guest),
+      prompts,
+      silent,
+    }).toMatchInlineSnapshot(`
+      {
+        "guest": true,
+        "prompts": [
+          "login",
+          "login",
+        ],
+        "silent": undefined,
+      }
+    `)
+  })
+
   test('requests prompt=login after a sign-out whose flag the store wrote, when the read of the flag fails', async () => {
     const memory = Store.memory()
     // The read of the sign-out flag fails, as a store that does not respond does.
