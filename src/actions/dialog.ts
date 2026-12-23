@@ -945,6 +945,14 @@ async function authorize<
     if (popup) popup.location.href = popupUrl
     const { callback, funding } = await received
     uncancel?.()
+    // Tempo ID issued the tokens, so an abort of `cancel` closes only the dialog from here on. The
+    // page takes input again while the call still returns the tokens.
+    const conceal = () => {
+      if (sheet && !sheet.hide()) sheet.close()
+    }
+    uncancel = () => cancel?.removeEventListener('abort', conceal)
+    cancel?.addEventListener('abort', conceal, { once: true })
+    if (cancel?.aborted) conceal()
     // The callback page closes its popup once it delivers the callback, so a popup's close after the
     // callback ends nothing. A close of the dialog still ends the call while its code redeems.
     unwatch?.()
@@ -1166,8 +1174,8 @@ export declare namespace signIn {
      */
     challenge?: string | ((signal: AbortSignal) => Promise<string>) | undefined
     /**
-     * Rejects the call with the signal's reason, and closes the dialog or the popup, only until the
-     * callback arrives. After it, the call resolves with the issued tokens, so the caller revokes
+     * Closes the dialog or the popup. Until the callback arrives, it also rejects the call with the
+     * signal's reason. After it, the call resolves with the issued tokens, so the caller revokes
      * them, such as at a sign-out that overtook the sign-in.
      */
     cancel?: AbortSignal | undefined

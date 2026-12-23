@@ -63,6 +63,7 @@ import * as InternalSession from '../internal/Session.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as GuestKey from '../internal/GuestKey.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as SignOutListeners from '../internal/SignOutListeners.js'
 import type { Payment } from '../internal/Payment.js'
 import * as ViemSettings from '../internal/ViemSettings.js'
 import * as Retry from '../internal/viem/Retry.js'
@@ -350,9 +351,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
   // hook reads it, so `accounts.pay` sends with the access key of the session, or of its fixed
   // `session`, where it can.
   const senders = new WeakMap<Accounts.Config, Sender>()
-  // The waits on the retry screens of each instance, by its configuration. Each entry ends its call
-  // if the call's session ended, which the sign-out hooks run.
-  const waits = new WeakMap<Accounts.Config, Set<() => void>>()
 
   /** Wires `instance`'s session and device hooks for relay auth and off-page retries. */
   function attachInstance(instance: Accounts.Accounts) {
@@ -2707,14 +2705,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         },
       ) {
         const { chainId, signal, state } = options
-        const entries = waits.get(config) ?? new Set()
-        waits.set(config, entries)
         let refuse: (() => void) | undefined
         const signedOut = new Promise<never>((_, reject) => {
           refuse = () => reject(new SignedOutError())
         })
         const detach = () => {
-          if (state) entries.delete(end)
+          unlisten?.()
           signal?.removeEventListener('abort', leave)
         }
         const leave = () => {
@@ -2728,7 +2724,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           leave()
         }
         actor.send({ type: 'call.join' })
-        if (state) entries.add(end)
+        const unlisten = state
+          ? SignOutListeners.listen(config, end)
+          : undefined
         signal?.addEventListener('abort', leave, { once: true })
         try {
           const snapshot = await Promise.race([
@@ -4184,21 +4182,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       return members as viem.Actions
     },
     hooks: {
-      // Another tab's sign-out runs only this hook.
-      afterSignOut(context) {
-        for (const end of waits.get(context.config) ?? []) end()
-      },
-      // A sign-out that rejects, such as for a revocation without an answer, runs no `afterSignOut`,
-      // but it ends the session too. The call ends once the session emptied, before the revocation's
-      // answer. The wait runs beside the sign-out, so the hooks of later plugins start at once. It
-      // never rejects, since `emptied` never rejects.
-      beforeSignOut(context) {
-        void (async () => {
-          await Promise.resolve()
-          await context.session.emptied()
-          for (const end of waits.get(context.config) ?? []) end()
-        })()
-      },
       pay: (context, payment) => senders.get(context.config)?.(payment),
     },
     id: 'viem',
@@ -4371,8 +4354,9 @@ export declare namespace viem {
          * sign-in, the retry compares the refused amount with its token's whole limit. It takes the
          * amount and token of Viem's `AccessKeySpendingLimitExceededError`, or, without that error,
          * the TIP-20 `transfer` or `transferWithMemo` of a transaction request of one call, such as
-         * one that `transferSync` of `wagmi/tempo` sends, or else the call's own `amount` and
-         * `token`, such as those of `token.transferSync`. For an amount above the whole limit that
+         * one that `transferSync` of `wagmi/tempo` sends, or the sum of a batch whose every call is
+         * such a transfer of one token, or else the call's own `amount` and `token`, such as those of
+         * `token.transferSync`. For an amount above the whole limit that
          * Viem's error or such a transfer names, the new access key's limit of the token is the old
          * limit plus the amount, so the old limit still pays the fees. For a named amount
          * of a `USD` token within 0.1 of the whole limit, which the fees can take, the new limit is

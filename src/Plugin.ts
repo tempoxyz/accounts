@@ -426,6 +426,12 @@ export type Context = {
      * such as `redirect.login`. The instance keeps its own copy until the page leaves. Never rejects.
      */
     unmark: () => Promise<void>
+    /**
+     * Returns whether no read of the stored session started yet, and no change set the session. The
+     * caller's next `load` or `session.get` then starts the read, so it returns the store's latest
+     * copy, and the caller needs no `reload`.
+     */
+    unread: () => boolean
   }
 }
 

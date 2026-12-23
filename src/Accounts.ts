@@ -61,6 +61,7 @@ import type * as React from './react/index.js'
 import * as Session from './Session.js'
 import * as SignIn from './internal/SignIn.js'
 import * as SignOut from './internal/SignOut.js'
+import * as SignOutListeners from './internal/SignOutListeners.js'
 import type { Store } from './Store.js'
 import type * as TempoAccount from './internal/TempoAccount.js'
 
@@ -762,6 +763,8 @@ export type Accounts<
        *   a response.
        * @throws {RequestError} With `server_error` and status 0, when the read receives no
        *   response, such as offline. `cause` holds the platform's error. Read the account again.
+       * @throws {RequestError} With `server_error` and the HTTP response status, when the response
+       *   holds no list of accounts, such as a page of a proxy at `url`. Check `url`.
        * @throws {RequestError} When Tempo ID refuses the read, with one of these `reason` values,
        *   which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
        *   - `session_required`: The read sends the session cookie, and the browser holds no Tempo
@@ -1048,6 +1051,8 @@ export type Accounts<
        *   `session.refresh` throws it.
        * @throws {RequestError} With `server_error` and status 0, when the read receives no
        *   response, such as offline. `cause` holds the platform's error. Read the connection again.
+       * @throws {RequestError} With `server_error` and the HTTP response status, when the response
+       *   holds no list of access keys, such as a page of a proxy at `url`. Check `url`.
        *
        * @example
        * ```ts
@@ -2285,6 +2290,7 @@ export function create<
     async onSignOut() {
       // The preloaded payment frame shows the payment of the session that loaded it.
       discardPay()
+      SignOutListeners.run(context.config)
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     },
     onUnanswered(error) {
@@ -2568,6 +2574,7 @@ export function create<
       status: session.status,
       stored: session.stored,
       unmark: session.unmark,
+      unread: session.unread,
     },
   }
 
@@ -4689,6 +4696,11 @@ export function create<
           await plugin.hooks?.beforeSignOut?.(context)
       })()
       before.catch(() => undefined)
+      // The listeners run once the session empties, before the revocation's answer, also when a hook
+      // or the sign-out rejects. The wait starts after the session's sign-out does, and never rejects.
+      void Promise.resolve()
+        .then(() => session.emptied())
+        .then(() => SignOutListeners.run(context.config))
       // The hooks settle before `signOut` settles, also when the session's sign-out rejects. A call
       // that joins a sign-out in progress receives the sign-in page of its logout.
       // The function catches a synchronous throw too, so the hooks settle before it rejects.

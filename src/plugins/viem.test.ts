@@ -43,6 +43,7 @@ import * as Accounts from '../Accounts.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as TempoAccount from '../internal/TempoAccount.js'
+import * as ViemSettings from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -530,7 +531,7 @@ describe('viem', () => {
     `)
   })
 
-  test('rejects a retry with SignedOutError at a sign-out while its device grant waits for the approval, before the revocation has an answer', async () => {
+  test('rejects a retry with SignedOutError at a sign-out while its device grant waits for the approval, before the revocation has an answer, also beside a plugin whose hook rejects, and for a client that another plugin builds', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const
     const revocations: Http.ServerResponse[] = []
     const tempoId = Http.createServer((request, response) => {
@@ -569,75 +570,115 @@ describe('viem', () => {
       () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
     )
     const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
-    const store = Store.memory()
-    await store.setItem(
-      `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`,
-      {
-        state: {
-          session: Session.from({
-            accessKey: createAccessKey({
-              chainId: 42431,
-              limits: [{ limit: 10_000_000n, token }],
-              owner: Secp256k1.randomPrivateKey(),
-            }),
-            accessToken: 'access-token',
-            expiresAt: Date.now() + 60 * 60 * 1000,
-            refreshToken: 'refresh-token',
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
+    // The node refuses each transaction for the access key's spent limit.
+    const transport = custom({
+      request(args: { method: string }) {
+        if (args.method === 'eth_chainId') return Promise.resolve('0xa5bf')
+        return Promise.reject(
+          Object.assign(
+            new Error(
+              'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+            ),
+            { code: 3, data: '0x8a9e71ea' },
+          ),
+        )
       },
-    )
-    const codes: string[] = []
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'cli:acme-example',
-      plugins: [
-        device({ onCode: (code) => void codes.push(code.userCode) }),
-        viem({
-          // The node refuses each transaction for the access key's spent limit.
-          transport: custom({
-            request(args: { method: string }) {
-              if (args.method === 'eth_chainId')
-                return Promise.resolve('0xa5bf')
-              return Promise.reject(
-                Object.assign(
-                  new Error(
-                    'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
-                  ),
-                  { code: 3, data: '0x8a9e71ea' },
-                ),
-              )
-            },
-          }),
-        }),
-      ],
-      store,
-      url,
     })
-    await accounts.session.get()
 
-    const sent = accounts.viem
-      .sendTransactionSync({
-        ...Actions.token.transfer.call({
-          amount: 20_000_000n,
-          to: '0x00000000000000000000000000000000000000b0',
-          token,
-        }),
-        feeToken: token,
+    /** Signs out of an instance with `plugins` while its transfer waits for the approval. */
+    async function interrupt(plugins: readonly Plugin.Option[]) {
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`,
+        {
+          state: {
+            session: Session.from({
+              accessKey: createAccessKey({
+                chainId: 42431,
+                limits: [{ limit: 10_000_000n, token }],
+                owner: Secp256k1.randomPrivateKey(),
+              }),
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const codes: string[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: (code) => void codes.push(code.userCode) }),
+          ...plugins,
+        ],
+        store,
+        url,
       })
-      .catch((reason: unknown) => reason)
-    await expect.poll(() => codes, { timeout: 5_000 }).toEqual(['ABCD-EFGH'])
-    const signedOut = accounts.signOut().catch((reason: unknown) => reason)
-    const transaction = await sent
-    await expect.poll(() => revocations.length).toBe(1)
-    revocations[0]!.destroy()
+      await accounts.session.get()
 
-    expect({ signOut: await signedOut, transaction }).toMatchInlineSnapshot(`
+      const sent = (accounts as unknown as { viem: viem.Namespace }).viem
+        .sendTransactionSync({
+          ...Actions.token.transfer.call({
+            amount: 20_000_000n,
+            to: '0x00000000000000000000000000000000000000b0',
+            token,
+          }),
+          feeToken: token,
+        })
+        .catch((reason: unknown) => reason)
+      await expect.poll(() => codes, { timeout: 5_000 }).toEqual(['ABCD-EFGH'])
+      revocations.length = 0
+      const signedOut = accounts.signOut().catch((reason: unknown) => reason)
+      const transaction = await sent
+      await expect.poll(() => revocations.length).toBe(1)
+      revocations[0]!.destroy()
+
+      return { signOut: await signedOut, transaction }
+    }
+
+    expect({
+      default: await interrupt([viem({ transport })]),
+      nested: await interrupt([
+        Plugin.from({
+          extend(instance: Accounts.Accounts, context: Plugin.Context) {
+            const client = viem({ transport }).actions!(
+              context,
+            ) as viem.Namespace & {
+              [ViemSettings.attach]: (instance: Accounts.Accounts) => void
+            }
+            client[ViemSettings.attach](instance)
+            return { viem: client }
+          },
+          id: 'nested',
+        }),
+      ]),
+      rejecting: await interrupt([
+        Plugin.from({
+          hooks: {
+            beforeSignOut: () => Promise.reject(new Error('hook refused')),
+          },
+          id: 'rejecting',
+        }),
+        viem({ transport }),
+      ]),
+    }).toMatchInlineSnapshot(`
       {
-        "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
-        "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "default": {
+          "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+          "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        },
+        "nested": {
+          "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+          "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        },
+        "rejecting": {
+          "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+          "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        },
       }
     `)
   })
