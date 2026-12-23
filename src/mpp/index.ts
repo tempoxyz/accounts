@@ -3507,22 +3507,24 @@ function create(options: {
       type: string
     }>(serialized)
     if (
-      !keyed ||
       credential.payload.type !== 'transaction' ||
       !credential.payload.signature
     )
       return
+    landed(credential.payload.signature, confirm)
+  }
+
+  /** Returns whether the chain's keychain holds the access key, unrevoked. */
+  async function confirm() {
+    if (!keyed) return false
     const { accessKeyAddress } = keyed
-    landed(credential.payload.signature, async () => {
-      const metadata = await Actions.accessKey.getMetadata(
-        getClient({ chainId }),
-        { accessKey: accessKeyAddress, account: keyed.address },
-      )
-      return (
-        !metadata.isRevoked &&
-        Address.isEqual(metadata.address, accessKeyAddress)
-      )
-    })
+    const metadata = await Actions.accessKey.getMetadata(
+      getClient({ chainId }),
+      { accessKey: accessKeyAddress, account: keyed.address },
+    )
+    return (
+      !metadata.isRevoked && Address.isEqual(metadata.address, accessKeyAddress)
+    )
   }
 
   /**
@@ -4169,6 +4171,28 @@ function create(options: {
           })
         throw error
       }
+      // The signed transactions of the manager that attach a key authorization, until the endpoint
+      // answers. The manager reports no transaction of a channel, so its account collects them.
+      const attached = new Set<string>()
+      const signing: typeof account = {
+        ...account,
+        async signTransaction(transaction, options) {
+          const signed = await account.signTransaction(transaction, options)
+          if ('keyAuthorization' in transaction && transaction.keyAuthorization)
+            attached.add(signed)
+          return signed
+        },
+      }
+      /**
+       * Records the registration that a transaction of the manager attached, once the endpoint took
+       * it and the chain confirms it. So the next transaction waits for one read, not for the turn
+       * of a transaction that nothing else reports. A WebSocket sends its transaction in a later
+       * frame, so `ws` records nothing.
+       */
+      const settle = () => {
+        for (const signed of attached) landed(signed, confirm)
+        attached.clear()
+      }
       const manager = tempo.session.manager({
         ...(autoSwap !== undefined ? { autoSwap } : {}),
         // The manager inherits the identity provers of the payer's mppx fetch.
@@ -4177,7 +4201,7 @@ function create(options: {
         // An absent `maxDeposit` of the call keeps the payer's, so the manager holds the value
         // that a guest session's check read.
         ...(deposit !== undefined ? { maxDeposit: deposit } : {}),
-        account,
+        account: signing,
         allowedChainIds: [chainId],
         getClient,
         // The wrapped hook replaces the raw hook of `parameters`, so no hook selects another signer.
@@ -4187,7 +4211,10 @@ function create(options: {
         fetch: {
           value: (input: RequestInfo | URL, init?: RequestInit) => {
             const options = orderedInit(init)
-            return manager.fetch(input, options).catch(refused)
+            return manager.fetch(input, options).then((response) => {
+              if (response.ok) settle()
+              return response
+            }, refused)
           },
         },
         sse: {
@@ -4196,23 +4223,24 @@ function create(options: {
             init?: Parameters<mpp.SessionManager['sse']>[1],
           ) => {
             const options = orderedInit(init)
-            return manager
-              .sse(input, options)
-              .then((stream) =>
-                (async function* () {
-                  try {
-                    yield* stream
-                  } catch (error) {
-                    refused(error)
-                  }
-                })(),
-              )
-              .catch(refused)
+            return manager.sse(input, options).then((stream) => {
+              settle()
+              return (async function* () {
+                try {
+                  yield* stream
+                } catch (error) {
+                  refused(error)
+                }
+              })()
+            }, refused)
           },
         },
         topUp: {
           value: (amount: string | bigint) =>
-            manager.topUp(amount).catch(refused),
+            manager.topUp(amount).then((receipt) => {
+              settle()
+              return receipt
+            }, refused),
         },
         ws: {
           value: (...args: Parameters<mpp.SessionManager['ws']>) =>
