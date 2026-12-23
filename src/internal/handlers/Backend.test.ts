@@ -1573,8 +1573,8 @@ describe('fetch', () => {
         }),
       )
 
-    // Nothing listens at the URL, so the refresh of the expired access token receives no response.
-    // Tempo ID may have rotated the refresh token, so the read ends the session.
+    // Nothing listens at the URL, so the refresh of the expired access token and its resends receive
+    // no response. Tempo ID may have rotated the refresh token, so the read ends the session.
     const response = await read()
 
     expect({
@@ -3429,8 +3429,8 @@ describe('session.get', () => {
       }),
     })
 
-    // Nothing listens at the URL, so the refresh of the expired access token receives no response.
-    // Tempo ID may have rotated the refresh token, so the read ends the session.
+    // Nothing listens at the URL, so the refresh of the expired access token and its resends receive
+    // no response. Tempo ID may have rotated the refresh token, so the read ends the session.
     const read = await accounts.session
       .get(
         new Request(origin, {
