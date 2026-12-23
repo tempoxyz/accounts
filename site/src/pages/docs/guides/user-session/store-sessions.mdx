@@ -31,7 +31,7 @@ The demo signs a user in on two instances, one with a memory store and one with 
 
 In a browser, an instance without <SourceLink name="create.store" path="src/Accounts.ts">`store`</SourceLink> uses IndexedDB. It keeps the session's [access key](/docs/guides/access-keys) across loads as a non-extractable `CryptoKey`, whose private key no script reads.
 
-A user can block the site's data in the browser, which denies the page IndexedDB. The instance then keeps the session in memory. The user can sign in, and a reload shows the sign-in again. `redirect.signIn` leaves the page, so it rejects there with `invalid_request`. A dialog or popup sign-in with `crossOriginOpenerPolicy` rejects too, since its callback page needs IndexedDB. Use the dialog or a popup without that policy for these users. The `local` plugin creates no account there, since a reload would lose the owner key.
+A user can block the site's data in the browser, which denies the page IndexedDB. The instance then keeps the session in memory. The user can sign in, and a reload shows the sign-in again. `redirect.signIn` leaves the page, so it rejects there with `invalid_request`. Use the dialog or a popup for these users. The `local` plugin creates no account there, since a reload would lose the owner key.
 
 :::code-group
 

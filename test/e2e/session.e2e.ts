@@ -1431,20 +1431,74 @@ test.describe('a browser that blocks the storage of the app', () => {
     })
   })
 
-  // The popup's callback page of an isolated page reads the sign-in's item from the origin's storage.
+  // The callback page is another window, which reads no item of the sign-in here.
   blocked(
-    'rejects a popup of an isolated page before it opens',
-    async ({ capture, page }) => {
+    'signs in with a popup that returns to an isolated page',
+    async ({ capture, code, email, page }) => {
       await page.goto(`${Apps.web.url}${Apps.web.paths.isolated}`)
 
-      await test.step('rejects the sign-in, and opens no popup', async () => {
-        expect(await Playwright.run(page, { name: 'Sign in' })).toMatchObject({
-          state: 'rejected',
-          value: { code: 'invalid_request', name: 'Accounts.RequestError' },
+      await test.step('signs in, and closes the popup', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in' }),
         })
-        // The context holds the profile's blank page and the test's page.
-        expect(page.context().pages()).toHaveLength(2)
-        await capture('rejected')
+        const closing = window.waitForEvent('close')
+        await Playwright.signIn(window, { code, email })
+        await closing
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in' }),
+        ).toMatchObject({ state: 'fulfilled', value: { email } })
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await capture('signed-in')
+      })
+    },
+  )
+
+  blocked(
+    'signs in with a second popup on an isolated page that names no policy',
+    async ({ capture, code, email, page }) => {
+      await page.goto(`${Apps.web.url}${Apps.web.paths.severed}`)
+
+      await test.step('receives no response of the first popup, and offers a second', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in' }),
+        })
+        await Playwright.idle(page)
+        const closing = window.waitForEvent('close')
+        await Playwright.signIn(window, { code, email })
+        await closing
+
+        await expect(Playwright.prompt(page)).toContainText(
+          'Continue in a Tempo ID window to finish signing in.',
+        )
+        await capture('offer')
+      })
+
+      await test.step('signs in with the code of the second popup', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.choose(page, { name: 'Continue' }),
+        })
+        await Playwright.approve(window)
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in' }),
+        ).toMatchObject({ state: 'fulfilled', value: { email } })
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await capture('signed-in')
+      })
+    },
+  )
+
+  blocked(
+    'renders a callback URL that no sign-in waits for',
+    async ({ capture, page }) => {
+      await page.goto(
+        `${Apps.web.url}${Apps.web.paths.isolated}?code=code&state=unknown`,
+      )
+
+      await test.step('shows the signed-out page, and stays open', async () => {
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await capture('signed-out')
       })
     },
   )
