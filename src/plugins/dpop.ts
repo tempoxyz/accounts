@@ -38,7 +38,8 @@ const key = 'tempo-id:dpop'
  * Durable Object, refreshes its session. A store of the process, such as `Store.memory`, keeps no
  * private key. A shared store, such as
  * `Store.postgres` or `Store.redis`, keeps no private key, so each call creates a new DPoP key and
- * sends the store no query. In a browser, the factory keeps no private key in a form that a script can read.
+ * sends the store no query. `Accounts.create` throws for that DPoP key beside a shared store. Set the
+ * instance's `dpop` there to a DPoP key that each run loads, such as with `Dpop.fromJwk`. In a browser, the factory keeps no private key in a form that a script can read.
  *
  * The factory never rejects for its store or its lock, so an app that awaits it at load still loads.
  * A page that refuses the lock, such as one without site storage, reads the store without it. If the
@@ -163,7 +164,8 @@ export declare namespace dpop {
      * Expo app. Defaults to IndexedDB in
      * a browser. Outside a browser, absent or a store that is neither `private` nor `local` and
      * `durable`, such as `Store.memory()`, the DPoP key lasts as long as the process, which `Accounts.create` refuses
-     * beside a store that keeps the session across runs, such as the default file of a `cli:` client ID.
+     * beside a store that keeps the session across runs, such as the default file of a `cli:` client ID
+     * or `Store.postgres`.
      */
     store?: Store | undefined
   }

@@ -2052,6 +2052,9 @@ export declare namespace from {
  * signs users in without a Tempo Account and without an access key.
  *
  * @throws {TypeError} For `accessKey` beside `account: false`.
+ * @throws {TypeError} For a DPoP key that lasts as long as the process, such as the `dpop` plugin's
+ *   without a store outside a browser, beside a store that keeps the session across runs, such as
+ *   `Store.file` or `Store.postgres`. The next run could not refresh the session.
  *
  * @throws {ClientIdRequiredError} Outside a browser without `clientId`, where no page's origin can
  *   serve as one.
@@ -2125,11 +2128,23 @@ export function create<
   if (store_option === false) delete merged.store
   else if (store_option) merged.store = store_option
   else merged.store ??= CliStore.get(merged.clientId)
-  // A `private` store, such as `Store.file` or the `expo` preset's, keeps the session across runs,
-  // and the tokens refresh only with the DPoP key that bound them. A DPoP key of the process, such as
-  // the `dpop` plugin's without a store outside a browser, would leave the next run a session that
-  // it cannot refresh.
-  if (merged.store?.private && merged.dpop?.lifetime === 'process')
+  // A store that outlives the process keeps the session across runs, and the tokens refresh only with
+  // the DPoP key that bound them. A DPoP key of the process, such as the `dpop` plugin's without a
+  // store outside a browser, would leave the next run a session that it cannot refresh. A shared
+  // store, such as `Store.postgres`, keeps no DPoP key, so only a key that each run loads fits it.
+  if (
+    merged.dpop?.lifetime === 'process' &&
+    merged.store?.json &&
+    !merged.store.local &&
+    !merged.store.private
+  )
+    throw new TypeError(
+      'Conflicting options: the DPoP key lasts as long as the process, but the instance keeps its session in a shared store, such as a database, which keeps no private key, so the next run could not refresh the session. Set `dpop` to a DPoP key that each run loads, such as with `Dpop.fromJwk` from a secret.',
+    )
+  if (
+    merged.dpop?.lifetime === 'process' &&
+    (merged.store?.private || merged.store?.durable)
+  )
     throw new TypeError(
       "Conflicting options: the `dpop` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a `cli:` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as `dpop({ store: Store.file() })` for a `cli:` client ID.",
     )
