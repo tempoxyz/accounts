@@ -13,6 +13,8 @@ import * as Path from 'node:path'
 import { Base64, PublicKey, Secp256k1 } from 'ox'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
+import { createActor, fromCallback, waitFor } from 'xstate'
+import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
 import type * as Permissions from '../Permissions.js'
@@ -20,6 +22,7 @@ import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { redirect } from './index.js'
+import { machines } from './redirect.js'
 
 describe('redirect', () => {
   test('login answers a signed-out page request with the sign-in of the instance’s Tempo ID, and refuses outside a page without a request', () => {
@@ -3319,130 +3322,6 @@ describe('redirect', () => {
     `)
   })
 
-  test('joins a second signIn without open that starts before the page leaves, such as a double click, so the page sends one request', async () => {
-    const directory = Fs.mkdtempSync(
-      Path.join(Os.tmpdir(), 'accounts-redirect-'),
-    )
-    const output = await Esbuild.build({
-      bundle: true,
-      format: 'esm',
-      logLevel: 'silent',
-      platform: 'node',
-      stdin: {
-        contents: [
-          "import * as Http from 'node:http'",
-          "import * as Path from 'node:path'",
-          "import * as Accounts from '../Accounts.ts'",
-          "import * as Store from '../Store.ts'",
-          "import { redirect } from './index.ts'",
-          'const page = new EventTarget()',
-          'globalThis.addEventListener = page.addEventListener.bind(page)',
-          "globalThis.document = { cookie: '' }",
-          'let navigations = 0',
-          'globalThis.window = { location: { assign: () => { navigations += 1 } } }',
-          `const directory = ${JSON.stringify(directory)}`,
-          'let failing = false',
-          'let requests = 0',
-          'const server = Http.createServer((_request, response) => {',
-          '  requests += 1',
-          "  response.writeHead(failing ? 503 : 200, { connection: 'close', 'content-type': 'application/json' })",
-          "  response.end(JSON.stringify(failing ? { error: 'server_error' } : { expires_in: 60, request_uri: 'urn:ietf:params:oauth:request_uri:test' }))",
-          '})',
-          "await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))",
-          'async function run(name, fn) {',
-          '  failing = false',
-          '  navigations = 0',
-          '  requests = 0',
-          "  const store = Store.file(Path.join(directory, name + '.json'))",
-          '  const accounts = Accounts.create({',
-          "    accessKey: () => ({ expiry: '1d', limits: [{ limit: '5', token: 'ousd' }] }),",
-          '    chain: 42431,',
-          "    clientId: 'example-web',",
-          '    plugins: [redirect({ par: true })],',
-          "    redirectUri: 'https://app.example/callback',",
-          '    store,',
-          "    url: 'http://127.0.0.1:' + server.address().port,",
-          '  })',
-          '  await fn(accounts)',
-          "  const pending = (await store.getItem('tempo-id:redirects'))?.length ?? 0",
-          '  return { navigations, pending, requests }',
-          '}',
-          'const results = {',
-          "  afterFailure: await run('afterFailure', async (accounts) => {",
-          '    failing = true',
-          '    await accounts.redirect.signIn().catch(() => undefined)',
-          '    failing = false',
-          '    await accounts.redirect.signIn()',
-          '  }),',
-          "  afterReturn: await run('afterReturn', async (accounts) => {",
-          '    await accounts.redirect.signIn()',
-          "    page.dispatchEvent(new Event('pageshow'))",
-          '    await accounts.redirect.signIn()',
-          '  }),',
-          "  afterSignOut: await run('afterSignOut', async (accounts) => {",
-          '    await accounts.redirect.signIn()',
-          '    await accounts.signOut()',
-          '    await accounts.redirect.signIn()',
-          '  }),',
-          "  doubleClick: await run('doubleClick', async (accounts) => {",
-          '    await Promise.all([accounts.redirect.signIn(), accounts.redirect.signIn()])',
-          '    await accounts.redirect.signIn()',
-          '  }),',
-          "  otherParameters: await run('otherParameters', async (accounts) => {",
-          '    await accounts.redirect.signIn()',
-          "    await accounts.redirect.signIn({ challenge: 'Sign in' })",
-          '  }),',
-          '}',
-          'console.log(JSON.stringify(results))',
-          'process.exit(0)',
-        ].join('\n'),
-        loader: 'ts',
-        resolveDir: import.meta.dirname,
-      },
-      write: false,
-    })
-
-    try {
-      const result = ChildProcess.spawnSync(
-        process.execPath,
-        ['--input-type=module'],
-        { encoding: 'utf8', input: output.outputFiles[0]!.text },
-      )
-
-      expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
-        {
-          "afterFailure": {
-            "navigations": 1,
-            "pending": 1,
-            "requests": 2,
-          },
-          "afterReturn": {
-            "navigations": 2,
-            "pending": 2,
-            "requests": 2,
-          },
-          "afterSignOut": {
-            "navigations": 2,
-            "pending": 2,
-            "requests": 2,
-          },
-          "doubleClick": {
-            "navigations": 1,
-            "pending": 1,
-            "requests": 1,
-          },
-          "otherParameters": {
-            "navigations": 2,
-            "pending": 2,
-            "requests": 2,
-          },
-        }
-      `)
-    } finally {
-      Fs.rmSync(directory, { force: true, recursive: true })
-    }
-  }, 20_000)
-
   test('silent signIn shortens the throttle to a minute only when the pushed request fails, and keeps the hour mark when the store write fails after a pushed request succeeds', async () => {
     const directory = Fs.mkdtempSync(
       Path.join(Os.tmpdir(), 'accounts-redirect-'),
@@ -4074,3 +3953,120 @@ type Opened = {
   /** The `redirect_uri` of the URL, or `null` without one. */
   redirectUri: string | null
 }
+
+describe('machines.leave', () => {
+  /** Starts the machine, and records the start and the stop of its watch of the page. */
+  function start(options: { joinInterval?: number; request?: string } = {}) {
+    const { joinInterval = 60_000, request = 'a' } = options
+    const effects: string[] = []
+    const actor = createActor(
+      machines.leave.provide({
+        actors: {
+          page: fromCallback<machines.leave.Event>(() => {
+            effects.push('page.start')
+            return () => effects.push('page.stop')
+          }),
+        },
+        delays: { joinInterval },
+      }),
+      { input: { request } },
+    ).start()
+    return { actor, effects }
+  }
+
+  test('settles, and stops the watch of the page, once the page stays or the sign-in fails', () => {
+    const results = (['page.stay', 'signIn.fail'] as const).map((type) => {
+      const { actor, effects } = start()
+      actor.send({ type })
+      return { effects, type, value: actor.getSnapshot().value }
+    })
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "effects": [
+            "page.start",
+            "page.stop",
+          ],
+          "type": "page.stay",
+          "value": "settled",
+        },
+        {
+          "effects": [
+            "page.start",
+            "page.stop",
+          ],
+          "type": "signIn.fail",
+          "value": "settled",
+        },
+      ]
+    `)
+  })
+
+  test('settles, and stops the watch of the page, after the interval', async () => {
+    const { actor, effects } = start({ joinInterval: 0 })
+    const before = actor.getSnapshot().value
+    await waitFor(actor, (snapshot) => snapshot.status === 'done')
+
+    expect(before).toMatchInlineSnapshot(`"leaving"`)
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"settled"`)
+    expect(effects).toMatchInlineSnapshot(`
+      [
+        "page.start",
+        "page.stop",
+      ]
+    `)
+  })
+
+  test('reaches every state along its shortest paths, and joins only while the page leaves', () => {
+    const events = {
+      'page.stay': { type: 'page.stay' },
+      'signIn.fail': { type: 'signIn.fail' },
+    } satisfies Record<machines.leave.Event['type'], machines.leave.Event>
+    const paths = getShortestPaths(machines.leave, {
+      events: Object.values(events),
+      input: { request: 'a' },
+    })
+
+    expect(
+      paths.map(({ state }) => ({
+        handled: Object.values(events).filter((event) => state.can(event))
+          .length,
+        joins: machines.joins(state, { request: 'a' }),
+        value: state.value,
+      })),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "handled": 2,
+          "joins": true,
+          "value": "leaving",
+        },
+        {
+          "handled": 0,
+          "joins": false,
+          "value": "settled",
+        },
+      ]
+    `)
+  })
+
+  test.for([
+    { expected: true, held: 'a', name: 'the same request', request: 'a' },
+    { expected: false, held: 'a', name: 'another request', request: 'b' },
+    {
+      expected: false,
+      held: undefined,
+      name: 'a request that no sign-in joins',
+      request: undefined,
+    },
+  ])('joins: $name', (row) => {
+    const actor = createActor(machines.leave, {
+      input: { request: row.held },
+    }).start()
+    const joins = machines.joins(actor.getSnapshot(), { request: row.request })
+    actor.stop()
+
+    expect(joins).toBe(row.expected)
+  })
+})
