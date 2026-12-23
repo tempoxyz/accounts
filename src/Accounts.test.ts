@@ -23,9 +23,11 @@ import {
   describe,
   expect,
   expectTypeOf,
+  onTestFinished,
   test,
 } from 'vite-plus/test'
 import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
+import { http } from 'viem'
 import { Account } from 'viem/tempo'
 import { Address, Base64, Bytes, Hash, Json, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
@@ -3431,6 +3433,136 @@ describe('create', () => {
 })
 
 describe('pay', () => {
+  test.each(['expired', 'revoked', 'signedOut'] as const)(
+    'pays with the access key that another instance on the store signs in for, after this instance read a session with the state %s',
+    async (state) => {
+      const chainId = 1337
+      const owner = Secp256k1.randomPrivateKey()
+      const signIn = (options: { expiresAt: number; expiry: number }) => {
+        const privateKey = Secp256k1.randomPrivateKey()
+        const authorization = KeyAuthorization.from({
+          address: Address.fromPublicKey(
+            Secp256k1.getPublicKey({ privateKey }),
+          ),
+          chainId: BigInt(chainId),
+          expiry: options.expiry,
+          type: 'secp256k1',
+        })
+        const signature = Secp256k1.sign({
+          payload: KeyAuthorization.getSignPayload(authorization),
+          privateKey: owner,
+        })
+        return Session.from({
+          accessKey: {
+            account: Address.fromPublicKey(
+              Secp256k1.getPublicKey({ privateKey: owner }),
+            ),
+            chainId,
+            keyAuthorization: KeyAuthorization.toRpc(
+              KeyAuthorization.from(authorization, { signature }),
+            ),
+            privateKey,
+          },
+          accessToken: 'access-token',
+          expiresAt: options.expiresAt,
+          user: { email: 'user@example.com', id: 'user_1' },
+        })
+      }
+      const now = Math.floor(Date.now() / 1000)
+      const first = signIn({
+        expiresAt: Date.now() + 3_600_000,
+        expiry: state === 'expired' ? now + 2 : now + 86_400,
+      })
+      // A later sign-in receives later tokens, which the read of the store adopts.
+      const second = signIn({
+        expiresAt: Date.now() + 3_601_000,
+        expiry: now + 86_400,
+      })
+      const keyId = first.accessKey!.keyAuthorization.keyId.toLowerCase()
+      // The access key of each fill. The node refuses the first one as revoked, and answers no other
+      // call, so the payment fails after the fill that shows which access key pays.
+      const fills: ('first' | 'second')[] = []
+      const node = Http.createServer((request, response) => {
+        let body = ''
+        request.on('data', (chunk: Buffer) => (body += chunk))
+        request.on('end', () => {
+          const { id, method } = JSON.parse(body) as {
+            id: number
+            method: string
+          }
+          const revoked = body.toLowerCase().includes(keyId)
+          if (method === 'eth_fillTransaction')
+            fills.push(revoked ? 'first' : 'second')
+          response.setHeader('content-type', 'application/json')
+          response.end(
+            JSON.stringify({
+              error: {
+                code: -32003,
+                message: revoked
+                  ? 'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))'
+                  : 'the node answers no call',
+              },
+              id,
+              jsonrpc: '2.0',
+            }),
+          )
+        })
+      })
+      await new Promise<void>((resolve) => node.listen(0, '127.0.0.1', resolve))
+      onTestFinished(
+        () => new Promise<void>((resolve) => node.close(() => resolve())),
+      )
+      const { port } = node.address() as AddressInfo
+      // Processes share the store, as they share `Store.redis`, without messages between them.
+      const store = Store.memory()
+      const name = `tempo-id:session:["http://127.0.0.1:9","client_1",${chainId}]`
+      const accounts = Accounts.create({
+        chain: chainId,
+        clientId: 'client_1',
+        plugins: [
+          viem({
+            transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
+          }),
+        ],
+        store: Store.from({
+          getItem: (key) => store.getItem(key),
+          removeItem: (key) => store.removeItem(key),
+          setItem: (key, value, options) => store.setItem(key, value, options),
+        }),
+        url: 'http://127.0.0.1:9',
+      })
+      if (state !== 'signedOut')
+        await store.setItem(name, { state: { session: first }, version: 0 })
+      await accounts.session.get()
+      if (state === 'expired')
+        await expect
+          .poll(() => Session.expired(first), { timeout: 5_000 })
+          .toBe(true)
+
+      // Another process signs the user in, which writes its session to the store.
+      await store.setItem(name, { state: { session: second }, version: 0 })
+      const error = await accounts
+        .pay({
+          amount: '1',
+          to: '0x0000000000000000000000000000000000000001',
+          token: '0x20c0000000000000000000000000000000000000',
+        })
+        .catch((error: unknown) => error)
+
+      expect({
+        paidBy: fills.at(-1),
+        refused:
+          error instanceof Accounts.AccessKeyRequiredError ||
+          error instanceof Accounts.SignedOutError,
+      }).toMatchInlineSnapshot(`
+        {
+          "paidBy": "second",
+          "refused": false,
+        }
+      `)
+    },
+  )
+
   test('rejects a payment of an instance without a store outside a browser with Accounts.SignedOutError that names the `session` parameter, before any request', async () => {
     const requests: string[] = []
     const accounts = DefaultAccounts.create({

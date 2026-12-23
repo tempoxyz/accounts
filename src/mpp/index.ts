@@ -58,6 +58,7 @@ import * as FeeAllowance from '../internal/FeeAllowance.js'
 import * as Charge from '../internal/mpp/Charge.js'
 import * as Init from '../internal/mpp/Init.js'
 import * as Payer from '../internal/mpp/Payer.js'
+import * as DefaultStore from '../internal/DefaultStore.js'
 import * as PaymentSession from '../internal/mpp/PaymentSession.js'
 import * as SessionManager from '../internal/mpp/SessionManager.js'
 import { attach, settings } from '../internal/ViemSettings.js'
@@ -68,7 +69,6 @@ import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import { RetryClosedError, viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
-import type * as Store from '../Store.js'
 
 /**
  * The Tempo Account holds less of a token than a payment costs.
@@ -1299,7 +1299,7 @@ export function mpp(options: mpp.Options = {}) {
           // account, or starts again, in this tab or another process, as the access key's payer below
           // does.
           const started = ends
-          const reads = !messaged(instance.config.store)
+          const reads = !DefaultStore.messaged(instance.config.store)
           const ended = () =>
             ends !== started ||
             !Guest.active({ current: context.session.get(), started: guest })
@@ -1408,7 +1408,8 @@ export function mpp(options: mpp.Options = {}) {
         // handler also runs the plugins' hooks, so a tab reads nothing. The instances on a `local`
         // store with `connect`, such as `Store.durableObject`, receive it as a message too.
         const held = overrides.session ? undefined : context.session.get()
-        const reads = held !== undefined && !messaged(instance.config.store)
+        const reads =
+          held !== undefined && !DefaultStore.messaged(instance.config.store)
         // A sign-out ends the payer for good, so a later sign-in of the same user does not resume
         // its access key for a request that started before the sign-out.
         const started = ends
@@ -1667,7 +1668,7 @@ export function mpp(options: mpp.Options = {}) {
           signal,
         })
         if (empty || context.session.get()) return
-        if (messaged(instance.config.store)) return
+        if (DefaultStore.messaged(instance.config.store)) return
         await Signal.abortable(
           context.session.reload({ hooks: true }).catch(() => undefined),
           { signal: options.signal },
@@ -1929,7 +1930,7 @@ export function mpp(options: mpp.Options = {}) {
           fresh = false
           if (signal?.aborted) throw Signal.aborted(signal)
           check()
-          if (messaged(instance.config.store)) return
+          if (DefaultStore.messaged(instance.config.store)) return
           if (exempt) return
           await Signal.abortable(
             context.session.reload().catch(() => undefined),
@@ -2690,12 +2691,6 @@ function unwrap(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
   let current = fetch as typeof fetch & { [wrapper]?: typeof fetch }
   while (current[wrapper]) current = current[wrapper]
   return current
-}
-
-function messaged(store: Store.Store | undefined) {
-  if (typeof document !== 'undefined')
-    return typeof BroadcastChannel !== 'undefined'
-  return store?.local === true && store.connect !== undefined
 }
 
 /**
