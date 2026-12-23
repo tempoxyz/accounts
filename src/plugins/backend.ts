@@ -528,6 +528,11 @@ export function backend(options: backend.Options) {
          * With a store that has `update`, such as `Store.memory`, expiry of a session without a
          * refresh token keeps a new session that another instance saves under the same ID.
          *
+         * If `clientAssertion` or the DPoP proof of a refresh fails, the read rejects with its error
+         * and keeps the session. An `Accounts.RequestError` of it becomes the
+         * `cause` of a plain error, since Tempo ID answered nothing. One with status 408 or 429
+         * rejects as it is, so `handler.authenticate` answers as for a rate limit of Tempo ID.
+         *
          * With a `store` that has `lock`, such as `Store.file` or `Store.redis`, the instances on
          * the store refresh a session one at a time, so they send one refresh. With `store`, if
          * Tempo ID refuses the refresh with `invalid_grant`, `get` sends it once more after one

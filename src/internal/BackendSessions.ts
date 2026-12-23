@@ -446,6 +446,8 @@ export function create(
    * Sends the refresh token of the session `id`, and again after a send without an answer, within the
    * 30 seconds in which Tempo ID replays the tokens of a rotation. Returns no `tokens` for a refused
    * refresh token, and `current` once the store holds another session, or none, before a resend.
+   * Returns `unsent`, the error of an attempt that sent no request, such as a failed client assertion,
+   * when no earlier send went unanswered.
    * Throws the error of the unanswered send when no resend is answered. Unless the refresh runs
    * `alone`, another process can have started the window earlier, so an unanswered send is final.
    */
@@ -508,7 +510,9 @@ export function create(
       }
       // The window of a refused token passed before its resend, so the refusal is final.
       if (error === refusal) return { tokens: undefined }
-      // An attempt that sent no request, such as one whose client assertion failed, goes once.
+      // An attempt that sent no request, such as one whose client assertion failed, goes once. A
+      // refusal before it rotated nothing, so only an unanswered send leaves the outcome unknown.
+      if (dispatchedAt === undefined && !unanswered) return { unsent: error }
       if (dispatchedAt === undefined || !(error instanceof RequestError))
         throw unanswered ?? error
       // A server error carries no answer, also with `invalid_grant`.
@@ -646,6 +650,23 @@ export function create(
         throw error
       }
     })()
+    // A failed client assertion or DPoP proof sends no request, so the session stays for the next
+    // request. Another process can have replaced it meanwhile, and the read returns that.
+    if ('unsent' in outcome) {
+      const { unsent } = outcome
+      unknown.delete(refreshToken)
+      const current = await read(id).catch(() => stored)
+      if (refreshTokenOf(current) !== refreshToken) return replacement(current)
+      // A `RequestError` of the app's signer reads as an answer of Tempo ID, which can end the
+      // session, so it becomes the cause of a plain error. A request timeout or a rate limit keeps
+      // the session as such an answer too, so callers receive it as it is.
+      if (
+        !(unsent instanceof RequestError) ||
+        (keeps(unsent) && transient(unsent))
+      )
+        throw unsent
+      throw new Error(unsent.message, { cause: unsent })
+    }
     // The session that replaced this one can need a refresh of its own.
     if ('current' in outcome) return replacement(outcome.current)
     const { tokens } = outcome
@@ -1388,7 +1409,10 @@ export declare namespace create {
      * one at a time through it, so they send one refresh. With
      * `shared`, a refresh that Tempo ID refuses with `invalid_grant` goes once more after one second,
      * since another process can refresh the same token at once. A session whose access key
-     * expired ends without a refresh, and returns `undefined`. A refresh
+     * expired ends without a refresh, and returns `undefined`. If `clientAssertion`
+     * or the DPoP proof fails before Tempo ID may have rotated the token, the call rejects with its
+     * error and keeps the session. An `Accounts.RequestError` of it becomes the `cause` of a plain
+     * error, except one with status 408 or 429. A refresh
      * without a response, or with a server error, goes again after one and three more seconds, since
      * Tempo ID replays the tokens of a rotation for 30 seconds. If none is answered, the session ends
      * and the call throws, since a later send would revoke the app's refresh tokens. With `shared` and
