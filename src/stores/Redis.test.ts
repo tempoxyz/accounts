@@ -1263,7 +1263,7 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
-  test('behavior: instances in one process wait for the refresh lock in memory, so each takes it with one attempt', async () => {
+  test('behavior: instances in one process wait for the refresh lock in memory, so each sends at most one attempt', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
       .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
@@ -1324,11 +1324,12 @@ describe('Store.redis', () => {
       }
     })()
 
+    // A waiting instance that reads the refreshed session before its turn sends no attempt.
     expect({
       accessTokens: sessions.map((session) =>
         session?.method === 'tempo-id' ? session.accessToken : undefined,
       ),
-      attempts,
+      polled: attempts > instances.length,
       requests,
     }).toMatchInlineSnapshot(`
       {
@@ -1337,7 +1338,7 @@ describe('Store.redis', () => {
           "access-token-1",
           "access-token-1",
         ],
-        "attempts": 3,
+        "polled": false,
         "requests": [
           "/oauth2/token refresh-token",
         ],
