@@ -2878,6 +2878,145 @@ describe('viem', () => {
     `)
   })
 
+  test("deletes the registration mark of a fixed session's access key only at a refusal that names an access key the chain does not hold", async () => {
+    const missing = 'Account keychain error: KeyNotFound(KeyNotFound)'
+    // The answer of the route to each fill, and to each other request that follows it.
+    const answers = {
+      'code -1': { error: { code: -1, message: missing } },
+      'error status': {
+        error: { code: -32003, message: missing, status: 503 },
+      },
+      'estimate after a refused fill': {
+        error: { code: -32003, message: missing },
+        fill: { code: -32002, message: 'Invalid access token.' },
+        status: 401,
+      },
+      'internal error': { error: { code: -32603, message: 'Internal error' } },
+      'lost service': {
+        error: { code: -32000, message: 'Unavailable' },
+        status: 503,
+      },
+      'missing access key': { error: { code: -32003, message: missing } },
+      'missing access key with HTTP 502': {
+        error: { code: -32003, message: missing },
+        status: 502,
+      },
+    } as Record<
+      string,
+      {
+        error: { code: number; message: string; status?: number }
+        fill?: { code: number; message: string }
+        status?: number
+      }
+    >
+    const marked: Record<string, boolean> = {}
+    for (const [label, answer] of Object.entries(answers)) {
+      const store = Store.memory()
+      const session = Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        accessKey: createAccessKey({
+          chainId: 4217,
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      const address = KeyAuthorization.fromRpc(
+        session.accessKey!.keyAuthorization,
+      ).address
+      const name = `tempo-id:registered:${JSON.stringify([4217, session.accessKey!.account.toLowerCase(), address.toLowerCase()])}`
+      const route = Http.createServer((request, response) => {
+        let body = ''
+        request.on('data', (chunk) => (body += chunk))
+        request.on('end', () => {
+          const { id, method } = JSON.parse(body) as {
+            id: number
+            method: string
+          }
+          const results: Record<string, unknown> = {
+            eth_chainId: '0x1079',
+            eth_getTransactionCount: '0x0',
+            eth_maxPriorityFeePerGas: '0x1',
+            eth_getBlockByNumber: {
+              baseFeePerGas: '0x1',
+              number: '0x1',
+              timestamp: '0x1',
+              transactions: [],
+            },
+          }
+          const refused = answer.fill && method !== 'eth_fillTransaction'
+          response.writeHead(
+            refused || results[method] ? 200 : (answer.status ?? 200),
+            { 'content-type': 'application/json' },
+          )
+          response.end(
+            JSON.stringify({
+              id,
+              jsonrpc: '2.0',
+              ...(results[method]
+                ? { result: results[method] }
+                : {
+                    error: refused
+                      ? answer.error
+                      : (answer.fill ?? answer.error),
+                  }),
+            }),
+          )
+        })
+      })
+      await new Promise<void>((resolve) =>
+        route.listen(0, '127.0.0.1', resolve),
+      )
+      onTestFinished(() => {
+        route.close()
+      })
+      const { port } = route.address() as { port: number }
+      // Each request of a Worker creates its own instance on the shared store.
+      const create = () =>
+        Accounts.create({
+          chain: 4217,
+          clientId: 'https://app.example.com',
+          plugins: [
+            backend({ store }),
+            viem({
+              transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
+            }),
+          ],
+          url: 'http://127.0.0.1:9',
+        })
+      // Viem removes the key authorization once the chain registered the access key, which marks it.
+      await (
+        create().viem({ session }).account as Account.AccessKeyAccount
+      ).keyAuthorizationManager!.remove({
+        accessKey: address,
+        address: session.accessKey!.account,
+        chainId: 4217,
+      })
+      await expect.poll(() => store.getItem(name)).toBeDefined()
+
+      await Actions.token
+        .transferSync(create().viem({ session }), {
+          amount: 1n,
+          to: '0x0000000000000000000000000000000000000001',
+          token: Addresses.ousd,
+        })
+        .catch(() => {})
+      marked[label] = (await store.getItem(name)) !== undefined
+    }
+
+    expect(marked).toMatchInlineSnapshot(`
+      {
+        "code -1": false,
+        "error status": false,
+        "estimate after a refused fill": false,
+        "internal error": true,
+        "lost service": true,
+        "missing access key": false,
+        "missing access key with HTTP 502": false,
+      }
+    `)
+  })
+
   test('deletes the registration mark at a sign-out after a write of it that the store holds in flight', async () => {
     const memory = Store.memory()
     let release = () => {}
