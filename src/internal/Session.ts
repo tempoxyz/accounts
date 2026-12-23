@@ -1083,6 +1083,8 @@ export function create(options: create.Options): create.ReturnType {
     // would overwrite a later refresh in another tab with its rotated token.
     if (!adopt) return current
     const since = obtained
+    const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
+    const local = machines.localGrant(actor.getSnapshot())
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
     const hidden = machines.lapsed(actor.getSnapshot())
     const session_ = machines.arranged({
@@ -1101,7 +1103,11 @@ export function create(options: create.Options): create.ReturnType {
       signIn: machines.switches({ current, stored: session_ }),
       type: 'adopt',
     })
-    revokeDropped(current, { read: options.rotations, since })
+    revokeDropped(current, {
+      obtained: logouts,
+      read: options.rotations,
+      since,
+    })
     // The plugins' hooks run as for another tab's message, only for a caller that commits no session
     // after the reload, since a commit runs them too. They run beside the reload, since a caller of
     // the reload can hold the lock that a hook takes.
@@ -1127,8 +1133,10 @@ export function create(options: create.Options): create.ReturnType {
         renewing: context().renewing,
         session,
       })
-    )
+    ) {
+      if (local) revokeErased(current, { obtained: logouts, since })
       void (async () => onSignOut?.())().catch(() => undefined)
+    }
     return session
   }
 
@@ -1238,6 +1246,9 @@ export function create(options: create.Options): create.ReturnType {
       for (const overtaken of signIns)
         if (overtaken()) signIns.delete(overtaken)
         else signingIn = true
+      const since = obtained
+      const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
+      const local = machines.localGrant(actor.getSnapshot())
       // A logout that ended the Tempo ID session leaves no mark, as a sign-out with `everywhere` does.
       // One without an answer can leave the Tempo ID session, so it marks the instance as a sign-out
       // without `everywhere` does.
@@ -1245,6 +1256,9 @@ export function create(options: create.Options): create.ReturnType {
         marked: !options.everywhere && !(options.logout && options.answered),
         type: 'signOut.remote',
       })
+      // A sign-out with `everywhere` ends every token of the Tempo ID session at its logout.
+      if (local && options.signOut && !options.everywhere)
+        revokeErased(current, { obtained: logouts, since })
       if (options.logout && options.at !== undefined)
         remoteEnds.push({ at: options.at, signOuts: context().signOuts })
       // A local store still holds the session that the logout revoked, so the write empties it, and
@@ -1286,6 +1300,7 @@ export function create(options: create.Options): create.ReturnType {
       stored,
     })
     const since = obtained
+    const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
     const hidden = machines.lapsed(actor.getSnapshot())
     actor.send({
@@ -1300,7 +1315,7 @@ export function create(options: create.Options): create.ReturnType {
       type: 'adopt',
     })
     // A session that the first read set came from the store too, so its drop revokes it as before.
-    revokeDropped(current, { read: listed, since })
+    revokeDropped(current, { obtained: logouts, read: listed, since })
     return machines.signsIn({ current: hidden ? undefined : held, session })
       ? () => runSignIn(session!)
       : undefined
@@ -1630,11 +1645,13 @@ export function create(options: create.Options): create.ReturnType {
    * in the background. Two contexts that sign in at once can each save before the other's read, so
    * the later save overwrites a session that no sign-in revokes, and no store holds it. The
    * revocation skips a token that another context rotated into the stored session, or still keeps.
-   * An adopted sign-out drops no token: that sign-out revoked the stored tokens under the lock.
+   * It ignores an adopted sign-out, whose missed token {@link revokeErased} ends.
    */
   function revokeDropped(
     current: Session.Any | undefined,
     options: {
+      /** The counts of other tabs' logouts when the instance obtained `current`. */
+      obtained: machines.covered.Options['obtained']
       /**
        * The rotations that the caller read beside the store, such as a refresh that waited for
        * another context's refresh. Absent, the revocation reads them under the lock.
@@ -1644,7 +1661,7 @@ export function create(options: create.Options): create.ReturnType {
       since: number
     },
   ) {
-    const { read, since } = options
+    const { obtained, read, since } = options
     const refreshToken = current?.refreshToken
     if (!refreshToken) return
     // Without a stored session, `machines.adopts` keeps every token, so the revocation would only
@@ -1652,10 +1669,12 @@ export function create(options: create.Options): create.ReturnType {
     const session = context().session
     if (!session) return
     if (refreshToken === session.refreshToken) return
+    // A sign-out after the adoption can empty the store before the revocation reads it.
+    const commit = { context: context(), obtained, replacement: undefined }
     // A pending rotation names no successor, which matches a session without a refresh token, and its
     // refresh can withdraw it unsent. So a drop for such a session reads the rotations under the lock.
     if (!read || !session.refreshToken)
-      return void revokeReplaced(current, { since })
+      return void revokeReplaced(current, { commit, since })
     // Another context rotated the dropped token into the adopted session, so `revokeReplaced`
     // revokes nothing. The instance holds that session now, and a later drop of it revokes it.
     // A failed read reads them under the lock.
@@ -1666,8 +1685,36 @@ export function create(options: create.Options): create.ReturnType {
         rotations.successor(entries, refreshToken) === session.refreshToken
       )
         return
-      await revokeReplaced(current, { since })
+      await revokeReplaced(current, { commit, since })
     })()
+  }
+
+  /**
+   * Revokes the refresh token of `current`, a session that a sign-in here saved and another
+   * context's sign-out emptied, in the background, unless that sign-out ended it. A sign-out reads
+   * the store, then empties it without the lock, so it can erase a session that it never read. The
+   * check waits for the lock, which that sign-out holds while it revokes its own token.
+   */
+  function revokeErased(
+    current: Session.Any | undefined,
+    options: {
+      /** The counts of other tabs' logouts when the instance obtained `current`. */
+      obtained: machines.covered.Options['obtained']
+      /** When the instance obtained `current`, in milliseconds since the epoch. */
+      since: number
+    },
+  ) {
+    const { obtained, since } = options
+    if (!current?.refreshToken) return
+    void revokeReplaced(current, {
+      commit: {
+        context: context(),
+        erased: true,
+        obtained,
+        replacement: undefined,
+      },
+      since,
+    })
   }
 
   /**
@@ -1720,6 +1767,8 @@ export function create(options: create.Options): create.ReturnType {
         if (live === refreshToken && machines.lacks({ entries, since })) return
         if (live === stored?.refreshToken) return
         if (revoked.has(digests, { refreshToken: live })) return
+        // The sign-out that emptied the session received no answer, so the next one sends the token.
+        if (commit?.erased && earlier?.includes(live)) return
         // Another context can still hold the token, or the successor that it rotated the token to. It
         // adopts the stored session only as `newer` decides. Otherwise it keeps the token, and a
         // revocation of it counts as a reuse at its next refresh. After a sign-out, the store holds no
@@ -6125,7 +6174,7 @@ export namespace machines {
    * | ------------------------------------------------------------- | ------- |
    * | The caller names no commit                                    | `false` |
    * | The store holds a session, or its read failed                 | `false` |
-   * | No sign-out started                                           | `false` |
+   * | No sign-out started, and none erased the session              | `false` |
    * | A logout can have revoked the token, as {@link restored} says | `false` |
    * | One before the commit can have, as {@link covered} says       | `false` |
    * | A disconnection revoked the token with the same user's others | `false` |
@@ -6138,7 +6187,7 @@ export namespace machines {
     if (!commit) return false
     if (!emptied) return false
     const { context: started, obtained } = commit
-    if (current.signOuts === started.signOuts) return false
+    if (!commit.erased && current.signOuts === started.signOuts) return false
     if (machines.restored({ current, started, starts })) return false
     if (disconnected) return false
     return !machines.covered({ current: current.logouts, obtained, starts })
@@ -6151,6 +6200,11 @@ export namespace machines {
         | {
             /** The instance's context at the commit. */
             context: session.Context
+            /**
+             * Whether another context's sign-out emptied the session, so no sign-out follows.
+             * Defaults to `false`.
+             */
+            erased?: boolean | undefined
             /** The counts of other tabs' logouts when the instance obtained the replaced session. */
             obtained: machines.covered.Options['obtained']
           }

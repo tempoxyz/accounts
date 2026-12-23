@@ -1571,6 +1571,74 @@ describe('tempoId', () => {
     await expect.poll(() => signIns).toEqual(['user_1'])
   })
 
+  test("revokes the refresh token of a tab's sign-in that another tab's `disconnect` erases from the shared store unread", async () => {
+    const store = Store.memory()
+    const revoked: (string | null)[] = []
+    // The empty write of the other tab's sign-out, which waits for the tab's sign-in.
+    const writes: (() => void)[] = []
+    const tab = revoking({ revoked, store, user: 'user_1' })
+    const other = revoking({
+      revoked,
+      store: Store.from({
+        ...store,
+        async setItem(key, value, options) {
+          if (key === sessionKey('http://127.0.0.1:9', tempo.id))
+            await new Promise<void>((resolve) => writes.push(resolve))
+          await store.setItem(key, value, options)
+        },
+      }),
+      user: 'user_2',
+    })
+    await Promise.all([reconnect(tab.config), reconnect(other.config)])
+
+    // The other tab reads the empty store, the tab signs in, and then the empty write lands.
+    const disconnected = disconnect(other.config, {
+      connector: other.config.connectors[0]!,
+    })
+    await expect.poll(() => writes.length).toBe(1)
+    await tab.signIn()
+    writes[0]!()
+    await disconnected
+    await expect.poll(() => tab.context().session.get()).toBeUndefined()
+    // The revocation runs in the background, so a later hold of the lock follows it.
+    await tab.context().session.exclusive(() => Promise.resolve())
+
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-user_1",
+      ]
+    `)
+  })
+
+  test("revokes both refresh tokens when two tabs' sign-ins overlap and one tab disconnects at once", async () => {
+    const store = Store.memory()
+    const revoked: (string | null)[] = []
+    const tab = revoking({ revoked, store, user: 'user_1' })
+    const other = revoking({ revoked, store, user: 'user_2' })
+    await Promise.all([reconnect(tab.config), reconnect(other.config)])
+    // A hold of the lock, such as a refresh's, delays each revocation until the sign-out empties the store.
+    const release = Promise.withResolvers<void>()
+    const holding = other.context().session.exclusive(() => release.promise)
+
+    // Each sign-in reads the empty store, so neither tab reads the session that the later save replaces.
+    await Promise.all([tab.signIn(), other.signIn()])
+    const disconnected = disconnect(other.config, {
+      connector: other.config.connectors[0]!,
+    })
+    await expect.poll(() => other.context().session.get()).toBeUndefined()
+    release.resolve()
+    await Promise.all([disconnected, holding])
+    await expect.poll(() => tab.context().session.get()).toBeUndefined()
+    await tab.context().session.exclusive(() => Promise.resolve())
+
+    expect(revoked.sort((a, b) => a!.localeCompare(b!))).toMatchInlineSnapshot(`
+      [
+        "refresh-user_1",
+        "refresh-user_2",
+      ]
+    `)
+  })
+
   test("keeps another wallet's connection when another tab's sign-in saves a session to the shared store", async () => {
     const create = tabs()
     const tab = create()
@@ -6508,6 +6576,57 @@ async function serve(
         server.close(() => resolve())
       }),
     url,
+  }
+}
+
+/**
+ * Returns a tab's config on `store` with one `tempoId` connector, its context, and `signIn`, which
+ * commits a session of `user` as a sign-in plugin does. The tab adds each refresh token that it
+ * revokes to `revoked`.
+ */
+function revoking(options: {
+  revoked: (string | null)[]
+  store: Store.Store
+  user: string
+}) {
+  const { revoked, store, user } = options
+  let context: Plugin.Context | undefined
+  const config = createConfig({
+    chains: [tempo],
+    connectors: [
+      tempoId({
+        clientId: 'client_1',
+        fetch(input, init) {
+          if (new URL(String(input)).pathname === '/oauth2/revoke')
+            revoked.push(new URLSearchParams(String(init?.body)).get('token'))
+          return Promise.resolve(new Response(null, { status: 200 }))
+        },
+        plugins: [
+          Plugin.from({
+            id: 'capture',
+            setup(value) {
+              context = value
+            },
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      }),
+    ],
+    transports: { [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }) },
+  })
+  return {
+    config,
+    context: () => context!,
+    signIn: () =>
+      context!.session.change().commit(
+        Session.from({
+          accessToken: `access-${user}`,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: `refresh-${user}`,
+          user: { email: 'user@example.com', id: user },
+        }),
+      ),
   }
 }
 
