@@ -52,6 +52,7 @@ import type * as KeySet from './internal/KeySet.js'
 import type * as Payment from './internal/Payment.js'
 import * as PaymentFields from './internal/PaymentFields.js'
 import * as PopupWindow from './internal/PopupWindow.js'
+import * as Presence from './internal/Presence.js'
 import * as ViemSettings from './internal/ViemSettings.js'
 import type { Permissions } from './Permissions.js'
 import * as Plugin from './Plugin.js'
@@ -2255,6 +2256,42 @@ export function create<
       throw error
     }))
 
+  /**
+   * Starts the check of the browser's Tempo ID session for an authorization that sends one, beside
+   * the load of `Core`, so the check waits for no chunk. Returns `undefined` where the authorization
+   * sends none, or can refuse before any request.
+   */
+  function checkBeside(
+    parameters: Pick<Core.authorize.Parameters, 'check' | 'hint'>,
+    held: Session.Any | undefined,
+  ) {
+    // An authorization with a held session sends no check by default, and returns that session
+    // where it is for a resource. A renewal can refuse for its access key.
+    if (held ?? context.session.renewing()) return undefined
+    if (parameters.check === false) return undefined
+    // Tempo ID refuses the headless authorization of a third-party app, and `Core` refuses the one
+    // of an instance with a resource, also with an empty entry, so it counts each entry.
+    const { resource = [], store } = config
+    if (ClientId.thirdParty(config.clientId)) return undefined
+    if (typeof resource === 'string' || resource.length > 0) return undefined
+    // A page's store with `json` holds no generated access key, so `Core` can refuse the call.
+    if (store?.json && typeof indexedDB !== 'undefined') return undefined
+    const auth = Api.grantConfig(config)
+    // The hint cookies replace the check, unless the call names `check`.
+    const presence =
+      parameters.check === undefined
+        ? Presence.read(auth, { hint: parameters.hint })
+        : undefined
+    // A page with handoff states sends the authorization alone.
+    if (presence || Object.keys(Login.header(auth.url)).length > 0)
+      return undefined
+    const signedIn = Presence.check(auth)
+    // The authorization reads the result once `Core` loads. A failed load reads none, so the
+    // rejection is handled here too.
+    void signedIn.catch(() => undefined)
+    return { signedIn, url: auth.url }
+  }
+
   let accountActions: Promise<typeof import('./actions/account.js')> | undefined
   let loadedAccountActions: typeof import('./actions/account.js') | undefined
   /** Loads `actions/account` on demand. */
@@ -3305,14 +3342,16 @@ export function create<
         // `session.status` observe it at once.
         session.authorize(
           async () => {
-            await context.session.load()
+            const held = await context.session.load()
             const change = context.session.change({ restore: true })
+            const checked = checkBeside(parameters ?? {}, held)
             const Core = await loadCore().catch((error: unknown) =>
               Api.unloaded(error, { noun: 'authorization' }),
             )
             const result = await Core.runAuthorize(context, {
               ...parameters,
               change,
+              checked,
               renew: accessKey_option === undefined && merged.account !== false,
             })
             if (result instanceof RequestError) throw result
@@ -4234,11 +4273,15 @@ export function create<
                 typeof reauthorize === 'object' ? reauthorize : {}
               return async () => {
                 const change = context.session.change({ restore: true })
+                const checked = checkBeside(
+                  authorizeParameters,
+                  context.session.get(),
+                )
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'authorization' }),
                 )
-                // A sign-out or sign-in while `Core` loaded overtakes the restore before any
-                // request, without erasing the sign-out mark.
+                // A sign-out or sign-in while `Core` loaded overtakes the restore before the
+                // authorization's request, without erasing the sign-out mark.
                 if (change.overtaken()) {
                   if (await session.signedOut()) return undefined
                   await change.check()
@@ -4251,6 +4294,7 @@ export function create<
                   passkey: 'skip',
                   ...authorizeParameters,
                   change,
+                  checked,
                   keep,
                   restore: true,
                   renew:
