@@ -1113,9 +1113,10 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // next `disconnect` calls the connector again, whose sign-out then revokes the refresh token. The
     // next sign-out or sign-in of the instance itself ends that connection too.
     const disconnects = createActor(machines.disconnect).start()
-    // The errors of failed restores that `isAuthorized` emitted. Concurrent calls share one restore,
-    // so its refusal rejects each of them, and only the first emits it.
-    const emitted = new WeakSet<Error>()
+    // The refusals of restores that the running `isAuthorized` calls emitted. Concurrent calls share
+    // one restore, so each refusal is one wagmi `error`. The last call to end clears them, so an equal
+    // value of a later restore is a new `error`.
+    const refusals = { calls: 0, emitted: new Set<unknown>() }
     // The `connect` calls with `chainId` that switched the chain, so a failed one selects the
     // earlier chain again.
     const connects = createActor(machines.connect).start()
@@ -2553,7 +2554,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
        * ```
        */
       async isAuthorized() {
-        const session = await saved({ renew: true }).catch((cause: unknown) => {
+        refusals.calls += 1
+        try {
+          const session = await saved({ renew: true })
+          if (!session) return false
+          return !foreign(session)
+        } catch (cause) {
           // A plugin's hook can reject with any value, and wagmi's `error` carries an `Error`.
           const refusal =
             cause instanceof Error
@@ -2564,14 +2570,15 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           const error = Callback.denied(refusal)
             ? new UserRejectedRequestError(refusal)
             : refusal
-          if (!emitted.has(refusal)) {
-            emitted.add(refusal)
+          if (!refusals.emitted.has(cause)) {
+            refusals.emitted.add(cause)
             config.emitter.emit('error', { error })
           }
           throw error
-        })
-        if (!session) return false
-        return !foreign(session)
+        } finally {
+          refusals.calls -= 1
+          if (refusals.calls === 0) refusals.emitted.clear()
+        }
       },
       name: 'Tempo ID',
       onAccountsChanged,

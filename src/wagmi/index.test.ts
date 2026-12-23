@@ -4275,7 +4275,14 @@ describe('tempoId', () => {
       await expect.poll(() => reads > 0).toBe(true)
       reject!(reason)
       const results = await calls
-      return { errors, results: results.map(({ status }) => status) }
+      const emitted = [...errors]
+      // The refusal of a later restore is a new error, also where its value equals the first.
+      await connector.isAuthorized().catch(() => undefined)
+      return {
+        errors: emitted,
+        later: errors.length - emitted.length,
+        results: results.map(({ status }) => status),
+      }
     }
 
     expect({
@@ -4291,7 +4298,7 @@ describe('tempoId', () => {
         }),
         2,
       ),
-      value: await refused('refused', 1),
+      value: await refused('refused', 2),
     }).toMatchInlineSnapshot(`
       {
         "aborted": {
@@ -4302,6 +4309,7 @@ describe('tempoId', () => {
               "name": "AbortError",
             },
           ],
+          "later": 1,
           "results": [
             "rejected",
           ],
@@ -4314,6 +4322,7 @@ describe('tempoId', () => {
               "name": "UserRejectedRequestError",
             },
           ],
+          "later": 1,
           "results": [
             "rejected",
             "rejected",
@@ -4327,7 +4336,9 @@ describe('tempoId', () => {
               "name": "Error",
             },
           ],
+          "later": 1,
           "results": [
+            "rejected",
             "rejected",
           ],
         },
