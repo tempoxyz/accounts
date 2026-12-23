@@ -5,7 +5,7 @@
  * the server.
  * @module
  */
-import { Accounts, DurableObject, Sessions } from 'accounts/cloudflare'
+import { Accounts, DurableObject, KeySet, Sessions } from 'accounts/cloudflare'
 import { backend, viem } from 'accounts/plugins'
 import { env } from 'cloudflare:workers'
 import { Hono } from 'hono'
@@ -29,7 +29,8 @@ export const SESSIONS = DurableObject.sessions()
  * Returns the instance of a request, on Tempo testnet. Without a registration, the app's origin is
  * its client ID. Each sign-in requests an access key that sends up to 100 OUSD for a day. Each
  * request creates its instance, since the timers of an instance end with the request that started
- * them. A later request on the same instance can then wait for them without end.
+ * them. A later request on the same instance can then wait for them without end. `keySet` keeps the
+ * instance's background writes running after the response, and shares the key set between instances.
  */
 function tempo() {
   return Accounts.create({
@@ -39,6 +40,7 @@ function tempo() {
     }),
     chain: 'testnet',
     clientId: process.env.APP_URL,
+    keySet: KeySet.cacheApi(),
     plugins: [
       backend({ sessions: Sessions.durableObject(env.SESSIONS) }),
       viem(),

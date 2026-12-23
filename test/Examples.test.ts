@@ -602,27 +602,20 @@ describe('examples/backend', () => {
       })
     ).json()) as { id: string }
 
+    // A payment that waits on an earlier request's hold never answers, so the test then times out.
     const pay = async () => {
-      const response = miniflare
-        .dispatchFetch('http://localhost:5191/pay', {
+      const response = await miniflare.dispatchFetch(
+        'http://localhost:5191/pay',
+        {
           headers: {
             cookie: `__Host-tempo-id.sid=${id}`,
             origin: 'http://localhost:5191',
           },
           method: 'POST',
-        })
-        .then(async (response) => {
-          await response.body?.cancel()
-          return response.status
-        })
-        // The disposal of the Worker ends a request that never answered.
-        .catch(() => 'no response')
-      // A payment that waits on an earlier request's hold never answers, so the wait is bounded.
-      const timeout = new Promise<string>((resolve) => {
-        const timer = setTimeout(() => resolve('no response'), 10_000)
-        void response.finally(() => clearTimeout(timer))
-      })
-      return Promise.race([response, timeout])
+        },
+      )
+      await response.body?.cancel()
+      return response.status
     }
     const first = await pay()
     const second = await pay()
