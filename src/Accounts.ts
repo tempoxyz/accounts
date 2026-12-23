@@ -2245,33 +2245,38 @@ export function create<
 
   /**
    * Starts the check of the browser's Tempo ID session for an authorization that sends one, beside
-   * the load of `Core`, so the check waits for no chunk. Only the authorization of a visitor without
-   * a held or renewing session checks. A call with `check`, an instance with `resource`, a page
-   * that reads Tempo ID's hint cookies or holds handoff states, and a third-party app send none.
+   * the load of `Core`, so the check waits for no chunk. Returns `undefined` where the authorization
+   * sends none, or can refuse before any request.
    */
   function checkBeside(
     parameters: Pick<Core.authorize.Parameters, 'check' | 'hint'>,
     held: Session.Any | undefined,
   ) {
-    if (
-      parameters.check !== undefined ||
-      held ||
-      context.session.renewing() ||
-      ClientId.thirdParty(config.clientId) ||
-      [config.resource ?? []].flat().length > 0
-    )
-      return undefined
+    // An authorization with a held session sends no check by default, and returns that session
+    // where it is for a resource. A renewal can refuse for its access key.
+    if (held ?? context.session.renewing()) return undefined
+    if (parameters.check === false) return undefined
+    // Tempo ID refuses the headless authorization of a third-party app, and `Core` refuses the one
+    // of an instance with a resource, also with an empty entry, so it counts each entry.
+    const { resource = [], store } = config
+    if (ClientId.thirdParty(config.clientId)) return undefined
+    if (typeof resource === 'string' || resource.length > 0) return undefined
+    // A page's store with `json` holds no generated access key, so `Core` can refuse the call.
+    if (store?.json && typeof indexedDB !== 'undefined') return undefined
     const auth = Api.grantConfig(config)
-    if (
-      Presence.read(auth, { hint: parameters.hint }) !== undefined ||
-      Object.keys(Login.header(auth.url)).length > 0
-    )
+    // The hint cookies replace the check, unless the call names `check`.
+    const presence =
+      parameters.check === undefined
+        ? Presence.read(auth, { hint: parameters.hint })
+        : undefined
+    // A page with handoff states sends the authorization alone.
+    if (presence || Object.keys(Login.header(auth.url)).length > 0)
       return undefined
-    const checked = Presence.check(auth)
+    const signedIn = Presence.check(auth)
     // The authorization reads the result once `Core` loads. A failed load reads none, so the
     // rejection is handled here too.
-    void checked.catch(() => undefined)
-    return checked
+    void signedIn.catch(() => undefined)
+    return { signedIn, url: auth.url }
   }
 
   let accountActions: Promise<typeof import('./actions/account.js')> | undefined

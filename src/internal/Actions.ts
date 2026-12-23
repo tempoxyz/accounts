@@ -66,7 +66,9 @@ export async function authorize<
   // Keep the request, claim checks and any revocation on the same client and
   // issuer even when the app changes its configuration while awaiting the reply.
   const auth = Api.grantConfig(instance)
-  const { accessKey } = options
+  const { accessKey, checked } = options
+  // The call can throw or return before it reads the check, so its rejection is handled here too.
+  void checked?.signedIn.catch(() => undefined)
   // Tempo ID refuses a headless authorization of a third-party app, whose page also has no CORS
   // grant for the browser's session, so the request could only fail.
   if (ClientId.thirdParty(auth.clientId))
@@ -106,7 +108,10 @@ export async function authorize<
       // A page with handoff states sends the authorization alone, which takes a pending session and
       // names its wallet step. A check would take the session and lose the step.
       if (!check || Object.keys(Login.header(auth.url)).length > 0) return true
-      return await (options.checked ?? Presence.check(auth))
+      // A check of another Tempo ID says nothing of the session at this one.
+      return checked?.url === auth.url
+        ? await checked.signedIn
+        : await Presence.check(auth)
     })(),
     accessKey
       ? AccessKey.resolve(accessKey).then(
@@ -250,6 +255,14 @@ export async function authorize<
 }
 
 export declare namespace authorize {
+  /** A check of the browser's Tempo ID session that started before the call. */
+  type Checked = {
+    /** Whether the browser holds a Tempo ID session. */
+    signedIn: Promise<boolean>
+    /** The URL of the Tempo ID that the check asked. */
+    url: string
+  }
+
   /** How a passkey that owns the account treats the access key. See `Options.passkey`. */
   type Passkey = boolean | 'skip'
 
@@ -284,11 +297,11 @@ export declare namespace authorize {
      */
     check?: boolean | undefined
     /**
-     * Whether the browser holds a Tempo ID session, from a check of `GET /v1/auth/session` that
-     * started before the call, such as beside the load of the call's module. A call that checks
-     * takes it in place of its own check. Absent, the call sends its own check.
+     * A check of `GET /v1/auth/session` that started before the call, such as beside the load of the
+     * call's module. A call that checks the same `url` takes it in place of its own check. Absent, or
+     * with another `url`, the call sends its own check.
      */
-    checked?: Promise<boolean> | undefined
+    checked?: Checked | undefined
     /** Runs the ceremony of the passkey that owns the account. Defaults to `navigator.credentials.get`. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
     /**

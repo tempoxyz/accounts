@@ -65,8 +65,8 @@ export declare namespace authorize {
      * a Tempo ID session sends no refused request. With `false`, the authorization is the only
      * request. Use `false` where the user most likely holds the session, such as after an earlier
      * sign-in in the browser. Defaults to `true` without a held or saved session, except on a page
-     * that reads Tempo ID's hint cookies (see `hint`), else `false`. The check starts at the call,
-     * beside the load of the authorization's module.
+     * that reads Tempo ID's hint cookies (see `hint`), else `false`. Without a held or
+     * saved session, the check starts beside the load of the authorization's module.
      */
     check?: boolean | undefined
     /** Runs the ceremony of a passkey that owns the account, in place of `navigator.credentials.get`. */
@@ -103,10 +103,10 @@ export declare namespace authorize {
      */
     change?: SessionChange | undefined
     /**
-     * Whether the browser holds a Tempo ID session, from a check that started before the load of
-     * `Core`. The authorization takes it in place of its own check, when it checks.
+     * A check of the browser's Tempo ID session that started before the load of `Core`. The
+     * authorization takes it in place of its own check, when it checks.
      */
-    checked?: Promise<boolean> | undefined
+    checked?: Actions.authorize.Options['checked']
     /**
      * Whether a refusal for a missing Tempo ID session keeps the held session, as for the restore
      * over a saved session with a stale handoff state. Defaults to `false`.

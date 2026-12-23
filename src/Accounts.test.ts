@@ -822,6 +822,97 @@ describe('authorize', () => {
     `)
   })
 
+  test('sends the session check of a call with `check: true` beside the load of the authorization, and none with `check: false` or an instance with `resource`', async () => {
+    const authorize = async (
+      parameters: { check: boolean },
+      resource?: readonly string[],
+    ) => {
+      const steps: string[] = []
+      const accounts = Accounts.create({
+        accessKey: () => {
+          steps.push('accessKey')
+          return { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] }
+        },
+        chain: 42431,
+        clientId: 'client_test',
+        fetch: (input, init) => {
+          steps.push(
+            `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+          )
+          return globalThis.fetch(input, init)
+        },
+        redirectUri: 'https://app.example.com/callback',
+        resource,
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+      })
+      const code = await accounts.authorize(parameters).then(
+        () => undefined,
+        (error: Accounts.RequestError) => error.code,
+      )
+      return { code, steps }
+    }
+
+    expect({
+      check: await authorize({ check: true }),
+      // The authorization counts each entry of the list, also an empty one.
+      resource: await authorize({ check: true }, Array(1)),
+      skip: await authorize({ check: false }),
+    }).toMatchInlineSnapshot(`
+      {
+        "check": {
+          "code": "server_error",
+          "steps": [
+            "GET /v1/auth/session",
+            "accessKey",
+          ],
+        },
+        "resource": {
+          "code": "interaction_required",
+          "steps": [],
+        },
+        "skip": {
+          "code": "server_error",
+          "steps": [
+            "accessKey",
+            "POST /v1/authorize",
+          ],
+        },
+      }
+    `)
+  })
+
+  test('checks the session at the `url` of the authorization, after a change of `url` during the load of its module', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      fetch: (input) => {
+        const { origin, pathname } = new URL(String(input))
+        requests.push(`${origin}${pathname}`)
+        // The first request goes out before the module loads.
+        accounts.config.url = 'https://second.example.com'
+        const user =
+          origin === 'https://second.example.com' ? { id: 'user_1' } : null
+        return Promise.resolve(Response.json({ user }))
+      },
+      redirectUri: 'https://app.example.com/callback',
+      store: Store.memory(),
+      url: 'https://first.example.com',
+    })
+
+    // The response of the authorization holds no tokens, so the call rejects after its request.
+    await accounts.authorize({ accessKey: false }).catch(() => undefined)
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "https://first.example.com/v1/auth/session",
+        "https://second.example.com/v1/auth/session",
+        "https://second.example.com/v1/authorize",
+      ]
+    `)
+  })
+
   test('rejects with `rejected`, and sends no request, for a third-party client ID', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({
