@@ -570,10 +570,14 @@ export function create(
           const current = await read(id).catch(() => stored)
           if (refreshTokenOf(current) !== refreshToken) return { current }
           // A `RequestError` of the app's signer reads as an answer of Tempo ID, which can end the
-          // session, so it becomes the cause of a plain error.
-          throw error instanceof RequestError
-            ? new Error(error.message, { cause: error })
-            : error
+          // session, so it becomes the cause of a plain error. A request timeout or a rate limit
+          // keeps the session as such an answer too, so callers receive it as it is.
+          if (
+            !(error instanceof RequestError) ||
+            (keeps(error) && transient(error))
+          )
+            throw error
+          throw new Error(error.message, { cause: error })
         }
         // A refused refresh token is revoked or expired, so the session ends.
         if (error instanceof RequestError && error.code === 'invalid_grant') {
@@ -1332,7 +1336,8 @@ export declare namespace create {
      * since another process can refresh the same token at once. A session whose access key
      * expired ends without a refresh, and returns `undefined`. If `clientAssertion`
      * or the DPoP proof fails, also before that second request, the call rejects with its error and
-     * keeps the session. An `Accounts.RequestError` of it becomes the `cause` of a plain error. A refresh
+     * keeps the session. An `Accounts.RequestError` of it becomes the `cause` of a plain error, except
+     * one with status 408 or 429. A refresh
      * without a response, or with a server error, ends the session and throws, since Tempo ID may
      * have rotated the refresh token and a second send would revoke the app's refresh tokens.
      */

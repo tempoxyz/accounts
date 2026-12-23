@@ -530,7 +530,8 @@ export function backend(options: backend.Options) {
          *
          * If `clientAssertion` or the DPoP proof of a refresh fails, the read rejects with its error
          * and keeps the session. An `Accounts.RequestError` of it becomes the
-         * `cause` of a plain error, since Tempo ID answered nothing.
+         * `cause` of a plain error, since Tempo ID answered nothing. One with status 408 or 429
+         * rejects as it is, so `handler.authenticate` answers as for a rate limit of Tempo ID.
          *
          * With a `store` that has `lock`, such as `Store.file` or `Store.redis`, the instances on
          * the store refresh a session one at a time, so they send one refresh. With `store`, if
