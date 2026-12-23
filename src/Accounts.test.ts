@@ -15501,6 +15501,83 @@ describe('session.refresh', () => {
     expect(await stored()).toMatchInlineSnapshot(`undefined`)
   })
 
+  test("revokes the refresh token that another instance's refresh saved right before a sign-out empties the store, and never the rotated token", async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const store = Store.memory()
+    const requests: string[] = []
+    // The empty write of the sign-out, which waits until the refresh saves its tokens.
+    const saved = Promise.withResolvers<void>()
+    const emptying = Promise.withResolvers<void>()
+    /** Returns an instance on `store`, whose token endpoint answers once the sign-out read the store. */
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        async fetch(input, init) {
+          const body = new URLSearchParams(String(init?.body))
+          const { pathname } = new URL(String(input))
+          requests.push(
+            `${pathname} ${body.get('refresh_token') ?? body.get('token')}`,
+          )
+          if (pathname !== '/oauth2/token')
+            return new Response(null, { status: 200 })
+          await emptying.promise
+          return Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          })
+        },
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const refreshing = create(store)
+    const signingOut = create(
+      Store.from({
+        ...store,
+        async setItem(key, value, options) {
+          if (key === name) {
+            emptying.resolve()
+            await saved.promise
+          }
+          await store.setItem(key, value, options)
+        },
+      }),
+    )
+    await Promise.all([refreshing.session.get(), signingOut.session.get()])
+
+    const refreshed = refreshing.session.refresh()
+    await expect.poll(() => requests.length).toBe(1)
+    const signedOut = signingOut.signOut()
+    await refreshed
+    saved.resolve()
+    await signedOut
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "/oauth2/token refresh-token",
+        "/oauth2/revoke refresh-token-1",
+      ]
+    `)
+    expect(await signingOut.session.get()).toMatchInlineSnapshot(`undefined`)
+    await expect
+      .poll(() => refreshing.session.status.get().status)
+      .toBe('signedOut')
+  })
+
   test("revokes no new token that another process received through the same rotation and revoked, after another instance's sign-out", async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
@@ -15877,6 +15954,7 @@ describe('signOut', () => {
         "get chain",
         "get unanswered",
         "get revoked",
+        "get rotated",
         "set session",
         "get session",
         "set unanswered",
@@ -17087,6 +17165,7 @@ describe('signOut', () => {
         "getItem session",
         "getItem :unanswered",
         "getItem :revoked",
+        "getItem :rotated",
         "setItem session",
         "getItem session",
         "setItem :unanswered",
