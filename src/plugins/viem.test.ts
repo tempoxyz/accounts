@@ -291,6 +291,59 @@ describe('viem', () => {
     `)
   })
 
+  test('holds the first fill of an access key across two instances on one origin whose store has no `lock`, such as two tabs on the default store, until its transaction lands', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    // The node holds the receipt of the first instance's transaction until the second instance
+    // fills its own, or waits for the Web Lock of the registration.
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const a = sharedInstance({
+      landed,
+      lock: false,
+      log,
+      name: 'a',
+      owner,
+      path,
+    })
+    await a.dialog.signIn()
+    const b = sharedInstance({ lock: false, log, name: 'b', owner, path })
+    await b.session.get()
+
+    const first = a.viem.sendTransactionSync(transaction)
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    const second = b.viem.sendTransactionSync(transaction)
+    await expect
+      .poll(async () => {
+        const { pending } = await navigator.locks.query()
+        return (
+          log.some((entry) => entry.startsWith('b:')) ||
+          pending?.some((lock) => lock.name?.endsWith(':hold'))
+        )
+      })
+      .toBe(true)
+    land()
+    await Promise.all([first, second])
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "a:fill:authorization",
+        "a:send",
+        "a:receipt",
+        "b:fill:authorization",
+        "b:send",
+        "b:receipt",
+      ]
+    `)
+  })
+
   test('waits for the lock of a registration that another process holds, and fills only once it ends the lock', async () => {
     const { accounts, hold } = await stalled()
     const release = await hold()
@@ -5794,12 +5847,14 @@ const transaction = {
  */
 function sharedInstance(options: {
   landed?: Promise<void> | undefined
+  /** Whether the store has a `lock`, which the default store of a page lacks. Defaults to `true`. */
+  lock?: boolean | undefined
   log: string[]
   name: string
   owner: `0x${string}`
   path: string
 }) {
-  const { landed, log, name, owner, path } = options
+  const { landed, lock = true, log, name, owner, path } = options
   const store = File.create(path)
   return Accounts.create({
     chain: 42431,
@@ -5867,18 +5922,20 @@ function sharedInstance(options: {
     ],
     store: Store.from({
       ...store,
-      lock: (key, fn, options) => {
-        if (!key.endsWith(':hold')) return store.lock!(key, fn, options)
-        log.push(`${name}:lock`)
-        return store.lock!(
-          key,
-          (check) => {
-            log.push(`${name}:locked`)
-            return fn(check)
-          },
-          options,
-        )
-      },
+      lock: lock
+        ? (key, fn, options) => {
+            if (!key.endsWith(':hold')) return store.lock!(key, fn, options)
+            log.push(`${name}:lock`)
+            return store.lock!(
+              key,
+              (check) => {
+                log.push(`${name}:locked`)
+                return fn(check)
+              },
+              options,
+            )
+          }
+        : undefined,
     }),
     url: 'http://127.0.0.1:9',
   })
