@@ -83,7 +83,7 @@ export async function fetch(
     const proved = 'dpop' in tokenHeaders
     // The nonce of the next proof after a redirect. A redirect can name a new nonce (RFC 9449 §8.2).
     let current = nonce
-    const response = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
+    const sent = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
       init: { ...init, headers, method },
       // A redirect to the same origin names another URL, and can change the method, so its request
       // sends a new proof. Only an API that requires a nonce gets the nonce of the redirect, which
@@ -107,19 +107,22 @@ export async function fetch(
     // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. An API that sends
     // `DPoP-Nonce` without that refusal can refuse the nonce once it expires, so the proofs to it
     // hold none. After the refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2).
-    const next = proved ? response.headers.get('dpop-nonce') : null
+    // After a redirect to another origin, the header names no nonce of the API.
+    const { response } = sent
+    const answered = proved && sent.answered
+    const next = answered ? response.headers.get('dpop-nonce') : null
     if (
       next &&
       (nonces?.get(url.origin) !== undefined || Api.dpopNonce(response))
     )
       nonces?.set(url.origin, next)
-    return { proved, response }
+    return { answered, response }
   }
 
-  const { proved, response } = await send(nonces?.get(url.origin))
+  const { answered, response } = await send(nonces?.get(url.origin))
   // An API that requires a DPoP nonce refuses a proof without its current one, and names it in
   // `DPoP-Nonce` (RFC 9449 §9). Only that refusal sends the request again, once.
-  const nonce = proved ? Api.dpopNonce(response) : undefined
+  const nonce = answered ? Api.dpopNonce(response) : undefined
   if (nonce === undefined || !Api.resendable(init.body)) return response
   void response.body?.cancel().catch(() => undefined)
   return (await send(nonce)).response
@@ -132,7 +135,8 @@ export declare namespace fetch {
     /**
      * The DPoP nonce of each API, by origin. The first proof holds the nonce of the URL's origin.
      * A `use_dpop_nonce` refusal sets the nonce, and then each `DPoP-Nonce` header of a DPoP
-     * request replaces it. Absent, each call starts without a nonce.
+     * request replaces it. A response of another origin changes no nonce, except in a page or with a
+     * `fetch` that follows redirects itself. Absent, each call starts without a nonce.
      */
     nonces?: Pick<Map<string, string>, 'get' | 'set'> | undefined
   }
