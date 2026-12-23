@@ -1374,16 +1374,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 }
                 held.settle('fill.done')
               }
-              // Only a successful receipt shows that the chain applied the authorization. An
-              // asynchronous send's receipt arrives with a later read.
+              // A receipt shows that the chain applied the authorization, also a reverted one: the
+              // chain registers the access key before it runs the calls, such as for a transfer whose
+              // fee spends the rest of its limit. An asynchronous send's receipt arrives with a later
+              // read.
               if (
                 registration &&
                 args.method === 'eth_sendRawTransactionSync'
               ) {
-                if (
-                  (result as { status?: unknown } | undefined)?.status === '0x1'
-                )
-                  mark(registration)
+                if (included(result)) mark(registration)
                 else fail(registration)
               } else if (registration && typeof result === 'string') {
                 if (landing.size >= registeredLimit)
@@ -1398,8 +1397,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   : undefined
               if (landed) {
                 landing.delete((signed as string).toLowerCase())
-                if ((result as { status?: unknown }).status === '0x1')
-                  mark(landed)
+                if (included(result)) mark(landed)
                 else fail(landed)
               }
               return result
@@ -4848,6 +4846,15 @@ function refused(error: unknown, options: { refusals: WeakSet<Error> }) {
   )
     if (cause instanceof Error && options.refusals.has(cause)) return true
   return false
+}
+
+/**
+ * Returns whether `value`, the result of a send or of a receipt read, is the receipt of a
+ * transaction that the chain included, with the status `0x1` or the status `0x0` of a revert.
+ */
+function included(value: unknown) {
+  const { status } = (value ?? {}) as { status?: unknown }
+  return status === '0x1' || status === '0x0'
 }
 
 /**
