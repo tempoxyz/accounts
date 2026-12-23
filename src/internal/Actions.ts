@@ -161,7 +161,7 @@ export async function authorize<
     // A pending prompt of the page continues, so its refusal of this one asks for no redirect.
     signStep: (config, step) =>
       Headless.sign(config, step).catch((error: unknown) => {
-        throw Headless.pendingError((error as Error).cause) ?? error
+        throw Headless.pendingStep(error)
       }),
   })
   // The browser holds a live session now, so the page's handoff states go.

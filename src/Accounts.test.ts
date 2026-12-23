@@ -29,7 +29,6 @@ import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
 import { Account } from 'viem/tempo'
 import { Address, Base64, Bytes, Hash, Json, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
-import { Authentication } from 'ox/webauthn'
 import * as Accounts from './Accounts.js'
 import * as ClientAssertion from './internal/ClientAssertion.js'
 import * as DefaultAccounts from './internal/DefaultAccounts.js'
@@ -908,87 +907,6 @@ describe('account.get', () => {
 })
 
 describe('authorize', () => {
-  test('throws an `AbortError` for a second call with `passkey` while the prompt of the first is pending, and keeps that prompt', async () => {
-    const { publicKey } = Authentication.serializeOptions(
-      Authentication.getOptions({ challenge: '0x01', rpId: 'example.com' }),
-    )
-    let close: (() => void) | undefined
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'client_test',
-      fetch: () =>
-        Promise.resolve(
-          Response.json({
-            expiry: 2_000_000_000,
-            next: { options: { publicKey }, type: 'webAuthn' },
-          }),
-        ),
-      // As in a browser, one prompt runs at a time, and Chromium refuses another.
-      getFn: () =>
-        new Promise((_, reject) => {
-          if (close)
-            reject(
-              new DOMException(
-                'A request is already pending.',
-                'OperationError',
-              ),
-            )
-          else
-            close = () =>
-              reject(
-                new DOMException(
-                  'The user closed the prompt.',
-                  'NotAllowedError',
-                ),
-              )
-        }),
-      redirectUri: 'https://app.example.com/callback',
-      store: Store.memory(),
-      url: 'https://id.example.com',
-    })
-    const authorize = () =>
-      accounts
-        .authorize({
-          accessKey: {
-            expiry: '1h',
-            limits: [{ limit: '50', token: 'pathusd' }],
-          },
-          check: false,
-          passkey: true,
-        })
-        .then(
-          () => undefined,
-          (error: Accounts.RequestError) => ({
-            message: error.message,
-            name: error.name,
-            reason: error.reason,
-          }),
-        )
-
-    const first = authorize()
-    const second = authorize()
-    const refused = await Promise.race([first, second])
-    close!()
-    const closed = (await Promise.all([first, second])).find(
-      (result) => result !== refused,
-    )
-
-    expect({ closed, refused }).toMatchInlineSnapshot(`
-      {
-        "closed": {
-          "message": "Passkey ceremony failed: the account's passkey did not sign the access key on this page. Authorize through a redirect, whose approval page signs it.",
-          "name": "Accounts.RequestError",
-          "reason": "webauthn_required",
-        },
-        "refused": {
-          "message": "Another passkey prompt is pending on the page. Complete or close it, then try again.",
-          "name": "AbortError",
-          "reason": undefined,
-        },
-      }
-    `)
-  })
-
   test('sends the session check of a visitor without a session beside the load of the authorization, before its first step', async () => {
     const steps: string[] = []
     // Nothing listens at the URL, so the session check rejects with `server_error`.

@@ -483,7 +483,7 @@ function closedError(error: unknown) {
  * Returns the `AbortError` of a ceremony that the browser refused while another ceremony of the page
  * is pending, or `undefined` for any other error. It holds `error` as its `cause`.
  */
-export function pendingError(error: unknown) {
+function pendingError(error: unknown) {
   const cause = (
     error as
       | { cause?: { message?: unknown; name?: unknown } | undefined }
@@ -504,6 +504,16 @@ export function pendingError(error: unknown) {
       ),
       { cause: error, name: 'AbortError' },
     )
+}
+
+/**
+ * Returns the `AbortError` of a step whose ceremony the browser refused while another prompt of the
+ * page is pending, else `error`. A failure of the step's request keeps its own error.
+ */
+export function pendingStep(error: unknown) {
+  if (!(error instanceof RequestError) || error.reason !== 'webauthn_required')
+    return error
+  return pendingError(error.cause) ?? error
 }
 
 /**
