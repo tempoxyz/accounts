@@ -10,6 +10,14 @@ import type { AddressInfo } from 'node:net'
 import * as Consumers from 'node:stream/consumers'
 import { Base64 } from 'ox'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
+import {
+  createActor,
+  fromPromise,
+  initialTransition,
+  transition,
+  waitFor,
+} from 'xstate'
+import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -1311,10 +1319,10 @@ describe('BackendSessions.create', () => {
         refreshToken: 'refresh-token-2',
       })
       // The hold ends without the reads after a bound, so a read that needs the lock still settles.
-      await Promise.race([
-        reading,
-        new Promise((resolve) => setTimeout(resolve, 3_000)),
-      ])
+      await expect
+        .poll(() => order.length, { timeout: 3_000 })
+        .toBe(3)
+        .catch(() => undefined)
       order.push('release')
     })
     await reading
@@ -1687,6 +1695,183 @@ describe('BackendSessions.create', () => {
       }
     `)
   }, 35_000)
+})
+
+describe('machines.wait', () => {
+  const session: NonNullable<BackendSessions.machines.wait.Context['session']> =
+    Session.from({
+      accessToken: 'access-token-2',
+      expiresAt: 1_900_000_000_000,
+      refreshToken: 'refresh-token-2',
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+  test('keeps waiting after a failed read and a stale read, then leaves the wait with the refreshed session', async () => {
+    const left: number[] = []
+    const results = [
+      () => Promise.reject(new Error('Connection lost.')),
+      () => Promise.resolve(undefined),
+      () => Promise.resolve(session),
+    ]
+    const actor = createActor(
+      BackendSessions.machines.wait.provide({
+        actions: { leave: (args) => void left.push(args.context.reads) },
+        actors: {
+          read: fromPromise<BackendSessions.machines.wait.Context['session']>(
+            () => results.shift()!(),
+          ),
+        },
+        delays: { interval: 1 },
+      }),
+      { input: { shared: true } },
+    ).start()
+    onTestFinished(() => void actor.stop())
+
+    const refreshed = await waitFor(actor, (snapshot) =>
+      snapshot.matches('refreshed'),
+    )
+
+    expect({
+      accessToken:
+        refreshed.context.session &&
+        'accessToken' in refreshed.context.session &&
+        refreshed.context.session.accessToken,
+      left,
+      reads: refreshed.context.reads,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-2",
+        "left": [
+          3,
+        ],
+        "reads": 3,
+      }
+    `)
+  })
+
+  test('reads each 50 ms four times, then doubles the time before each read up to one second', () => {
+    const { wait } = BackendSessions.machines
+    const delays: unknown[] = []
+    let [snapshot, actions] = initialTransition(wait, { shared: true })
+
+    for (let reads = 0; reads < 10; reads += 1) {
+      delays.push(
+        ...actions
+          .filter((action) => action.type === 'xstate.raise')
+          .map((action) => (action.params as { delay: number }).delay),
+      )
+      // The interval runs out, and the read returns no refreshed session.
+      for (const event of [
+        internal.interval,
+        { output: undefined, type: internal.done.type },
+      ])
+        [snapshot, actions] = transition(
+          wait,
+          snapshot,
+          event as unknown as BackendSessions.machines.wait.Event,
+        )
+    }
+
+    expect(delays).toMatchInlineSnapshot(`
+      [
+        50,
+        50,
+        50,
+        50,
+        100,
+        200,
+        400,
+        800,
+        1000,
+        1000,
+      ]
+    `)
+  })
+
+  test('reaches every state along its shortest paths, and handles every event type', () => {
+    const snapshots = getShortestPaths(
+      BackendSessions.machines.wait,
+      traversal,
+    ).map((path) => path.state)
+
+    const reached = new Set(snapshots.map((snapshot) => snapshot.value))
+    const handled = new Set(
+      snapshots.flatMap((snapshot) =>
+        traversal
+          .events(snapshot)
+          .filter((event) => snapshot.can(event))
+          .map((event) => event.type),
+      ),
+    )
+
+    expect([...reached].sort()).toMatchInlineSnapshot(`
+      [
+        "held",
+        "reading",
+        "refreshed",
+        "waiting",
+      ]
+    `)
+    expect([...handled].sort()).toEqual(Object.keys(events).sort())
+  })
+
+  test('reads no session while no other instance shares the store', () => {
+    const snapshots = getShortestPaths(BackendSessions.machines.wait, {
+      ...traversal,
+      input: { shared: false },
+    }).map((path) => path.state.value)
+
+    expect([...new Set(snapshots)].sort()).toMatchInlineSnapshot(`
+      [
+        "held",
+        "waiting",
+      ]
+    `)
+  })
+
+  /** The events of the interval and of the read, which the machine sends itself. */
+  const internal = {
+    done: { output: session, type: 'xstate.done.actor.read' },
+    error: {
+      error: new Error('Connection lost.'),
+      type: 'xstate.error.actor.read',
+    },
+    interval: { type: 'xstate.after.interval.wait.waiting' },
+  } as const
+
+  /** A machine event, or an event that the machine sends itself. */
+  type Step =
+    | BackendSessions.machines.wait.Event
+    | (typeof internal)[keyof typeof internal]
+
+  /** The events of each type that a snapshot can receive. */
+  const events: {
+    [type in Step['type']]: (
+      snapshot: BackendSessions.machines.wait.Snapshot,
+    ) => readonly Step[]
+  } = {
+    // The store runs the hold of a call once.
+    'hold.start': (snapshot) =>
+      snapshot.matches('held') ? [] : [{ type: 'hold.start' }],
+    'xstate.after.interval.wait.waiting': (snapshot) =>
+      snapshot.matches('waiting') ? [internal.interval] : [],
+    'xstate.done.actor.read': (snapshot) =>
+      snapshot.matches('reading') ? [internal.done] : [],
+    'xstate.error.actor.read': (snapshot) =>
+      snapshot.matches('reading') ? [internal.error] : [],
+  }
+
+  /** The traversal of the machine's graph, keyed by the state and whether a session is held. */
+  const traversal = {
+    // The traversal's type names only `Event`, though the machine handles every `Step`.
+    events: (snapshot: BackendSessions.machines.wait.Snapshot) =>
+      Object.values(events).flatMap((fn) =>
+        fn(snapshot),
+      ) as readonly BackendSessions.machines.wait.Event[],
+    input: { shared: true },
+    serializeState: (snapshot: BackendSessions.machines.wait.Snapshot) =>
+      JSON.stringify([snapshot.value, snapshot.context.session !== undefined]),
+  }
 })
 
 describe('BackendSessions.issuedAt', () => {

@@ -6,6 +6,14 @@
  */
 import { Base64, Bytes } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
+import {
+  type ActorRefFrom,
+  assign,
+  createActor,
+  fromPromise,
+  setup,
+  type SnapshotFrom,
+} from 'xstate'
 import * as AccessKey from './AccessKey.js'
 import * as RedirectActions from '../actions/redirect.js'
 import * as Actions from './Actions.js'
@@ -352,55 +360,51 @@ export function create(
    * Refreshes the session under the store's `lock`, so instances on the store, such as processes on
    * one `Store.file`, send one refresh: the later reads the tokens of the first, and sends none. If
    * the lock rejects before the refresh, such as a folder that refuses the lock file, the refresh
-   * runs without it. On a shared store, a call that waits for the lock also reads the session each
-   * {@link waitInterval}. It leaves the wait once another instance refreshed the session, so the
-   * waiting calls return together, and take no lock in turn.
+   * runs without it. On a shared store, a call that waits for the lock also reads the session, as
+   * {@link machines.wait} describes. It leaves the wait once another instance refreshed the session,
+   * so the waiting calls return together, and take no lock in turn.
    */
   async function exclusive(id: string, refused?: string) {
     // Without the lock, another process that shares the store can refresh the session meanwhile.
     const alone = !shared
     if (!store.lock) return refresh(id, { alone, refused })
-    let started = false
-    let refreshed: Stored | undefined
+    // The store takes a signal, which the machine aborts.
     const waiting = new AbortController()
-
-    /** Ends the wait for the lock once another instance refreshed the session. */
-    async function watch() {
-      const over = () => started || waiting.signal.aborted
-      while (!over()) {
-        await new Promise((resolve) => {
-          Clock.unref.setTimeout(resolve, waitInterval)
-        })
-        if (over()) return
-        // A failed read leaves the call waiting for the lock.
-        const stored = await read(id).catch(() => undefined)
-        if (over()) return
-        if (!stored || !usable(stored)) continue
-        if (stored.method !== 'siwe' && stored.accessToken === refused) continue
-        refreshed = stored
-        waiting.abort()
-      }
-    }
-    if (shared) void watch()
-
+    const wait = createActor(
+      machines.wait.provide({
+        actions: { leave: () => waiting.abort() },
+        actors: {
+          read: fromPromise(async () => {
+            const stored = await read(id)
+            if (!stored || !usable(stored)) return undefined
+            if (stored.method !== 'siwe' && stored.accessToken === refused)
+              return undefined
+            return stored
+          }),
+        },
+      }),
+      { clock: Clock.unref, input: { shared } },
+    ).start()
     try {
       // The call returns once the store's wait settles. An attempt in flight at the abort can still
       // take the lock, and a Worker that already answered its request would never release it.
       return await store.lock(
         refreshKey(id),
         () => {
-          started = true
+          wait.send({ type: 'hold.start' })
           return refresh(id, { alone: true, refused })
         },
         { signal: waiting.signal },
       )
     } catch (error) {
-      if (started) throw error
-      if (refreshed) return refreshed
-      started = true
+      const snapshot = wait.getSnapshot()
+      if (snapshot.matches('held')) throw error
+      if (snapshot.context.session) return snapshot.context.session
+      // The refresh needs no more reads of the wait.
+      wait.stop()
       return await refresh(id, { alone, refused })
     } finally {
-      waiting.abort()
+      wait.stop()
     }
   }
 
@@ -1835,8 +1839,14 @@ const base64url = { pad: false, url: true } as const
 /** Maximum comparisons before a session expiry defers to a later request. */
 const expiryAttempts = 3
 
-/** How often a call that waits for the refresh lock reads the session, in milliseconds. */
+/** The time before each of the first reads of a call that waits for the refresh lock, in milliseconds. */
 const waitInterval = 50
+
+/** The longest time between two reads of a call that waits for the refresh lock, in milliseconds. */
+const waitIntervalLimit = 1_000
+
+/** The count of reads of a call that waits for the refresh lock before the time between them grows. */
+const waitReads = 4
 
 /**
  * The waits before each resend of a refresh that Tempo ID did not answer, in milliseconds, all within
@@ -2418,4 +2428,130 @@ function signInKey(store: Store, id: string) {
 /** Returns whether `value`, the store's entry under {@link signInKey}, is a sign-in in progress. */
 function signingIn(value: unknown): value is StoredSignIn {
   return (value as { signIn?: unknown } | null | undefined)?.signIn === true
+}
+
+export namespace machines {
+  /**
+   * The machine of one call that waits for the lock of a refresh. While it waits on a shared store,
+   * it reads the session each 50 ms four times, since most refreshes end by then. It then doubles the
+   * time before each later read up to one second, so a long wait, such as for the lock of a crashed
+   * process, sends few reads.
+   *
+   * | State       | Meaning                                                                  |
+   * | ----------- | ------------------------------------------------------------------------ |
+   * | `waiting`   | The call waits for the lock, and the interval of the next read runs.     |
+   * | `reading`   | The call waits for the lock, and a read of the session runs.             |
+   * | `refreshed` | Another instance refreshed the session, so the call leaves the wait.     |
+   * | `held`      | The call holds the lock, and reads and refreshes the session itself.     |
+   */
+  export const wait = setup({
+    actions: {
+      /** Holds the session that another instance refreshed. */
+      adopt: assign((_args, params: { session: Stored | undefined }) => ({
+        session: params.session,
+      })),
+      /** Counts a read. */
+      count: assign((args) => ({ reads: args.context.reads + 1 })),
+      /** Ends the wait for the lock. `create` provides it. */
+      leave: () => {},
+    },
+    actors: {
+      /** Reads the session, and returns it once another instance refreshed it. `create` provides it. */
+      read: fromPromise<Stored | undefined>(() => Promise.resolve(undefined)),
+    },
+    delays: {
+      /** The time before the next read. */
+      interval: (args) =>
+        Math.min(
+          waitInterval * 2 ** Math.max(args.context.reads - waitReads + 1, 0),
+          waitIntervalLimit,
+        ),
+    },
+    guards: {
+      /** Whether the read returned a session that another instance refreshed. */
+      refreshed: (_args, params: { session: Stored | undefined }) =>
+        params.session !== undefined,
+      /** Whether other instances can refresh the session. */
+      shared: (args) => args.context.shared,
+    },
+    types: {
+      context: {} as wait.Context,
+      events: {} as wait.Event,
+      input: {} as wait.Input,
+    },
+  }).createMachine({
+    context: (args) => ({
+      reads: 0,
+      session: undefined,
+      shared: args.input.shared,
+    }),
+    id: 'wait',
+    initial: 'waiting',
+    states: {
+      held: {},
+      reading: {
+        entry: 'count',
+        invoke: {
+          id: 'read',
+          onDone: [
+            {
+              actions: [
+                {
+                  params: (args) => ({ session: args.event.output }),
+                  type: 'adopt',
+                },
+                'leave',
+              ],
+              guard: {
+                params: (args) => ({ session: args.event.output }),
+                type: 'refreshed',
+              },
+              target: 'refreshed',
+            },
+            { target: 'waiting' },
+          ],
+          // The call keeps waiting for the lock, whose hold reports the error of its own read.
+          onError: { target: 'waiting' },
+          src: 'read',
+        },
+        on: { 'hold.start': { target: 'held' } },
+      },
+      // A store that ignores the signal can still run the hold.
+      refreshed: { on: { 'hold.start': { target: 'held' } } },
+      waiting: {
+        after: { interval: { guard: 'shared', target: 'reading' } },
+        on: { 'hold.start': { target: 'held' } },
+      },
+    },
+  })
+
+  export declare namespace wait {
+    /** The machine's context. */
+    type Context = {
+      /** The count of reads that started. */
+      reads: number
+      /** The session that another instance refreshed. Absent until a read returns it. */
+      session: Stored | undefined
+      /** Whether other instances can refresh the session. */
+      shared: boolean
+    }
+
+    /** An event of a wait. */
+    type Event = {
+      /** The store took the lock for the call, and runs its refresh. */
+      type: 'hold.start'
+    }
+
+    /** The input of the machine. */
+    type Input = {
+      /** Whether other instances can refresh the session. */
+      shared: boolean
+    }
+
+    /** A running machine. */
+    type Actor = ActorRefFrom<typeof wait>
+
+    /** A snapshot of the machine. */
+    type Snapshot = SnapshotFrom<typeof wait>
+  }
 }
