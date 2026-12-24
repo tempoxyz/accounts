@@ -1182,6 +1182,25 @@ describe('machines.session', () => {
       expect(result).toEqual({ empty: true, kept: false, session: later })
     })
 
+    test("ends the tokens that the rotations name in place of the ended session's, also with an earlier expiry", () => {
+      const later = Session.from({
+        ...renewed,
+        expiresAt: renewed.expiresAt - 1,
+        refreshToken: 'r3',
+      })
+
+      const result = machines.ending({
+        before: renewed,
+        current: undefined,
+        failed: false,
+        local: renewed,
+        stored: later,
+        successor: () => 'r3',
+      })
+
+      expect(result).toEqual({ empty: true, kept: false, session: later })
+    })
+
     test("ends the later tokens of the session after another context's chain switch, which moved its access keys", () => {
       const accessKeyA = { chainId: 4217, keyAuthorization: { keyId: '0xA' } }
       const accessKeyB = { chainId: 42431, keyAuthorization: { keyId: '0xB' } }
