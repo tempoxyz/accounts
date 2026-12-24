@@ -13,7 +13,7 @@ An access key signs for the user's Tempo Account within the limits and the expir
 | ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
 | [At sign-in](#request-the-access-key-at-sign-in)                                    | <SourceLink name="signIn" path="src/plugins/dialog.ts">`dialog.signIn`</SourceLink>, with the instance's <SourceLink name="create.accessKey" path="src/Accounts.ts">`accessKey`</SourceLink>          | The sign-in and the approval page |
 | [After sign-in](#authorize-an-access-key-after-sign-in)                             | <SourceLink name="signIn" path="src/plugins/dialog.ts">`dialog.signIn`</SourceLink>, with the call's <SourceLink name="signIn.method.accessKey" path="src/plugins/dialog.ts">`accessKey`</SourceLink> | Only the approval page            |
-| [After sign-in, in a first-party app](#authorize-with-no-page-in-a-first-party-app) | <SourceLink name="authorize" path="src/Accounts.ts">`accounts.authorize`</SourceLink>                                                                                                                 | No page                           |
+| [After sign-in, in a first-party app](#authorize-with-no-page-in-a-first-party-app) | <SourceLink name="authorize" path="src/Accounts.ts">`accounts.authorize`</SourceLink>                                                                                                                 | No page, or the approval page     |
 
 The demo signs a user in with an access key of the selected limit and expiry, then authorizes a new access key for the signed-in user.
 
@@ -215,7 +215,9 @@ export const accounts = Accounts.create({
 
 ### Authorize with no page in a first-party app
 
-<SourceLink name="authorize" path="src/Accounts.ts">`accounts.authorize`</SourceLink> requests an access key for the browser's Tempo ID session, and shows no page. The access key must fit the [headless ceiling](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#headless-ceiling), unless the app holds the `tempo-id:sign` scope. A third-party app receives the reason `rejected`, so the handler falls back to the dialog.
+<SourceLink name="authorize" path="src/Accounts.ts">`accounts.authorize`</SourceLink> requests an access key for the browser's Tempo ID session, and opens no page. The access key must fit the [headless ceiling](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#headless-ceiling), unless the app holds the `tempo-id:sign` scope.
+
+The handler falls back to the dialog for two reasons. A third-party app receives `rejected`, and an account whose passkey must sign receives `webauthn_required`. To sign without the dialog, [run the passkey's ceremony on the page](#sign-with-a-passkey-on-the-page).
 
 :::code-group
 
@@ -235,7 +237,7 @@ export function Authorize() {
     } catch (error) {
       if (
         !(error instanceof Accounts.RequestError) ||
-        error.reason !== 'rejected'
+        (error.reason !== 'rejected' && error.reason !== 'webauthn_required')
       )
         throw error
       await accounts.dialog.signIn({ accessKey: permissions })

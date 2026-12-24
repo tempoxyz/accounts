@@ -292,6 +292,7 @@ One build serves every page. The server answers each path with the app's entry, 
 | `/open/`          | `redirect({ open })`: a window shows Tempo ID, as a system browser does for a native app |
 | `/open/callback/` | The redirect URI of `/open/`. It sends its URL to the page that waits, then closes       |
 | `/custom/`        | `email()` and `passkey()`: the app's own form signs in, with no page of Tempo ID         |
+| `/guide/`         | The default dialog, beside the `Authorize` component of the access key guide             |
 | `/mpp/`           | `dialog()`, then `mpp()`: each control pays one route of the MPP app                     |
 | `/wagmi/`         | The `tempoId` connector of a wagmi config: "Connect" signs in through the dialog         |
 

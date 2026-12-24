@@ -243,6 +243,52 @@ test.describe('access keys', () => {
       })
     })
 
+    test('authorizes a new access key in the dialog with the component of the guide, since only the passkey signs it', async ({
+      capture,
+      code,
+      email,
+      errors,
+      page,
+    }) => {
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const key = await Web.enter_dialog(page, {
+        capture,
+        code,
+        email,
+        name: 'Sign in with a limit of 5',
+        path: Apps.web.paths.guide,
+      })
+
+      await test.step('approves the access key of the guide in the dialog', async () => {
+        await page.getByRole('button', { name: 'Authorize payments' }).click()
+        await Playwright.approve(await Playwright.dialog(page))
+
+        await Playwright.uncovered(page)
+        await expect
+          .poll(
+            async () =>
+              (await Playwright.run(page, { name: 'Session' })).value.key.id,
+          )
+          .not.toBe(key.id)
+        // Tempo ID refuses the call without the passkey, which the browser logs.
+        expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
+        await capture('authorized')
+      })
+
+      await test.step('sends 6 OUSD, above the limit of the sign-in', async () => {
+        const transfer = await Playwright.send(page, {
+          amount: '6',
+          to: recipient,
+        })
+
+        expect(transfer.state).toBe('fulfilled')
+        expect(
+          await Chain.balance({ address: recipient, token: Chain.ousd }),
+        ).toBe(6_000_000n)
+        await capture('sent above the old limit')
+      })
+    })
+
     test('updates the access key in a popup', async ({
       capture,
       code,

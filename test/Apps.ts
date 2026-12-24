@@ -167,6 +167,7 @@ export const web = {
     chains: '/chains/',
     custom: '/custom/',
     dialog: '/',
+    guide: '/guide/',
     isolated: '/isolated/',
     mpp: '/mpp/',
     open: '/open/',

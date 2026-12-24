@@ -20,6 +20,8 @@ const pages: Readonly<Record<string, () => Promise<void>>> = {
   '/': Dialog.start,
   '/chains/': Chains.start,
   '/custom/': Custom.start,
+  // The page's instance is a module, so only this path creates it.
+  '/guide/': async () => (await import('./pages/Guide.js')).start(),
   '/isolated/': () =>
     Popup.start({
       crossOriginOpenerPolicy: 'same-origin',
