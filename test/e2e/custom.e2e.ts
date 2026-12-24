@@ -735,6 +735,95 @@ test.describe('custom', () => {
       })
     }
 
+    test('registers a passkey for the user of the session, not with the options of a sign-in whose user another tab replaced', async ({
+      authenticator,
+      capture,
+      code,
+      context,
+      email,
+      page,
+    }) => {
+      await Web.enroll(page, { authenticator, capture, code, email })
+      const other = email.replace('@', '+other@')
+
+      await test.step('receives the registration options with the next sign-in', async () => {
+        await Playwright.run(page, { name: 'Sign out everywhere' })
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        const session = await Playwright.signIn_custom(page, {
+          code,
+          email,
+          name: 'Sign in for a passkey registration',
+        })
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: { email, registration: true },
+        })
+        await capture('received the options')
+      })
+
+      await test.step('signs another user in, in a second tab', async () => {
+        const second = await context.newPage()
+        await second.goto(url)
+        await Playwright.run(second, { name: 'Sign out everywhere' })
+        const session = await Playwright.signIn_custom(second, {
+          code,
+          email: other,
+        })
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: { email: other },
+        })
+        await capture('signed another user in', second)
+        await second.close()
+      })
+
+      await test.step('requests the options of the other user, and registers the passkey', async () => {
+        await expect
+          .poll(async () => {
+            const session = await Playwright.run(page, { name: 'Session' })
+            return session.value?.email
+          })
+          .toBe(other)
+        // Tempo ID excludes the user's passkeys, so the authenticator drops them first.
+        const passkeys = await authenticator.credentials()
+        await page.evaluate(
+          (ids) =>
+            Promise.all(
+              ids.map((credentialId) =>
+                PublicKeyCredential.signalUnknownCredential({
+                  credentialId,
+                  rpId: 'localhost',
+                }),
+              ),
+            ),
+          passkeys.map(({ id }) =>
+            Buffer.from(id, 'base64').toString('base64url'),
+          ),
+        )
+        await expect.poll(() => authenticator.credentials()).toEqual([])
+        const requests: string[] = []
+        page.on('request', (request) => {
+          const { origin, pathname } = new URL(request.url())
+          if (
+            origin === TempoId.url &&
+            pathname.startsWith('/v1/account/passkey')
+          )
+            requests.push(`${request.method()} ${pathname}`)
+        })
+        const passkey = await Playwright.run(page, {
+          name: 'Register a passkey',
+        })
+
+        expect(passkey).toMatchObject({ state: 'fulfilled' })
+        expect(requests).toEqual([
+          'POST /v1/account/passkey/options',
+          'POST /v1/account/passkey/verify',
+        ])
+        expect(await authenticator.credentials()).toHaveLength(1)
+        await capture('registered the passkey')
+      })
+    })
+
     test('refuses a passkey registration with an access key for an app without `tempo-id:sign`', async ({
       authenticator,
       capture,
