@@ -1047,4 +1047,161 @@ describe('email', () => {
       ]
     `)
   })
+
+  describe('the module that registers the passkey of a new user', () => {
+    // An instance from a bundle whose modules load as a page's chunks do, against a Tempo ID that
+    // answers each code with the creation of a new user's passkey. `remove` deletes the chunk that
+    // registers the passkey, as after a deploy, and `loaded` returns whether the instance loaded it.
+    async function bundled() {
+      const requests: string[] = []
+      const server = Http.createServer((request, response) => {
+        request.resume()
+        request.on('end', () => {
+          requests.push(request.url!)
+          response.writeHead(200, { 'content-type': 'application/json' })
+          if (request.url !== '/v1/auth/code/verify') return response.end('{}')
+          response.end(
+            JSON.stringify({
+              next: {
+                options: {
+                  publicKey: {
+                    challenge: `0x${'11'.repeat(32)}`,
+                    pubKeyCredParams: [{ alg: -7, type: 'public-key' }],
+                    rp: { id: 'example.com', name: 'example.com' },
+                    user: {
+                      displayName: 'user@example.com',
+                      id: 'dXNlcl8x',
+                      name: 'user@example.com',
+                    },
+                  },
+                },
+                type: 'createOwner',
+              },
+              result: { type: 'signed_in' },
+              tempo: [],
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          )
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      const { port } = server.address() as AddressInfo
+
+      const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+      const input = Path.join(directory, 'app.ts')
+      const source = (file: string) =>
+        JSON.stringify(Path.join(import.meta.dirname, file))
+      Fs.writeFileSync(
+        input,
+        [
+          `export * as Accounts from ${source('../Accounts.ts')}`,
+          `export * as Store from ${source('../Store.ts')}`,
+          `export { email } from ${source('email.ts')}`,
+        ].join('\n'),
+      )
+      const build = await rolldown({
+        input,
+        onLog: () => undefined,
+        platform: 'node',
+      })
+      const { output } = await build.write({ dir: directory, format: 'esm' })
+      await build.close()
+      const chunk = output.find(
+        (chunk) =>
+          chunk.type === 'chunk' &&
+          chunk.facadeModuleId?.endsWith('/actions/passkey.ts'),
+      )!
+      const file = Path.join(directory, chunk.fileName)
+      const mark = Symbol.for(directory)
+      Fs.appendFileSync(
+        file,
+        `\nglobalThis[Symbol.for(${JSON.stringify(directory)})] = true\n`,
+      )
+      const app = (await import(
+        /* @vite-ignore */ Path.join(directory, 'app.js')
+      )) as {
+        Accounts: typeof Accounts
+        email: typeof email
+        Store: typeof Store
+      }
+
+      const prompts: string[] = []
+      const accounts = app.Accounts.create({
+        accessKey: { expiry: '1d', limits: [{ limit: '1', token: 'ousd' }] },
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        plugins: [
+          app.email({
+            createFn: () => {
+              prompts.push('create')
+              return Promise.reject(new Error('The user closed the prompt.'))
+            },
+          }),
+        ],
+        redirectUri: 'https://example.com/',
+        store: app.Store.memory(),
+        url: `http://127.0.0.1:${port}`,
+      })
+      return {
+        accounts,
+        close: async () => {
+          Reflect.deleteProperty(globalThis, mark)
+          Fs.rmSync(directory, { force: true, recursive: true })
+          server.closeAllConnections()
+          await new Promise((resolve) => server.close(resolve))
+        },
+        loaded: () => Reflect.has(globalThis, mark),
+        prompts,
+        remove: () => Fs.rmSync(file),
+        requests,
+      }
+    }
+
+    test('loads at sendCode, so signIn prompts for the passkey with no load after the code', async () => {
+      const { accounts, close, loaded, prompts, remove } = await bundled()
+
+      try {
+        await accounts.email.sendCode({ email: 'user@example.com' })
+        await expect.poll(loaded).toBe(true)
+        remove()
+        await accounts.email
+          .signIn({ code: '123456', email: 'user@example.com' })
+          .catch(() => undefined)
+
+        expect(prompts).toMatchInlineSnapshot(`
+          [
+            "create",
+          ]
+        `)
+      } finally {
+        await close()
+      }
+    })
+
+    test('rejects signIn before its request when it fails to load, so the code stays valid', async () => {
+      const { accounts, close, prompts, remove, requests } = await bundled()
+
+      try {
+        remove()
+        await accounts.email.sendCode({ email: 'user@example.com' })
+        const error = await accounts.email
+          .signIn({ code: '123456', email: 'user@example.com' })
+          .catch((error: NodeJS.ErrnoException) => error.code)
+
+        expect({ error, prompts, requests }).toMatchInlineSnapshot(`
+          {
+            "error": "ERR_MODULE_NOT_FOUND",
+            "prompts": [],
+            "requests": [
+              "/v1/auth/code",
+            ],
+          }
+        `)
+      } finally {
+        await close()
+      }
+    })
+  })
 })

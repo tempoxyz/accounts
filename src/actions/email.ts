@@ -66,7 +66,18 @@ export async function signIn<
   // account, and signs the access key. The link's passkey signs again, so a page left at the email step
   // links nothing for the next person, who cannot sign with it. Its options carry the authorization
   // request, so the same assertion signs the access key.
-  const prepared = await Headless.prepare(auth, options)
+  // The passkey modules load before the request spends the code, since the browser can keep a failed
+  // load, so a failure rejects while the code stays valid. Only a prompt for an access key or a
+  // challenge needs them, so a page's bundle loads them on demand.
+  const [prepared, { register }] = await Promise.all([
+    Headless.prepare(auth, options),
+    options.accessKey || options.challenge !== undefined
+      ? Promise.all([
+          import('./passkey.js'),
+          import('../internal/WebAuthn.js'),
+        ]).then(([passkey]) => passkey)
+      : { register: undefined },
+  ])
   // A request without a response may have spent the code.
   const offline = Api.answered(auth, {
     message:
@@ -204,9 +215,7 @@ export async function signIn<
     if (next?.type !== 'createOwner' || !next.options) return undefined
     return { ...next, options: next.options }
   })()
-  if (creation && prepared.accessKey && options.accessKey) {
-    // Only a new user registers here, so the email plugin's bundle loads the passkey actions on demand.
-    const { register } = await import('./passkey.js')
+  if (creation && prepared.accessKey && options.accessKey && register) {
     const registered = await register(auth, {
       accessKey: { ...options.accessKey, account: prepared.accessKey.signer },
       challenge: options.challenge,

@@ -144,12 +144,25 @@ export function email(options: email.Options = {}) {
         await store.setItem(key, value, { expiresAt })
       }
 
+      /**
+       * Starts the loads of the modules that a page's sign-in needs: its actions, and those of the
+       * passkey prompt that follows the code. `signIn` awaits each, and throws its failure.
+       */
+      function preload() {
+        for (const loading of [
+          import('../actions/email.js'),
+          import('../actions/passkey.js'),
+          import('../internal/WebAuthn.js'),
+        ])
+          loading.catch(() => undefined)
+      }
+
       return {
         /**
          * Emails a sign-in code to `email`. The response is the same for every address, so it
          * reveals no account. Tempo ID emails the code after its response, so the call does not
          * report a failed send. The call returns without waiting for the store reads or the
-         * module that `signIn` needs.
+         * modules that `signIn` needs, such as the module of a new user's passkey prompt.
          *
          * @throws {Accounts.RequestError} When Tempo ID refuses the request, with one of these
          *   `reason` values, which
@@ -185,7 +198,7 @@ export function email(options: email.Options = {}) {
           const sent = EmailCode.sendCode(config, { email: parameters.email })
           // Only signIn needs these preloads. It joins pending reads and retries failed loads,
           // so the form can accept the code as soon as the request succeeds.
-          void import('../actions/email.js').catch(() => undefined)
+          preload()
           void context.chain.load().catch(() => undefined)
           void loadUnlisted()
           return sent
@@ -337,6 +350,9 @@ export function email(options: email.Options = {}) {
          *   read fails. The call throws before any request, since the session's save would fail
          *   too, so the code stays valid. A stored chain selection that throws
          *   `Store.InvalidValueError` keeps the configured chain.
+         * @throws {TypeError} On a page, when a module of the sign-in does not load, such as after a
+         *   deploy that replaced the app's chunks. The call throws before the request that carries the
+         *   code, so the code stays valid. Load the page again.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request, so the code stays valid.
@@ -419,6 +435,8 @@ export function email(options: email.Options = {}) {
               organization: parameters.organization,
               registration: parameters.registration,
             }
+            // After a page load at the code step, the modules load beside each other.
+            preload()
             const EmailActions = await import('../actions/email.js')
             const result = await EmailActions.signIn(config, request)
             // Only a refusal that Tempo ID returned starts the deadline. A sign-in that sent no chain
