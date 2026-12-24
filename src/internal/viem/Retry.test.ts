@@ -1054,6 +1054,7 @@ describe('headless', () => {
   const holder = '0x14791697260E4c9A71f18484C9f997B308e59325'
   const accessKey = { account: holder, chainId: 4217 } as const
   const passkey = { address: holder, owner: 'webAuthn' } as const
+
   test.each([
     [
       'an account of another owner than a passkey',
@@ -1156,6 +1157,20 @@ describe('headless', () => {
       ).toMatchInlineSnapshot(`true`)
     },
   )
+
+  test('requests the renewal of an access key that a passkey signed for an account of another owner', () => {
+    const signed = {
+      ...accessKey,
+      keyAuthorization: { signature: SignatureEnvelope.toRpc(webAuthn) },
+    }
+
+    expect(
+      Retry.headless({
+        accessKey: signed,
+        session: { accessKey, account: { address: holder, owner: 'server' } },
+      }),
+    ).toMatchInlineSnapshot(`true`)
+  })
 })
 
 describe('renewal', () => {

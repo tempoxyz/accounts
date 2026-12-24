@@ -1125,9 +1125,9 @@ export declare namespace denied {
 
 /**
  * Returns whether a retry requests the renewal of an expired access key with no screen, before a
- * sign-in on Tempo ID's page. Tempo ID refuses the request for an account that only passkeys own. The
- * signature of the expired access key's authorization names its signers, also in a session without its
- * account, such as after a dialog's sign-in.
+ * sign-in on Tempo ID's page. Tempo ID refuses the request for an account that only passkeys own. For
+ * a session without the access key's account, such as after a dialog's sign-in, the signature of the
+ * expired access key's authorization names the owners that signed it.
  *
  * @example
  * ```ts
@@ -1143,20 +1143,20 @@ export declare namespace denied {
  */
 export function headless(options: headless.Options): boolean {
   const { accessKey, session } = options
-  if (accessKey.keyAuthorization && passkeySigned(accessKey.keyAuthorization))
-    return false
-
   const { account } = session
   // The session's account is the one on the chain of its own access key, also while a switch moves
   // the session to another chain. Its owners can differ on another chain, and so can its address, so
-  // it tells nothing of another account.
+  // it tells nothing of another account. The signers of the expired access key then stand in for the
+  // owners.
   if (
     !account ||
     !session.accessKey ||
     session.accessKey.chainId !== accessKey.chainId ||
     !Address.isEqual(account.address, accessKey.account)
   )
-    return true
+    return (
+      !accessKey.keyAuthorization || !passkeySigned(accessKey.keyAuthorization)
+    )
   return account.owner !== 'webAuthn'
 }
 

@@ -267,9 +267,9 @@ export declare namespace RetryClosedError {
  * On a page, a transaction of the session's access key that the node refuses for a low balance, a
  * spent limit, or an access key that the chain does not hold shows Tempo ID's screen that fixes it,
  * then sends again, unless `retry` turns it off. An expired access key first renews through the
- * browser's Tempo ID session, with no screen, while the session's status is `reauthorizing`. If a
- * passkey signed the access key, or owns the session's account, the screen shows at once in that
- * status. With
+ * browser's Tempo ID session, with no screen, while the session's status is `reauthorizing`. If the
+ * session's account names a passkey as its owner, or the session holds no account and a passkey
+ * signed the access key, the screen shows at once in that status. With
  * that retry, the node receives no transaction of
  * an expired access key that this app holds. Outside a page, a transaction of an access key that
  * this app holds on the client's chain, and that expired, rejects before the node receives it, with
