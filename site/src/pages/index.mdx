@@ -378,7 +378,7 @@ A custom scheme needs a [registration](https://github.com/tempoxyz/id/blob/main/
 
 ### Configure Metro
 
-Metro reads the TypeScript source of ox in place of its build, and the bundle fails. This resolver skips the source.
+Metro reads the TypeScript source of ox in place of its build, and the bundle fails. It also bundles two builds of Viem, so `instanceof` misses the errors of Viem's actions. This resolver skips the source, and picks the CommonJS build of both packages.
 
 ```js [metro.config.js]
 const { getDefaultConfig } = require('expo/metro-config')
@@ -387,9 +387,10 @@ const config = getDefaultConfig(__dirname)
 
 config.resolver.resolveRequest = (context, name, platform) =>
   context.resolveRequest(
-    name.startsWith('ox/')
+    /^(ox|viem)(\/|$)/.test(name)
       ? {
           ...context,
+          isESMImport: false,
           sourceExts: context.sourceExts.filter((ext) => ext !== 'ts'),
         }
       : context,
