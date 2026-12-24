@@ -16,6 +16,7 @@ import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Dpop from '../internal/Dpop.js'
+import * as Lock from '../internal/Lock.js'
 import * as TempoAccount from '../internal/TempoAccount.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -2117,6 +2118,77 @@ describe('backend', () => {
       }
     `)
   })
+
+  test.for(['update', 'lock', 'neither'] as const)(
+    'refreshes once for an API that refuses each access token, and again when another API refuses the new one, on a store with %s',
+    async (kind) => {
+      const memory = Store.memory()
+      const { getItem, removeItem, setItem } = memory
+      const store = Store.from({
+        getItem,
+        ...(kind === 'lock' ? { lock: Lock.create() } : {}),
+        removeItem,
+        setItem,
+        ...(kind === 'update' ? { update: memory.update! } : {}),
+      })
+      const requests: string[] = []
+      let version = 1
+      const accounts = Accounts.create({
+        clientId: 'https://app.example.com',
+        // `other.example` refuses each access token, and `api.example` refuses the first two.
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+          const request = new Request(input, init)
+          const { host, pathname } = new URL(request.url)
+          if (pathname === '/oauth2/token') {
+            version++
+            requests.push('refresh')
+            return Promise.resolve(
+              Response.json({
+                access_token: `access-token-${version}`,
+                expires_in: 300,
+                refresh_token: `refresh-token-${version}`,
+                token_type: 'Bearer',
+              }),
+            )
+          }
+          const token = request.headers.get('authorization')!.slice(-1)
+          const refused = host === 'other.example' || Number(token) < 3
+          requests.push(`${host} ${token} ${refused ? 401 : 200}`)
+          return Promise.resolve(
+            refused
+              ? Response.json({ error: 'invalid_token' }, { status: 401 })
+              : Response.json({}),
+          )
+        }) as typeof globalThis.fetch,
+        plugins: [backend({ store })],
+        url: 'http://127.0.0.1:9',
+      })
+      const { id } = await accounts.backend.save({
+        session: {
+          ...session({ expiry: 3600, refreshToken: 'refresh-token-1' }),
+          accessToken: 'access-token-1',
+        },
+      })
+
+      await accounts.backend.fetch({ id, url: 'https://other.example/a' })
+      await accounts.backend.fetch({ id, url: 'https://other.example/b' })
+      await accounts.backend.fetch({ id, url: 'https://api.example/' })
+      await accounts.backend.fetch({ id, url: 'https://other.example/a' })
+
+      expect(requests).toMatchInlineSnapshot(`
+        [
+          "other.example 1 401",
+          "refresh",
+          "other.example 2 401",
+          "other.example 2 401",
+          "api.example 2 401",
+          "refresh",
+          "api.example 3 200",
+          "other.example 3 401",
+        ]
+      `)
+    },
+  )
 
   test('returns the refusal, and does not resend, when backend.fetch sees another resource audience on retry', async () => {
     const jwt = (aud: readonly string[], jti: string) =>

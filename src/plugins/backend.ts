@@ -370,10 +370,14 @@ export function backend(options: backend.Options) {
          * names `invalid_token`, such as after Tempo ID ended the user's session, the call refreshes
          * the session once. Without a challenge that holds an `error`, a JSON body whose `error` is
          * `invalid_token` refreshes it too. New tokens send the request again, if its body reads
-         * twice, such as a string or a `Blob`. A stream body, a refresh that fails or that Tempo ID
-         * refuses, and a second refusal of the token that such a refresh issued return the first
-         * response. A refused refresh token ends the session. An abort of `init.signal` rejects at
-         * once with its reason, also during a refresh, which continues for the session's other reads.
+         * twice, such as a string or a `Blob`. A stream body, and a refresh that fails or that Tempo
+         * ID refuses, return the first response. A refused refresh token ends the session. If the API
+         * refuses the new token too, such as an API of another audience, later refusals of the API's
+         * origin return with no refresh, until the token expires. Any other refusal refreshes again.
+         * A store without `lock` and `update` keeps no order of the writes, so there the refusals of
+         * that origin also return with no refresh after the API accepted the new token.
+         * An abort of `init.signal` rejects at once with its reason, also during a refresh, which
+         * continues for the session's other reads.
          * @throws {Accounts.RequestError} With `invalid_dpop_proof` and status 400, if another DPoP
          *   key, or no key, binds the access token. The call sends no request. Also when a refresh
          *   fails, as `get` describes.
@@ -411,6 +415,7 @@ export function backend(options: backend.Options) {
             options: {
               nonce?: string | undefined
               refused?: string | undefined
+              renewed?: string | undefined
             } = {},
           ) => {
             const tokenHeaders = await sessions.headers({
@@ -418,6 +423,7 @@ export function backend(options: backend.Options) {
               method,
               nonce: options.nonce ?? nonces.get(url.origin),
               refused: options.refused,
+              renewed: options.renewed,
               url: url.href,
             })
             // An adapter can name the headers in any case, such as `DPoP`, so the call reads them
@@ -512,7 +518,20 @@ export function backend(options: backend.Options) {
           )
             return response
           void response.body?.cancel().catch(() => undefined)
-          return (await attempt(renewed)).response
+          const resent = await attempt(renewed)
+          // An API that refuses the new token too refuses it for another reason, such as its
+          // audience, so the sessions record it, and its next refusal starts no refresh. An API that
+          // accepts the new token leaves no record, so a later refusal of it, such as after Tempo ID
+          // revoked the user's tokens, refreshes again.
+          if (await abortable(() => Api.refusesToken(resent.response), signal))
+            await abortable(
+              () =>
+                headers({ renewed: accessTokenOf(resent.sent) }).catch(
+                  () => undefined,
+                ),
+              signal,
+            )
+          return resent.response
         },
         /**
          * Returns the session, after a refresh if its access token expires within 30 seconds, or

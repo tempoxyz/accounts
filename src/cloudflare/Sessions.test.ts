@@ -7,7 +7,9 @@ import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import * as Consumers from 'node:stream/consumers'
 import * as Esbuild from 'esbuild'
+import { calculateJwkThumbprint } from 'jose'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
+import { Base64 } from 'ox'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 
 /**
@@ -631,6 +633,57 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
       ]
     `)
   })
+  test('behavior: refreshes again when an API refuses a DPoP token that it accepted after its earlier refusal, and ends the session that Tempo ID ended', async () => {
+    const key = await jwk()
+    const server = await tempoId(key)
+
+    const result = await run(
+      [
+        // Each request of a Worker can create its own instance.
+        'const create = async () => Accounts.create({',
+        '  chain: 42431,',
+        "  clientId: 'app',",
+        "  clientSecret: 'secret',",
+        `  dpop: await dpop(${JSON.stringify(key)}),`,
+        '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+        `  url: '${server.url}',`,
+        '})',
+        `const session = { accessToken: '${server.token(1)}', expiresAt: Date.now() + 300_000, refreshToken: 'refresh-1', user: { email: 'user@example.com', id: 'user_1' } }`,
+        'const { id } = await (await create()).backend.save({ session })',
+        `const call = async () => (await (await create()).backend.fetch({ id, url: '${server.url}/me' })).status`,
+        `const refuse = (version) => fetch('${server.url}/refuse/' + version, { method: 'POST' })`,
+        'await refuse(1)',
+        'const recovered = await call()',
+        // The user disconnects the app at Tempo ID, which revokes the new tokens too.
+        'await refuse(2)',
+        `await fetch('${server.url}/disconnect', { method: 'POST' })`,
+        'const disconnected = await call()',
+        'const kept = await (await create()).backend.get({ id })',
+        'return Response.json({ disconnected, recovered, session: kept ? kept.method : null })',
+      ],
+      {
+        config: `async () => ({ clientSecret: 'secret', dpop: await dpop(${JSON.stringify(key)}) })`,
+      },
+    )
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "disconnected": 401,
+        "recovered": 200,
+        "session": null,
+      }
+    `)
+    expect(server.requests).toMatchInlineSnapshot(`
+      [
+        "GET /me 401",
+        "POST /oauth2/token 200",
+        "GET /me 200",
+        "GET /me 401",
+        "POST /oauth2/token 400",
+      ]
+    `)
+  })
+
   test("behavior: ends a session for an instance whose DPoP key differs from the DPoP key of the object's `config`", async () => {
     const key = await jwk()
 
@@ -986,4 +1039,73 @@ async function jwk() {
     ['sign', 'verify'],
   )
   return crypto.subtle.exportKey('jwk', pair.privateKey)
+}
+
+/**
+ * Serves a Tempo ID and an API, at one origin, to the Worker. Its token endpoint rotates each refresh
+ * token until `POST /disconnect`. The API refuses each access token of a version that
+ * `POST /refuse/<version>` names. `token` returns the access token of a version, which `key` binds.
+ */
+async function tempoId(key: JsonWebKey) {
+  const jkt = await calculateJwkThumbprint(key)
+  const token = (version: number) =>
+    [
+      { alg: 'ES256', typ: 'at+jwt' },
+      { cnf: { jkt }, version },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+  const requests: string[] = []
+  const refused = new Set<string>()
+  let connected = true
+  let version = 1
+  const server = Http.createServer((request, response) => {
+    request.resume()
+    const url = request.url!
+    const send = (status: number, body: unknown, headers = {}) =>
+      response
+        .writeHead(status, { 'content-type': 'application/json', ...headers })
+        .end(JSON.stringify(body))
+    if (url.startsWith('/refuse/')) {
+      refused.add(`DPoP ${token(Number(url.split('/')[2]))}`)
+      return send(200, {})
+    }
+    if (url === '/disconnect') {
+      connected = false
+      return send(200, {})
+    }
+    if (url === '/oauth2/token') {
+      requests.push(`${request.method} ${url} ${connected ? 200 : 400}`)
+      if (!connected) return send(400, { error: 'invalid_grant' })
+      version++
+      return send(200, {
+        access_token: token(version),
+        expires_in: 300,
+        refresh_token: `refresh-${version}`,
+        token_type: 'DPoP',
+      })
+    }
+    const refuses = refused.has(String(request.headers.authorization))
+    requests.push(`${request.method} ${url} ${refuses ? 401 : 200}`)
+    if (refuses)
+      return send(
+        401,
+        { error: 'invalid_token' },
+        { 'www-authenticate': 'DPoP error="invalid_token"' },
+      )
+    return send(200, { ok: true })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections()
+        server.close(() => resolve())
+      }),
+  )
+  const { port } = server.address() as AddressInfo
+  return { requests, token, url: `http://127.0.0.1:${port}` }
 }

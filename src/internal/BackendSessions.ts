@@ -172,6 +172,10 @@ export function create(
   options: create.Options,
 ): create.ReturnType {
   const { indexes = true, shared = false, store } = options
+  // Whether a write of a session can check the one that it replaces. Without `lock` and `update`, a
+  // refresh of another process can land between the read and the write, which would restore the
+  // rotated refresh token. The refresh for a refusal then records the API's origin itself.
+  const records = !!(store.lock || store.update)
   // The app and the Tempo ID deployment of this instance. Each Tempo ID session that it stores
   // records both, and each SIWE session records the app, so another owner on the store reads none.
   const owner: Owner = {
@@ -352,19 +356,19 @@ export function create(
    * the lock rejects before the refresh, such as a folder that refuses the lock file, the refresh
    * runs without it.
    */
-  async function exclusive(id: string, refused?: string) {
+  async function exclusive(id: string, refusal?: Refusal) {
     // Without the lock, another process that shares the store can refresh the session meanwhile.
     const alone = !shared
-    if (!store.lock) return refresh(id, { alone, refused })
+    if (!store.lock) return refresh(id, { alone, refusal })
     let started = false
     return await store
       .lock(refreshKey(id), () => {
         started = true
-        return refresh(id, { alone: true, refused })
+        return refresh(id, { alone: true, refusal })
       })
       .catch((error: unknown) => {
         if (started) throw error
-        return refresh(id, { alone, refused })
+        return refresh(id, { alone, refusal })
       })
   }
 
@@ -540,23 +544,25 @@ export function create(
   /**
    * Refreshes the session's access token unless it is still valid. It reads the session again, since
    * a read before this refresh started can hold a refresh token that an earlier refresh rotated. A
-   * session that still holds `refused`, an access token that an API refused, refreshes while fresh.
+   * session that still holds the access token of `refusal`, which an API refused, refreshes while
+   * fresh.
    */
   async function refresh(
     id: string,
     options: {
       alone: boolean
       attempt?: number | undefined
-      refused?: string | undefined
+      refusal?: Refusal | undefined
     },
   ): Promise<Stored | undefined> {
-    const { alone, attempt = 1, refused } = options
+    const { alone, attempt = 1, refusal } = options
+    const refused = refusal?.accessToken
     // Replicas may disagree on every read. Release the refresh lock rather than retry forever.
     function replacement(current: Stored | undefined) {
       if (!current || usable(current)) return current
       if (attempt >= expiryAttempts)
         throw new Error('Session expiry could not confirm the stored session.')
-      return refresh(id, { alone, attempt: attempt + 1, refused })
+      return refresh(id, { alone, attempt: attempt + 1, refusal })
     }
 
     const stored = await read(id)
@@ -679,7 +685,7 @@ export function create(
     }
 
     const { idToken: _, ...rest } = tokens
-    const { renewed: __, ...base } = stored
+    const { renewed, ...base } = stored
     // If the write fails, store still holds the rotated token, which `unknown` keeps unsent.
     // A session of an earlier release records its owner from here on. The ID token names the user's
     // role in the organization now, which only the user keeps.
@@ -688,7 +694,13 @@ export function create(
       ...rest,
       owner,
       user: Api.refreshed(base.user, tokens),
-      ...(refused === undefined ? {} : { renewed: true }),
+      ...(refusal
+        ? {
+            renewed: renewedBy(renewed, {
+              origin: records ? undefined : refusal.origin,
+            }),
+          }
+        : {}),
     })
     unknown.delete(refreshToken)
     return next
@@ -719,7 +731,7 @@ export function create(
     const refused =
       stored.method !== 'siwe' &&
       stored.accessToken === options.refused &&
-      !stored.renewed
+      !refuses(stored.renewed, { origin: options.origin })
     if (!refused && usable(stored)) return view(stored, id)
     // A session without a refresh token never refreshes, so it takes no refresh lock: it serves
     // until its access token expires, as `refresh` serves it, and otherwise `expire` ends it.
@@ -730,12 +742,52 @@ export function create(
     const refreshing =
       refreshes.get(id) ??
       (renewable(stored)
-        ? exclusive(id, refused ? options.refused : undefined)
+        ? exclusive(
+            id,
+            refused
+              ? { accessToken: stored.accessToken, origin: options.origin }
+              : undefined,
+          )
         : expire(id)
       ).finally(() => refreshes.delete(id))
     refreshes.set(id, refreshing)
     const next = await refreshing
     return next && view(next, id)
+  }
+
+  /**
+   * Records that the API at `origin` refused `accessToken` too, which the refresh for its earlier
+   * refusal issued, so its next refusal starts no refresh. Writes only while the session holds that
+   * access token. A callback, a refresh, a save, or an end in progress replaces the token, so it
+   * needs no record.
+   */
+  async function recordRefusal(id: string, refusal: Refusal) {
+    const { accessToken, origin } = refusal
+    if (!records) return
+    const writers = [completing, ending, refreshes, saving]
+    if (writers.some((writer) => writer.has(id))) return
+    const record = async () => {
+      const stored = await read(id)
+      if (!stored || stored.method === 'siwe') return stored
+      if (stored.accessToken !== accessToken) return stored
+      // A token that a sign-in or a refresh at expiry issued can belong to a Tempo ID session that
+      // ended since, so its next refusal still refreshes.
+      if (!stored.renewed || refuses(stored.renewed, { origin })) return stored
+      return replace(id, {
+        matches: (current) =>
+          !!current &&
+          current.method !== 'siwe' &&
+          current.accessToken === accessToken,
+        next: { ...stored, renewed: renewedBy(stored.renewed, { origin }) },
+      })
+    }
+    // Every later read, save, and end waits for the entry, as for a refresh, so none of them writes
+    // between the read and the write.
+    const recording = (
+      store.lock ? store.lock(refreshKey(id), record) : record()
+    ).finally(() => refreshes.delete(id))
+    refreshes.set(id, recording)
+    await recording
   }
 
   const sessions: create.ReturnType = {
@@ -1138,7 +1190,18 @@ export function create(
     },
     get,
     async headers(options) {
-      const session = await get({ id: options.id, refused: options.refused })
+      const { origin } = new URL(options.url)
+      // A failed record leaves the next refusal to refresh once more, and fails no call.
+      if (options.renewed !== undefined)
+        await recordRefusal(options.id, {
+          accessToken: options.renewed,
+          origin,
+        }).catch(() => undefined)
+      const session = await get({
+        id: options.id,
+        origin,
+        refused: options.refused,
+      })
       if (!session || session.method === 'siwe') return undefined
       // Every API refuses a token that another DPoP key binds, so the request goes unsent.
       Api.checkBound(auth, { accessToken: session.accessToken })
@@ -1669,6 +1732,12 @@ export declare namespace get {
     /** The session ID. */
     id: string
     /**
+     * The origin of the API that refused `refused`. If that API also refused the access token that
+     * the refresh for its earlier refusal issued, the read refreshes nothing. Absent, the read
+     * refreshes for any refusal.
+     */
+    origin?: string | undefined
+    /**
      * An access token that an API refused. If the session still holds it, the read refreshes the
      * session, also while the token is fresh. Absent, only a token that expires within 30 seconds
      * refreshes.
@@ -1696,6 +1765,12 @@ export declare namespace headers {
      * §9), which the DPoP proof names. Absent for an API that requires no nonce.
      */
     nonce?: string | undefined
+    /**
+     * The access token that the refresh for `refused` issued, once the API at `url` refused it too.
+     * The sessions record the API's origin beside the token, so its later refusals start no refresh
+     * until the token's own expiry. Absent without such a refusal.
+     */
+    renewed?: string | undefined
     /**
      * The request goes to a route of Tempo ID, such as the one of `backend.disconnect`. The DPoP
      * proof then names the URL's path at Tempo ID's issuer. Absent for an app's own API.
@@ -1877,17 +1952,53 @@ type StoredTempoId = Omit<BackendSession, 'account' | 'id' | 'method'> & {
   /** Exchanges for new tokens, and rotates on each refresh. Absent without `offline_access`. */
   refreshToken?: string | undefined
   /**
-   * Whether a refresh for an access token that an API refused issued the access token. An API that
-   * refuses it too refuses it for another reason, such as its audience, so its refusal starts no
-   * refresh. Absent after a sign-in or a refresh at expiry.
+   * The origins of the APIs that refused the access token too, once a refresh for a refusal issued
+   * it. Such an API refuses the session's tokens for another reason, such as their audience, so its
+   * refusal starts no refresh. A refresh for another API's refusal keeps the origins. Absent after a
+   * sign-in or a refresh at expiry. `true`, in an entry of an earlier release, names every API.
    */
-  renewed?: true | undefined
+  renewed?: true | readonly string[] | undefined
   /**
    * The tag of the session's entry in the index of its `sid`, which a store without `indexes`
    * keeps elsewhere. A refresh keeps it, and the deletion of the session drops it. Absent without
    * a `sid`, and in an entry of an earlier release.
    */
   tag?: string | undefined
+}
+
+/** An access token of a session that an API refused. */
+type Refusal = {
+  /** The refused access token. */
+  accessToken: string
+  /** The API's origin. Absent for a read that names none. */
+  origin: string | undefined
+}
+
+/** The most API origins that a session's `renewed` holds, so its entry stays small. */
+const renewedLimit = 32
+
+/**
+ * Returns whether `renewed` names the API at `origin`, whose refusal starts no refresh. `false` for
+ * a refusal without an origin.
+ */
+function refuses(
+  renewed: StoredTempoId['renewed'],
+  options: { origin: string | undefined },
+) {
+  if (renewed === true) return true
+  return options.origin !== undefined && !!renewed?.includes(options.origin)
+}
+
+/** Returns the origins of `renewed` with `origin`, if any, as its last one. */
+function renewedBy(
+  renewed: StoredTempoId['renewed'],
+  options: { origin: string | undefined },
+): readonly string[] {
+  const { origin } = options
+  const origins = renewed === true ? [] : (renewed ?? [])
+  return [...origins, ...(origin === undefined ? [] : [origin])].slice(
+    -renewedLimit,
+  )
 }
 
 /** Returns `stored` with `tag`, which only a session with a `sid` keeps. */
