@@ -350,7 +350,8 @@ export function create(
    * Refreshes the session under the store's `lock`, so instances on the store, such as processes on
    * one `Store.file`, send one refresh: the later reads the tokens of the first, and sends none. If
    * the lock rejects before the refresh, such as a folder that refuses the lock file, the refresh
-   * runs without it.
+   * runs without it. On a `local` store, the lock takes `refreshLease`, so each call that waits for
+   * it holds a timer. A Worker ends a request at once that waits for another request without one.
    */
   async function exclusive(id: string, refused?: string) {
     // Without the lock, another process that shares the store can refresh the session meanwhile.
@@ -358,10 +359,14 @@ export function create(
     if (!store.lock) return refresh(id, { alone, refused })
     let started = false
     return await store
-      .lock(refreshKey(id), () => {
-        started = true
-        return refresh(id, { alone: true, refused })
-      })
+      .lock(
+        refreshKey(id),
+        () => {
+          started = true
+          return refresh(id, { alone: true, refused })
+        },
+        store.local ? { lease: refreshLease } : {},
+      )
       .catch((error: unknown) => {
         if (started) throw error
         return refresh(id, { alone, refused })
@@ -1794,6 +1799,14 @@ export declare namespace start {
 
 /** Unpadded URL-safe Base64 for session IDs. */
 const base64url = { pad: false, url: true } as const
+
+/**
+ * How long a refresh holds the lock of a `local` store before a waiting call can take it, in
+ * milliseconds. It outlasts {@link Api.refreshTimeout}, so a waiting call sends the refresh token only
+ * once no answer can arrive, unless a client assertion delays the refresh. It ends within the 30
+ * seconds in which a rotated token returns the same tokens.
+ */
+const refreshLease = Api.refreshTimeout + 2_000
 
 /** Maximum comparisons before a session expiry defers to a later request. */
 const expiryAttempts = 3
