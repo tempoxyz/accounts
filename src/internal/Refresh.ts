@@ -49,9 +49,9 @@ export async function refresh(
     // only the refresh's read of the store sets it, which the refresh's own change yields to.
     // This change commits nothing.
     const signedOut = context.session.change().overtaken
-    // The first read of the store by a new instance, such as in each run of a CLI, starts here under
-    // the lock, so it holds the store's latest session. The rotations then read beside it, and the
-    // refresh reads the session no second time.
+    // A new instance, such as each run of a CLI, reads the store first here under the lock. That
+    // read holds the store's latest session. The rotations then read beside it, and the refresh
+    // reads the session no second time.
     let first: ReturnType<typeof context.session.rotations> | undefined
     await context.session.load({
       locked: true,
