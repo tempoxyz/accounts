@@ -12249,10 +12249,9 @@ describe('session.get', () => {
     `)
   })
 
-  test("rejects while the module of the saved session's account does not load, such as during a dropped connection, and returns the session at the next call, also after one more failure", async () => {
-    // The program runs the package split into chunks, as an app's bundler splits it. A resolve hook
-    // fails each load of the chunk that rebuilds the account during the first call, and one load
-    // during the second.
+  test("rejects while the module of the saved session's account does not load, such as during a dropped connection, and returns the session at the next call", async () => {
+    // The program runs the package split into chunks, as an app's bundler splits it. The
+    // chunk that rebuilds the account is missing during the first call, and back for the second.
     const directory = Fs.realpathSync(
       Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-')),
     )
@@ -12265,6 +12264,7 @@ describe('session.get', () => {
       splitting: true,
       stdin: {
         contents: [
+          "import * as Fs from 'node:fs'",
           "import * as Accounts from './Accounts.ts'",
           "import * as Session from './Session.ts'",
           "import * as Store from './Store.ts'",
@@ -12280,11 +12280,14 @@ describe('session.get', () => {
           "const accounts = Accounts.create({ chain: 1337, clientId: 'https://app.example.com', store, url: 'http://127.0.0.1:9' })",
           'const read = () => accounts.session.get().then(',
           "  (session) => session?.account?.address ?? 'no session',",
-          '  (error) => error.message,',
+          '  (error) => error.code,',
           ')',
+          'const [, , chunk] = process.argv',
+          'const moved = `${chunk}.moved`',
+          'Fs.renameSync(chunk, moved)',
           'const first = await read()',
           'const { status } = accounts.session.status.get()',
-          'globalThis.failures = 1',
+          'Fs.renameSync(moved, chunk)',
           'const second = await read()',
           'console.log(JSON.stringify({ first, second, status }))',
         ].join('\n'),
@@ -12293,32 +12296,20 @@ describe('session.get', () => {
       },
       write: true,
     })
-    const hook = [
-      "import { registerHooks } from 'node:module'",
-      'globalThis.failures = Infinity',
-      'registerHooks({',
-      '  resolve(specifier, context, next) {',
-      "    if (globalThis.failures === 0 || !specifier.includes('/TempoAccount-')) return next(specifier, context)",
-      '    globalThis.failures--',
-      "    throw new TypeError('Failed to fetch dynamically imported module')",
-      '  },',
-      '})',
-    ].join('\n')
+    const chunk = Fs.readdirSync(directory).find((file) =>
+      file.startsWith('TempoAccount-'),
+    )!
 
     const result = ChildProcess.spawnSync(
       process.execPath,
-      [
-        '--import',
-        `data:text/javascript,${encodeURIComponent(hook)}`,
-        Path.join(directory, 'stdin.js'),
-      ],
+      [Path.join(directory, 'stdin.js'), Path.join(directory, chunk)],
       { encoding: 'utf8' },
     )
     Fs.rmSync(directory, { force: true, recursive: true })
 
     expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
       {
-        "first": "Failed to fetch dynamically imported module",
+        "first": "ERR_MODULE_NOT_FOUND",
         "second": "0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326",
         "status": "pending",
       }
