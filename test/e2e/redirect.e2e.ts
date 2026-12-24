@@ -5,6 +5,8 @@
  * in place of a system browser.
  * @module
  */
+import type { Page } from '@playwright/test'
+import { Hint } from 'accounts/hint'
 import { Json } from 'ox'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
@@ -19,6 +21,14 @@ const url = `${Apps.web.url}${Apps.web.paths.redirect}`
 
 /** The URL of the open page. */
 const openUrl = `${Apps.web.url}${Apps.web.paths.open}`
+
+/** Returns whether the browser of `page` holds the session hint for the test app, also on another page. */
+async function hinted(page: Page) {
+  const cookies = await page.context().cookies(Apps.web.url)
+  return Hint.has(
+    cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join('; '),
+  )
+}
 
 test.describe('redirect', () => {
   test('signs in on Tempo ID’s page, returns, and sends OUSD with the access key', async ({
@@ -568,6 +578,75 @@ test.describe('redirect', () => {
       await expect(page.locator('#email')).toHaveText(email)
       await capture('signed in again')
     })
+  })
+
+  test('returns signed in to a page that creates its instance only with the session hint', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await page.evaluate(() => sessionStorage.setItem('tempo-id-test:hint', '1'))
+    await page.reload()
+
+    await test.step('leaves the page of a visitor without the hint', async () => {
+      await page.getByRole('button', { name: 'Continue' }).click()
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(await hinted(page)).toBe(false)
+      await Playwright.start(page, { name: 'Sign in' })
+
+      await page.waitForURL(`${TempoId.url}/**`)
+      await capture('Tempo ID')
+    })
+
+    await test.step('creates the instance at the return, which redeems the code', async () => {
+      await Playwright.signIn(page, { code, email })
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      expect(page.url()).toBe(url)
+      expect(await hinted(page)).toBe(true)
+      await capture('signed in')
+    })
+  })
+
+  test('expires the session hint at the return of a silent sign-in without a Tempo ID session', async ({
+    capture,
+    page,
+  }) => {
+    await page.goto(url)
+    await page.evaluate(() => sessionStorage.setItem('tempo-id-test:hint', '1'))
+    await page.reload()
+    await page.getByRole('button', { name: 'Continue' }).click()
+    const returned = page.waitForRequest(
+      (request) =>
+        request.isNavigationRequest() && request.url().startsWith(`${url}?`),
+    )
+    await Playwright.start(page, { name: 'Sign in silently' })
+    const { cookie } = await (await returned).allHeaders()
+
+    await expect(page.locator('#status')).toHaveText('signedOut')
+    expect(Hint.has(cookie ?? '')).toBe(true)
+    await expect.poll(() => hinted(page)).toBe(false)
+    expect(page.url()).toBe(url)
+    await capture('signed out')
+  })
+
+  test('leaves with the session hint for Tempo ID’s sign-in page with `redirect.login`', async ({
+    capture,
+    page,
+  }) => {
+    await page.goto(url)
+    await page.evaluate(() => sessionStorage.setItem('tempo-id-test:hint', '1'))
+    await page.reload()
+    await page.getByRole('button', { name: 'Continue' }).click()
+    await expect(page.locator('#status')).toHaveText('signedOut')
+    await Playwright.start(page, { name: 'Leave for the sign-in page' })
+
+    await page.waitForURL(`${TempoId.url}/**`)
+    expect(await hinted(page)).toBe(true)
+    await capture('Tempo ID')
   })
 
   test('loads no redirect actions for the app’s error and guest parameters', async ({

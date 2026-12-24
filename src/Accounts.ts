@@ -2504,15 +2504,20 @@ export function create<
   if (enabled && typeof document !== 'undefined')
     void session.preload({ retry: true })
 
+  const cookie = hint?.cookie === true ? undefined : hint?.cookie
+  /** Sets the session hint. Does nothing without `hint`, and outside a page. */
+  const mark = () => {
+    if (hint && typeof document !== 'undefined')
+      document.cookie = Hint.serialize({ cookie })
+  }
+
   // A page reads the hint at startup, before the instance reads IndexedDB, which has no synchronous
   // read. A restore without a session, such as after an expired access key, removes it. An access
   // key that expires in an open page leaves its session in the instance and the store, so the hint
   // stays for a next load that renews it, such as with `reauthorize`.
   if (hint && typeof document !== 'undefined') {
-    const cookie = hint.cookie === true ? Hint.cookie : hint.cookie
     session.status.subscribe((status) => {
-      if (status.status === 'signedIn')
-        document.cookie = Hint.serialize({ cookie })
+      if (status.status === 'signedIn') mark()
       // A restore that finds the access key expired removes it too, as a read that empties the
       // session does, though the store keeps the session for a renewal.
       if (status.status === 'signedOut' && (!session.get() || session.lapsed()))
@@ -2567,6 +2572,7 @@ export function create<
       ended: session.ended,
       exclusive: session.exclusive,
       get: session.get,
+      hint: mark,
       // The stored chain loads beside the stored session, so a restored session reads its chain.
       load: async (options) => {
         const [loaded] = await Promise.all([
@@ -4913,6 +4919,8 @@ export declare namespace create {
        * instance only for a returning visitor. `Hint.has` of `accounts/hint` reads it. A session in
        * IndexedDB has no synchronous read. In a browser, the instance sets the cookie for 30 days at
        * each sign-in or restore, and removes it at each sign-out, and when it reads no saved session.
+       * `redirect.signIn` without `open`, and `redirect.login` on a page, set it as they leave. The
+       * page that Tempo ID returns to then loads the instance, which completes the sign-in.
        * An access key that expires in an open page keeps it, since the store keeps the session for a
        * next load that renews it, such as `session.get` with `reauthorize` or `useSession`. A next
        * load without a renewal empties the session and removes the cookie. The cookie holds only `1`, on the path `/`, and no token.
