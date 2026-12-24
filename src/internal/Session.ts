@@ -799,8 +799,10 @@ export function create(options: create.Options): create.ReturnType {
         ),
         chainLoaded(),
       ])
-      // Only a failed read of the store rejects. A record that the library cannot decode holds no
-      // session, as before any save, and the next read tries again.
+      // A failed load of the account's module says nothing about the record, so it rejects as a
+      // failed read of the store does. A record that the library cannot decode holds no session, as
+      // before any save, and the next read tries again.
+      await writes.storage.load(read?.value)
       const stored = await (async () => {
         if (!read) return 'undecodable' as const
         try {
@@ -3494,11 +3496,12 @@ export function create(options: create.Options): create.ReturnType {
     async stored() {
       if (!writes) return undefined
       // A record that the library cannot decode holds no session, as hydration reads it. Only a
-      // failed read of the store rejects.
+      // failed read of the store, or a failed load of the account's module, rejects.
       const value = await writes.storage.read(name).catch((error: unknown) => {
         if (error instanceof StoreValue.InvalidValueError) return undefined
         throw error
       })
+      await writes.storage.load(value)
       const decoded = await writes.storage.decode(value).catch(() => undefined)
       return decoded?.session
     },
@@ -4927,6 +4930,15 @@ function queue(store: Store, options: queue.Options = {}) {
     async getItem(name: string) {
       const value = (await store.getItem(name)) as Saved | null | undefined
       return await storage.decode(value)
+    },
+    /**
+     * Loads the module that `decode` rebuilds the account of `value` with, and tries once more after
+     * a failure. Rejects when it does not load, such as on a page whose connection dropped, which
+     * `decode` alone cannot tell from an invalid record.
+     */
+    async load(value: Saved | null | undefined) {
+      if (!value?.state?.session?.account) return
+      await import('./TempoAccount.js').catch(() => import('./TempoAccount.js'))
     },
     /** Reads the saved value, without a decode. */
     async read(name: string) {

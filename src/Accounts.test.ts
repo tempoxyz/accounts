@@ -12249,6 +12249,82 @@ describe('session.get', () => {
     `)
   })
 
+  test("rejects while the module of the saved session's account does not load, such as during a dropped connection, and returns the session at the next call, also after one more failure", async () => {
+    // The program runs the package split into chunks, as an app's bundler splits it. A resolve hook
+    // fails each load of the chunk that rebuilds the account during the first call, and one load
+    // during the second.
+    const directory = Fs.realpathSync(
+      Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      outdir: directory,
+      platform: 'node',
+      splitting: true,
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "const address = '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326'",
+          'const store = Store.memory()',
+          'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\', {',
+          '  state: { session: {',
+          "    ...Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, user: { email: 'user@example.com', id: 'user_1' } }),",
+          "    account: { address, keys: [{ address, type: 'webAuthn' }], owner: 'webAuthn', realm: { id: 'default', name: 'Tempo' } },",
+          '  } },',
+          '  version: 0,',
+          '})',
+          "const accounts = Accounts.create({ chain: 1337, clientId: 'https://app.example.com', store, url: 'http://127.0.0.1:9' })",
+          'const read = () => accounts.session.get().then(',
+          "  (session) => session?.account?.address ?? 'no session',",
+          '  (error) => error.message,',
+          ')',
+          'const first = await read()',
+          'const { status } = accounts.session.status.get()',
+          'globalThis.failures = 1',
+          'const second = await read()',
+          'console.log(JSON.stringify({ first, second, status }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: true,
+    })
+    const hook = [
+      "import { registerHooks } from 'node:module'",
+      'globalThis.failures = Infinity',
+      'registerHooks({',
+      '  resolve(specifier, context, next) {',
+      "    if (globalThis.failures === 0 || !specifier.includes('/TempoAccount-')) return next(specifier, context)",
+      '    globalThis.failures--',
+      "    throw new TypeError('Failed to fetch dynamically imported module')",
+      '  },',
+      '})',
+    ].join('\n')
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      [
+        '--import',
+        `data:text/javascript,${encodeURIComponent(hook)}`,
+        Path.join(directory, 'stdin.js'),
+      ],
+      { encoding: 'utf8' },
+    )
+    Fs.rmSync(directory, { force: true, recursive: true })
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "first": "Failed to fetch dynamically imported module",
+        "second": "0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326",
+        "status": "pending",
+      }
+    `)
+  }, 20_000)
+
   test('returns no session, and sets the status `signedOut`, for a stored entry without valid JSON, which the next save replaces', async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'

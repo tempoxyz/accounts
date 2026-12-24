@@ -1605,6 +1605,9 @@ export type Accounts<
        *   as a device's secure store while the device is locked, before any change sets a session.
        *   The status stays `pending`, and the next call reads the store again. A saved record that
        *   holds no valid session, or a stored entry without valid JSON, returns `undefined`.
+       * @throws {Error} The import's error, when the page cannot load the module that rebuilds the
+       *   saved session's account, such as while its connection drops. The status stays `pending`.
+       *   A browser can keep the failure until the page loads again, which restores the session.
        *
        * @example
        * ```ts
