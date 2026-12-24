@@ -15916,6 +15916,43 @@ describe('signOut', () => {
       user: { email: 'user@example.com', id: 'user_1' },
     })
 
+  test('revokes no rotated token when the rotations name a successor whose own rotation is pending', async () => {
+    const store = Store.memory()
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch(input, init) {
+        const token = new URLSearchParams(String(init?.body)).get('token')
+        requests.push(`${new URL(String(input)).pathname} ${token}`)
+        return Promise.resolve(new Response(null, { status: 200 }))
+      },
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({ ...session(), refreshToken: 'refresh-token' }),
+      },
+      version: 0,
+    })
+    const digest = (token: string) =>
+      Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
+    // Another tab refreshed twice, and its second refresh received no answer.
+    await store.setItem(`${name}:rotated`, [
+      { at: 1, from: digest('refresh-token'), to: 'refresh-token-1' },
+      { at: 2, from: digest('refresh-token-1') },
+    ])
+    await accounts.session.get()
+
+    await accounts.signOut()
+
+    expect(requests).toMatchInlineSnapshot(`[]`)
+    expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+      `"signedOut"`,
+    )
+  })
+
   test("reads the saved session once before the revocation, in a sign-out of a new instance, as a CLI's logout runs", async () => {
     const memory = Store.memory()
     await create(memory).test.commit(

@@ -3741,16 +3741,11 @@ export function create(options: create.Options): create.ReturnType {
         emptied.then(async (failed) => ({ failed, stored: await read() })),
         unanswered.read(),
         revoked.read(),
-        unsaved ||
-        deferredSuccessors.size > 0 ||
-        before?.refreshToken ||
-        local?.refreshToken
-          ? rotations.read({
-              onError: (error) => {
-                deferredReadError ??= error
-              },
-            })
-          : undefined,
+        rotations.read({
+          onError: (error) => {
+            deferredReadError ??= error
+          },
+        }),
       ])
       // After a failed write, another context without a shared channel, such as another process, can
       // have rotated the instance's token and signed out. A revocation of a rotated token counts as a
@@ -3841,7 +3836,15 @@ export function create(options: create.Options): create.ReturnType {
         // and its empty write, which erases them. The refresh records its rotation under the lock, so
         // the sign-out revokes the token that replaced the one it read.
         const live = rotations.successor(entries, ended.refreshToken)
-        if (live === undefined || live === ended.refreshToken) return ended
+        // A later rotation that is pending or ended leaves the latest token unknown. The sign-out then
+        // revokes none, since a revocation of the rotated token counts as a reuse.
+        if (live === undefined)
+          return entries.some(
+            (entry) => entry.from === digest(ended.refreshToken!) && entry.to,
+          )
+            ? undefined
+            : ended
+        if (live === ended.refreshToken) return ended
         if (revoked.has(digests, { refreshToken: live })) return undefined
         return { ...ended, refreshToken: live }
       })()
