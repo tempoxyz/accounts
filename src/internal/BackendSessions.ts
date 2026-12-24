@@ -366,6 +366,8 @@ export function create(
           // A slow client assertion can outlast the lease, so the refresh renews it while it runs.
           const timer =
             renew && setInterval(() => renew(refreshLease), refreshLease / 3)
+          // The timer keeps no process alive. Browser types give a number, which holds no `unref`.
+          ;(timer as { unref?: () => void } | undefined)?.unref?.()
           try {
             return await refresh(id, { alone: true, refused })
           } finally {
