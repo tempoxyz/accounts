@@ -164,8 +164,9 @@ export function react(options: react.Options = {}) {
          * passkey-owned account restores without an access key, with no prompt. After an
          * `accounts.signOut` without `everywhere`, in this
          * tab or another, it authorizes nothing until the next sign-in, and a component that mounts
-         * then keeps the status `signedOut`. After one with `everywhere`, it authorizes nothing until the logout's
-         * answer. After a reload during that logout, it authorizes nothing until the next sign-in.
+         * then keeps the status `signedOut`. After one with `everywhere`, it authorizes nothing and
+         * keeps `signedOut` until the logout's answer. After a reload during that logout, it
+         * authorizes nothing until the next sign-in.
          * Every component's first render shares one restore. A failed restore,
          * even one that rejects without a reason, throws to the nearest error boundary. The status shows
          * the saved session, or `signedOut` without one. On a server render, the

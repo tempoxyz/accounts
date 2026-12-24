@@ -11728,6 +11728,74 @@ describe('session.get', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('keeps the status `signedOut`, with no `pending`, at `reauthorize` during the logout of a sign-out with `everywhere`, in each instance on the store', async () => {
+    let respond = () => {}
+    const requested = new Promise<void>((resolve) => {
+      respond = resolve
+    })
+    let release = () => {}
+    const server = Http.createServer((request, response) => {
+      // The logout holds its answer until every read settled, as on a slow network.
+      if (request.url !== '/v1/auth/logout') {
+        response.end()
+        return
+      }
+      release = () => response.end('{}')
+      respond()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const store = Store.memory()
+    await store.setItem(`tempo-id:session:["${url}","client_test",42431]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const create = () =>
+      Accounts.create({ chain: 42431, clientId: 'client_test', store, url })
+    const instances = { other: create(), own: create() }
+    const statuses: Record<string, string[]> = { other: [], own: [] }
+    for (const [name, accounts] of Object.entries(instances)) {
+      await accounts.session.get()
+      accounts.session.status.subscribe((status) =>
+        statuses[name]!.push(status.status),
+      )
+    }
+    const authorized: string[] = []
+
+    const signedOut = instances.own.signOut({ everywhere: true })
+    await requested
+    // A signed-out screen that mounts now reads the session again, as `useSession` does.
+    for (const [name, accounts] of Object.entries(instances))
+      await accounts.session.get({
+        reauthorize: () => {
+          authorized.push(name)
+          return Promise.resolve(undefined)
+        },
+      })
+    release()
+    await signedOut
+    server.close()
+
+    expect(authorized).toMatchInlineSnapshot(`[]`)
+    expect(statuses).toMatchInlineSnapshot(`
+      {
+        "other": [
+          "signedOut",
+        ],
+        "own": [
+          "signedOut",
+        ],
+      }
+    `)
+  })
+
   test('returns the session of another instance on the store that authorizes, at `reauthorize` where no authorization runs', async () => {
     const name = 'tempo-id:session:["http://127.0.0.1:9","cli:mercator",4217]'
     const store = Store.memory()
