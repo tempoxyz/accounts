@@ -109,8 +109,11 @@ export function plugin(): Mpp {
           session: (parameters) => {
             // A manager created with a session pays with that session alone, as the loaded plugin's
             // does. A sign-out or another session since its creation ends it. Each sign-in generates
-            // a new access key, so another access key at its first request means `switchChain`.
-            const held = overrides?.session ? undefined : context.session.get()
+            // a new access key, so another access key at its first request means `switchChain`. An
+            // expired session pays nothing, so the loaded plugin's manager reads the store instead.
+            const held = overrides?.session
+              ? undefined
+              : PaymentSession.live(context)
             const keyId = held?.accessKey?.keyAuthorization.keyId
             const started = ends
             return SessionManager.deferred(async () => {

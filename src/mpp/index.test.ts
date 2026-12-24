@@ -1548,6 +1548,59 @@ describe('mpp', () => {
     `)
   })
 
+  test.each(['default', 'explicit'] as const)(
+    'pays in a session manager of the %s payer with the session that another instance on the store signs in, once the access key of this instance expired',
+    async (plugin) => {
+      const memory = Store.memory()
+      let reads = 0
+      // Processes share the store, as they share `Store.redis`, without messages between them.
+      const store = Store.from({
+        getItem: (key) => {
+          if (key === name) reads += 1
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      })
+      await memory.setItem(name, {
+        state: { session: session({ expiry: 2 }) },
+        version: 0,
+      })
+      const accounts =
+        plugin === 'explicit'
+          ? instance({ store })
+          : DefaultAccounts.create({
+              chain: 42431,
+              clientId: 'https://app.example.com',
+              store,
+              url: 'http://127.0.0.1:9',
+            })
+      const held = (await accounts.session.get())!
+      await expect
+        .poll(() => Session.expired(held), { timeout: 5_000 })
+        .toBe(true)
+
+      // Another process signs in, which writes its session to the store.
+      await memory.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      reads = 0
+      // Nothing listens at the URL, so a request that the manager sends rejects with a network error.
+      const error = await (async () =>
+        accounts.mpp.session().fetch('http://127.0.0.1:9/content'))().catch(
+        (error: unknown) => error,
+      )
+
+      expect({ error, reads }).toMatchInlineSnapshot(`
+        {
+          "error": [TypeError: fetch failed],
+          "reads": 1,
+        }
+      `)
+    },
+  )
+
   test('refuses the first request of a session manager created before the restore with Accounts.SignedOutError once another instance on the store signs out', async () => {
     const store = Store.memory()
     await store.setItem(name, {

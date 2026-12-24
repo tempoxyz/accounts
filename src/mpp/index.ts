@@ -1756,14 +1756,14 @@ export function mpp(options: mpp.Options = {}) {
             if (overrides.session) return expiring({ overrides, parameters })
             if (overrides.account) throw new SubscriptionOnlyError()
             const maxDeposit = overrides.maxDeposit ?? options.maxDeposit
-            if (context.session.get())
+            if (PaymentSession.live(context))
               return guarded({ maxDeposit, overrides, parameters })
-            // The instance reads its stored session only at `load`, such as after a restart, so the
-            // manager loads it at its first request, as `fetch` does.
+            // The instance reads its stored session only at `load`, such as after a restart or once
+            // its access key expired, so the manager loads it at its first request, as `fetch` does.
             return SessionManager.deferred(async (waiting) => {
-              // A session in memory before the load, such as after a read of the session since the
-              // manager's creation, returns without a store read, so the first request reads it.
-              const loaded = !context.session.get()
+              // A live session in memory before the load, such as after a read of the session since
+              // the manager's creation, returns without a store read, so the first request reads it.
+              const loaded = !PaymentSession.live(context)
               await load()
               // Only a call that waits on the load skips its store read. After the aborts of all
               // waiting calls, a later request reads the store.
@@ -2482,7 +2482,8 @@ export declare namespace mpp {
      * channel. The manager holds the channel in memory, so close it before it is discarded.
      * `parameters` takes the options of mppx's `tempo.session.manager` but the account and the
      * client, such as `maxDeposit`. If the instance holds no session yet, such as after a reload or
-     * a restart, the manager loads the stored session at its first request, as `fetch` does.
+     * a restart, or an expired one, the manager loads the stored session at its first request, as
+     * `fetch` does.
      *
      * Once the instance's session ends, such as at a sign-out, names another user or Tempo Account,
      * or the manager's access key expires, each request, stream, and top-up of a manager of the
