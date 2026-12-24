@@ -538,10 +538,20 @@ function tooLarge() {
   })
 }
 
+/** Returns whether `text` is valid JSON. */
+function parses(text: string) {
+  try {
+    JSON.parse(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Returns the handler of the Tempo API mode, which forwards each request of at most `maxBodySize`
  * bytes with the API key. A redirect of the Tempo API receives no request, and the route answers
- * it with 503.
+ * it with 503. A response without JSON, such as the error page of a gateway, also becomes a 503.
  */
 function tempoApi(options: create.Options.TempoApi): Handler.Handler {
   const { apiKey, apiUrl = 'https://api.tempo.xyz', chainId } = options
@@ -589,13 +599,29 @@ function tempoApi(options: create.Options.TempoApi): Handler.Handler {
         })
       }
       const retryAfter = response.headers.get('retry-after')
+      // Viem's transport waits this long before it sends a refused request again.
+      const headers = retryAfter ? { 'retry-after': retryAfter } : undefined
+      // The API answers in JSON, so any other body can be the error page of a gateway in front of an
+      // unreachable API. A body that only lacks the content type of JSON still relays, as does a 204,
+      // which has no body.
+      const relayed =
+        response.status === 204 ||
+        /\bjson\b/i.test(response.headers.get('content-type') ?? '')
+          ? response.body
+          : await response.text().then(
+              (text) => (parses(text) ? text : undefined),
+              () => undefined,
+            )
+      if (relayed === undefined)
+        return failure({
+          headers,
+          message: `Sponsor unavailable: the API at \`apiUrl\` answered ${response.status} with no JSON. Retry later, or set \`apiUrl\` to the URL that serves the API itself.`,
+          reason: 'temporarily_unavailable',
+          status: 503,
+        })
       // A Node `fetch` decodes a compressed body, so the response forwards none of its encoding.
-      return new Response(response.body, {
-        headers: {
-          'content-type': 'application/json',
-          // Viem's transport waits this long before it sends a refused request again.
-          ...(retryAfter ? { 'retry-after': retryAfter } : {}),
-        },
+      return new Response(relayed, {
+        headers: { 'content-type': 'application/json', ...headers },
         status: response.status,
       })
     },

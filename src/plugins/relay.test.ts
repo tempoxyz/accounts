@@ -231,6 +231,61 @@ describe('relay', () => {
     `)
   })
 
+  test('returns 503 with temporarily_unavailable for the error page of a gateway in front of the Tempo API, so Viem shows the fault in place of a parser error', async () => {
+    const accounts = await forwarding((_, response) =>
+      response
+        .writeHead(502, { 'content-type': 'text/html', 'retry-after': '1' })
+        .end('<html><title>502 Bad Gateway</title></html>'),
+    )
+    const client = createClient({
+      transport: http('https://app.example/api/relay', {
+        fetchFn: (input, init) =>
+          accounts.relay.fetch(new Request(input, init)),
+        retryCount: 0,
+      }),
+    })
+
+    const details = await client
+      .request({ method: 'eth_fillTransaction', params: [{}] } as never)
+      .catch((error: { details?: string }) => error.details)
+    const response = await accounts.relay.fetch(request())
+
+    expect(details).toMatchInlineSnapshot(
+      `"Sponsor unavailable: the API at \`apiUrl\` answered 502 with no JSON. Retry later, or set \`apiUrl\` to the URL that serves the API itself."`,
+    )
+    expect(response.headers.get('retry-after')).toMatchInlineSnapshot(`"1"`)
+    expect(await summary(response)).toMatchInlineSnapshot(`
+      {
+        "message": "Sponsor unavailable: the API at \`apiUrl\` answered 502 with no JSON. Retry later, or set \`apiUrl\` to the URL that serves the API itself.",
+        "reason": "temporarily_unavailable",
+        "status": 503,
+      }
+    `)
+  })
+
+  test('forwards a JSON response of the Tempo API without a content type, and a 204', async () => {
+    const bodies = ['{"id":1,"jsonrpc":"2.0","result":"0x1"}', undefined]
+    const accounts = await forwarding((_, response) => {
+      const body = bodies.shift()
+      response.writeHead(body ? 200 : 204).end(body)
+    })
+
+    const first = await accounts.relay.fetch(request())
+    const second = await accounts.relay.fetch(request())
+
+    expect(first.headers.get('content-type')).toMatchInlineSnapshot(
+      `"application/json"`,
+    )
+    expect(await first.json()).toMatchInlineSnapshot(`
+      {
+        "id": 1,
+        "jsonrpc": "2.0",
+        "result": "0x1",
+      }
+    `)
+    expect(second.status).toMatchInlineSnapshot(`204`)
+  })
+
   test('passes the instance through when extending the default viem plugin, so a payment above the access key limit is sent with `device`', async () => {
     const root = Account.fromSecp256k1(generatePrivateKey())
     const privateKey = generatePrivateKey()
@@ -1564,6 +1619,29 @@ function rpc(token: string, method: string, parameter: unknown) {
       'content-type': 'application/json',
     },
     method: 'POST',
+  })
+}
+
+/** Returns an instance whose relay route forwards each request, unverified, to a Tempo API that `listener` serves. */
+async function forwarding(listener: Http.RequestListener) {
+  const server = Http.createServer(listener)
+  await new Promise<void>((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve()),
+  )
+  onTestFinished(
+    () => new Promise<void>((resolve) => server.close(() => resolve())),
+  )
+  return Accounts.create({
+    chain: 'testnet',
+    clientId: 'https://app.example',
+    plugins: [
+      relay({
+        apiKey: 'test',
+        apiUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        verify: false,
+      }),
+    ],
+    url,
   })
 }
 
