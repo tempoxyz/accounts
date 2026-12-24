@@ -16083,6 +16083,101 @@ describe('signOut', () => {
     `)
   })
 
+  test('sends the revocation again at the next sign-out, after Ctrl+C ends a process during the first', async () => {
+    const directory = await Fs.promises.mkdtemp(
+      Path.join(Os.tmpdir(), 'accounts-'),
+    )
+    const path = Path.join(directory, 'store.json')
+    const revoked: (string | null)[] = []
+    // The server leaves the first revocation without an answer, as a connection that stalls does.
+    const server = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const body = new URLSearchParams(Buffer.concat(chunks).toString())
+        revoked.push(body.get('token'))
+        if (revoked.length > 1) response.end()
+      })
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const name = `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`
+    const store = Store.file(path)
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Store from './Store.ts'",
+          'const accounts = Accounts.create({',
+          '  chain: 42431,',
+          "  clientId: 'cli:acme-example',",
+          `  store: Store.file(${JSON.stringify(path)}),`,
+          `  url: ${JSON.stringify(url)},`,
+          '})',
+          'await accounts.signOut()',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const child = ChildProcess.spawn(process.execPath, ['--input-type=module'])
+    const closed = new Promise<NodeJS.Signals | null>((resolve) =>
+      child.on('close', (_, signal) => resolve(signal)),
+    )
+    child.stdin.end(output.outputFiles[0]!.text)
+    await expect
+      .poll(() => store.getItem(`${name}:unanswered`), { timeout: 10_000 })
+      .toEqual(['refresh-token'])
+    await expect.poll(() => revoked.length, { timeout: 10_000 }).toBe(1)
+    child.kill('SIGINT')
+    const signal = await closed
+    // The lock file of the ended process counts as stale once it is older than 10 seconds.
+    const past = new Date(Date.now() - 60_000)
+    for (const file of await Fs.promises.readdir(directory))
+      if (file.endsWith('.lock'))
+        await Fs.promises.utimes(Path.join(directory, file), past, past)
+    await Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      store,
+      url,
+    }).signOut()
+    const unanswered = await store.getItem(`${name}:unanswered`)
+    server.closeAllConnections()
+    server.close()
+    await Fs.promises.rm(directory, { force: true, recursive: true })
+
+    expect({ revoked, signal, unanswered }).toMatchInlineSnapshot(`
+      {
+        "revoked": [
+          "refresh-token",
+          "refresh-token",
+        ],
+        "signal": "SIGINT",
+        "unanswered": undefined,
+      }
+    `)
+  }, 30_000)
+
   test('sends the revocation of a saved session again at the next sign-out, when the store refuses the unanswered entry', async () => {
     const memory = Store.memory()
     // The store refuses only the unanswered entry, such as at a full quota.
