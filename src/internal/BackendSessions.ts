@@ -361,9 +361,16 @@ export function create(
     return await store
       .lock(
         refreshKey(id),
-        () => {
+        async (_check, renew) => {
           started = true
-          return refresh(id, { alone: true, refused })
+          // A slow client assertion can outlast the lease, so the refresh renews it while it runs.
+          const timer =
+            renew && setInterval(() => renew(refreshLease), refreshLease / 3)
+          try {
+            return await refresh(id, { alone: true, refused })
+          } finally {
+            clearInterval(timer)
+          }
         },
         store.local ? { lease: refreshLease } : {},
       )
@@ -1801,12 +1808,11 @@ export declare namespace start {
 const base64url = { pad: false, url: true } as const
 
 /**
- * How long a refresh holds the lock of a `local` store before a waiting call can take it, in
- * milliseconds. It outlasts {@link Api.refreshTimeout}, so a waiting call sends the refresh token only
- * once no answer can arrive, unless a client assertion delays the refresh. It ends within the 30
- * seconds in which a rotated token returns the same tokens.
+ * How long the lock of a `local` store outlasts a refresh that ended without a release, in
+ * milliseconds. A refresh that runs renews it each third. It ends within the 30 seconds in which a
+ * rotated token returns the same tokens.
  */
-const refreshLease = Api.refreshTimeout + 2_000
+const refreshLease = 27_000
 
 /** Maximum comparisons before a session expiry defers to a later request. */
 const expiryAttempts = 3

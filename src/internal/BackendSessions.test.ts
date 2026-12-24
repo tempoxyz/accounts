@@ -1439,6 +1439,52 @@ describe('BackendSessions.create', () => {
     `)
   }, 60_000)
 
+  test('keeps the refresh lock of one Store.memory while a client assertion outlasts its lease, so a waiting instance sends no refresh', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    const signed: string[] = []
+    const store = Store.memory()
+    const instance = (name: string, delay: number) =>
+      BackendSessions.create(
+        Accounts.create({
+          async clientAssertion() {
+            signed.push(name)
+            await new Promise((resolve) => setTimeout(resolve, delay))
+            return 'assertion'
+          },
+          clientId: 'app',
+          url: issuer.auth.url,
+        }).config,
+        { store },
+      )
+    const [slow, waiting] = [instance('slow', 30_000), instance('waiting', 0)]
+    const { id } = await expired(slow)
+
+    const reading = slow.get({ id })
+    await expect.poll(() => signed.length).toBe(1)
+    const sessions = await Promise.all([reading, waiting.get({ id })])
+
+    expect({
+      accessTokens: sessions.map(
+        (session) => session && 'accessToken' in session && session.accessToken,
+      ),
+      sent: issuer.sent,
+      signed,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessTokens": [
+          "access-token-2",
+          "access-token-2",
+        ],
+        "sent": [
+          "refresh-token",
+        ],
+        "signed": [
+          "slow",
+        ],
+      }
+    `)
+  }, 60_000)
+
   test('refreshes a session that replaced another during an unanswered refresh, once its access token expired', async () => {
     const issuer = await rotating({ unanswered: ['503'] })
     const store = Store.memory()
