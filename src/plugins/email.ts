@@ -149,7 +149,7 @@ export function email(options: email.Options = {}) {
          * Emails a sign-in code to `email`. The response is the same for every address, so it
          * reveals no account. Tempo ID emails the code after its response, so the call does not
          * report a failed send. The call returns without waiting for the store reads or the
-         * module that `signIn` needs.
+         * modules that `signIn` needs, such as the module of a new user's passkey prompt.
          *
          * @throws {Accounts.RequestError} When Tempo ID refuses the request, with one of these
          *   `reason` values, which
@@ -186,6 +186,10 @@ export function email(options: email.Options = {}) {
           // Only signIn needs these preloads. It joins pending reads and retries failed loads,
           // so the form can accept the code as soon as the request succeeds.
           void import('../actions/email.js').catch(() => undefined)
+          // The passkey prompt of a new user, and of a passkey's account, follows the code, so its
+          // module loads while the user reads the email, and not between the code and the prompt.
+          void import('../actions/passkey.js').catch(() => undefined)
+          void import('../internal/WebAuthn.js').catch(() => undefined)
           void context.chain.load().catch(() => undefined)
           void loadUnlisted()
           return sent
@@ -311,7 +315,7 @@ export function email(options: email.Options = {}) {
          *   creates the passkey and the account, with no new code. Pass it the sign-in's
          *   `challenge`. It runs the `createFn` of the `passkey` plugin.
          *   - `server_error` with status 0: The creation or proof ceremony failed, such as when the
-         *     user dismisses the prompt.
+         *     user dismisses the prompt, or the module that runs it did not load.
          *   - `passkey_limit`, `passkey_not_permitted`, `webauthn_rejected`: Tempo ID refused the
          *     registration, as for `passkey.register`.
          *   - `session_changed`: The registration signed in another user than the code's.

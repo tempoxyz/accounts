@@ -205,19 +205,28 @@ export async function signIn<
     return { ...next, options: next.options }
   })()
   if (creation && prepared.accessKey && options.accessKey) {
-    // Only a new user registers here, so the email plugin's bundle loads the passkey actions on demand.
-    const { register } = await import('./passkey.js')
-    const registered = await register(auth, {
-      accessKey: { ...options.accessKey, account: prepared.accessKey.signer },
-      challenge: options.challenge,
-      createFn,
-      getFn,
-      organization: options.organization,
-      registration: RegistrationOptions.bind(
-        RegistrationOptions.from(creation, { requestedAt }),
-      ),
-    }).catch((error: unknown) =>
-      // A dismissed or failed ceremony leaves the new user signed in without an account.
+    const accessKey = {
+      ...options.accessKey,
+      account: prepared.accessKey.signer,
+    }
+    const registration = RegistrationOptions.bind(
+      RegistrationOptions.from(creation, { requestedAt }),
+    )
+    // Only a new user registers here, so a page's bundle loads the passkey actions on demand, and
+    // `email.sendCode` loads them ahead. The code is spent, so a failed load also rejects with
+    // `signedIn`.
+    const registered = await (async () => {
+      const { register } = await import('./passkey.js')
+      return await register(auth, {
+        accessKey,
+        challenge: options.challenge,
+        createFn,
+        getFn,
+        organization: options.organization,
+        registration,
+      })
+    })().catch((error: unknown) =>
+      // A failed load or ceremony leaves the new user signed in without an account.
       Api.signedIn(error, {
         message:
           'Passkey account registration failed after the sign-in, such as a dismissed prompt. The user is signed in without an account, so register a passkey with `accessKey`, which needs no new code.',
