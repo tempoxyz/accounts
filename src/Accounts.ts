@@ -1553,9 +1553,9 @@ export type Accounts<
        *
        * With `reauthorize`, a call that finds no session, or an expired one, authorizes the
        * browser's Tempo ID session, as `authorize` does, unless a sign-out without `everywhere`
-       * followed the last sign-in, since the Tempo ID session stays. A `signedOut` status then
-       * stays `signedOut` through the call. An authorization that runs already returns its session
-       * first, so the call sends no second one. Overlapping calls with `reauthorize: true` share
+       * followed the last sign-in, since the Tempo ID session stays, or the logout of one with
+       * `everywhere` runs. A `signedOut` status then stays `signedOut` through the call. An
+       * authorization that runs already returns its session first, so the call sends no second one. Overlapping calls with `reauthorize: true` share
        * one call, so they send one authorization, and each returns its session. A call with an
        * object or a function runs its own authorization. `true` uses the instance's `accessKey`.
        * An object passes the parameters of `authorize`, and a function runs as the authorization.
@@ -4338,13 +4338,10 @@ export function create<
                 ? () => session.delegate(reauthorize)
                 : authorizeWith(false)
 
-            // A sign-out without `everywhere`, in this instance or in another tab, stops the
-            // authorization, so a signed-out instance holds no authorization, and its status stays
-            // `signedOut`. The check reads no store.
-            if (
-              session.actor !== undefined &&
-              InternalSession.machines.declined(session.actor.getSnapshot())
-            ) {
+            // A sign-out without `everywhere`, or one with it until its logout ends, stops the
+            // authorization, in this instance or in another tab. A signed-out instance then holds no
+            // authorization, and its status stays `signedOut`.
+            if (await session.declined()) {
               await restore()
               return await context.session.load()
             }

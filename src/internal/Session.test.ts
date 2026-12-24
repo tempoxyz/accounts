@@ -1008,6 +1008,56 @@ describe('machines.session', () => {
       `)
     })
 
+    test('declines an authorization while a sign-out with `everywhere` of the instance runs, and no more once it finishes', () => {
+      const actor = createActor(machines.session).start()
+
+      actor.send({ session: renewed, signIn: true, type: 'set' })
+      actor.send({ everywhere: true, type: 'signOut.start' })
+      const started = machines.declined(actor.getSnapshot())
+      actor.send({ type: 'signOut' })
+      const running = machines.declined(actor.getSnapshot())
+      actor.send({ everywhere: true, type: 'signOut.finish' })
+      const finished = machines.declined(actor.getSnapshot())
+
+      expect({ finished, running, started }).toMatchInlineSnapshot(`
+        {
+          "finished": false,
+          "running": true,
+          "started": false,
+        }
+      `)
+    })
+
+    test("departs while another tab's logout that signed the instance out runs, until its end, its refusal, or a sign-in here", () => {
+      const start = () => {
+        const actor = createActor(machines.session).start()
+        actor.send({ session: renewed, signIn: true, type: 'adopt' })
+        actor.send({ type: 'logout.remote' })
+        actor.send({ marked: false, type: 'signOut.remote' })
+        return actor
+      }
+      const [ended, refused, signedIn] = [start(), start(), start()]
+
+      const running = machines.departing(ended.getSnapshot())
+      ended.send({ type: 'logout.remote_end' })
+      refused.send({ type: 'logout.remote_refuse' })
+      signedIn.send({ session: renewed, signIn: true, type: 'set' })
+
+      expect({
+        ended: machines.departing(ended.getSnapshot()),
+        refused: machines.departing(refused.getSnapshot()),
+        running,
+        signedIn: machines.departing(signedIn.getSnapshot()),
+      }).toMatchInlineSnapshot(`
+        {
+          "ended": false,
+          "refused": false,
+          "running": true,
+          "signedIn": false,
+        }
+      `)
+    })
+
     test('requests a write at each change and at save, with the session of that change, and none at hydrate or load', () => {
       const saved: (string | undefined)[] = []
       const actor = createActor(

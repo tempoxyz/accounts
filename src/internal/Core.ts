@@ -507,9 +507,9 @@ export declare namespace getSession {
 
   type Options = Parameters & {
     /**
-     * Returns whether the instance is `signedOut` after a sign-out without `everywhere`, in this
-     * instance or in another tab, so the call skips the authorization, and its status stays
-     * `signedOut`. Absent, every call with `reauthorize` holds the status.
+     * Returns whether the instance is `signedOut` after a sign-out without `everywhere`, or during
+     * the logout of one with it, in this instance or in another tab, so the call skips the
+     * authorization, and its status stays `signedOut`. Absent, every call with `reauthorize` holds the status.
      */
     declined?: (() => boolean) | undefined
     /**
