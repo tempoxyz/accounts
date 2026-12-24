@@ -4,6 +4,7 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
+import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -1397,6 +1398,93 @@ describe('BackendSessions.create', () => {
     `)
   })
 
+  test("returns the refreshed session to each Worker request that waits for another request's refresh on one Store.memory", async () => {
+    const worker = await refreshing()
+    let settled = 0
+
+    const first = worker.read()
+    await worker.received
+    const waiting = Array.from({ length: 2 }, () =>
+      worker.read().finally(() => (settled += 1)),
+    )
+    // The runtime ends a request that waits without a timer at once. The bound ends the poll of
+    // requests that still wait, which the answer then settles.
+    await expect
+      .poll(() => settled, { timeout: 1_000 })
+      .toBe(2)
+      .catch(() => undefined)
+    worker.answer()
+    const reads = await Promise.all([first, ...waiting])
+
+    expect({ reads, sent: worker.sent }).toMatchInlineSnapshot(`
+      {
+        "reads": [
+          {
+            "body": "access-token-2",
+            "status": 200,
+          },
+          {
+            "body": "access-token-2",
+            "status": 200,
+          },
+          {
+            "body": "access-token-2",
+            "status": 200,
+          },
+        ],
+        "sent": [
+          "refresh-token",
+        ],
+      }
+    `)
+  }, 60_000)
+
+  test('keeps the refresh lock of one Store.memory while a client assertion outlasts its lease, so a waiting instance sends no refresh', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    const signed: string[] = []
+    const store = Store.memory()
+    const instance = (name: string, delay: number) =>
+      BackendSessions.create(
+        Accounts.create({
+          async clientAssertion() {
+            signed.push(name)
+            await new Promise((resolve) => setTimeout(resolve, delay))
+            return 'assertion'
+          },
+          clientId: 'app',
+          url: issuer.auth.url,
+        }).config,
+        { store },
+      )
+    const [slow, waiting] = [instance('slow', 30_000), instance('waiting', 0)]
+    const { id } = await expired(slow)
+
+    const reading = slow.get({ id })
+    await expect.poll(() => signed.length).toBe(1)
+    const sessions = await Promise.all([reading, waiting.get({ id })])
+
+    expect({
+      accessTokens: sessions.map(
+        (session) => session && 'accessToken' in session && session.accessToken,
+      ),
+      sent: issuer.sent,
+      signed,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessTokens": [
+          "access-token-2",
+          "access-token-2",
+        ],
+        "sent": [
+          "refresh-token",
+        ],
+        "signed": [
+          "slow",
+        ],
+      }
+    `)
+  }, 60_000)
+
   test('refreshes a session that replaced another during an unanswered refresh, once its access token expired', async () => {
     const issuer = await rotating({ unanswered: ['503'] })
     const store = Store.memory()
@@ -1590,6 +1678,108 @@ function replica(store: Store.Store) {
     url: 'http://127.0.0.1:9',
   })
   return BackendSessions.create(accounts.config, { shared: true, store })
+}
+
+/**
+ * Runs a Worker that reads one expired session, with an instance for each request on one
+ * `Store.memory`, against a token endpoint that holds its first answer until `answer`. `received`
+ * resolves once the endpoint receives the first refresh.
+ */
+async function refreshing() {
+  const answered = Promise.withResolvers<void>()
+  const received = Promise.withResolvers<void>()
+  const sent: string[] = []
+  const server = Http.createServer((request, response) => {
+    void Consumers.text(request).then(async (body) => {
+      sent.push(String(new URLSearchParams(body).get('refresh_token')))
+      received.resolve()
+      if (sent.length === 1) await answered.promise
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token-2',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-2',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections()
+        server.close(() => resolve())
+      }),
+  )
+  const { port } = server.address() as AddressInfo
+  const output = await Esbuild.build({
+    bundle: true,
+    conditions: ['workerd', 'worker', 'browser'],
+    external: ['cloudflare:workers'],
+    format: 'esm',
+    logLevel: 'silent',
+    platform: 'browser',
+    stdin: {
+      contents: `
+        import * as Accounts from '../Accounts.ts'
+        import * as Store from '../Store.ts'
+        import { backend } from '../plugins/backend.ts'
+        const id = 'a'.repeat(43)
+        const store = Store.memory()
+        let saved = false
+        export default {
+          async fetch() {
+            const accounts = Accounts.create({
+              clientId: 'https://app.example.com',
+              plugins: [backend({ store })],
+              url: 'http://127.0.0.1:${port}',
+            })
+            if (!saved) {
+              saved = true
+              await accounts.backend.save({
+                id,
+                session: {
+                  accessToken: 'access-token',
+                  expiresAt: Date.now(),
+                  refreshToken: 'refresh-token',
+                  user: { email: 'user@example.com', id: 'user_1' },
+                },
+              })
+            }
+            const session = await accounts.backend.get({ id })
+            return new Response(session?.accessToken ?? 'signed out')
+          },
+        }
+      `,
+      loader: 'ts',
+      resolveDir: import.meta.dirname,
+    },
+    write: false,
+  })
+  const miniflare = new Miniflare(
+    convertV4MiniflareOptions({
+      compatibilityDate: '2026-10-01',
+      compatibilityFlags: ['nodejs_compat'],
+      modules: true,
+      script: output.outputFiles[0]!.text,
+    }),
+  )
+  onTestFinished(() => miniflare.dispose())
+  const url = await miniflare.ready
+
+  return {
+    answer: () => answered.resolve(),
+    async read() {
+      const response = await fetch(url)
+      const body = await response.text()
+      // The runtime's error page names the cause on its first line.
+      return { body: body.split('\n')[0], status: response.status }
+    },
+    received: received.promise,
+    sent,
+  }
 }
 
 /**

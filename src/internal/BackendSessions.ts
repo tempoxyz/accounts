@@ -350,7 +350,8 @@ export function create(
    * Refreshes the session under the store's `lock`, so instances on the store, such as processes on
    * one `Store.file`, send one refresh: the later reads the tokens of the first, and sends none. If
    * the lock rejects before the refresh, such as a folder that refuses the lock file, the refresh
-   * runs without it.
+   * runs without it. On a `local` store, the lock takes `refreshLease`, so each call that waits for
+   * it holds a timer. A Worker ends a request at once that waits for another request without one.
    */
   async function exclusive(id: string, refused?: string) {
     // Without the lock, another process that shares the store can refresh the session meanwhile.
@@ -358,10 +359,23 @@ export function create(
     if (!store.lock) return refresh(id, { alone, refused })
     let started = false
     return await store
-      .lock(refreshKey(id), () => {
-        started = true
-        return refresh(id, { alone: true, refused })
-      })
+      .lock(
+        refreshKey(id),
+        async (_check, renew) => {
+          started = true
+          // A slow client assertion can outlast the lease, so the refresh renews it while it runs.
+          const timer =
+            renew && setInterval(() => renew(refreshLease), refreshLease / 3)
+          // The timer keeps no process alive. Browser types give a number, which holds no `unref`.
+          ;(timer as { unref?: () => void } | undefined)?.unref?.()
+          try {
+            return await refresh(id, { alone: true, refused })
+          } finally {
+            clearInterval(timer)
+          }
+        },
+        store.local ? { lease: refreshLease } : {},
+      )
       .catch((error: unknown) => {
         if (started) throw error
         return refresh(id, { alone, refused })
@@ -1794,6 +1808,13 @@ export declare namespace start {
 
 /** Unpadded URL-safe Base64 for session IDs. */
 const base64url = { pad: false, url: true } as const
+
+/**
+ * How long the lock of a `local` store outlasts a refresh that ended without a release, in
+ * milliseconds. A refresh that runs renews it each third. It ends within the 30 seconds in which a
+ * rotated token returns the same tokens.
+ */
+const refreshLease = 27_000
 
 /** Maximum comparisons before a session expiry defers to a later request. */
 const expiryAttempts = 3

@@ -67,11 +67,17 @@ export type Store = {
    * `fn` again under a new hold. An aborted `options.signal` ends the wait for the lock, which then
    * rejects with the signal's reason and runs no `fn`, so a waiter that gave up polls no store and
    * keeps no process alive. `Store.file`, `Store.memory`, `Store.postgres`, and `Store.redis` end their waits at it.
+   * A lock in memory passes `fn` a `renew`, which restarts the `options.lease` of the call at the
+   * given milliseconds, and returns whether the call still holds the lock. `Store.durableObject` and
+   * `Store.memory` pass it.
    */
   lock?:
     | (<result>(
         key: string,
-        fn: (check?: () => Promise<void>) => Promise<result>,
+        fn: (
+          check?: () => Promise<void>,
+          renew?: (lease: number) => boolean,
+        ) => Promise<result>,
         options?: lock.Options,
       ) => Promise<result>)
     | undefined
