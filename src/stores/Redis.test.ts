@@ -806,6 +806,46 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: a hold that waits for another replica sends fewer attempts the longer it waits', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    let attempts = 0
+    const store = Redis.create({
+      sendCommand: (args) => {
+        if (args[0] === 'SET' && args.includes('NX')) attempts += 1
+        return client.call(...(args as [string, ...string[]]))
+      },
+    })
+    // Another replica holds the lock for 3 seconds, as at an endpoint that answers late.
+    await client.set('key:lock', 'other', 'PX', 3_000)
+
+    const started = performance.now()
+    const result = await store.lock!('key', () => Promise.resolve('taken'))
+    const waited = performance.now() - started
+    client.disconnect()
+    await container.stop()
+
+    expect({
+      // One attempt each 10 milliseconds sends more than 200.
+      few: attempts < 100,
+      result,
+      // The wait ends within a tenth of a second of the release, and the rest is the runner's.
+      soon: waited < 3_500,
+    }).toMatchInlineSnapshot(`
+      {
+        "few": true,
+        "result": "taken",
+        "soon": true,
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a lock that an attempt in flight takes after the abort goes back, and runs no fn', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
