@@ -33,15 +33,21 @@ type Submission = {
 }
 
 /**
- * Returns `value` as JSON, which two equal requests share. Returns `undefined` for a value that JSON
- * cannot compare, such as a function as `accessKey`, whose result can change at each call.
+ * Returns `value` as JSON with the keys of each object in order, which two equal requests share.
+ * Returns `undefined` for a value that JSON cannot compare, such as a function as `accessKey`, whose
+ * result can change at each call.
  */
 function requestOf(value: readonly unknown[]) {
   let comparable = true
   try {
     const request = JSON.stringify(value, (_, entry: unknown) => {
       if (typeof entry === 'function') comparable = false
-      return typeof entry === 'bigint' ? `${entry}n` : entry
+      if (typeof entry === 'bigint') return `${entry}n`
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
+        return entry
+      return Object.fromEntries(
+        Object.entries(entry).sort(([a], [b]) => (a < b ? -1 : 1)),
+      )
     })
     return comparable ? request : undefined
   } catch {
@@ -182,17 +188,22 @@ export function email(options: email.Options = {}) {
 
       /**
        * Joins the pending call of the same `method` and `parameters` that started within
-       * `joinInterval`, or starts one with `fn`. A second click of a double click would otherwise
+       * `joinInterval`, or starts one with `options.fn`. A second click of a double click would otherwise
        * email another code, which ends the first, or send a code that the first click spends. A
        * sign-out or a `switchChain` between the two calls keeps them apart, since the first call then
        * ends or acts on another chain. An instance that keeps no session, such as a backend's, serves
        * many users, so its calls join none.
        */
       function submit<result>(
-        method: 'sendCode' | 'signIn',
         parameters: email.sendCode.Parameters | email.signIn.Parameters,
-        fn: () => Promise<result>,
+        options: {
+          /** Starts the call. */
+          fn: () => Promise<result>
+          /** The method that the app called. */
+          method: 'sendCode' | 'signIn'
+        },
       ): Promise<result> {
+        const { fn, method } = options
         if (backend || DefaultStore.none(config.store)) return fn()
         const request = requestOf([
           method,
@@ -215,6 +226,7 @@ export function email(options: email.Options = {}) {
             submissions.delete(request)
         }
         submissions.set(request, submission)
+        // The caller receives `promise` with its failure, and this branch only drops the entry.
         void promise.then(settle, settle)
         return promise
       }
@@ -287,7 +299,8 @@ export function email(options: email.Options = {}) {
          * access key, and the call throws the failure.
          *
          * A call with equal parameters within a second of a pending one, such as at a double click or
-         * a submit beside an automatic one, joins it, since the first spends the code. A call after a
+         * a submit beside an automatic one, joins it, since the first spends the code. It then uses
+         * the first call's default `accessKey`, and does not read the option again. A call after a
          * sign-out or a `switchChain` joins none, nor does one with a function as `accessKey`, or on
          * an instance that keeps no session, such as a backend's.
          *
@@ -565,9 +578,15 @@ export function email(options: email.Options = {}) {
       // The type of `calls` keeps the TSDoc of each member.
       const joined: typeof calls = {
         sendCode: (parameters) =>
-          submit('sendCode', parameters, () => calls.sendCode(parameters)),
+          submit(parameters, {
+            fn: () => calls.sendCode(parameters),
+            method: 'sendCode',
+          }),
         signIn: (parameters) =>
-          submit('signIn', parameters, () => calls.signIn(parameters)),
+          submit(parameters, {
+            fn: () => calls.signIn(parameters),
+            method: 'signIn',
+          }),
       }
       return joined
     },

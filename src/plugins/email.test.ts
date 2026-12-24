@@ -1146,9 +1146,11 @@ describe('email', () => {
         answer()
         await Promise.all(sent)
         const outcomes = await Promise.all(
-          [0, 1].map(() =>
-            outcome(accounts.email.signIn({ code: '123456', email: address })),
-          ),
+          [
+            accounts.email.signIn({ code: '123456', email: address }),
+            // An automatic submit can name the parameters in another order.
+            accounts.email.signIn({ email: address, code: '123456' }),
+          ].map(outcome),
         )
 
         expect({ outcomes, requests }).toMatchInlineSnapshot(`
