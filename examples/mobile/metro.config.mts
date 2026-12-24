@@ -8,16 +8,20 @@ import { getDefaultConfig } from 'expo/metro-config'
 
 const config = getDefaultConfig(import.meta.dirname)
 
-/** Metro's resolver, which the configuration replaces for ox. */
+/** Metro's resolver, which the configuration replaces for ox and Viem. */
 type Resolver = NonNullable<typeof config.resolver.resolveRequest>
 
 // ox ships each entry's TypeScript source beside a folder whose `package.json` points at the build.
 // Metro reads that folder as the package, skips ox's `exports`, and picks the source, whose imports fail.
+// The folders of Viem's entries, such as `viem/tempo`, name only the CommonJS build to Metro, while
+// an import of `viem` picks the ES modules. So each import of either package resolves to the CommonJS
+// build. The app then bundles one build of each, and matches an action's error with `instanceof`.
 const resolveRequest: Resolver = (context, name, platform) =>
   context.resolveRequest(
-    name.startsWith('ox/')
+    /^(ox|viem)(\/|$)/.test(name)
       ? {
           ...context,
+          isESMImport: false,
           sourceExts: context.sourceExts.filter((ext) => ext !== 'ts'),
         }
       : context,

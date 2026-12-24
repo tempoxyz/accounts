@@ -1,8 +1,9 @@
 /**
  * Tests the examples as a copy of each installs: the workspace installs the versions that the mobile
  * example's `package.json` names, so CI type-checks what an app installs, and Metro loads its
- * configuration. Each Worker example bundles only the plugins that it names. The CLI example keeps a
- * returning user's session, and signs out offline. The MCP example starts in workerd.
+ * configuration, which bundles one build of Viem and of ox. Each Worker example bundles only the
+ * plugins that it names. The CLI example keeps a returning user's session, and signs out offline.
+ * The MCP example starts in workerd.
  * @module
  */
 import * as ChildProcess from 'node:child_process'
@@ -287,6 +288,93 @@ describe('examples/mobile', () => {
 
     expect(output.trim()).toMatchInlineSnapshot(`"function"`)
   })
+
+  test.each([
+    ['the example', () => Path.join(root, 'metro.config.mts')],
+    [
+      'the "Getting started" page',
+      () => {
+        const page = Fs.readFileSync(
+          Path.resolve(root, '../../site/src/pages/index.mdx'),
+          'utf8',
+        )
+        const source = /```js \[metro\.config\.js\]\n([\s\S]*?)\n```/.exec(
+          page,
+        )![1]!
+        const folder = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+        const file = Path.join(folder, 'metro.config.cjs')
+        // The page's file sits in the app's folder, where Node resolves its import.
+        Fs.writeFileSync(
+          file,
+          [
+            `__dirname = ${JSON.stringify(root)}`,
+            `require = require('node:module').createRequire(${JSON.stringify(Path.join(root, 'package.json'))})`,
+            source,
+          ].join('\n'),
+        )
+        onTestFinished(() => Fs.rmSync(folder, { recursive: true }))
+        return file
+      },
+    ],
+  ] as const)(
+    "bundles one build of Viem and of ox with the Metro configuration of %s, so an app matches an action's error by its class",
+    (_, config) => {
+      // Metro finds only files of the app's folder, and `.expo` is the folder that Git ignores.
+      Fs.mkdirSync(Path.join(root, '.expo'), { recursive: true })
+      const folder = Fs.mkdtempSync(Path.join(root, '.expo', 'metro-'))
+      onTestFinished(() => Fs.rmSync(folder, { recursive: true }))
+      const entry = Path.join(folder, 'index.js')
+      Fs.writeFileSync(
+        entry,
+        [
+          "import { Hex } from 'ox'",
+          "import * as Hex_subpath from 'ox/Hex'",
+          "import { BaseError, createClient, http } from 'viem'",
+          "import { Actions } from 'viem/tempo'",
+          "import { tempoLocalnet } from 'viem/tempo/chains'",
+          "const address = '0x20c0000000000000000000000000000000000000'",
+          "const client = createClient({ chain: tempoLocalnet, transport: http('http://127.0.0.1:9', { retryCount: 0 }) })",
+          'Actions.token.getBalance(client, { account: address, token: address }).catch((error) =>',
+          '  console.log(JSON.stringify({ error: error instanceof BaseError, ox: Hex.IntegerOutOfRangeError === Hex_subpath.IntegerOutOfRangeError })),',
+          ')',
+        ].join('\n'),
+      )
+      const expo = Module.createRequire(
+        Module.createRequire(Path.join(root, 'package.json')).resolve(
+          'expo/package.json',
+        ),
+      )
+      const bundle = Path.join(folder, 'bundle.js')
+
+      // Node runs the bundle, so it leaves out React Native's own setup.
+      ChildProcess.execFileSync(
+        process.execPath,
+        [
+          '-e',
+          `const Metro = require(${JSON.stringify(expo.resolve('metro'))})
+          Metro.loadConfig({ config: ${JSON.stringify(config())} }).then((config) =>
+            Metro.runBuild(
+              { ...config, serializer: { ...config.serializer, getModulesRunBeforeMainModule: () => [], getPolyfills: () => [] } },
+              { dev: false, entry: ${JSON.stringify(entry)}, minify: false, out: ${JSON.stringify(bundle)}, platform: 'ios' },
+            ),
+          )`,
+        ],
+        { cwd: root, stdio: ['ignore', 'ignore', 'pipe'], timeout: 90_000 },
+      )
+      const output = ChildProcess.execFileSync(process.execPath, [bundle], {
+        encoding: 'utf8',
+        timeout: 10_000,
+      })
+
+      expect(JSON.parse(output)).toMatchInlineSnapshot(`
+        {
+          "error": true,
+          "ox": true,
+        }
+      `)
+    },
+    120_000,
+  )
 
   test('shows no sign-in on the first render of a returning user, while the session restores', async () => {
     // The first render reads no secure store yet, so the status is `pending`. A sign-in there would
