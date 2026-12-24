@@ -8,7 +8,7 @@
  * @module
  */
 import { Address, Value } from 'ox'
-import { TokenId } from 'ox/tempo'
+import { SignatureEnvelope, TokenId } from 'ox/tempo'
 import { decodeFunctionData, formatUnits, type Hex, type Transport } from 'viem'
 import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
@@ -1125,7 +1125,9 @@ export declare namespace denied {
 
 /**
  * Returns whether a retry requests the renewal of an expired access key with no screen, before a
- * sign-in on Tempo ID's page. Tempo ID refuses the request for an account that only passkeys own.
+ * sign-in on Tempo ID's page. Tempo ID refuses the request for an account that only passkeys own. The
+ * signature of the expired access key's authorization names its signers, also in a session without its
+ * account, such as after a dialog's sign-in.
  *
  * @example
  * ```ts
@@ -1141,6 +1143,9 @@ export declare namespace denied {
  */
 export function headless(options: headless.Options): boolean {
   const { accessKey, session } = options
+  if (accessKey.keyAuthorization && passkeySigned(accessKey.keyAuthorization))
+    return false
+
   const { account } = session
   // The session's account is the one on the chain of its own access key, also while a switch moves
   // the session to another chain. Its owners can differ on another chain, and so can its address, so
@@ -1157,8 +1162,10 @@ export function headless(options: headless.Options): boolean {
 
 export declare namespace headless {
   type Options = {
-    /** The expired access key. */
-    accessKey: AccessKey
+    /** The expired access key, with the signature of its authorization. */
+    accessKey: AccessKey & {
+      keyAuthorization?: Signed | undefined
+    }
     /** The session that holds it, with its own access key and the account on that access key's chain. */
     session: {
       accessKey?: AccessKey | undefined
@@ -1170,6 +1177,19 @@ export declare namespace headless {
     NonNullable<Session.Any['accessKey']>,
     'account' | 'chainId'
   >
+
+  /** The signature of a key authorization, in the node's RPC format. */
+  type Signed = { signature: SignatureEnvelope.SignatureEnvelopeRpc }
+}
+
+/**
+ * Returns whether only passkeys signed a key authorization: the account's one passkey, or each owner
+ * that approved for a configurable account.
+ */
+function passkeySigned(authorization: headless.Signed) {
+  const signature = SignatureEnvelope.fromRpc(authorization.signature)
+  if (signature.type !== 'configurable') return signature.type === 'webAuthn'
+  return signature.signatures.every((entry) => entry.type === 'webAuthn')
 }
 
 /**
