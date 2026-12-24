@@ -1292,11 +1292,10 @@ test.describe('access keys', () => {
       })
     })
 
-    test('renews the access key at an approval for a transfer after the expiry, and sends it again', async ({
+    test('renews the access key at an approval for a transfer after the expiry with no refused request, and sends it again', async ({
       capture,
       code,
       email,
-      errors,
       page,
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
@@ -1325,14 +1324,19 @@ test.describe('access keys', () => {
           if (body?.params?.[0]?.keyId?.toLowerCase() === key.id.toLowerCase())
             carried.push(body.method!)
         })
-        // Tempo ID refuses the renewal with no page, so the approval page opens for the passkey.
+        // A passkey signed the expired access key, so only the approval page renews it.
+        const authorizations: string[] = []
+        page.on('request', (request) => {
+          if (request.url() === `${TempoId.url}/v1/authorize`)
+            authorizations.push(request.method())
+        })
         await Playwright.submit(page, { amount: '1', to: recipient })
         await Playwright.approve(await Playwright.dialog(page))
         const transfer = await Playwright.outcome(page, { name: 'Send OUSD' })
 
         expect(transfer.state).toBe('fulfilled')
         expect(carried).toEqual([])
-        expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
+        expect(authorizations).toEqual([])
         const session = await Playwright.run(page, { name: 'Session' })
         expect(session.value.key.id).not.toBe(key.id)
         expect(
@@ -1396,7 +1400,6 @@ test.describe('access keys', () => {
       capture,
       code,
       email,
-      errors,
       page,
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
@@ -1445,7 +1448,6 @@ test.describe('access keys', () => {
 
         expect(transfer.state).toBe('fulfilled')
         expect(sent).toHaveLength(1)
-        expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
         const session = await Playwright.run(page, { name: 'Session' })
         expect(session.value.key.id).not.toBe(key.id)
         expect(
@@ -1459,7 +1461,6 @@ test.describe('access keys', () => {
       capture,
       code,
       email,
-      errors,
       page,
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
@@ -1483,9 +1484,6 @@ test.describe('access keys', () => {
         await expired(key)
         await Playwright.submit(page, { amount: '1', to: recipient })
         const target = await Playwright.dialog(page)
-        // The renewal sends the authorization with no check of the session, so the browser logs
-        // Tempo ID's `session_required` refusal.
-        expect(errors.splice(0)).toEqual([Web.consoleErrors[401]])
         await capture('sign-in')
         await Playwright.signIn(target, { code, email })
 

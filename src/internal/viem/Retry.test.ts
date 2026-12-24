@@ -4,6 +4,7 @@
  * kind of failure.
  * @module
  */
+import { SignatureEnvelope } from 'ox/tempo'
 import { custom, http, type Transport } from 'viem'
 import { Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
@@ -1097,6 +1098,77 @@ describe('headless', () => {
   ] as const)('%s returns %o', (_, session, requests) => {
     expect(
       Retry.headless({ accessKey, session }) === requests,
+    ).toMatchInlineSnapshot(`true`)
+  })
+
+  const secp256k1 = {
+    signature: { r: 1n, s: 1n, yParity: 0 },
+    type: 'secp256k1',
+  } as const
+  const webAuthn = {
+    metadata: {
+      // The relying party's hash, the flags, and the counter.
+      authenticatorData: `0x${'00'.repeat(32)}0500000000`,
+      clientDataJSON: '{"type":"webauthn.get"}',
+    },
+    publicKey: { prefix: 4, x: 1n, y: 1n },
+    signature: { r: 1n, s: 1n },
+    type: 'webAuthn',
+  } as const
+  /** The fields of a configurable account's signature, whose two owners both approve. */
+  const configurable = {
+    account: holder,
+    config: {
+      owners: [
+        { owner: '0x0000000000000000000000000000000000000001', weight: 1 },
+        { owner: '0x0000000000000000000000000000000000000002', weight: 1 },
+      ],
+      salt: `0x${'00'.repeat(32)}`,
+      threshold: 2,
+      version: 0n,
+    },
+    type: 'configurable',
+  } as const
+
+  test.each([
+    ['a passkey', webAuthn, false],
+    [
+      'two passkeys',
+      { ...configurable, signatures: [webAuthn, webAuthn] },
+      false,
+    ],
+    ['another owner', secp256k1, true],
+    [
+      'a passkey and another owner',
+      { ...configurable, signatures: [secp256k1, webAuthn] },
+      true,
+    ],
+  ] as const)(
+    'an access key that %s signed, for a session without an account',
+    (_, signature, requests) => {
+      const signed = {
+        ...accessKey,
+        keyAuthorization: { signature: SignatureEnvelope.toRpc(signature) },
+      }
+
+      expect(
+        Retry.headless({ accessKey: signed, session: { accessKey } }) ===
+          requests,
+      ).toMatchInlineSnapshot(`true`)
+    },
+  )
+
+  test('requests the renewal of an access key that a passkey signed for an account of another owner', () => {
+    const signed = {
+      ...accessKey,
+      keyAuthorization: { signature: SignatureEnvelope.toRpc(webAuthn) },
+    }
+
+    expect(
+      Retry.headless({
+        accessKey: signed,
+        session: { accessKey, account: { address: holder, owner: 'server' } },
+      }),
     ).toMatchInlineSnapshot(`true`)
   })
 })
