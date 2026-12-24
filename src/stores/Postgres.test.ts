@@ -757,6 +757,42 @@ describe('Store.postgres', () => {
     `)
   })
 
+  test('behavior: a hold that waits for another replica sends fewer attempts the longer it waits', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    let attempts = 0
+    const store = Postgres.create({
+      async query(text, values) {
+        if (values[0] === 'key:lock' && text.startsWith('with updated'))
+          attempts += 1
+        return await database.query(text, [...values])
+      },
+    })
+    await store.getItem('ready')
+    // Another replica took the lock and crashed, so its lease ends 3 seconds from now.
+    await database.query(
+      `insert into tempo_id_store (key, value) values ('key:lock', json_build_object('token', 'other', 'until', (extract(epoch from clock_timestamp()) * 1000)::bigint + 3000)::text)`,
+    )
+
+    const started = performance.now()
+    const result = await store.lock!('key', () => Promise.resolve('taken'))
+    const waited = performance.now() - started
+
+    expect({
+      // One attempt each 10 milliseconds sends more than 200.
+      few: attempts < 100,
+      result,
+      // The wait ends within a tenth of a second of the lease, and the rest is the runner's.
+      soon: waited < 3_500,
+    }).toMatchInlineSnapshot(`
+      {
+        "few": true,
+        "result": "taken",
+        "soon": true,
+      }
+    `)
+  }, 20_000)
+
   test('behavior: a hold whose lease another replica took deletes no lock of that replica', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())

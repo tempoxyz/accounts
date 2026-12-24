@@ -7,6 +7,7 @@ import { createActor } from 'xstate'
 import * as Broadcast from '../internal/Broadcast.js'
 import * as Clock from '../internal/Clock.js'
 import * as Lock from '../internal/Lock.js'
+import * as Signal from '../internal/Signal.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import type * as Store from '../Store.js'
 import * as Redis from './Redis.js'
@@ -40,7 +41,8 @@ class LockLostError extends Error {
  * hold runs, until the lease ends 120 seconds after the hold starts. So replicas that share the
  * table refresh a session's token once, also when the refresh outlasts the lease. The holds of a key
  * on the stores of one `client` and table wait in memory, so each sends one attempt, and only a hold
- * that waits for another replica sends one each 10 milliseconds. If an attempt gets no answer within
+ * that waits for another replica sends more. Its pause before each further attempt is a twentieth of
+ * its wait so far, from 10 to 100 milliseconds. If an attempt gets no answer within
  * 1 second, the next hold sends its own. `lock` passes
  * `fn` a check, which reads the lease in one write on the primary, and throws once the hold lost it.
  * `lock` then runs `fn` again under a new hold, up to 3 holds in all, and then rejects with the
@@ -170,6 +172,7 @@ export function create(
     // Each hold writes a token of its own, so a holder whose lease expired deletes no lock that
     // another replica took since.
     const token = crypto.randomUUID()
+    const waiting = performance.now()
     while (true) {
       // A waiter that gave up takes no lock, and sends no further attempt.
       options.signal?.throwIfAborted()
@@ -202,7 +205,13 @@ export function create(
       // another replica. A hold whose turn ended sends no further attempt, since the next hold
       // sends its own.
       if (!options.renew(attemptLease)) return { type: 'turn.lost' }
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      // An abort ends the pause at once.
+      await Signal.abortable(
+        new Promise((resolve) =>
+          setTimeout(resolve, pause(performance.now() - waiting)),
+        ),
+        { signal: options.signal },
+      )
     }
     // An attempt in flight at the abort can still take the lock, which then goes back at once, so
     // a waiter that gave up runs no fn and holds no lock.
@@ -480,6 +489,16 @@ type HoldOutcome<result> =
  * the attempt of the hold before them, after which the next hold sends an attempt of its own.
  */
 const attemptLease = 1_000
+
+/**
+ * Returns the milliseconds until the next attempt of a hold that has waited `waited` milliseconds
+ * for another replica. The pause is a twentieth of the wait, so it adds at most about 5 % to a wait.
+ * It stays between 10 and 100 milliseconds, so a short wait ends at once, and a long wait, such as
+ * for the lease of a crashed replica, sends few queries.
+ */
+function pause(waited: number) {
+  return Math.min(Math.max(waited / 20, 10), 100)
+}
 
 /**
  * The property of a client that holds the memory of each of its tables, by the quoted table name.
