@@ -18,6 +18,39 @@ import type * as Session from '../Session.js'
 const unlistedTtl = 10 * 60_000
 
 /**
+ * How long after a call of `email.sendCode` or `email.signIn` a call of the same request joins it,
+ * in milliseconds: a second, as for `redirect.signIn`. A later call sends its own request, so a
+ * stalled request holds no retry.
+ */
+const joinInterval = 1000
+
+/** A pending call of the form. */
+type Submission = {
+  /** When the call started, in milliseconds since the epoch. */
+  at: number
+  /** The call's result. */
+  promise: Promise<unknown>
+}
+
+/**
+ * Returns `value` as JSON, which two equal requests share. Returns `undefined` for a value that JSON
+ * cannot compare, such as a function as `accessKey`, whose result can change at each call.
+ */
+function requestOf(value: readonly unknown[]) {
+  let comparable = true
+  try {
+    const request = JSON.stringify(value, (_, entry: unknown) => {
+      if (typeof entry === 'function') comparable = false
+      return typeof entry === 'bigint' ? `${entry}n` : entry
+    })
+    return comparable ? request : undefined
+  } catch {
+    // An object that holds itself has no JSON form.
+    return undefined
+  }
+}
+
+/**
  * Returns the store's key of the chains that Tempo ID refused as unlisted. The key names only the
  * deployment, since its list of chains holds for each app.
  */
@@ -144,12 +177,56 @@ export function email(options: email.Options = {}) {
         await store.setItem(key, value, { expiresAt })
       }
 
-      return {
+      // The pending calls of the form, which a call of the same request joins, by request.
+      const submissions = new Map<string, Submission>()
+
+      /**
+       * Joins the pending call of the same `method` and `parameters` that started within
+       * `joinInterval`, or starts one with `fn`. A second click of a double click would otherwise
+       * email another code, which ends the first, or send a code that the first click spends. A
+       * sign-out or a `switchChain` between the two calls keeps them apart, since the first call then
+       * ends or acts on another chain. An instance that keeps no session, such as a backend's, serves
+       * many users, so its calls join none.
+       */
+      function submit<result>(
+        method: 'sendCode' | 'signIn',
+        parameters: email.sendCode.Parameters | email.signIn.Parameters,
+        fn: () => Promise<result>,
+      ): Promise<result> {
+        if (backend || DefaultStore.none(config.store)) return fn()
+        const request = requestOf([
+          method,
+          parameters,
+          config.chainId,
+          context.session.signOutVersion?.(),
+        ])
+        if (request === undefined) return fn()
+
+        const now = Date.now()
+        const pending = submissions.get(request)
+        // The request names the method, so the pending call has its result.
+        if (pending && now - pending.at < joinInterval)
+          return pending.promise as Promise<result>
+
+        const promise = fn()
+        const submission = { at: now, promise }
+        const settle = () => {
+          if (submissions.get(request) === submission)
+            submissions.delete(request)
+        }
+        submissions.set(request, submission)
+        void promise.then(settle, settle)
+        return promise
+      }
+
+      const calls = {
         /**
          * Emails a sign-in code to `email`. The response is the same for every address, so it
          * reveals no account. Tempo ID emails the code after its response, so the call does not
          * report a failed send. The call returns without waiting for the store reads or the
-         * module that `signIn` needs.
+         * module that `signIn` needs. A call for the same address within a second of a pending one,
+         * such as at a double click, joins it, so Tempo ID emails one code. A new code ends the one
+         * before it.
          *
          * @throws {Accounts.RequestError} When Tempo ID refuses the request, with one of these
          *   `reason` values, which
@@ -208,6 +285,11 @@ export function email(options: email.Options = {}) {
          * Tempo ID that binds its own witness signs the challenge's EIP-191 hash in a third
          * ceremony. If that ceremony fails, the session still holds the passkey's account and its
          * access key, and the call throws the failure.
+         *
+         * A call with equal parameters within a second of a pending one, such as at a double click or
+         * a submit beside an automatic one, joins it, since the first spends the code. A call after a
+         * sign-out or a `switchChain` joins none, nor does one with a function as `accessKey`, or on
+         * an instance that keeps no session, such as a backend's.
          *
          * With `account: false`, of the instance or of the call, the sign-in requests no access key
          * and reads no Tempo Account, and the session holds none. Tempo ID then creates no Tempo
@@ -480,6 +562,14 @@ export function email(options: email.Options = {}) {
           }
         },
       }
+      // The type of `calls` keeps the TSDoc of each member.
+      const joined: typeof calls = {
+        sendCode: (parameters) =>
+          submit('sendCode', parameters, () => calls.sendCode(parameters)),
+        signIn: (parameters) =>
+          submit('signIn', parameters, () => calls.signIn(parameters)),
+      }
+      return joined
     },
     // The instance's `getFn` also runs the ceremonies of a restored session's account.
     config: () => (options.getFn ? { getFn: options.getFn } : {}),

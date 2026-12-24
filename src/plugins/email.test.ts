@@ -1047,4 +1047,177 @@ describe('email', () => {
       ]
     `)
   })
+
+  describe('a repeated submit of the form', () => {
+    const address = 'user@example.com'
+
+    // An instance against a Tempo ID that spends each code at its first request, and answers no
+    // submit before `answer`. `requests` holds the path of each submit.
+    async function form() {
+      const held = Promise.withResolvers<void>()
+      const requests: string[] = []
+      const spent = new Set<string>()
+      const server = Http.createServer((request, response) => {
+        let body = ''
+        request.on('data', (chunk) => (body += chunk))
+        request.on('end', () => {
+          response.setHeader('content-type', 'application/json')
+          if (!request.url!.startsWith('/v1/auth/code'))
+            return response.end('{}')
+          requests.push(request.url!)
+          const { code } = JSON.parse(body) as { code?: string }
+          if (!code) return void held.promise.then(() => response.end('{}'))
+          if (spent.has(code)) {
+            response.statusCode = 401
+            return void held.promise.then(() =>
+              response.end(
+                JSON.stringify({
+                  error: 'invalid_grant',
+                  reason: 'invalid_code',
+                }),
+              ),
+            )
+          }
+          spent.add(code)
+          const claims = {
+            aud: 'tempo-example-web',
+            email: address,
+            exp: Math.floor(Date.now() / 1000) + 600,
+            iss: url,
+            sub: 'user_1',
+          }
+          const signedIn = JSON.stringify({
+            result: {
+              authorization: {
+                tokens: {
+                  access_token: 'access-token',
+                  expires_in: 3600,
+                  id_token: `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.c2ln`,
+                },
+                type: 'tokens',
+              },
+              type: 'authorization',
+            },
+            user: { id: claims.sub },
+          })
+          void held.promise.then(() => response.end(signedIn))
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      const { port } = server.address() as AddressInfo
+      const url = `http://127.0.0.1:${port}`
+      const accounts = Accounts.create({
+        accessKey: false,
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        plugins: [email()],
+        store: Store.memory(),
+        url,
+      })
+      return {
+        accounts,
+        answer: () => held.resolve(),
+        close: async () => {
+          held.resolve()
+          server.closeAllConnections()
+          await new Promise((resolve) => server.close(resolve))
+        },
+        requests,
+      }
+    }
+
+    // What a call returned: the user of its session, or the reason of its refusal.
+    const outcome = (call: Promise<{ user: { id: string } }>) =>
+      call.then(
+        (session) => session.user.id,
+        (error: Accounts.RequestError) => error.reason ?? error.name,
+      )
+
+    test('sends one code request for two calls of sendCode, and one sign-in for two calls of signIn, which both return the session', async () => {
+      const { accounts, answer, close, requests } = await form()
+
+      try {
+        const sent = [0, 1].map(() =>
+          accounts.email.sendCode({ email: address }),
+        )
+        await expect.poll(() => requests.length).toBeGreaterThan(0)
+        answer()
+        await Promise.all(sent)
+        const outcomes = await Promise.all(
+          [0, 1].map(() =>
+            outcome(accounts.email.signIn({ code: '123456', email: address })),
+          ),
+        )
+
+        expect({ outcomes, requests }).toMatchInlineSnapshot(`
+          {
+            "outcomes": [
+              "user_1",
+              "user_1",
+            ],
+            "requests": [
+              "/v1/auth/code",
+              "/v1/auth/code/verify",
+            ],
+          }
+        `)
+      } finally {
+        await close()
+      }
+    })
+
+    test('sends a request of its own for another code, for an access key function, and after a sign-out', async () => {
+      const { accounts, answer, close, requests } = await form()
+
+      try {
+        const calls = [
+          accounts.email.signIn({ code: '111111', email: address }),
+          accounts.email.signIn({ code: '222222', email: address }),
+          accounts.email.signIn({
+            accessKey: () => undefined,
+            code: '222222',
+            email: address,
+          }),
+        ].map(outcome)
+        const signedOut = accounts.signOut()
+        calls.push(
+          outcome(accounts.email.signIn({ code: '222222', email: address })),
+        )
+        await expect
+          .poll(
+            () => requests.filter((path) => path.endsWith('/verify')).length,
+          )
+          .toBe(4)
+        answer()
+
+        await Promise.all([...calls, signedOut])
+      } finally {
+        await close()
+      }
+    })
+
+    test('sends a request of its own a second after a call that receives no answer', async () => {
+      const { accounts, close, requests } = await form()
+
+      try {
+        const signIn = () =>
+          outcome(accounts.email.signIn({ code: '123456', email: address }))
+        const first = signIn()
+        await expect.poll(() => requests.length).toBe(1)
+        const calls = [first]
+        await expect
+          .poll(() => calls.push(signIn()) && requests.length, {
+            timeout: 5_000,
+          })
+          .toBe(2)
+        await close()
+
+        await Promise.all(calls)
+      } finally {
+        await close().catch(() => undefined)
+      }
+    })
+  })
 })
