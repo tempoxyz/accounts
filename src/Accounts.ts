@@ -2504,10 +2504,10 @@ export function create<
   if (enabled && typeof document !== 'undefined')
     void session.preload({ retry: true })
 
-  const cookie = hint?.cookie === true ? Hint.cookie : hint?.cookie
+  const cookie = hint?.cookie === true ? undefined : hint?.cookie
   /** Sets the session hint. Does nothing without `hint`, and outside a page. */
   const mark = () => {
-    if (cookie !== undefined && typeof document !== 'undefined')
+    if (hint && typeof document !== 'undefined')
       document.cookie = Hint.serialize({ cookie })
   }
 
@@ -2515,7 +2515,7 @@ export function create<
   // read. A restore without a session, such as after an expired access key, removes it. An access
   // key that expires in an open page leaves its session in the instance and the store, so the hint
   // stays for a next load that renews it, such as with `reauthorize`.
-  if (cookie !== undefined && typeof document !== 'undefined') {
+  if (hint && typeof document !== 'undefined') {
     session.status.subscribe((status) => {
       if (status.status === 'signedIn') mark()
       // A restore that finds the access key expired removes it too, as a read that empties the
