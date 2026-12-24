@@ -479,22 +479,22 @@ function failure(options: {
 }
 
 /**
- * Reads the body of `request` once, and returns its bytes. Returns 400 if the stream fails.
+ * Reads the body of `message` once, and returns its bytes. Returns 400 if the stream fails.
  * If the declared or streamed size exceeds `maxBodySize`, cancels the rest and returns 413.
  */
-async function read(request: Request) {
-  if (Number(request.headers.get('content-length')) > maxBodySize) {
+async function read(message: Pick<Request, 'body' | 'bodyUsed' | 'headers'>) {
+  if (Number(message.headers.get('content-length')) > maxBodySize) {
     // The cancel of a cloned request's body settles only once its other copy ends, so the refusal
     // does not wait for it.
-    void request.body?.cancel().catch(() => undefined)
+    void message.body?.cancel().catch(() => undefined)
     return tooLarge()
   }
-  if (!request.body) return new Uint8Array()
+  if (!message.body) return new Uint8Array()
 
-  if (request.bodyUsed || request.body.locked) return unreadable()
+  if (message.bodyUsed || message.body.locked) return unreadable()
 
   const chunks: Uint8Array[] = []
-  const reader = request.body.getReader()
+  const reader = message.body.getReader()
   let size = 0
   for (;;) {
     const chunk = await reader.read().catch(() => undefined)
@@ -539,9 +539,24 @@ function tooLarge() {
 }
 
 /**
+ * Returns the bytes of the body of `response` if they hold valid JSON of at most `maxBodySize`
+ * bytes, or `undefined`.
+ */
+async function readJson(response: Response) {
+  const bytes = await read(response)
+  if (bytes instanceof Response) return undefined
+  try {
+    JSON.parse(new TextDecoder().decode(bytes))
+    return bytes
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * Returns the handler of the Tempo API mode, which forwards each request of at most `maxBodySize`
  * bytes with the API key. A redirect of the Tempo API receives no request, and the route answers
- * it with 503.
+ * it with 503. A response without JSON, such as the error page of a gateway, also becomes a 503.
  */
 function tempoApi(options: create.Options.TempoApi): Handler.Handler {
   const { apiKey, apiUrl = 'https://api.tempo.xyz', chainId } = options
@@ -588,9 +603,27 @@ function tempoApi(options: create.Options.TempoApi): Handler.Handler {
           status: 503,
         })
       }
+      // The API answers in JSON, so any other body can be the error page of a gateway in front of an
+      // unreachable API. A body that only lacks the content type of JSON still relays, as does a 204,
+      // which has no body.
+      const relayed =
+        response.status === 204 ||
+        /^application\/([\w.-]+\+)?json\s*(;|$)/i.test(
+          response.headers.get('content-type') ?? '',
+        )
+          ? response.body
+          : await readJson(response)
+      // The refusal leaves out the `Retry-After` of the page, since Viem waits for all of it before
+      // each retry, and a gateway can name hours.
+      if (relayed === undefined)
+        return failure({
+          message: `Sponsor unavailable: the API at \`apiUrl\` answered ${response.status} with no JSON. Retry later, or set \`apiUrl\` to the URL that serves the API itself.`,
+          reason: 'temporarily_unavailable',
+          status: 503,
+        })
       const retryAfter = response.headers.get('retry-after')
       // A Node `fetch` decodes a compressed body, so the response forwards none of its encoding.
-      return new Response(response.body, {
+      return new Response(relayed, {
         headers: {
           'content-type': 'application/json',
           // Viem's transport waits this long before it sends a refused request again.
