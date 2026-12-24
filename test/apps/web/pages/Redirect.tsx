@@ -12,7 +12,9 @@
  * each page load first. With `redis`, the instance keeps its state in `Store.redis`, whose client
  * runs each command in the origin's `localStorage` under one lock of all its tabs, so a `GETDEL` of
  * one tab is atomic. With `1` under `tempo-id-test:par` in the tab's `sessionStorage`, the
- * redirect plugin pushes each authorization request through `/oauth2/par`. "Sign in silently, then
+ * redirect plugin pushes each authorization request through `/oauth2/par`. With `1` under
+ * `tempo-id-test:hint`, the instance keeps the session hint, and the page creates the instance only
+ * with the hint, or once the visitor presses "Continue". "Sign in silently, then
  * move Tempo ID" starts at a closed port and moves the instance's `url` back to Tempo ID while the
  * sign-in reads the store. "Sign in silently, then change the redirect URI" adds `?moved=1` to the
  * instance's `redirectUri` while the sign-in reads the store. "Leave for the sign-in page" leaves
@@ -20,17 +22,22 @@
  * @module
  */
 import { Accounts, Store } from 'accounts'
+import { Hint } from 'accounts/hint'
 import { redirect } from 'accounts/plugins'
 import { tempoDevnet } from 'viem/tempo/chains'
 import * as App from '../App.js'
 
 /** Creates the page's instance, and renders the page. */
 export async function start() {
+  const hinted = sessionStorage.getItem('tempo-id-test:hint') === '1'
+  if (hinted && !Hint.has(document.cookie)) await visitor()
+
   await second(sessionStorage.getItem('tempo-id-test:second'))
 
   const { accessKey, ...options } = await App.options()
   const accounts = Accounts.create({
     ...options,
+    ...(hinted ? { hint: { cookie: true as const } } : {}),
     // An app can name the access key only in its sign-in, so a renewal derives it from the session.
     ...(App.query.get('signInKey') === '1' ? {} : { accessKey }),
     plugins: [
@@ -113,6 +120,21 @@ function store(mode: string | null) {
     return { store: Store.from({ ...Store.memory(), local: false }) }
   if (mode === 'redis') return { store: Store.redis({ sendCommand }) }
   return {}
+}
+
+/**
+ * Shows a visitor without the session hint a "Continue" button, and resolves once the visitor presses
+ * it, as an app that loads its instance only for a returning visitor does.
+ */
+async function visitor() {
+  const button = document.createElement('button')
+  button.textContent = 'Continue'
+  button.type = 'button'
+  document.body.append(button)
+  await new Promise<void>((resolve) => {
+    button.addEventListener('click', () => resolve(), { once: true })
+  })
+  button.remove()
 }
 
 /**
