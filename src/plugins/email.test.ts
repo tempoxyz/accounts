@@ -1053,9 +1053,11 @@ describe('email', () => {
     // answers each code with the creation of a new user's passkey. `remove` deletes the chunk that
     // registers the passkey, as after a deploy, and `loaded` returns whether the instance loaded it.
     async function bundled() {
+      const requests: string[] = []
       const server = Http.createServer((request, response) => {
         request.resume()
         request.on('end', () => {
+          requests.push(request.url!)
           response.writeHead(200, { 'content-type': 'application/json' })
           if (request.url !== '/v1/auth/code/verify') return response.end('{}')
           response.end(
@@ -1087,17 +1089,16 @@ describe('email', () => {
       )
       const { port } = server.address() as AddressInfo
 
-      // The folder is in the package, so the bundle resolves the package's dependencies.
-      const directory = Fs.mkdtempSync(
-        Path.join(import.meta.dirname, '.email-'),
-      )
+      const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
       const input = Path.join(directory, 'app.ts')
+      const source = (file: string) =>
+        JSON.stringify(Path.join(import.meta.dirname, file))
       Fs.writeFileSync(
         input,
         [
-          "export * as Accounts from '../../Accounts.js'",
-          "export * as Store from '../../Store.js'",
-          "export { email } from '../email.js'",
+          `export * as Accounts from ${source('../Accounts.ts')}`,
+          `export * as Store from ${source('../Store.ts')}`,
+          `export { email } from ${source('email.ts')}`,
         ].join('\n'),
       )
       const build = await rolldown({
@@ -1154,6 +1155,7 @@ describe('email', () => {
         loaded: () => Reflect.has(globalThis, mark),
         prompts,
         remove: () => Fs.rmSync(file),
+        requests,
       }
     }
 
@@ -1178,23 +1180,23 @@ describe('email', () => {
       }
     })
 
-    test('throws RequestError with status 0 and signedIn from signIn when it fails to load, since the code is spent', async () => {
-      const { accounts, close, prompts, remove } = await bundled()
+    test('rejects signIn before its request when it fails to load, so the code stays valid', async () => {
+      const { accounts, close, prompts, remove, requests } = await bundled()
 
       try {
         remove()
         await accounts.email.sendCode({ email: 'user@example.com' })
         const error = await accounts.email
           .signIn({ code: '123456', email: 'user@example.com' })
-          .catch((error: Accounts.RequestError) => error)
+          .catch((error: NodeJS.ErrnoException) => error.code)
 
-        const { name, signedIn, status } = error as Accounts.RequestError
-        expect({ name, prompts, signedIn, status }).toMatchInlineSnapshot(`
+        expect({ error, prompts, requests }).toMatchInlineSnapshot(`
           {
-            "name": "Accounts.RequestError",
+            "error": "ERR_MODULE_NOT_FOUND",
             "prompts": [],
-            "signedIn": true,
-            "status": 0,
+            "requests": [
+              "/v1/auth/code",
+            ],
           }
         `)
       } finally {

@@ -144,6 +144,19 @@ export function email(options: email.Options = {}) {
         await store.setItem(key, value, { expiresAt })
       }
 
+      /**
+       * Starts the loads of the modules that a page's sign-in needs: its actions, and those of the
+       * passkey prompt that follows the code. `signIn` awaits each, and throws its failure.
+       */
+      function preload() {
+        for (const loading of [
+          import('../actions/email.js'),
+          import('../actions/passkey.js'),
+          import('../internal/WebAuthn.js'),
+        ])
+          loading.catch(() => undefined)
+      }
+
       return {
         /**
          * Emails a sign-in code to `email`. The response is the same for every address, so it
@@ -185,11 +198,7 @@ export function email(options: email.Options = {}) {
           const sent = EmailCode.sendCode(config, { email: parameters.email })
           // Only signIn needs these preloads. It joins pending reads and retries failed loads,
           // so the form can accept the code as soon as the request succeeds.
-          void import('../actions/email.js').catch(() => undefined)
-          // The passkey prompt of a new user, and of a passkey's account, follows the code, so its
-          // module loads while the user reads the email, and not between the code and the prompt.
-          void import('../actions/passkey.js').catch(() => undefined)
-          void import('../internal/WebAuthn.js').catch(() => undefined)
+          preload()
           void context.chain.load().catch(() => undefined)
           void loadUnlisted()
           return sent
@@ -315,7 +324,7 @@ export function email(options: email.Options = {}) {
          *   creates the passkey and the account, with no new code. Pass it the sign-in's
          *   `challenge`. It runs the `createFn` of the `passkey` plugin.
          *   - `server_error` with status 0: The creation or proof ceremony failed, such as when the
-         *     user dismisses the prompt, or the module that runs it did not load.
+         *     user dismisses the prompt.
          *   - `passkey_limit`, `passkey_not_permitted`, `webauthn_rejected`: Tempo ID refused the
          *     registration, as for `passkey.register`.
          *   - `session_changed`: The registration signed in another user than the code's.
@@ -341,6 +350,9 @@ export function email(options: email.Options = {}) {
          *   read fails. The call throws before any request, since the session's save would fail
          *   too, so the code stays valid. A stored chain selection that throws
          *   `Store.InvalidValueError` keeps the configured chain.
+         * @throws {TypeError} On a page, when a module of the sign-in does not load, such as after a
+         *   deploy that replaced the app's chunks. The call throws before the request that carries the
+         *   code, so the code stays valid. Load the page again.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request, so the code stays valid.
@@ -423,6 +435,8 @@ export function email(options: email.Options = {}) {
               organization: parameters.organization,
               registration: parameters.registration,
             }
+            // After a page load at the code step, the modules load beside each other.
+            preload()
             const EmailActions = await import('../actions/email.js')
             const result = await EmailActions.signIn(config, request)
             // Only a refusal that Tempo ID returned starts the deadline. A sign-in that sent no chain

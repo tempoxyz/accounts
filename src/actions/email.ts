@@ -66,7 +66,18 @@ export async function signIn<
   // account, and signs the access key. The link's passkey signs again, so a page left at the email step
   // links nothing for the next person, who cannot sign with it. Its options carry the authorization
   // request, so the same assertion signs the access key.
-  const prepared = await Headless.prepare(auth, options)
+  // The passkey modules load before the request spends the code, since the browser can keep a failed
+  // load, so a failure rejects while the code stays valid. Only a prompt for an access key or a
+  // challenge needs them, so a page's bundle loads them on demand.
+  const [prepared, { register }] = await Promise.all([
+    Headless.prepare(auth, options),
+    options.accessKey || options.challenge !== undefined
+      ? Promise.all([
+          import('./passkey.js'),
+          import('../internal/WebAuthn.js'),
+        ]).then(([passkey]) => passkey)
+      : { register: undefined },
+  ])
   // A request without a response may have spent the code.
   const offline = Api.answered(auth, {
     message:
@@ -204,29 +215,18 @@ export async function signIn<
     if (next?.type !== 'createOwner' || !next.options) return undefined
     return { ...next, options: next.options }
   })()
-  if (creation && prepared.accessKey && options.accessKey) {
-    const accessKey = {
-      ...options.accessKey,
-      account: prepared.accessKey.signer,
-    }
-    const registration = RegistrationOptions.bind(
-      RegistrationOptions.from(creation, { requestedAt }),
-    )
-    // Only a new user registers here, so a page's bundle loads the passkey actions on demand, and
-    // `email.sendCode` loads them ahead. The code is spent, so a failed load also rejects with
-    // `signedIn`.
-    const registered = await (async () => {
-      const { register } = await import('./passkey.js')
-      return await register(auth, {
-        accessKey,
-        challenge: options.challenge,
-        createFn,
-        getFn,
-        organization: options.organization,
-        registration,
-      })
-    })().catch((error: unknown) =>
-      // A failed load or ceremony leaves the new user signed in without an account.
+  if (creation && prepared.accessKey && options.accessKey && register) {
+    const registered = await register(auth, {
+      accessKey: { ...options.accessKey, account: prepared.accessKey.signer },
+      challenge: options.challenge,
+      createFn,
+      getFn,
+      organization: options.organization,
+      registration: RegistrationOptions.bind(
+        RegistrationOptions.from(creation, { requestedAt }),
+      ),
+    }).catch((error: unknown) =>
+      // A dismissed or failed ceremony leaves the new user signed in without an account.
       Api.signedIn(error, {
         message:
           'Passkey account registration failed after the sign-in, such as a dismissed prompt. The user is signed in without an account, so register a passkey with `accessKey`, which needs no new code.',
