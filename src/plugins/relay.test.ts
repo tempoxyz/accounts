@@ -234,7 +234,10 @@ describe('relay', () => {
   test('returns 503 with temporarily_unavailable for the error page of a gateway in front of the Tempo API, so Viem shows the fault in place of a parser error', async () => {
     const accounts = await forwarding((_, response) =>
       response
-        .writeHead(502, { 'content-type': 'text/html', 'retry-after': '1' })
+        .writeHead(502, {
+          'content-type': 'text/html; label=json',
+          'retry-after': '3600',
+        })
         .end('<html><title>502 Bad Gateway</title></html>'),
     )
     const client = createClient({
@@ -253,7 +256,7 @@ describe('relay', () => {
     expect(details).toMatchInlineSnapshot(
       `"Sponsor unavailable: the API at \`apiUrl\` answered 502 with no JSON. Retry later, or set \`apiUrl\` to the URL that serves the API itself."`,
     )
-    expect(response.headers.get('retry-after')).toMatchInlineSnapshot(`"1"`)
+    expect(response.headers.get('retry-after')).toMatchInlineSnapshot(`null`)
     expect(await summary(response)).toMatchInlineSnapshot(`
       {
         "message": "Sponsor unavailable: the API at \`apiUrl\` answered 502 with no JSON. Retry later, or set \`apiUrl\` to the URL that serves the API itself.",
@@ -261,6 +264,24 @@ describe('relay', () => {
         "status": 503,
       }
     `)
+  })
+
+  test('returns 503 for an endless body without JSON of the Tempo API, and reads no more than 1 MiB of it', async () => {
+    let closed = false
+    const accounts = await forwarding((_, response) => {
+      const chunk = ' '.repeat(64 * 1024)
+      const write = () => {
+        while (!response.destroyed && response.write(chunk));
+      }
+      response.on('close', () => (closed = true)).on('drain', write)
+      response.writeHead(200, { 'content-type': 'text/plain' })
+      write()
+    })
+
+    const response = await accounts.relay.fetch(request())
+
+    expect(response.status).toMatchInlineSnapshot(`503`)
+    await expect.poll(() => closed).toBe(true)
   })
 
   test('forwards a JSON response of the Tempo API without a content type, and a 204', async () => {
