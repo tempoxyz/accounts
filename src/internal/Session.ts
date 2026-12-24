@@ -1309,9 +1309,11 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * The refresh tokens of sign-outs whose revocation received no answer, such as on a device that was
    * offline. The sign-out empties the saved session, so only this entry holds them until the next
-   * sign-out revokes them. Reads and writes run under the lock. A read returns `undefined` when it
-   * fails, so the sign-out never replaces an entry that it could not read. A failed write keeps
-   * nothing, so the instance retains the tokens that no store holds then.
+   * sign-out revokes them. Outside a page, the entry also holds the token of a revocation in
+   * progress, since the process can end before the answer. Reads and writes run under the lock. A
+   * read returns `undefined` when it fails, so the sign-out never replaces an entry that it could
+   * not read. A failed write keeps nothing, so the instance retains the tokens that no store holds
+   * then.
    */
   const unanswered = {
     async read(options?: {
@@ -3936,7 +3938,15 @@ export function create(options: create.Options): create.ReturnType {
       const answered = new Set<string>()
       // The errors of the pending revocations without an answer, by token.
       const errors = new Map<string, unknown>()
-      const signedOut = await settle(
+      // Outside a page, a process that ends during the revocation, such as a CLI at Ctrl+C, runs no
+      // step after it, and the store no longer holds the session. The entry thus takes the token as
+      // the request starts, so the next sign-out sends it again. The write runs beside the request, so
+      // it adds no round. A page's request outlives the unload instead.
+      const writeAhead =
+        !Api.page() && earlier && revoking?.refreshToken && !erased
+          ? unanswered.write([...pending, revoking.refreshToken])
+          : undefined
+      const signingOut = settle(
         signOut(revoking, {
           // A later sign-in in this instance owns the Tempo ID session, so the sign-out then ends no
           // logout. The revocations run first, and a sign-in can commit during them, so the decision
@@ -3984,6 +3994,7 @@ export function create(options: create.Options): create.ReturnType {
           keepalive,
         }),
       )
+      const [signedOut, ahead] = await Promise.all([signingOut, writeAhead])
       if (actor && deferredSuccessors.size > 0) {
         const after = context()
         for (const [token, meta] of deferredSuccessors) {
@@ -4036,7 +4047,12 @@ export function create(options: create.Options): create.ReturnType {
             dropped = written !== undefined
             return written
           }
-          if (entry!.length > 0 || live.length > 0) {
+          // The entry holds the live tokens already when no revocation received an answer.
+          if (ahead && signedOut && answered.size === 0) {
+            dropped = true
+            return ahead
+          }
+          if (writeAhead || entry!.length > 0 || live.length > 0) {
             const written = await unanswered.write(live)
             dropped = written !== undefined
             return written

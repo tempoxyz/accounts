@@ -122,7 +122,7 @@ export const accounts = Accounts.create({
 
 The instance saves a signed-out mark, so a reload restores no session until the next sign-in.
 
-If Tempo ID does not answer the revocation, such as offline, <SourceLink name="signOut" path="src/Accounts.ts">`signOut`</SourceLink> rejects with `server_error` and status 0, but the session is empty. The store keeps the refresh token for the next <SourceLink name="signOut" path="src/Accounts.ts">`signOut`</SourceLink> to revoke.
+If Tempo ID does not answer the revocation, such as offline, <SourceLink name="signOut" path="src/Accounts.ts">`signOut`</SourceLink> rejects with `server_error` and status 0, but the session is empty. The store keeps the refresh token for the next <SourceLink name="signOut" path="src/Accounts.ts">`signOut`</SourceLink> to revoke. Outside a page, it also keeps the token of a process that ends during the revocation, such as a CLI at Ctrl+C.
 
 :::warning
 If the app deletes the saved session in place of <SourceLink name="signOut" path="src/Accounts.ts">`signOut`</SourceLink>, the refresh token stays valid until the end of the app's [refresh token lifetime](https://github.com/tempoxyz/id/blob/main/docs/access-tokens.md#refresh-token-lifetime).
