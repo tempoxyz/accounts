@@ -2604,43 +2604,48 @@ describe('viem', () => {
       expiresAt: Date.now() + 60 * 60 * 1000,
       user: { email: 'user@example.com', id: 'user_1' },
     })
-    const fills: {
+    type Fill = {
       authorization: boolean
       nonce: string | undefined
       nonceKey: string | undefined
-    }[] = []
+    }
+    const fills: Fill[] = []
     // The chain holds the access key, which the instance does not read from its store.
     const server = Http.createServer((request, response) => {
-      void Consumers.json(request).then((body) => {
-        const { id, method, params } = body as {
-          id: number
-          method: string
-          params: readonly [
-            { keyAuthorization?: unknown; nonce?: string; nonceKey?: string },
-          ]
-        }
-        const registered =
-          method === 'eth_fillTransaction' && !!params[0].keyAuthorization
-        if (method === 'eth_fillTransaction')
-          fills.push({
-            authorization: registered,
-            nonce: params[0].nonce,
-            nonceKey: params[0].nonceKey,
-          })
-        response.writeHead(200, { 'content-type': 'application/json' })
-        response.end(
-          JSON.stringify({
-            error: {
-              code: -32003,
-              message: registered
-                ? 'Account keychain error: KeyAlreadyExists(KeyAlreadyExists)'
-                : 'unavailable',
-            },
-            id,
-            jsonrpc: '2.0',
-          }),
-        )
-      })
+      // Node ignores the listener's promise, so a body that fails to parse ends the connection.
+      void Consumers.json(request).then(
+        (body) => {
+          const { id, method, params } = body as {
+            id: number
+            method: string
+            params: readonly [
+              { keyAuthorization?: unknown; nonce?: string; nonceKey?: string },
+            ]
+          }
+          const registered =
+            method === 'eth_fillTransaction' && !!params[0].keyAuthorization
+          if (method === 'eth_fillTransaction')
+            fills.push({
+              authorization: registered,
+              nonce: params[0].nonce,
+              nonceKey: params[0].nonceKey,
+            })
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              error: {
+                code: -32003,
+                message: registered
+                  ? 'Account keychain error: KeyAlreadyExists(KeyAlreadyExists)'
+                  : 'unavailable',
+              },
+              id,
+              jsonrpc: '2.0',
+            }),
+          )
+        },
+        () => response.destroy(),
+      )
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     onTestFinished(
