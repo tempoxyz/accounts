@@ -234,9 +234,11 @@ export declare namespace RetryClosedError {
  * transaction of the same account is in flight in the instance, takes an expiring nonce, as Viem's
  * own transactions do within one turn of the event loop. A client of a fixed `session` takes an
  * expiring nonce for each such transaction that attaches no key authorization, since another
- * instance, such as that of another request of a Worker, can send for the session at once.
+ * instance, such as that of another request of a Worker, can send for the session at once. On a
+ * `store` with `lock`, a transaction that attaches it takes one too.
  * Concurrent requests of a server for one session thus each land, without a request more, once the
- * chain registered the access key. Expiring nonces put no order on transactions, so a transaction
+ * chain registered the access key. On a `store` with `lock`, the first requests of the access key
+ * each land too. Expiring nonces put no order on transactions, so a transaction
  * of a fixed `session` that depends on an earlier one waits for that one's receipt, as
  * `token.transferSync` and the other synchronous actions do.
  *
@@ -525,7 +527,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       /**
        * Returns `chain`, whose preparation of a transaction of an access key takes an expiring
        * nonce while another transaction of the same account is in flight in the instance, or with
-       * `shared`, for each transaction that attaches no key authorization. Both would otherwise fill
+       * `shared`, for each transaction that attaches no key authorization, and on a store with `lock`
+       * also for one that attaches it. Both would otherwise fill
        * the same protocol nonce, and the node keeps one of them. Viem detects only transactions that
        * start in one turn of the event loop, and a server's requests start in turns of their own. A
        * client of a fixed session is `shared`, since another instance, such as that of another
@@ -643,9 +646,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               const expiring = await (async () => {
                 if (concurrent) return true
                 if (!shared) return false
-                // A transaction that carries the key authorization keeps the protocol nonce. A
-                // concurrent one of another instance that carries it too then fails at its send,
-                // since the node never includes a second registration of the access key.
+                // On a store with `lock`, one instance at a time carries the key authorization, as
+                // `hold` describes. The others wait, then fill again without it at the same time.
+                // Viem keeps the nonce of the first fill there, so each takes its own before it.
+                if (store()?.lock) return true
+                // Without `lock`, a transaction that carries the key authorization keeps the
+                // protocol nonce. A concurrent one of another instance that carries it too then
+                // fails at its send, since the node never includes a second registration of the
+                // access key.
                 return !(await carries(prepared))
               })()
               return fn(

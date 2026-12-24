@@ -8,8 +8,10 @@
  */
 import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Consumers from 'node:stream/consumers'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { AbortController as NativeAbortController } from 'abort-controller'
@@ -2587,6 +2589,106 @@ describe('viem', () => {
         "nonceKey": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         "rpcUrls": [
           "http://127.0.0.1:9",
+        ],
+      }
+    `)
+  })
+
+  test("keeps the expiring nonce of a fixed session's transaction that fills again without the key authorization of an access key that another instance registered", async () => {
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    type Fill = {
+      authorization: boolean
+      nonce: string | undefined
+      nonceKey: string | undefined
+    }
+    const fills: Fill[] = []
+    // The chain holds the access key, which the instance does not read from its store.
+    const server = Http.createServer((request, response) => {
+      // Node ignores the listener's promise, so a body that fails to parse ends the connection.
+      void Consumers.json(request).then(
+        (body) => {
+          const { id, method, params } = body as {
+            id: number
+            method: string
+            params: readonly [
+              { keyAuthorization?: unknown; nonce?: string; nonceKey?: string },
+            ]
+          }
+          const registered =
+            method === 'eth_fillTransaction' && !!params[0].keyAuthorization
+          if (method === 'eth_fillTransaction')
+            fills.push({
+              authorization: registered,
+              nonce: params[0].nonce,
+              nonceKey: params[0].nonceKey,
+            })
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              error: {
+                code: -32003,
+                message: registered
+                  ? 'Account keychain error: KeyAlreadyExists(KeyAlreadyExists)'
+                  : 'unavailable',
+              },
+              id,
+              jsonrpc: '2.0',
+            }),
+          )
+        },
+        () => response.destroy(),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({ store: Store.memory() }),
+        viem({
+          transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+
+    await accounts
+      .viem({ session })
+      .token.transfer({
+        amount: 1n,
+        to: '0x0000000000000000000000000000000000000001',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .catch(() => undefined)
+
+    const [first, second] = fills
+    expect({
+      authorization: fills.map((fill) => fill.authorization),
+      // Without a nonce, the node fills the same one for each transaction.
+      kept: first?.nonce !== undefined && first.nonce === second?.nonce,
+      nonceKeys: fills.map((fill) => fill.nonceKey),
+    }).toMatchInlineSnapshot(`
+      {
+        "authorization": [
+          true,
+          false,
+        ],
+        "kept": true,
+        "nonceKeys": [
+          "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         ],
       }
     `)
@@ -6001,8 +6103,9 @@ function payTransport(options: {
           gas: '0x186a0',
           maxFeePerGas: '0x3b9aca00',
           maxPriorityFeePerGas: '0x1',
-          nonce: '0x7',
-          nonceKey: '0x0',
+          // The node keeps the nonce that a request names, and fills one otherwise.
+          nonce: request.nonce ?? '0x7',
+          nonceKey: request.nonceKey ?? '0x0',
           type: '0x76',
         },
       }
