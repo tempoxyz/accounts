@@ -799,12 +799,14 @@ export function create(options: create.Options): create.ReturnType {
         ),
         chainLoaded(),
       ])
-      // Only a failed read of the store rejects. A record that the library cannot decode holds no
-      // session, as before any save, and the next read tries again.
-      const stored = await (async () => {
+      // A failed load of the account's module says nothing about the record, so it rejects as a
+      // failed read of the store does. A record that the library cannot decode holds no session, as
+      // before any save, and the next read tries again.
+      const module = await writes.storage.load(read?.value)
+      const stored = (() => {
         if (!read) return 'undecodable' as const
         try {
-          return await writes.storage.decode(read.value)
+          return writes.storage.decode(read.value, module)
         } catch {
           return 'undecodable' as const
         }
@@ -3494,13 +3496,17 @@ export function create(options: create.Options): create.ReturnType {
     async stored() {
       if (!writes) return undefined
       // A record that the library cannot decode holds no session, as hydration reads it. Only a
-      // failed read of the store rejects.
+      // failed read of the store, or a failed load of the account's module, rejects.
       const value = await writes.storage.read(name).catch((error: unknown) => {
         if (error instanceof StoreValue.InvalidValueError) return undefined
         throw error
       })
-      const decoded = await writes.storage.decode(value).catch(() => undefined)
-      return decoded?.session
+      const module = await writes.storage.load(value)
+      try {
+        return writes.storage.decode(value, module)?.session
+      } catch {
+        return undefined
+      }
     },
     renewing: () => actor?.getSnapshot().context.renewing,
     rotations: (options = {}) =>
@@ -4707,10 +4713,10 @@ async function toSaved(
 }
 
 /** Returns the session from the form that the store keeps. */
-async function fromSaved(
+function fromSaved(
   saved: Saved['state']['session'],
-  options: TempoAccount.deserialize.Options = {},
-): Promise<Session.Any | undefined> {
+  options: fromSaved.Options = {},
+): Session.Any | undefined {
   if (!saved) return undefined
   // A session that an earlier release saved names `accessKey` as `key`, and `accessKeys` as `keys`.
   const {
@@ -4725,9 +4731,7 @@ async function fromSaved(
   const accessKey = rest.accessKey ?? earlierAccessKey
   const accessKeys = rest.accessKeys ?? earlierAccessKeys
   const deserialized = account
-    ? (await import('./TempoAccount.js')).deserialize(account, {
-        getFn: options.getFn,
-      })
+    ? options.module?.deserialize(account, { getFn: options.getFn })
     : undefined
   return Session.from({
     ...(rest as Omit<Session.Any, 'account'>),
@@ -4735,6 +4739,13 @@ async function fromSaved(
     ...(accessKeys ? { accessKeys } : {}),
     ...(deserialized ? { account: deserialized } : {}),
   } as Session.Any)
+}
+
+declare namespace fromSaved {
+  type Options = TempoAccount.deserialize.Options & {
+    /** The module that rebuilds the account. Needed for a session that holds one. */
+    module?: typeof TempoAccount | undefined
+  }
 }
 
 /**
@@ -4907,10 +4918,19 @@ function queue(store: Store, options: queue.Options = {}) {
   }
 
   const storage = {
-    /** Decodes a value that `read` returns. Throws for a record that holds no valid session. */
-    async decode(value: Saved | null | undefined) {
+    /**
+     * Decodes a value that `read` returns, with the module that `load` returns for it. Throws for
+     * a record that holds no valid session.
+     */
+    decode(
+      value: Saved | null | undefined,
+      module: typeof TempoAccount | undefined,
+    ) {
       if (value == null) return undefined
-      const session = await fromSaved(value.state?.session, options)
+      const session = fromSaved(value.state?.session, {
+        getFn: options.getFn,
+        module,
+      })
       // An instance without `guest` reads a guest session that another configuration saved as
       // signed out, so its session never holds a kind that its type excludes.
       if (session && Session.guest(session) && !options.guest)
@@ -4926,7 +4946,18 @@ function queue(store: Store, options: queue.Options = {}) {
     /** Reads the stored session. A custom store may return `null` for a missing item. */
     async getItem(name: string) {
       const value = (await store.getItem(name)) as Saved | null | undefined
-      return await storage.decode(value)
+      return storage.decode(value, await storage.load(value))
+    },
+    /**
+     * Returns the module that `decode` rebuilds the account of `value` with, and tries once more after
+     * a failure. Rejects when it does not load, such as on a page whose connection dropped, which
+     * `decode` alone cannot tell from an invalid record.
+     */
+    async load(value: Saved | null | undefined) {
+      if (!value?.state?.session?.account) return undefined
+      return await import('./TempoAccount.js').catch(
+        () => import('./TempoAccount.js'),
+      )
     },
     /** Reads the saved value, without a decode. */
     async read(name: string) {

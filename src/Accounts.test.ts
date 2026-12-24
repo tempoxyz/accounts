@@ -12249,6 +12249,73 @@ describe('session.get', () => {
     `)
   })
 
+  test("rejects while the module of the saved session's account does not load, such as during a dropped connection, and returns the session at the next call", async () => {
+    // The program runs the package split into chunks, as an app's bundler splits it. The
+    // chunk that rebuilds the account is missing during the first call, and back for the second.
+    const directory = Fs.realpathSync(
+      Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      outdir: directory,
+      platform: 'node',
+      splitting: true,
+      stdin: {
+        contents: [
+          "import * as Fs from 'node:fs'",
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "const address = '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326'",
+          'const store = Store.memory()',
+          'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\', {',
+          '  state: { session: {',
+          "    ...Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, user: { email: 'user@example.com', id: 'user_1' } }),",
+          "    account: { address, keys: [{ address, type: 'webAuthn' }], owner: 'webAuthn', realm: { id: 'default', name: 'Tempo' } },",
+          '  } },',
+          '  version: 0,',
+          '})',
+          "const accounts = Accounts.create({ chain: 1337, clientId: 'https://app.example.com', store, url: 'http://127.0.0.1:9' })",
+          'const read = () => accounts.session.get().then(',
+          "  (session) => session?.account?.address ?? 'no session',",
+          '  (error) => error.code,',
+          ')',
+          'const [, , chunk] = process.argv',
+          'const moved = `${chunk}.moved`',
+          'Fs.renameSync(chunk, moved)',
+          'const first = await read()',
+          'const { status } = accounts.session.status.get()',
+          'Fs.renameSync(moved, chunk)',
+          'const second = await read()',
+          'console.log(JSON.stringify({ first, second, status }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: true,
+    })
+    const chunk = Fs.readdirSync(directory).find((file) =>
+      file.startsWith('TempoAccount-'),
+    )!
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      [Path.join(directory, 'stdin.js'), Path.join(directory, chunk)],
+      { encoding: 'utf8' },
+    )
+    Fs.rmSync(directory, { force: true, recursive: true })
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "first": "ERR_MODULE_NOT_FOUND",
+        "second": "0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326",
+        "status": "pending",
+      }
+    `)
+  }, 20_000)
+
   test('returns no session, and sets the status `signedOut`, for a stored entry without valid JSON, which the next save replaces', async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
