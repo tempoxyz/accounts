@@ -307,6 +307,96 @@ describe('email', () => {
     `)
   })
 
+  test('signIn that starts while a signOut without `everywhere` runs follows it, so a switch of accounts in one handler keeps the new session', async () => {
+    const requests: string[] = []
+    const claims = { email: 'second@example.com', sub: 'user_2' }
+    const server = Http.createServer((request, response) => {
+      requests.push(request.url!)
+      request.resume()
+      response.setHeader('content-type', 'application/json')
+      if (request.url !== '/v1/auth/code/verify') return response.end('{}')
+      const payload = {
+        ...claims,
+        aud: 'tempo-example-web',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: url,
+      }
+      response.end(
+        JSON.stringify({
+          result: {
+            authorization: {
+              tokens: {
+                access_token: 'access-token-2',
+                expires_in: 3600,
+                id_token: `e30.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.c2ln`,
+                refresh_token: 'refresh-token-2',
+              },
+              type: 'tokens',
+            },
+            type: 'authorization',
+          },
+          user: { id: claims.sub },
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'tempo-example-web', 42431])}`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token-1',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'first@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      account: false,
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      plugins: [email()],
+      store,
+      url,
+    })
+    try {
+      await accounts.session.get()
+
+      // The code verifies either way, so a rejection here would spend it.
+      const signingOut = accounts.signOut()
+      const signedIn = await accounts.email
+        .signIn({ code: '123456', email: claims.email })
+        .then(
+          (session) => session.user.id,
+          (error: Error) => error.name,
+        )
+      await signingOut
+
+      expect({
+        requests: requests.toSorted(),
+        session: (await accounts.session.get())?.user.id,
+        signedIn,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "/oauth2/revoke",
+            "/v1/auth/code/verify",
+          ],
+          "session": "user_2",
+          "signedIn": "user_2",
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('signIn after sendCode reads no store before its request outside a page, since sendCode loads the stored chain', async () => {
     const memory = Store.memory()
     const calls: string[] = []

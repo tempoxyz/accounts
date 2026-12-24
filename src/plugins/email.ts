@@ -331,8 +331,9 @@ export function email(options: email.Options = {}) {
          *   pending. The code stays valid.
          * @throws {Authentication.SignFailedError} From `ox/webauthn`, when that ceremony fails
          *   otherwise. The code stays valid.
-         * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
-         *   this sign-in was pending.
+         * @throws {Accounts.SupersededError} When another sign-in, or a sign-out that started
+         *   after this sign-in, completed while this sign-in was pending. A sign-in that starts
+         *   during a sign-out without `everywhere` of the instance follows it.
          * @throws {Error} Without client authentication, with the store's error, when the store's
          *   read fails. The call throws before any request, since the session's save would fail
          *   too, so the code stays valid. A stored chain selection that throws
@@ -358,13 +359,17 @@ export function email(options: email.Options = {}) {
           // the store also holds the session, so after a failed read its save fails too. The sign-in
           // then rejects before the request spends the code. An entry that holds no valid value
           // fails its own read only, and keeps the chain. The change starts at the call, so a
-          // sign-out after it overtakes it.
+          // sign-out after it overtakes it. It follows a sign-out that runs already, such as a
+          // switch of accounts in one click handler.
           const reading = context.chain.load().then(
             () => undefined,
             (error: unknown) => ({ error }),
           )
           const loading = reading.then(() => undefined)
-          const change = context.session.change({ loading })
+          const change = context.session.change({
+            followsSignOut: true,
+            loading,
+          })
           // The stored refusals load once, beside the chain's first read.
           const [read] = await Promise.all([reading, loadUnlisted()])
           // The sign-in sent nothing, so the error ends no session, whatever it is.
