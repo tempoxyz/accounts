@@ -359,7 +359,7 @@ describe('examples/mobile', () => {
             ),
           )`,
         ],
-        { cwd: root, stdio: ['ignore', 'ignore', 'pipe'] },
+        { cwd: root, stdio: ['ignore', 'ignore', 'pipe'], timeout: 90_000 },
       )
       const output = ChildProcess.execFileSync(process.execPath, [bundle], {
         encoding: 'utf8',
