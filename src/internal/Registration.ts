@@ -39,6 +39,11 @@ export type Registration = {
    * key uses them in place of requesting its own.
    */
   signsAccessKey?: true | undefined
+  /**
+   * The ID of the user whose sign-in returned the options, the only user for whom Tempo ID accepts
+   * their challenge. Absent for the options of an options request, which one registration uses at once.
+   */
+  userId?: string | undefined
 }
 
 /**
@@ -49,7 +54,7 @@ const lifetime = 4 * 60 * 1000
 
 /** Returns the registration options of a response, which expire from `requestedAt`. */
 export function from(
-  value: Omit<Registration, 'expiresAt'>,
+  value: Omit<Registration, 'expiresAt' | 'userId'>,
   options: from.Options,
 ): Registration {
   return {
@@ -59,6 +64,7 @@ export function from(
       : {}),
     options: value.options,
     ...(value.proof ? { proof: value.proof } : {}),
+    ...(options.userId !== undefined ? { userId: options.userId } : {}),
   }
 }
 
@@ -69,6 +75,8 @@ export declare namespace from {
      * challenge's lifetime starts at Tempo ID before the response arrives.
      */
     requestedAt: number
+    /** The ID of the user whose sign-in returned the options. Absent for an options request. */
+    userId?: string | undefined
   }
 }
 
