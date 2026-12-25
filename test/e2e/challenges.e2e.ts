@@ -435,6 +435,37 @@ test.describe('challenges', () => {
       })
     })
 
+    test('refuses an empty message without a gesture, with no offer of a popup', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const name = 'Sign a message in a popup'
+      await Web.enter_dialog(page, {
+        capture,
+        code,
+        email,
+        fund: false,
+        message: '',
+      })
+
+      await test.step('rejects with the reason at the call, with no dialog', async () => {
+        await Playwright.call(page, { name })
+
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'invalid_request',
+            reason: 'invalid_field',
+            status: 0,
+          },
+        })
+        await expect(Playwright.prompt(page)).toHaveCount(0)
+        await capture('refused')
+      })
+    })
+
     test('ends the wait for the message once a later request replaces it', async ({
       capture,
       code,

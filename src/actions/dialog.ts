@@ -34,6 +34,7 @@ import * as FrameTrust from '../internal/FrameTrust.js'
 import * as Handler from '../internal/Handler.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
 import {
+  assertChallenge,
   authorizeUrl,
   challengeParameters,
   fundingParameters,
@@ -549,9 +550,14 @@ async function authorize<
         // receives.
         if (new URL(redirectUri).origin !== window.location.origin)
           throw new OriginError({ origin: window.location.origin, redirectUri })
-        // A refused expiry or funding hint throws before the popup or the dialog opens, as it does before
-        // any request.
+        // A refused expiry, challenge, or funding hint throws before the popup or the dialog opens, as it
+        // does before any request. The message of a function arrives later.
         if (rest.accessKey) permissions(auth, { accessKey: rest.accessKey })
+        if (
+          rest.challenge !== undefined &&
+          typeof rest.challenge !== 'function'
+        )
+          assertChallenge(rest.challenge)
         fundingParameters(rest.funding)
         // The page takes clicks while a popup is open, and until a frame's dialog shows, so a sign-in in
         // either mode ends when the next one starts.
