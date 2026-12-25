@@ -2372,13 +2372,19 @@ export function create<
       /** Revokes `refreshToken`, and returns the error when Tempo ID sent no answer. */
       const revoke = (
         refreshToken: string,
-        onAnswer: (() => Promise<void>) | undefined,
-        keepalive: boolean,
-        onSent?: () => void,
+        options: {
+          keepalive?: boolean | undefined
+          onAnswer?: (() => Promise<void>) | undefined
+          onSent?: (() => void) | undefined
+        },
       ) =>
-        Api.revoke(config, { keepalive, onSent, refreshToken }).then(
+        Api.revoke(config, {
+          keepalive: options.keepalive,
+          onSent: options.onSent,
+          refreshToken,
+        }).then(
           async () => {
-            await onAnswer?.()
+            await options.onAnswer?.()
             return undefined
           },
           async (error: unknown) => {
@@ -2389,7 +2395,7 @@ export function create<
               error.status === 429 ||
               error.status >= 500
             if (unanswered) return { error }
-            await onAnswer?.()
+            await options.onAnswer?.()
             return undefined
           },
         )
@@ -2405,21 +2411,18 @@ export function create<
           // user's other devices.
           if (restored && !ClientId.thirdParty(config.clientId))
             return undefined
-          return revoke(
-            ended.refreshToken,
-            onRevoked,
-            options.keepalive === true,
+          return revoke(ended.refreshToken, {
+            keepalive: options.keepalive,
+            onAnswer: onRevoked,
             onSent,
-          )
+          })
         })(),
         ...pending.map(async (entry) => {
           // The store's entry keeps a pending token for a resend, and a page's unload skips the entry's
           // update after the answer, so a revocation that outlived the unload would be sent again.
-          const result = await revoke(
-            entry.refreshToken,
-            entry.onRevoked,
-            false,
-          )
+          const result = await revoke(entry.refreshToken, {
+            onAnswer: entry.onRevoked,
+          })
           if (result) {
             // A disconnection ignores it, as it does the sign-out's own.
             if (typeof result.error === 'object' && result.error)

@@ -731,14 +731,17 @@ export function redirect(options: redirect.Options = {}) {
           // tries once an hour. A throttled tab returns before the reads.
           if (silent && !silentAllowed(config)) return undefined
           const loaded = actions ?? load()
+          // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
+          // that runs, such as at a switch of account, ends first. A revocation that outlives the
+          // page holds the redirect for at most a second. The other requests each settle within
+          // their own deadline.
           const [loginHint] = await Promise.all([
             hint(context, parameters),
+            context.session.ended({ leaves: true }),
             kept,
           ])
-          // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
-          // that runs, such as at a switch of account, ends first, also one that started during the
-          // reads. A revocation that outlives the page holds the redirect for at most a second. The
-          // other requests each settle within their own deadline.
+          // A sign-out that started during the reads holds requests in flight too. Without one,
+          // `ended` resolves at once.
           await context.session.ended({ leaves: true })
           const RedirectActions = await loaded
           // A sign-out that started during the reads keeps the Tempo ID session too.

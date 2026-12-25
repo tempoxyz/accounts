@@ -3430,16 +3430,26 @@ export function create(options: create.Options): create.ReturnType {
       while (context().signingOut) {
         await waitFor(
           actor,
-          (snapshot) => settled(snapshot) || machines.leavable(snapshot),
+          (snapshot) =>
+            settled(snapshot) || machines.sent(snapshot) !== undefined,
         )
+        const sent = machines.sent(actor.getSnapshot())
+        if (sent === undefined) continue
         // The wait keeps a prompt refusal, such as a rate limit, for a resend at the next sign-out.
-        const left = await waitFor(actor, settled, {
-          timeout: leaveWait,
-        }).then(
-          () => true,
-          () => machines.leavable(actor.getSnapshot()),
+        // It counts from the send, so a second call adds none. A clock that moved never extends it.
+        const timeout = Math.min(
+          leaveWait,
+          Math.max(0, sent + leaveWait - Date.now()),
         )
-        if (left) break
+        const answered = await waitFor(
+          actor,
+          (snapshot) => machines.sent(snapshot) !== sent,
+          { timeout },
+        ).then(
+          () => true,
+          () => false,
+        )
+        if (!answered) break
       }
       return true
     },
@@ -3617,7 +3627,8 @@ export function create(options: create.Options): create.ReturnType {
             onSent: () => {
               void marked.then(
                 () => {
-                  if (latest === run) actor?.send({ type: 'signOut.send' })
+                  if (latest === run)
+                    actor?.send({ at: Date.now(), type: 'signOut.send' })
                 },
                 () => undefined,
               )
@@ -3992,9 +4003,14 @@ export function create(options: create.Options): create.ReturnType {
             actor?.send({ type: 'logout.unknown' })
             ends(false)
           },
-          // A logout follows the revocation, and the unload aborts it and each pending revocation.
+          // A logout follows the revocation, and the unload aborts it and each pending revocation. It
+          // also skips the write that drops the tokens that a logout outlived from the entry, so a
+          // later sign-out would revoke them again.
           onSent:
-            keepalive && !options.everywhere && pending.length === 0
+            keepalive &&
+            !options.everywhere &&
+            entry?.length === 0 &&
+            pending.length === 0
               ? options.onSent
               : undefined,
           onSignInUrl: options.onSignInUrl,
@@ -4021,6 +4037,8 @@ export function create(options: create.Options): create.ReturnType {
           keepalive,
         }),
       )
+      // The store keeps the answer next, so the page waits for those writes.
+      actor?.send({ type: 'signOut.answer' })
       if (actor && deferredSuccessors.size > 0) {
         const after = context()
         for (const [token, meta] of deferredSuccessors) {
@@ -4256,7 +4274,7 @@ export declare namespace create {
         logout?: boolean | (() => boolean) | undefined
         /** Runs once the logout succeeds, which ended the Tempo ID session and revoked its tokens. */
         onLoggedOut?: (() => void) | undefined
-        /** Runs once the request of the sign-out's own revocation starts. */
+        /** Runs once the sign-out's own revocation starts as a request that outlives the page. */
         onSent?: (() => void) | undefined
         /** Receives the sign-in page that the logout started for `returnTo`. */
         onSignInUrl?: ((url: string) => void) | undefined
@@ -5194,6 +5212,12 @@ export namespace machines {
           signingOut: { ...signingOut, pending: signingOut.pending - 1 },
         }
       }),
+      /** Records that no request of the sign-out runs, so the page waits for its writes. */
+      answer: assign((args) => {
+        const { signingOut } = args.context
+        if (signingOut?.sent === undefined) return {}
+        return { signingOut: { ...signingOut, sent: undefined } }
+      }),
       /** Counts a message of another context that arrived during a sign-out here. */
       interrupt: assign((args) => ({
         interrupts: args.context.interrupts + 1,
@@ -5368,13 +5392,14 @@ export namespace machines {
         }
       }),
       /**
-       * Records that the sign-out waits only for a revocation that outlives the page. The start of
-       * another run, and the end of this one, clear it.
+       * Records when the sign-out started to wait only for a revocation that outlives the page. The
+       * answer, the start of another run, and the end of this one clear it.
        */
       send: assign((args) => {
+        assertEvent(args.event, 'signOut.send')
         const { signingOut } = args.context
         if (!signingOut || signingOut.runs > 1) return {}
-        return { signingOut: { ...signingOut, sent: true as const } }
+        return { signingOut: { ...signingOut, sent: args.event.at } }
       }),
       /** Counts a run of `onSignIn` hooks that settled. */
       signInHooksEnd: assign((args) => ({
@@ -5566,6 +5591,7 @@ export namespace machines {
       'signInHooks.end': { actions: 'signInHooksEnd' },
       'signInHooks.start': { actions: 'signInHooksStart' },
       signOut: { actions: ['signOut', 'advance', 'save'], target: '.settling' },
+      'signOut.answer': { actions: 'answer' },
       'signOut.empty': { actions: ['empty', 'save'], target: '.settling' },
       'signOut.finish': { actions: 'finish' },
       'signOut.join': { actions: 'join', guard: 'joins', target: '.settling' },
@@ -5757,10 +5783,11 @@ export namespace machines {
             /** The number of runs in progress. Each run follows the one before it. */
             runs: number
             /**
-             * Whether the only run waits only for a revocation that outlives the page. Absent while
-             * the page's departure aborts a request of a run.
+             * When the only run started to wait only for a revocation that outlives the page, in
+             * milliseconds since the epoch. Absent while the page's departure aborts a request or a
+             * write of a run.
              */
-            sent?: true | undefined
+            sent?: number | undefined
           }
         | undefined
       /** The number of `onSignIn` hook runs in progress on this instance. */
@@ -6010,6 +6037,12 @@ export namespace machines {
           type: 'signOut.interrupt'
         }
       | {
+          /** The requests of a sign-out run settled, and its last writes follow. */
+          type: 'signOut.answer'
+        }
+      | {
+          /** When the request started, in milliseconds since the epoch. */
+          at: number
           /**
            * A sign-out run sent its last request, a revocation that outlives the page. The runner
            * sends it only for a run without `everywhere`, once the store holds the signed-out mark.
@@ -6031,11 +6064,11 @@ export namespace machines {
   }
 
   /**
-   * Returns whether the page can leave during the sign-out in progress, which then waits only for
-   * a revocation that outlives the page. Returns `false` without a sign-out in progress.
+   * Returns when the sign-out in progress started to wait only for a revocation that outlives the
+   * page, in milliseconds since the epoch. The page can then leave. Returns `undefined` otherwise.
    */
-  export function leavable(snapshot: session.Snapshot): boolean {
-    return snapshot.context.signingOut?.sent === true
+  export function sent(snapshot: session.Snapshot): number | undefined {
+    return snapshot.context.signingOut?.sent
   }
 
   /**

@@ -619,38 +619,50 @@ describe('machines.session', () => {
       `)
     })
 
-    test('lets the page leave from the last request of the only sign-out run until its end, or until another run starts', () => {
+    test('lets the page leave from the last request of the only sign-out run until its answer, its end, or another run', () => {
       const actor = createActor(machines.session).start()
-      const leavable = () => machines.leavable(actor.getSnapshot())
+      const sent = () => machines.sent(actor.getSnapshot())
 
-      actor.send({ type: 'signOut.send' })
-      const idle = leavable()
+      actor.send({ at: 1, type: 'signOut.send' })
+      const idle = sent()
       actor.send({ everywhere: false, type: 'signOut.start' })
       actor.send({ type: 'signOut' })
-      const emptied = leavable()
-      actor.send({ type: 'signOut.send' })
-      const sent = leavable()
+      const emptied = sent()
+      actor.send({ at: 2, type: 'signOut.send' })
+      const waiting = sent()
+      actor.send({ type: 'signOut.answer' })
+      const answered = sent()
+      actor.send({ at: 3, type: 'signOut.send' })
       actor.send({ everywhere: true, type: 'signOut.start' })
-      const followed = leavable()
-      actor.send({ type: 'signOut.send' })
-      const overlapped = leavable()
+      const followed = sent()
+      actor.send({ at: 4, type: 'signOut.send' })
+      const overlapped = sent()
       actor.send({ everywhere: false, type: 'signOut.finish' })
-      const last = leavable()
+      const last = sent()
       actor.send({ everywhere: true, type: 'signOut.finish' })
-      const none = leavable()
+      const none = sent()
 
-      expect({ emptied, followed, idle, last, none, overlapped, sent })
-        .toMatchInlineSnapshot(`
-          {
-            "emptied": false,
-            "followed": false,
-            "idle": false,
-            "last": false,
-            "none": false,
-            "overlapped": false,
-            "sent": true,
-          }
-        `)
+      expect({
+        answered,
+        emptied,
+        followed,
+        idle,
+        last,
+        none,
+        overlapped,
+        waiting,
+      }).toMatchInlineSnapshot(`
+        {
+          "answered": undefined,
+          "emptied": undefined,
+          "followed": undefined,
+          "idle": undefined,
+          "last": undefined,
+          "none": undefined,
+          "overlapped": undefined,
+          "waiting": 2,
+        }
+      `)
     })
 
     test('records a sign-out in progress from its first run to its last, with the latest scope and the logouts that run', () => {
@@ -4119,11 +4131,12 @@ describe('machines.session', () => {
     // The runner sends it only while a sign-out of this instance runs.
     'signOut.interrupt': (snapshot) =>
       snapshot.context.signingOut ? [{ type: 'signOut.interrupt' }] : [],
+    'signOut.answer': () => [{ type: 'signOut.answer' }],
     // The runner sends it only for a run without `everywhere`, which emptied the session.
     'signOut.send': (snapshot) =>
       snapshot.context.signingOut?.pending === 0 &&
       snapshot.context.logouts.running === 0
-        ? [{ type: 'signOut.send' }]
+        ? [{ at: 1, type: 'signOut.send' }]
         : [],
     // At most two runs overlap, so the traversal is finite.
     'signOut.start': (snapshot) =>
@@ -4191,6 +4204,7 @@ describe('machines.session', () => {
             ...events['signInHooks.end'](snapshot),
             ...events['signInHooks.start'](snapshot),
             ...events.signOut(snapshot),
+            ...events['signOut.answer'](snapshot),
             ...events['signOut.empty'](snapshot),
             ...events['signOut.finish'](snapshot),
             ...events['signOut.interrupt'](snapshot),

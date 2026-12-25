@@ -350,7 +350,10 @@ export async function revoke(
      * uploads can fill, can reject such a request before it is sent.
      */
     keepalive?: boolean | undefined
-    /** Runs once the request starts. */
+    /**
+     * Runs once a request that outlives the page's unload starts. An app's own `fetch` can send the
+     * request later, or without `keepalive`, so it never runs the callback.
+     */
     onSent?: (() => void) | undefined
     refreshToken: string
   },
@@ -388,7 +391,7 @@ export async function revoke(
     // sent. It is never sent again here, since a rejection can also follow a revocation that reached
     // Tempo ID, so it counts as one without an answer, which a later sign-out sends again.
     const sent = send(keepalive)
-    options.onSent?.()
+    if (keepalive && !auth.fetch) options.onSent?.()
     const response = await sent.catch((error: unknown) => {
       // A revocation that the timer aborts can have reached Tempo ID, and a second revocation counts
       // as a reuse, which revokes the app's tokens on the user's other devices. It counts as
