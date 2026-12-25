@@ -15925,6 +15925,163 @@ describe('signOut', () => {
     expect(await other.session.get()).toMatchInlineSnapshot(`undefined`)
   })
 
+  describe("another instance's sign-in during a sign-out", () => {
+    /**
+     * Signs an instance out, and signs another instance on its store in while the server holds the
+     * request at `options.held`. Returns the statuses and the session of the instance that signed out,
+     * once both calls settle and the server answers with `options.status`.
+     */
+    async function run(options: {
+      everywhere: boolean
+      held: string
+      status: number
+    }) {
+      const requests: string[] = []
+      const arrived = Promise.withResolvers<void>()
+      const answer = Promise.withResolvers<void>()
+      const server = Http.createServer((request, response) => {
+        requests.push(`${request.method} ${request.url}`)
+        request.resume()
+        if (request.url !== options.held) return void response.end()
+        arrived.resolve()
+        void answer.promise.then(() => {
+          response.writeHead(options.status)
+          response.end()
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      const { port } = server.address() as AddressInfo
+      const store = Store.memory()
+      const create = () =>
+        Accounts.create({
+          chain: 1337,
+          clientId: 'tempo-example-web',
+          plugins: [
+            Plugin.from({
+              actions: (context) => ({
+                // Resolves once each earlier run of the lock ends, such as an adoption's.
+                idle: () => context.session.exclusive(async () => {}),
+                signIn: (user: string) =>
+                  context.session.change().commit(
+                    Session.from({
+                      accessToken: `access-${user}`,
+                      expiresAt: Date.now() + 3_600_000,
+                      refreshToken: `refresh-${user}`,
+                      user: { email: `${user}@example.com`, id: user },
+                    }),
+                  ),
+              }),
+              id: 'test',
+            }),
+          ],
+          store,
+          url: `http://127.0.0.1:${port}`,
+        })
+      const accounts = create()
+      const other = create()
+
+      try {
+        await accounts.test.signIn('user_1')
+        await expect
+          .poll(() => other.session.status.get().session?.user.id)
+          .toBe('user_1')
+        const statuses: string[] = []
+        accounts.session.status.subscribe((status) =>
+          statuses.push(
+            [status.status, status.session?.user.id].filter(Boolean).join(' '),
+          ),
+        )
+
+        const signedOut = accounts
+          .signOut({ everywhere: options.everywhere })
+          .catch(() => undefined)
+        await arrived.promise
+        await expect
+          .poll(() => other.session.status.get().status)
+          .toBe('signedOut')
+        await other.test.signIn('user_2')
+        answer.resolve()
+        await signedOut
+        await accounts.test.idle()
+
+        return {
+          requests,
+          session: (await accounts.session.get())?.user.id,
+          statuses,
+        }
+      } finally {
+        server.closeAllConnections()
+        await new Promise((resolve) => server.close(resolve))
+      }
+    }
+
+    test('sets the session once the revocation of the sign-out settles', async () => {
+      const result = await run({
+        everywhere: false,
+        held: '/oauth2/revoke',
+        status: 200,
+      })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+          ],
+          "session": "user_2",
+          "statuses": [
+            "signedOut",
+            "signedIn user_2",
+          ],
+        }
+      `)
+    })
+
+    test('sets the session after a logout with `everywhere` that Tempo ID refused, which ended no session', async () => {
+      const result = await run({
+        everywhere: true,
+        held: '/v1/auth/logout',
+        status: 403,
+      })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout",
+          ],
+          "session": "user_2",
+          "statuses": [
+            "signedOut",
+            "signedIn user_2",
+          ],
+        }
+      `)
+    })
+
+    test('keeps the instance signed out after a logout with `everywhere` that Tempo ID answered, which can have ended the session', async () => {
+      const result = await run({
+        everywhere: true,
+        held: '/v1/auth/logout',
+        status: 200,
+      })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout",
+          ],
+          "session": undefined,
+          "statuses": [
+            "signedOut",
+          ],
+        }
+      `)
+    })
+  })
+
   test('keeps the signed-out mark of a sign-out that starts during a sign-in and ends the session after its commit', async () => {
     const memory = Store.memory()
     // The sign-out's read of the session waits until the sign-in commits. Later reads run at once.

@@ -444,10 +444,12 @@ export function create(options: create.Options): create.ReturnType {
       logout: message?.logout === true,
       signOut: message?.signOut === true,
     }
-    // A sign-out here skips the adoption of the message, and reads the store again itself. The
-    // message still ends the follow of the sign-ins that started during that sign-out.
+    const received = actor?.getSnapshot().context
+    // A sign-out here skips the adoption of another context's sign-out or refresh, and reads the
+    // store again itself. The message still ends the follow of the sign-ins that started during
+    // that sign-out.
     if (
-      actor?.getSnapshot().context.signingOut &&
+      received?.signingOut &&
       machines.interrupts({
         connected,
         connects: post !== undefined,
@@ -457,7 +459,7 @@ export function create(options: create.Options): create.ReturnType {
         update: message?.update === true && !options.signOut,
       })
     )
-      actor.send({ type: 'signOut.interrupt' })
+      actor?.send({ type: 'signOut.interrupt' })
     // Another tab's logout revokes the tokens of this tab's restore, as this tab's own does. Its end
     // or its refusal follows in a later message.
     if (options.logout) actor?.send({ type: 'logout.remote_end' })
@@ -466,6 +468,20 @@ export function create(options: create.Options): create.ReturnType {
     // The plugins' hooks run after the lock releases, since a hook that takes the lock, such as
     // through `exclusive`, would otherwise wait for itself.
     void (async () => {
+      // Another context can save its sign-in after the sign-out here read the store, so the adoption
+      // of that sign-in waits for the end of the sign-out. A logout since the message can have
+      // revoked the sign-in's tokens, so the instance then stays signed out.
+      const signIn =
+        !options.signOut && !options.logout && message?.update !== true
+      if (actor && signIn && received?.signingOut) {
+        await waitFor(actor, (snapshot) => !snapshot.context.signingOut)
+        const revoked = machines.restored({
+          current: context(),
+          started: received,
+          starts: [...remotes.values()],
+        })
+        if (revoked) return
+      }
       // An adoption sends no request, and the message came from a context that the Web Lock spans,
       // so it waits for no lock of other processes, such as the lock of `Store.postgres`.
       const hooks = await ((options.signOut || options.logout) &&
@@ -1172,7 +1188,8 @@ export function create(options: create.Options): create.ReturnType {
     marked?: boolean | undefined
     signOut: boolean
   }): Promise<(() => Promise<void>) | undefined> {
-    // A sign-out in progress here reads the store again under the lock, and handles later saves.
+    // A sign-out in progress here reads the store again under the lock. The message of a sign-in,
+    // which can save after that read, waits for the end of the sign-out before it reaches here.
     if (!actor || !writes || context().signingOut) return undefined
     // The first read of the store that the message starts follows the save that the message
     // reports, so it holds the store's latest copy, and the adoption reads nothing more. A read that
@@ -5961,7 +5978,7 @@ export namespace machines {
   /**
    * Returns whether a read of another tab's save, which started at `version`, still applies: no
    * change completed during the read, and no sign-out runs here. A sign-out reads the store again
-   * under the lock, and handles later saves.
+   * under the lock, and the message of a sign-in waits for its end.
    */
   export function adoptable(
     options: machines.adoptable.Options,
