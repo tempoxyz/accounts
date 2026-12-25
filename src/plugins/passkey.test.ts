@@ -3018,7 +3018,7 @@ describe('passkey', () => {
     `)
   })
 
-  describe('a sign-in during a prompt of the instance', () => {
+  describe('a sign-in or a registration during a prompt of the instance', () => {
     // Returns an instance whose prompts run until `ends` of the prompt settles it, and the number
     // of its options requests.
     const start = (
@@ -3173,6 +3173,53 @@ describe('passkey', () => {
           "during": "AbortError: Another passkey prompt is pending on the page. Complete or close it, then try again.",
           "registered": "AbortError",
           "requests": [],
+        }
+      `)
+    })
+
+    test('sends no request of a registration during the prompt of a sign-in or of a registration', async () => {
+      const { accounts, ends, requests, signIn } = start()
+      const register = (parameters: passkey.register.Parameters = {}) =>
+        accounts.passkey.register(parameters).then(
+          () => 'registered',
+          (error: Error) => `${error.name}: ${error.message}`,
+        )
+      const signedIn = signIn()
+      await expect.poll(() => ends.length).toBe(1)
+      const duringSignIn = await register()
+      ends[0]!()
+      await signedIn
+
+      const first = register({
+        registration: {
+          expiresAt: Date.now() + 60_000,
+          options: {
+            publicKey: {
+              challenge: `0x${'00'.repeat(16)}`,
+              pubKeyCredParams: [{ alg: -7, type: 'public-key' }],
+              rp: { id: 'app.example.com', name: 'Tempo' },
+              user: { displayName: 'user', id: 'AAAA', name: 'user' },
+            },
+          },
+        },
+      })
+      await expect.poll(() => ends.length).toBe(2)
+      const duringRegistration = await register()
+      ends[1]!()
+
+      expect({
+        duringRegistration,
+        duringSignIn,
+        first: await first,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "duringRegistration": "AbortError: Another passkey prompt is pending on the page. Complete or close it, then try again.",
+          "duringSignIn": "AbortError: Another passkey prompt is pending on the page. Complete or close it, then try again.",
+          "first": "AbortError: The user closed the passkey prompt.",
+          "requests": [
+            "/v1/auth/passkey/options",
+          ],
         }
       `)
     })
