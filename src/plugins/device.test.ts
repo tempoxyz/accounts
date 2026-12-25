@@ -729,6 +729,200 @@ describe('device', () => {
     }
   }, 10_000)
 
+  test.each(['no session', 'a session of the same user'] as const)(
+    'signIn rejects and stops its polls once another signIn of the instance signs the user in, and keeps that session, on an instance with %s',
+    async (held) => {
+      // The user approves the second code alone, and leaves the first one pending.
+      const polls = { first: 0, second: 0 }
+      let codes = 0
+      const server = Http.createServer((request, response) => {
+        let body = ''
+        request.on('data', (chunk) => (body += chunk))
+        request.on('end', () => {
+          response.setHeader('content-type', 'application/json')
+          if (request.url === '/device/code') {
+            const code = codes++ === 0 ? 'first' : 'second'
+            return response.end(
+              JSON.stringify({
+                device_code: code,
+                expires_in: 4,
+                interval: 0.1,
+                user_code: code,
+                verification_uri: 'https://id.tempo.xyz/device',
+              }),
+            )
+          }
+          if (request.url !== '/oauth2/token') return response.end('{}')
+          const code = new URLSearchParams(body).get('device_code') as
+            | 'first'
+            | 'second'
+          polls[code]++
+          if (code === 'first') {
+            response.statusCode = 400
+            return response.end(
+              JSON.stringify({ error: 'authorization_pending' }),
+            )
+          }
+          const claims = Buffer.from(
+            JSON.stringify({
+              aud: 'cli:acme-example',
+              email: 'user@example.com',
+              exp: Math.floor(Date.now() / 1000) + 3600,
+              iss: url,
+              sub: 'user_1',
+            }),
+          ).toString('base64url')
+          response.end(
+            JSON.stringify({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: `e30.${claims}.signature`,
+              refresh_token: 'refresh-token',
+              token_type: 'Bearer',
+            }),
+          )
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      const { port } = server.address() as Net.AddressInfo
+      const url = `http://127.0.0.1:${port}`
+      const shown: string[] = []
+      const store = Store.memory()
+      if (held === 'a session of the same user')
+        await store.setItem(
+          `tempo-id:session:["${url}","cli:acme-example",42431]`,
+          {
+            state: {
+              session: Session.from({
+                accessToken: 'earlier-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+      const accounts = Accounts.create({
+        accessKey: false,
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [device({ onCode: (code) => void shown.push(code.userCode) })],
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      try {
+        const first = accounts.device.signIn().catch((error: unknown) => error)
+        await expect.poll(() => shown).toEqual(['first'])
+        const session = await accounts.device.signIn()
+        const polled = polls.first
+        const error = await first
+
+        expect((session as Session.Session).accessToken).toMatchInlineSnapshot(
+          `"access-token"`,
+        )
+        expect((error as Error).name).toMatchInlineSnapshot(
+          `"Accounts.SupersededError"`,
+        )
+        // At most the poll in flight at the second sign-in's end settles after it.
+        expect(polls.first - polled <= 1).toMatchInlineSnapshot(`true`)
+        expect(
+          ((await accounts.session.get()) as Session.Session).accessToken,
+        ).toMatchInlineSnapshot(`"access-token"`)
+      } finally {
+        server.closeAllConnections()
+        await new Promise((resolve) => server.close(resolve))
+      }
+    },
+    10_000,
+  )
+
+  test('signIn of an instance without a session keeps polling once another signIn completes, since each serves its own user', async () => {
+    // The user of the second code approves it at once, and the first user after the second sign-in.
+    let approved = false
+    let codes = 0
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        if (request.url === '/device/code') {
+          const code = codes++ === 0 ? 'first' : 'second'
+          return response.end(
+            JSON.stringify({
+              device_code: code,
+              expires_in: 4,
+              interval: 0.1,
+              user_code: code,
+              verification_uri: 'https://id.tempo.xyz/device',
+            }),
+          )
+        }
+        const code = new URLSearchParams(body).get('device_code')
+        if (code === 'first' && !approved) {
+          response.statusCode = 400
+          return response.end(
+            JSON.stringify({ error: 'authorization_pending' }),
+          )
+        }
+        const claims = Buffer.from(
+          JSON.stringify({
+            aud: 'cli:acme-example',
+            email: `${code}@example.com`,
+            exp: Math.floor(Date.now() / 1000) + 3600,
+            iss: url,
+            sub: code,
+          }),
+        ).toString('base64url')
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token',
+            expires_in: 3600,
+            id_token: `e30.${claims}.signature`,
+            refresh_token: 'refresh-token',
+            token_type: 'Bearer',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const shown: string[] = []
+    const accounts = Accounts.create({
+      accessKey: false,
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: (code) => void shown.push(code.userCode) })],
+      store: false,
+      url,
+    })
+
+    try {
+      const first = accounts.device.signIn()
+      await expect.poll(() => shown).toEqual(['first'])
+      const second = await accounts.device.signIn()
+      approved = true
+
+      expect(
+        [await first, second].map(
+          (session) => (session as Session.Session).user.id,
+        ),
+      ).toMatchInlineSnapshot(`
+        [
+          "first",
+          "second",
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }, 10_000)
+
   test('signIn lets a poll in flight finish past the expiry of the code, after an abort of signal', async () => {
     // The server answers the code request with a code that expires in 2 seconds, and holds each poll
     // open until the test answers it.
