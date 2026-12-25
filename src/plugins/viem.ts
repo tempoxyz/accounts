@@ -14,6 +14,7 @@ import {
   formatUnits,
   http,
   type LocalAccount,
+  maxUint256,
   parseUnits,
   RpcRequestError,
   type Transport,
@@ -245,7 +246,7 @@ export declare namespace RetryClosedError {
  * waits until the first transaction's receipt or failure, for up to 5 seconds. A fill that no
  * signature follows within 1 second, such as a preview, holds no later fill. Once the first lands,
  * the second fills without the key authorization. On a `store` with `lock`, the fills of other
- * instances wait too. After the wait, a transaction with a nonce of its own, such as an MPP charge,
+ * instances wait too. After the wait, a transaction with an expiring nonce, such as an MPP charge,
  * reads the mark of the access key in the store. For any other, the node refuses the fill as
  * registered, and Viem fills it again. A receipt of a transaction that attaches
  * it, or a fill that the node refuses for a registered access key, marks the access key in the
@@ -448,6 +449,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The store reads of registration marks in progress, by registration, which `hydrate` starts
       // when a client of the session is created, and which the access key's next fill awaits.
       const reads_mark = new Map<string, Promise<void>>()
+      // The registrations whose latest store read found no mark, with the milliseconds that the read
+      // took. A mark that a later read finds is thus new, and not one from before a reset of a local
+      // chain.
+      const absent = new Map<string, number>()
       // The marks of a restored session that a fill read before the session's status left
       // `pending`. A fill reads each once, so a mark that `forget` dropped stays dropped, also
       // while the deletion from the store runs or after it failed.
@@ -769,6 +774,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * authorization again.
        */
       function forget(name: string) {
+        absent.delete(name)
         registrations.delete(name)
         registeredHere.delete(name)
         // The next fill attaches the authorization whether the deletion lands or not.
@@ -802,10 +808,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (registrations.has(name) || reads_mark.has(name)) return
         // A failed read changes nothing. A fill of the access key waits for the read in progress, since
         // a fill that attaches a registered access key's authorization is refused and sent again.
+        absent.delete(name)
+        const started = performance.now()
         const read = (async () => held.getItem(name))()
           .then(
             (held) => {
-              if (!held) return
+              if (!held) {
+                if (absent.size >= registeredLimit)
+                  absent.delete(absent.keys().next().value!)
+                absent.set(name, performance.now() - started)
+                return
+              }
               // The default IndexedDB store keeps entries past their `expiresAt`, so a read prunes them.
               const { expiresAt } = held as Partial<Registration>
               if (expiresAt && expiresAt <= Date.now()) return forget(name)
@@ -953,9 +966,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         name: string,
         options: {
           /**
-           * Whether the fill names a nonce of its own, such as an expiring one, so it can start beside
-           * the next fill. A fill of the protocol nonce leaves the mark to the node, whose refusal
-           * spaces the fills of two instances.
+           * Whether the fill names an expiring nonce, so it can start beside the next fill. A fill of
+           * the protocol nonce, or of another nonce key, takes the next nonce of a sequence that the
+           * instances share. It leaves the mark to the node, whose refusal spaces the fills.
            */
           independent: boolean
           signal: AbortSignal | undefined
@@ -1026,13 +1039,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           })
         if (signal?.aborted) throw Signal.aborted(signal)
         // A long wait means that another instance held the lock, whose transaction can have
-        // registered the access key since this instance read the mark. The mark then saves the fill
-        // that the node would refuse. A deletion of the mark in progress leaves the fill to the node.
+        // registered the access key since this instance read no mark. The mark then saves the fill
+        // that the node would refuse. A free lock takes about as long as that read, so a slow store
+        // alone starts no second read.
+        const missed = independent && locks ? absent.get(name) : undefined
         if (
-          independent &&
-          locks &&
-          performance.now() - waiting >= contendedWait &&
-          !writes.has(name)
+          missed !== undefined &&
+          performance.now() - waiting >= contendedWait + missed * 2
         ) {
           readMark(name)
           await reads_mark.get(name)
@@ -1351,7 +1364,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 independent:
                   !!carried &&
                   typeof nonceKey === 'string' &&
-                  BigInt(nonceKey) !== 0n,
+                  BigInt(nonceKey) === maxUint256,
                 signal,
               }
               let held = carried ? await hold(carried, holding) : undefined
@@ -4831,10 +4844,9 @@ const registeredLimit = 10_000
 const markReadLimit = 1_000
 
 /**
- * How long a fill waits for the store's lock of a registration before it reads the mark again, in
- * milliseconds. A free lock takes one round trip to the store, which is shorter, so the first
- * transaction of an access key reads nothing more. A hold of another instance spans at least a fill
- * and a send.
+ * How long a fill waits for the store's lock of a registration, beyond the round trips of a free
+ * lock, before it reads the mark again, in milliseconds. So the first transaction of an access key
+ * reads nothing more. A hold of another instance spans at least a fill and a send.
  */
 const contendedWait = 50
 

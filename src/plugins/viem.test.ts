@@ -291,30 +291,8 @@ describe('viem', () => {
     `)
   })
 
-  test('fills once without the authorization, across two instances on one shared store, such as two charges of a server on one `Store.memory`, after a wait for the transaction that registered the access key', async () => {
-    const owner = Secp256k1.randomPrivateKey()
-    const store = Store.memory()
-    // A charge of mppx takes an expiring nonce, so it can start beside another.
-    const charge = { ...transaction, nonceKey: 'expiring' } as const
-    const log: string[] = []
-    let land = () => {}
-    const landed = new Promise<void>((resolve) => {
-      land = resolve
-    })
-    const a = sharedInstance({ landed, log, name: 'a', owner, store })
-    await a.dialog.signIn()
-    const b = sharedInstance({ log, name: 'b', owner, store })
-    await b.session.get()
-
-    const first = a.viem.sendTransactionSync(charge)
-    await expect.poll(() => log.includes('a:send')).toBe(true)
-    const second = b.viem.sendTransactionSync(charge)
-    await expect.poll(() => log.includes('b:lock')).toBe(true)
-    // The second instance waits as long as the send of another process on a remote node takes.
-    const waiting = performance.now()
-    await expect.poll(() => performance.now() - waiting).toBeGreaterThan(200)
-    land()
-    await Promise.all([first, second])
+  test('fills an expiring transaction once without the authorization, across two instances on one shared store, such as two charges of a server on one `Store.memory`, after a wait for the transaction that registered the access key', async () => {
+    const log = await contended({ nonceKey: 'expiring' })
 
     expect(log).toMatchInlineSnapshot(`
       [
@@ -330,6 +308,28 @@ describe('viem', () => {
         "b:receipt",
       ]
     `)
+  })
+
+  test('leaves the fill of a nonce key that two instances share to the node, across two instances on one shared store, after the same wait', async () => {
+    const log = await contended({ nonceKey: 1n })
+
+    expect(log.filter((entry) => entry.startsWith('b:fill')))
+      .toMatchInlineSnapshot(`
+        [
+          "b:fill:authorization",
+        ]
+      `)
+  })
+
+  test('leaves the fill to the node, across two instances on one shared store, when the first read of the mark failed, since the mark can be older than a reset of a local chain', async () => {
+    const log = await contended({ failsFirstRead: true, nonceKey: 'expiring' })
+
+    expect(log.filter((entry) => entry.startsWith('b:fill')))
+      .toMatchInlineSnapshot(`
+        [
+          "b:fill:authorization",
+        ]
+      `)
   })
 
   test('waits for the lock of a registration that another process holds, and fills only once it ends the lock', async () => {
@@ -5925,6 +5925,59 @@ function sharedInstance(options: {
     }),
     url: 'http://127.0.0.1:9',
   })
+}
+
+/**
+ * Returns the log of two instances, `a` and `b`, on one `Store.memory`, which each send the first
+ * transaction of one access key. The transaction of `b` waits for the lock for 200 milliseconds, as
+ * long as the send of another process on a remote node takes.
+ */
+async function contended(options: {
+  /** Whether the first read of the registration's mark by `b` rejects. Defaults to `false`. */
+  failsFirstRead?: boolean | undefined
+  nonceKey: 'expiring' | bigint
+}) {
+  const { failsFirstRead = false, nonceKey } = options
+  const request = { ...transaction, nonceKey }
+  const owner = Secp256k1.randomPrivateKey()
+  const store = Store.memory()
+  const log: string[] = []
+  const landed = Promise.withResolvers<void>()
+  const a = sharedInstance({
+    landed: landed.promise,
+    log,
+    name: 'a',
+    owner,
+    store,
+  })
+  await a.dialog.signIn()
+  let fails = failsFirstRead
+  const b = sharedInstance({
+    log,
+    name: 'b',
+    owner,
+    store: Store.from({
+      ...store,
+      async getItem(key) {
+        if (fails && key.startsWith('tempo-id:registered:')) {
+          fails = false
+          throw new Error('The read failed.')
+        }
+        return await store.getItem(key)
+      },
+    }),
+  })
+  await b.session.get()
+
+  const first = a.viem.sendTransactionSync(request)
+  await expect.poll(() => log.includes('a:send')).toBe(true)
+  const second = b.viem.sendTransactionSync(request)
+  await expect.poll(() => log.includes('b:lock')).toBe(true)
+  const waiting = performance.now()
+  await expect.poll(() => performance.now() - waiting).toBeGreaterThan(200)
+  landed.resolve()
+  await Promise.all([first, second])
+  return log
 }
 
 /** The logs of the instances that `stalled` returns. */
