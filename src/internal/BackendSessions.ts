@@ -132,6 +132,9 @@ export function operations() {
   // rewrites the index, so each waits for the one before it. The store's `lock` also orders the
   // writes of other instances on `store`.
   const indexing = new Map<string, Promise<unknown>>()
+  // The DPoP nonce that each API's last refusal named, by origin, so the proofs of later calls hold
+  // it. A Durable Object keeps it between the instances that a Worker creates in each request.
+  const nonces = new Map<string, string>()
 
   return {
     completing,
@@ -139,6 +142,7 @@ export function operations() {
     endingIssuedAt,
     endingSid,
     indexing,
+    nonces,
     refreshes,
     revoked,
     saving,
@@ -185,6 +189,7 @@ export function create(
     endingIssuedAt,
     endingSid,
     indexing,
+    nonces,
     refreshes,
     revoked,
     saving,
@@ -1142,10 +1147,12 @@ export function create(
       if (!session || session.method === 'siwe') return undefined
       // Every API refuses a token that another DPoP key binds, so the request goes unsent.
       Api.checkBound(auth, { accessToken: session.accessToken })
+      const { origin } = new URL(options.url)
+      if (options.nonce !== undefined) nonces.set(origin, options.nonce)
       return Api.tokenHeaders(auth, {
         accessToken: session.accessToken,
         method: options.method,
-        nonce: options.nonce,
+        nonce: options.nonce ?? nonces.get(origin),
         tempoId: options.tempoId,
         url: options.url,
       })
@@ -1423,6 +1430,7 @@ export declare namespace create {
     /**
      * Returns the headers that send the session's access token to `url` with `method`, after a
      * refresh if necessary: a `DPoP` proof with the key that bound the token, or a Bearer token.
+     * The sessions keep the last `nonce` of each origin in memory for the proofs of later calls.
      * Returns `undefined` without a session, and for a SIWE session, which holds no access token.
      */
     headers: (
@@ -1693,7 +1701,8 @@ export declare namespace headers {
     method: string
     /**
      * The API's nonce, from the `DPoP-Nonce` header of its `use_dpop_nonce` refusal (RFC 9449
-     * §9), which the DPoP proof names. Absent for an API that requires no nonce.
+     * §9), which the DPoP proof names. Absent, the proof names the last nonce that a call passed
+     * for the origin of `url`, or none.
      */
     nonce?: string | undefined
     /**

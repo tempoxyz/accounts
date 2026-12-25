@@ -9,6 +9,7 @@ import * as Consumers from 'node:stream/consumers'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
+import * as Dpop from '../internal/Dpop.js'
 
 /**
  * Runs `contents` in the `fetch` of a Worker, with `accounts`, an instance whose `backend`
@@ -919,6 +920,100 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
           "first",
           "next",
         ],
+      }
+    `)
+  })
+
+  test('behavior: `backend.fetch` of a new instance sends the DPoP nonce that an earlier instance learned in its first proof', async () => {
+    const key = await jwk()
+    const jkt = Dpop.thumbprint(await Dpop.fromJwk(key))
+    const encode = (value: unknown) =>
+      Buffer.from(JSON.stringify(value)).toString('base64url')
+    const accessToken = `${encode({ alg: 'none' })}.${encode({ cnf: { jkt } })}.signature`
+
+    // The API accepts only a proof of its current nonce (RFC 9449 §9). `/last` changes the nonce
+    // without a notice, and `/rolls` names the next one in its response (RFC 9449 §8.2).
+    let current = 'nonce-1'
+    const nonces: unknown[] = []
+    const server = Http.createServer((request, response) => {
+      const proof = String(request.headers.dpop).split('.')[1]!
+      const { nonce } = JSON.parse(
+        Buffer.from(proof, 'base64url').toString(),
+      ) as { nonce?: string | undefined }
+      nonces.push(nonce ?? null)
+      if (nonce === current) {
+        if (request.url === '/last') current = 'nonce-2'
+        if (request.url === '/rolls') {
+          current = 'nonce-3'
+          response.setHeader('dpop-nonce', current)
+        }
+        response.end('{}')
+        return
+      }
+      response.writeHead(401, {
+        'dpop-nonce': current,
+        'www-authenticate': 'DPoP error="use_dpop_nonce"',
+      })
+      response.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+
+    const result = await run(
+      [
+        // A Worker creates an instance in each request.
+        `const key = await dpop(${JSON.stringify(key)})`,
+        'const create = () => Accounts.create({',
+        "  clientId: 'app',",
+        "  clientSecret: 'secret',",
+        '  dpop: key,',
+        '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        `const session = { accessToken: '${accessToken}', expiresAt: Date.now() + 3600000, user: { email: 'user@example.com', id: 'user_1' } }`,
+        'const { id } = await create().backend.save({ session })',
+        'names.length = 0',
+        'const statuses = []',
+        "for (const paths of [['/first'], ['/second'], ['/last'], ['/changed'], ['/rolls', '/after']]) {",
+        '  const instance = create()',
+        '  for (const path of paths) {',
+        `    const response = await instance.backend.fetch({ id, url: 'http://127.0.0.1:${port}' + path })`,
+        '    statuses.push(response.status)',
+        '  }',
+        '}',
+        'return Response.json({ calls: names.length, statuses })',
+      ],
+      {
+        config: `async () => ({ clientSecret: 'secret', dpop: await dpop(${JSON.stringify(key)}) })`,
+      },
+    )
+
+    expect({ nonces, result }).toMatchInlineSnapshot(`
+      {
+        "nonces": [
+          null,
+          "nonce-1",
+          "nonce-1",
+          "nonce-1",
+          "nonce-1",
+          "nonce-2",
+          "nonce-2",
+          "nonce-3",
+        ],
+        "result": {
+          "calls": 8,
+          "statuses": [
+            200,
+            200,
+            200,
+            200,
+            200,
+            200,
+          ],
+        },
       }
     `)
   })
