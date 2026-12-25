@@ -49,6 +49,8 @@ import * as Session from '../Session.js'
  * of a page load. It checks the callback's state, redeems its code once, and removes `code`, `iss`,
  * and `state` from the address bar. An app calls `session.get()` before any routing that reads the
  * URL. Without `code` or `state`, the app’s `error` and `guest` parameters load no redirect actions.
+ * If several instances of the page share a `store`, each `session.get()` returns the session of the
+ * redirect, from one code exchange.
  * A page other than a redirect URI keeps a `code` that it did not request, such as the callback of
  * another provider, unless its `iss` names Tempo ID.
  *
@@ -1098,8 +1100,33 @@ export function redirect(options: redirect.Options = {}) {
               if (!hasCallback && (!store || !completedStores.has(store)))
                 return Promise.resolve()
               if (store) completedStores.add(store)
+              let settle = () => {}
+              const saved = new Promise<void>((resolve) => {
+                settle = resolve
+              })
+              // Another instance of the page on the store applied the result, so this one reads its
+              // session from the store, once the store holds it. The message of that save arrives
+              // later than the read that waits here. An instance whose own read followed the save
+              // holds the session already, and reads nothing more. A failed read leaves the session
+              // to the message.
+              const adopt = async (
+                applying: Promise<void>,
+                receivedAt?: number,
+              ) => {
+                await applying
+                const held = context.session.get()
+                if (
+                  held?.receivedAt !== undefined &&
+                  receivedAt !== undefined &&
+                  held.receivedAt >= receivedAt
+                )
+                  return
+                await context.session
+                  .reload({ hooks: true })
+                  .catch(() => undefined)
+              }
               const completion = (async () => {
-                const change = context.session.change()
+                const change = context.session.change({ onSaved: settle })
                 const config = configOf(context)
                 // A page holds one result for each app and chain, a failure too, which applies once.
                 // Only a silent redirect reads the sign-out mark, beside the code exchange. A sign-out
@@ -1107,10 +1134,16 @@ export function redirect(options: redirect.Options = {}) {
                 const RedirectActions = await import('../actions/redirect.js')
                 const result = await RedirectActions.complete(config, {
                   signedOut: () => context.session.signedOut(),
-                }).catch((error: unknown) => {
+                }).catch(async (error: unknown) => {
                   if (typeof error === 'object' && error !== null) {
-                    if (applied.has(error)) return undefined
-                    applied.add(error)
+                    const applying = applied.get(error)
+                    if (applying) {
+                      // Of the failures, only a guest selection saves a session.
+                      if (SignIn.guestSelected(context, error))
+                        await adopt(applying)
+                      return undefined
+                    }
+                    applied.set(error, saved)
                   }
                   // The user selected "Continue as guest", which issues no tokens.
                   if (SignIn.guestSelected(context, error))
@@ -1125,8 +1158,10 @@ export function redirect(options: redirect.Options = {}) {
                 }
                 // `undefined` means the page is not a callback. The page holds one result for each app and
                 // chain, which applies once, so an instance created after a sign-out restores no session.
-                if (!result || applied.has(result)) return
-                applied.add(result)
+                if (!result) return
+                const applying = applied.get(result)
+                if (applying) return await adopt(applying, result.receivedAt)
+                applied.set(result, saved)
                 // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
                 // redirect that started before it restores no session, as a silent sign-in after it
                 // starts none. No session holds the refresh token, so the session revokes it under
@@ -1144,6 +1179,7 @@ export function redirect(options: redirect.Options = {}) {
                 }
                 await change.commit(SignIn.toSession(result))
               })().finally(() => {
+                settle()
                 completing.set(context.config, Promise.resolve())
               })
               completing.set(context.config, completion)
@@ -1515,8 +1551,12 @@ function answeredKey(config: Plugin.Context['config']) {
   return `tempo-id:signed-out-answered:${JSON.stringify([new URL(config.url).origin, config.clientId])}`
 }
 
-/** The results and failures of `Actions.redirect.complete` that an instance applied, of every instance on the page. */
-const applied = new WeakSet<object>()
+/**
+ * The results and failures of `Actions.redirect.complete` that an instance applied, of every instance
+ * on the page. Each maps to a promise that resolves once the store holds the instance's session, or
+ * the application ended without one. It never rejects.
+ */
+const applied = new WeakMap<object, Promise<void>>()
 
 /** Stores that started completing a redirect callback on this page. */
 const completedStores = new WeakSet<object>()

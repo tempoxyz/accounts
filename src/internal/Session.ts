@@ -66,6 +66,13 @@ export type ChangeOptions = {
    */
   locked?: boolean | undefined
   /**
+   * Runs once the store holds the session that `commit` set, before the `onSignIn` hooks. Another
+   * instance on the store that waits for the session then waits for no hook that calls it. An error
+   * that it throws is ignored. Never runs for a change that fails, that another change overtakes, or
+   * whose save fails.
+   */
+  onSaved?: (() => void) | undefined
+  /**
    * Runs synchronously right before `commit` sets a non-empty session in the actor, so subscribers
    * observe any side effect it performs. Any returned promise is awaited beside the commit's store
    * writes, and its rejection is ignored. Runs only when the change is not overtaken.
@@ -3091,6 +3098,10 @@ export function create(options: create.Options): create.ReturnType {
             }
             throw saved.error
           }
+          // A throw of `onSaved` never rejects a saved sign-in, or skips its revocations and hooks.
+          try {
+            options.onSaved?.()
+          } catch {}
           // The revocation runs beside the sign-in or the restore, such as `authorize`, so the change
           // waits for no round trip, and it rejects nothing.
           if (revocable)
