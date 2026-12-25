@@ -1458,6 +1458,41 @@ test.describe('redirect', () => {
     })
   })
 
+  test('returns the session of one redirect to each instance of the page on one store', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    const requests: string[] = []
+    page.on('request', (request) => {
+      const { origin, pathname } = new URL(request.url())
+      if (origin === TempoId.url && pathname === '/oauth2/token')
+        requests.push(pathname)
+    })
+    await page.goto(url)
+
+    await test.step('signs in, and returns to a page of two instances', async () => {
+      await page.evaluate(() =>
+        sessionStorage.setItem('tempo-id-test:second', 'shared'),
+      )
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.signIn(page, { code, email })
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('returned')
+    })
+
+    await test.step('returns the session to both reads, from one code exchange', async () => {
+      const emails = await page.evaluate(() =>
+        sessionStorage.getItem('tempo-id-test:second-outcome'),
+      )
+      expect(JSON.parse(emails!)).toEqual([email, email])
+      expect(requests).toEqual(['/oauth2/token'])
+      await capture('signed in')
+    })
+  })
+
   test('keeps the session at a copy of a completed callback, whose code Tempo ID refuses', async ({
     capture,
     code,

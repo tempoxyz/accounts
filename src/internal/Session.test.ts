@@ -4317,6 +4317,53 @@ describe('create', () => {
     `)
   })
 
+  test('runs `onSaved` once the store holds the session, and before the sign-in hooks, which can wait for another instance that reads it', async () => {
+    const store = Store.memory()
+    const calls: string[] = []
+    const session = Session.from({
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    let settle = () => {}
+    const saved = new Promise<void>((resolve) => {
+      settle = resolve
+    })
+    const options = {
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.from({ ...store, connect: undefined }),
+    }
+    const other = create(options)
+    await other.load()
+    const instance = create({
+      ...options,
+      async onSignIn() {
+        await saved
+        calls.push(`hook: ${(await other.reload())?.refreshToken}`)
+      },
+    })
+
+    await instance
+      .change({
+        onSaved() {
+          calls.push('saved')
+          settle()
+        },
+      })
+      .commit(session)
+
+    expect(calls).toMatchInlineSnapshot(`
+      [
+        "saved",
+        "hook: refresh-1",
+      ]
+    `)
+  })
+
   test('keeps the committed tokens when `onSet` throws synchronously', async () => {
     const store = Store.memory()
     const session = Session.from({
