@@ -14,6 +14,7 @@ import * as Path from 'node:path'
 import { P256, PublicKey } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { device } from './index.js'
@@ -832,6 +833,28 @@ describe('device', () => {
     }
   }, 10_000)
 
+  test('signIn keeps a signIn that an afterSignIn hook of the instance starts, since it follows the completed one', async () => {
+    const server = await grants(() => 'approved')
+    let next: Promise<unknown> | undefined
+    const { accounts } = server.create({
+      afterSignIn: () => {
+        next ??= accounts.device.signIn().then(
+          (session) => (session as Session.Session).accessToken,
+          (error: Error) => error.name,
+        )
+      },
+      store: Store.memory(),
+    })
+
+    try {
+      await accounts.device.signIn()
+
+      expect(await next).toMatchInlineSnapshot(`"access-second"`)
+    } finally {
+      await server.close()
+    }
+  }, 10_000)
+
   test('signIn of an instance without a session keeps polling once another signIn completes, since each serves its own user', async () => {
     // The user of the second code approves it at once, and the first user after the second sign-in.
     let approved = false
@@ -1159,7 +1182,12 @@ async function grants(
       await new Promise((resolve) => server.close(resolve))
     },
     /** Returns an instance at the server, and the codes that its `onCode` received. */
-    create(options: { guest?: boolean; store: Store.Store | false }) {
+    create(options: {
+      afterSignIn?: () => void
+      guest?: boolean
+      store: Store.Store | false
+    }) {
+      const { afterSignIn, ...rest } = options
       const shown: string[] = []
       return {
         accounts: Accounts.create({
@@ -1168,9 +1196,13 @@ async function grants(
           clientId: 'cli:acme-example',
           plugins: [
             device({ onCode: (code) => void shown.push(code.userCode) }),
+            Plugin.from({
+              hooks: { afterSignIn: () => afterSignIn?.() },
+              id: 'follow',
+            }),
           ],
           url,
-          ...options,
+          ...rest,
         }),
         shown,
       }
