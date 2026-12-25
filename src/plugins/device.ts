@@ -510,6 +510,13 @@ export function device(options: device.Options = {}) {
           const change = context.session.change({
             followsSignOut: true,
             loading: loading.catch(() => undefined),
+            // The instance holds one session, so the user completed one sign-in of several. The polls
+            // of the others would otherwise run until their codes expire. A sign-in that an
+            // `afterSignIn` hook starts follows this one, and those hooks run later.
+            onSet() {
+              for (const other of entries)
+                if (other !== entry) other.controller.abort()
+            },
             signIn: true,
           })
           // The sign-in registers before its first await, so a sign-out at any later point ends it.
@@ -621,25 +628,17 @@ export function device(options: device.Options = {}) {
                 }).catch(() => undefined)
               throw new SupersededError()
             }
-            // The instance holds one session, so the user completed one sign-in of several. The commit
-            // awaits the `afterSignIn` hooks, which can start a sign-in that follows this one.
-            const others = [...entries].filter((other) => other !== entry)
-            const session = await (async () => {
-              if (!result)
-                return await SignIn.guest(context, {
-                  change,
-                  signal: stop.signal,
-                }).catch((error: unknown) => {
-                  // Another sign-in completed while the guest session loaded.
-                  if (controller.signal.aborted) throw new SupersededError()
-                  throw error
-                })
-              const session = SignIn.toSession(result)
-              await change.commit(session)
-              return session
-            })()
-            // Their polls would otherwise run until their codes expire.
-            for (const other of others) other.controller.abort()
+            if (!result)
+              return await SignIn.guest(context, {
+                change,
+                signal: stop.signal,
+              }).catch((error: unknown) => {
+                // Another sign-in completed while the guest session loaded.
+                if (controller.signal.aborted) throw new SupersededError()
+                throw error
+              })
+            const session = SignIn.toSession(result)
+            await change.commit(session)
             return session
           } finally {
             signal?.removeEventListener('abort', abort_signal)

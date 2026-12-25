@@ -833,6 +833,33 @@ describe('device', () => {
     }
   }, 10_000)
 
+  test('signIn rejects as soon as another signIn sets its session, while an afterSignIn hook of that sign-in still runs', async () => {
+    const hook = Promise.withResolvers<void>()
+    const server = await grants((code) =>
+      code === 'second' ? 'approved' : 'authorization_pending',
+    )
+    const { accounts, shown } = server.create({
+      afterSignIn: () => hook.promise,
+      store: Store.memory(),
+    })
+
+    try {
+      const first = accounts.device.signIn().catch((error: unknown) => error)
+      await expect.poll(() => shown).toEqual(['first'])
+      const second = accounts.device.signIn()
+      const error = await first
+      hook.resolve()
+      await second
+
+      expect((error as Error).name).toMatchInlineSnapshot(
+        `"Accounts.SupersededError"`,
+      )
+    } finally {
+      hook.resolve()
+      await server.close()
+    }
+  }, 10_000)
+
   test('signIn keeps a signIn that an afterSignIn hook of the instance starts, since it follows the completed one', async () => {
     const server = await grants(() => 'approved')
     let next: Promise<unknown> | undefined
@@ -1183,7 +1210,7 @@ async function grants(
     },
     /** Returns an instance at the server, and the codes that its `onCode` received. */
     create(options: {
-      afterSignIn?: () => void
+      afterSignIn?: () => Promise<void> | void
       guest?: boolean
       store: Store.Store | false
     }) {
