@@ -487,6 +487,10 @@ export function redirect(options: redirect.Options = {}) {
          *   pending throws before the redemption of the code, so Tempo ID issues no tokens. After
          *   a sign-out with `everywhere`, the sign-in logs out again first, since the browser can hold
          *   a new Tempo ID session. A logout that fails throws its `Accounts.RequestError`.
+         *   With `open`, a sign-out without `everywhere` that ran here as the sign-in started
+         *   rejects nothing, so `signOut()` and then `redirect.signIn()` in one handler switch
+         *   the account. The sign-in still rejects once another sign-out starts here, or another
+         *   context signs in or out, while that sign-out runs.
          * @throws {TypeError} Without `open`, outside a page, such as in Node or React Native,
          *   before any request or store write. Pass `open`.
          * @throws {Store.InvalidFileError} With `open`, before `open`, when the `Store.file`
@@ -535,7 +539,10 @@ export function redirect(options: redirect.Options = {}) {
           const loading = context.chain.load()
           const kept = loading.catch(() => undefined)
           // A sign-out during the load still overtakes a call that ends up opening its own browser.
-          const change = context.session.change({ loading: kept })
+          const change = context.session.change({
+            followsSignOut: true,
+            loading: kept,
+          })
           // Restore the chain before reading the app's permissions. Store them on the copy so
           // matching calls and the request use the same value.
           const selection: Entry['selection'] = {
@@ -675,12 +682,14 @@ export function redirect(options: redirect.Options = {}) {
         // The request names the instance's chain, so its access key waits for the stored
         // selection. The reads of the hint and of the sign-out flag need no chain, so they run
         // beside it. A failed read of the selection alone keeps the chain. The change starts at
-        // the call, so a sign-out after it overtakes it.
+        // the call, so a sign-out after it overtakes it. A sign-out without `everywhere` that runs
+        // at the call empties the previous session only, so the sign-in follows it.
         const loading = pendingCall?.loading ?? context.chain.load()
         const kept = loading.catch(() => undefined)
         const change =
           open &&
-          (pendingCall?.change ?? context.session.change({ loading: kept }))
+          (pendingCall?.change ??
+            context.session.change({ followsSignOut: true, loading: kept }))
         const versionOf = context.session.signOutVersion ?? (() => 0)
         const version = pendingCall
           ? pendingCall.selection.signOutVersion

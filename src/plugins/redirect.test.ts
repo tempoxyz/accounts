@@ -8,11 +8,12 @@ import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
 import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Base64, PublicKey, Secp256k1 } from 'ox'
 import { Account } from 'viem/tempo'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
 import type * as Permissions from '../Permissions.js'
@@ -3176,6 +3177,125 @@ describe('redirect', () => {
       {
         "opened": 1,
         "session": undefined,
+      }
+    `)
+  })
+
+  test('signIn that starts in the same handler as a signOut keeps its session after one without everywhere, and yields to one with everywhere and to a second signOut', async () => {
+    const claims = {
+      aud: 'example-mobile',
+      email: 'next@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      sub: 'user_2',
+    }
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url!, 'http://127.0.0.1')
+      requests.push(pathname)
+      response.setHeader('content-type', 'application/json')
+      if (pathname !== '/oauth2/token') return void response.end('{}')
+      const address = server.address() as AddressInfo
+      const idToken = `e30.${Base64.fromString(
+        JSON.stringify({ ...claims, iss: `http://127.0.0.1:${address.port}` }),
+        { pad: false, url: true },
+      )}.e30`
+      response.end(
+        JSON.stringify({
+          access_token: 'access-next',
+          expires_in: 3600,
+          id_token: idToken,
+          refresh_token: 'refresh-next',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+
+    const results: Record<string, unknown> = {}
+    for (const [name, { options, twice }] of Object.entries({
+      everywhere: { options: { everywhere: true }, twice: false },
+      local: { options: {}, twice: false },
+      twice: { options: {}, twice: true },
+    })) {
+      requests.length = 0
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:["${url}","example-mobile",42431]`,
+        {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: [
+          redirect({
+            // The user approves the sign-in once the sign-out emptied the session, as in a system
+            // browser, which takes longer than the reads of the store.
+            async open(sent) {
+              await expect
+                .poll(() => accounts.session.status.get().status)
+                .toBe('signedOut')
+              const state = new URL(sent).searchParams.get('state')
+              return `com.example.app:/callback?code=code&state=${state}`
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      const signedOut = accounts.signOut(options)
+      const signedIn = accounts.redirect.signIn({ accessKey: false }).then(
+        (session) => session?.user?.email,
+        (error: Error) => error.name,
+      )
+      await Promise.all([signedOut, twice ? accounts.signOut() : undefined])
+
+      results[name] = {
+        redeemed: requests.includes('/oauth2/token'),
+        result: await signedIn,
+        revocations: requests.filter((path) => path === '/oauth2/revoke')
+          .length,
+        session: (await accounts.session.get())?.user?.email,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "everywhere": {
+          "redeemed": false,
+          "result": "Accounts.SupersededError",
+          "revocations": 1,
+          "session": undefined,
+        },
+        "local": {
+          "redeemed": true,
+          "result": "next@example.com",
+          "revocations": 1,
+          "session": "next@example.com",
+        },
+        "twice": {
+          "redeemed": false,
+          "result": "Accounts.SupersededError",
+          "revocations": 1,
+          "session": undefined,
+        },
       }
     `)
   })
