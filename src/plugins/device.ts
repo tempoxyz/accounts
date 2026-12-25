@@ -5,6 +5,7 @@
 import type { Account } from 'viem/tempo'
 import { type Config, SupersededError } from '../Accounts.js'
 import * as DeviceActions from '../actions/device.js'
+import * as Api from '../internal/Api.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import type * as Funding from '../internal/Funding.js'
 import * as Signal from '../internal/Signal.js'
@@ -12,7 +13,7 @@ import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
 import type { Permissions, WithAccount } from '../Permissions.js'
-import * as Session from '../Session.js'
+import type * as Session from '../Session.js'
 
 /**
  * The plugin has no `onCode`, so the device grant cannot show its user code. `device.request` and
@@ -472,11 +473,11 @@ export function device(options: device.Options = {}) {
          *   first poll. A poll without a response by then ends at the expiry. If the last
          *   poll failed with a network error, a rate limit, or a server error, `cause` holds that
          *   error. Request a new code.
-         * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while this
-         *   sign-in was pending. Another `device.signIn` of the instance throws it once it sets its
-         *   session. Any other sign-in throws it only for another user than the instance held at the
-         *   call. A sign-out of the instance throws it once the sign-out completes. Each also applies
-         *   while the code request or `onCode` is pending, and no poll follows. A sign-in that
+         * @throws {Accounts.SupersededError} When another `device.signIn` of the instance or a sign-out
+         *   completed while this sign-in was pending. The other sign-in throws it once it sets its
+         *   session. A sign-out of the instance throws it once the sign-out completes. Both also
+         *   apply while the code request or `onCode` is pending, and no poll follows. The call
+         *   revokes the tokens of an approval that a poll in flight carries. A sign-in that
          *   starts while a sign-out runs requests no code until the sign-out settles. It then throws
          *   for a sign-out with `everywhere`, and continues after one without, unless another
          *   sign-out started here, or another tab signed in or out, while it ran.
@@ -538,22 +539,7 @@ export function device(options: device.Options = {}) {
           })
           if (signal?.aborted) abort_signal()
           else signal?.addEventListener('abort', abort_signal, { once: true })
-          const entry: Entry = {
-            controller,
-            held: { status: 'restoring' },
-            overtaken: change.overtaken,
-          }
-          // An authorization that runs as the sign-in starts, such as a restore, ends no sign-in.
-          // Nor does a session that the store held already, so an instance that read no session yet
-          // stays at `restoring`, and the sign-in starts no read for it.
-          void (async () => {
-            await context.session.settled()
-            if (context.session.unread()) return
-            entry.held = {
-              session: context.session.get() ?? context.session.renewing(),
-              status: 'settled',
-            }
-          })()
+          const entry = { controller, overtaken: change.overtaken }
           const entries = pending.get(context.config) ?? new Set()
           entries.add(entry)
           if (!DefaultStore.none(context.config.store))
@@ -625,11 +611,25 @@ export function device(options: device.Options = {}) {
               if (SignIn.guestSelected(context, error)) return undefined
               return fail(error)
             })
-            if (!result) return await SignIn.guest(context, { change, signal })
-            const session = SignIn.toSession(result)
-            await change.commit(session)
-            // The instance holds one session, so the user approved one code of several. The polls of
-            // the others would otherwise run until their codes expire.
+            // Another sign-in completed while the poll that carried this approval was in flight. The
+            // instance keeps that session, so no one uses these tokens. A sign-out also aborts the
+            // sign-in, and the commit below then revokes them.
+            if (controller.signal.aborted && !change.overtaken()) {
+              if (result?.refreshToken)
+                await Api.revoke(context.config, {
+                  refreshToken: result.refreshToken,
+                }).catch(() => undefined)
+              throw new SupersededError()
+            }
+            const session = await (async () => {
+              if (!result)
+                return await SignIn.guest(context, { change, signal })
+              const session = SignIn.toSession(result)
+              await change.commit(session)
+              return session
+            })()
+            // The instance holds one session, so the user completed one sign-in of several. The polls
+            // of the others would otherwise run until their codes expire.
             for (const other of entries)
               if (other !== entry) other.controller.abort()
             return session
@@ -643,19 +643,6 @@ export function device(options: device.Options = {}) {
       }
     },
     hooks: {
-      // A sign-in of another plugin or instance sets the session that a pending sign-in would
-      // replace, so it ends that sign-in. Only a session of another user than the one that the
-      // instance held as the sign-in started ends it, since a refresh or a `switchChain` runs this
-      // hook too, and keeps the user. The sign-in's own commit runs this hook after its approval
-      // arrived, when the abort ends nothing.
-      afterSignIn(context, session) {
-        for (const entry of pending.get(context.config) ?? [])
-          if (
-            entry.held.status === 'settled' &&
-            !Session.same(entry.held.session, session)
-          )
-            entry.controller.abort()
-      },
       // Another tab's sign-out runs only this hook.
       afterSignOut(context) {
         abort(context)
@@ -681,14 +668,6 @@ export function device(options: device.Options = {}) {
 type Entry = {
   /** Aborts the sign-in. */
   controller: AbortController
-  /**
-   * The session that the instance held once the authorizations that ran as the sign-in started
-   * settled, with `undefined` for none. `restoring` until then, and for an instance that read no
-   * session from its store, when only another `device.signIn` ends the sign-in.
-   */
-  held:
-    | { status: 'restoring' }
-    | { session: Session.Any | undefined; status: 'settled' }
   /** Returns whether a change that overtakes the sign-in completed. */
   overtaken: () => boolean
 }
