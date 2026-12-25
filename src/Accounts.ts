@@ -2362,6 +2362,7 @@ export function create<
         onLoggedOut,
         onLogoutUnknown,
         onRevoked,
+        onSent,
         onSignInUrl,
         pending = [],
         restored,
@@ -2373,8 +2374,9 @@ export function create<
         refreshToken: string,
         onAnswer: (() => Promise<void>) | undefined,
         keepalive: boolean,
+        onSent?: () => void,
       ) =>
-        Api.revoke(config, { keepalive, refreshToken }).then(
+        Api.revoke(config, { keepalive, onSent, refreshToken }).then(
           async () => {
             await onAnswer?.()
             return undefined
@@ -2407,6 +2409,7 @@ export function create<
             ended.refreshToken,
             onRevoked,
             options.keepalive === true,
+            onSent,
           )
         })(),
         ...pending.map(async (entry) => {

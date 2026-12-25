@@ -3418,9 +3418,29 @@ export function create(options: create.Options): create.ReturnType {
       if (actor) void revokeUnsaved(session, context())
       else void revokeExpired(session, { unsaved: true })
     },
-    async ended() {
+    async ended(options = {}) {
       if (!actor || !context().signingOut) return false
-      await waitFor(actor, (snapshot) => !snapshot.context.signingOut)
+      const settled = (snapshot: machines.session.Snapshot) =>
+        !snapshot.context.signingOut
+      if (!options.leaves) {
+        await waitFor(actor, settled)
+        return true
+      }
+      // Another sign-out can start during the wait for the answer, and its requests hold the page.
+      while (context().signingOut) {
+        await waitFor(
+          actor,
+          (snapshot) => settled(snapshot) || machines.leavable(snapshot),
+        )
+        // The wait keeps a prompt refusal, such as a rate limit, for a resend at the next sign-out.
+        const left = await waitFor(actor, settled, {
+          timeout: leaveWait,
+        }).then(
+          () => true,
+          () => machines.leavable(actor.getSnapshot()),
+        )
+        if (left) break
+      }
       return true
     },
     async emptied() {
@@ -3592,6 +3612,16 @@ export function create(options: create.Options): create.ReturnType {
           end({
             everywhere,
             logout,
+            // The page can leave only once the store holds the signed-out mark. A mark that lands
+            // after the run settled reports nothing of a later run.
+            onSent: () => {
+              void marked.then(
+                () => {
+                  if (latest === run) actor?.send({ type: 'signOut.send' })
+                },
+                () => undefined,
+              )
+            },
             onSignInUrl: (url) => {
               signInUrl = url
             },
@@ -3671,6 +3701,8 @@ export function create(options: create.Options): create.ReturnType {
     everywhere: boolean
     /** The ID of the logout of a sign-out with `everywhere`, which its messages name. */
     logout?: string | undefined
+    /** Runs once the sign-out waits only for a revocation that outlives the page. */
+    onSent?: (() => void) | undefined
     onSignInUrl?: ((url: string) => void) | undefined
     returnTo?: string | undefined
     revoked?: string | undefined
@@ -3960,6 +3992,11 @@ export function create(options: create.Options): create.ReturnType {
             actor?.send({ type: 'logout.unknown' })
             ends(false)
           },
+          // A logout follows the revocation, and the unload aborts it and each pending revocation.
+          onSent:
+            keepalive && !options.everywhere && pending.length === 0
+              ? options.onSent
+              : undefined,
           onSignInUrl: options.onSignInUrl,
           // Only an answered revocation marks its token, also when the logout after it fails. One
           // without an answer leaves the next sign-out to send it again.
@@ -4219,6 +4256,8 @@ export declare namespace create {
         logout?: boolean | (() => boolean) | undefined
         /** Runs once the logout succeeds, which ended the Tempo ID session and revoked its tokens. */
         onLoggedOut?: (() => void) | undefined
+        /** Runs once the request of the sign-out's own revocation starts. */
+        onSent?: (() => void) | undefined
         /** Receives the sign-in page that the logout started for `returnTo`. */
         onSignInUrl?: ((url: string) => void) | undefined
         /**
@@ -4326,9 +4365,14 @@ export declare namespace create {
     discard: (session: Session.Any) => void
     /**
      * Resolves once every sign-out that runs now settles, with its revocation and logout, with
-     * whether one ran. Resolves at once with `false` without one. Never rejects.
+     * whether one ran. Resolves at once with `false` without one. Never rejects. With `leaves`, for
+     * a caller that leaves the page next, it waits at most {@link leaveWait} for the answer to a
+     * revocation that outlives the page, once the sign-out has no other request to send.
      */
-    ended: () => Promise<boolean>
+    ended: (options?: {
+      /** Whether the caller leaves the page next. Defaults to `false`. */
+      leaves?: boolean | undefined
+    }) => Promise<boolean>
     /**
      * Resolves once every sign-out that runs now empties the session, or settles without emptying
      * it, with whether one had not emptied it yet. It waits for no revocation or logout. Resolves
@@ -4561,6 +4605,12 @@ const replaySkew = 1_000
  * milliseconds, after which it runs beside it.
  */
 const authorizeWait = 3_000
+
+/**
+ * The longest wait of a caller that leaves the page for the answer to a revocation that outlives the
+ * page, in milliseconds. The browser sends the revocation also after the page leaves.
+ */
+const leaveWait = 1_000
 
 /** The status of a session that holds nothing, such as a backend's. */
 const signedOut_status: Session.Status<Session.Any> = {
@@ -5169,7 +5219,7 @@ export namespace machines {
           signingOut:
             signingOut && runs > 0
               ? {
-                  ...signingOut,
+                  everywhere: signingOut.everywhere,
                   pending: Math.min(signingOut.pending, runs),
                   runs,
                 }
@@ -5316,6 +5366,15 @@ export namespace machines {
             runs: (signingOut?.runs ?? 0) + 1,
           },
         }
+      }),
+      /**
+       * Records that the sign-out waits only for a revocation that outlives the page. The start of
+       * another run, and the end of this one, clear it.
+       */
+      send: assign((args) => {
+        const { signingOut } = args.context
+        if (!signingOut || signingOut.runs > 1) return {}
+        return { signingOut: { ...signingOut, sent: true as const } }
       }),
       /** Counts a run of `onSignIn` hooks that settled. */
       signInHooksEnd: assign((args) => ({
@@ -5514,6 +5573,7 @@ export namespace machines {
       'signOut.reject': { actions: 'reject', guard: 'sessionless' },
       'signOut.remote': { actions: ['signOut', 'remote'], target: '.settling' },
       'signOut.interrupt': { actions: 'interrupt' },
+      'signOut.send': { actions: 'send' },
       'signOut.start': { actions: 'start' },
     },
     states: {
@@ -5696,6 +5756,11 @@ export namespace machines {
             pending: number
             /** The number of runs in progress. Each run follows the one before it. */
             runs: number
+            /**
+             * Whether the only run waits only for a revocation that outlives the page. Absent while
+             * the page's departure aborts a request of a run.
+             */
+            sent?: true | undefined
           }
         | undefined
       /** The number of `onSignIn` hook runs in progress on this instance. */
@@ -5945,6 +6010,13 @@ export namespace machines {
           type: 'signOut.interrupt'
         }
       | {
+          /**
+           * A sign-out run sent its last request, a revocation that outlives the page. The runner
+           * sends it only for a run without `everywhere`, once the store holds the signed-out mark.
+           */
+          type: 'signOut.send'
+        }
+      | {
           /** Whether the run ends the Tempo ID session too. */
           everywhere: boolean
           /** A sign-out run started, which follows the run before it. */
@@ -5956,6 +6028,14 @@ export namespace machines {
 
     /** A snapshot of {@link machine}. */
     export type Snapshot = ReturnType<Actor['getSnapshot']>
+  }
+
+  /**
+   * Returns whether the page can leave during the sign-out in progress, which then waits only for
+   * a revocation that outlives the page. Returns `false` without a sign-out in progress.
+   */
+  export function leavable(snapshot: session.Snapshot): boolean {
+    return snapshot.context.signingOut?.sent === true
   }
 
   /**

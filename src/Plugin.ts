@@ -263,9 +263,13 @@ export type Context = {
      * Resolves once every sign-out that runs now settles, with its revocation and logout, with
      * whether one ran. Resolves at once with `false` without one. Never rejects. A plugin that
      * leaves the page, such as for a redirect, waits for it, since the page's departure aborts the
-     * requests in flight.
+     * requests in flight. With `leaves`, it waits at most a second for the answer to a revocation
+     * that outlives the page, once the sign-out has no other request to send.
      */
-    ended: () => Promise<boolean>
+    ended: (options?: {
+      /** Whether the caller leaves the page next. Defaults to `false`. */
+      leaves?: boolean | undefined
+    }) => Promise<boolean>
     /**
      * Resolves once every sign-out that runs now empties the session, or settles without emptying
      * it, with whether one had not emptied it yet. It waits for no revocation or logout, so a

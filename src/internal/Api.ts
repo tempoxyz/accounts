@@ -350,6 +350,8 @@ export async function revoke(
      * uploads can fill, can reject such a request before it is sent.
      */
     keepalive?: boolean | undefined
+    /** Runs once the request starts. */
+    onSent?: (() => void) | undefined
     refreshToken: string
   },
 ): Promise<void> {
@@ -385,7 +387,9 @@ export async function revoke(
     // The page's keepalive quota, which other uploads can fill, can reject the request before it is
     // sent. It is never sent again here, since a rejection can also follow a revocation that reached
     // Tempo ID, so it counts as one without an answer, which a later sign-out sends again.
-    const response = await send(keepalive).catch((error: unknown) => {
+    const sent = send(keepalive)
+    options.onSent?.()
+    const response = await sent.catch((error: unknown) => {
       // A revocation that the timer aborts can have reached Tempo ID, and a second revocation counts
       // as a reuse, which revokes the app's tokens on the user's other devices. It counts as
       // answered, as one that a page's unload aborts does.

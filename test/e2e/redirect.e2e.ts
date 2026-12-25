@@ -1524,6 +1524,71 @@ test.describe('redirect', () => {
     })
   })
 
+  test('leaves for the sign-in within seconds of a sign-out whose revocation receives no answer, and waits for one with `everywhere`', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    const revocations: string[] = []
+    const held = Promise.withResolvers<void>()
+
+    await page.goto(url)
+    await Playwright.start(page, { name: 'Sign in' })
+    await page.waitForURL(`${TempoId.url}/**`)
+    await Playwright.signIn(page, { code, email })
+    await expect(page.locator('#status')).toHaveText('signedIn')
+    await context.route(`${TempoId.url}/oauth2/revoke`, async (route) => {
+      revocations.push(route.request().method())
+      await held.promise
+      await route.abort().catch(() => undefined)
+    })
+
+    await test.step('leaves the page while Tempo ID holds the revocation', async () => {
+      await Playwright.start(page, { name: 'Sign out' })
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect.poll(() => revocations).toEqual(['POST'])
+      await capture('signed out')
+      await Playwright.start(page, { name: 'Sign in' })
+
+      // The revocation settles by itself only after 10 seconds.
+      await page.waitForURL(`${TempoId.url}/**`, { timeout: 5_000 })
+      await capture('Tempo ID')
+    })
+
+    await test.step('signs in again, and keeps the page through the logout of a sign-out with `everywhere`', async () => {
+      await Playwright.approve(page)
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      const loggedOut = Promise.withResolvers<void>()
+      const requests: string[] = []
+      page.on('request', (request) => {
+        const { origin, pathname } = new URL(request.url())
+        if (origin === TempoId.url) requests.push(pathname)
+      })
+      await context.unroute(`${TempoId.url}/oauth2/revoke`)
+      await context.route(`${TempoId.url}/v1/auth/logout`, async (route) => {
+        await loggedOut.promise
+        await route.continue()
+      })
+      await Playwright.start(page, { name: 'Sign out everywhere' })
+      await expect
+        .poll(() => requests)
+        .toEqual(['/oauth2/revoke', '/v1/auth/logout'])
+      await Playwright.start(page, { name: 'Sign in' })
+
+      // Longer than the wait for a revocation that outlives the page.
+      await expect(
+        page.waitForURL(`${TempoId.url}/**`, { timeout: 2_500 }),
+      ).rejects.toThrow('Timeout')
+      loggedOut.resolve()
+      await page.waitForURL(`${TempoId.url}/**`)
+      await expect(Playwright.form(page)).toBeVisible()
+      await capture('sign-in form')
+    })
+    held.resolve()
+  })
+
   test('approves a second sign-in with no code', async ({
     capture,
     code,

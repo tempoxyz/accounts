@@ -619,6 +619,40 @@ describe('machines.session', () => {
       `)
     })
 
+    test('lets the page leave from the last request of the only sign-out run until its end, or until another run starts', () => {
+      const actor = createActor(machines.session).start()
+      const leavable = () => machines.leavable(actor.getSnapshot())
+
+      actor.send({ type: 'signOut.send' })
+      const idle = leavable()
+      actor.send({ everywhere: false, type: 'signOut.start' })
+      actor.send({ type: 'signOut' })
+      const emptied = leavable()
+      actor.send({ type: 'signOut.send' })
+      const sent = leavable()
+      actor.send({ everywhere: true, type: 'signOut.start' })
+      const followed = leavable()
+      actor.send({ type: 'signOut.send' })
+      const overlapped = leavable()
+      actor.send({ everywhere: false, type: 'signOut.finish' })
+      const last = leavable()
+      actor.send({ everywhere: true, type: 'signOut.finish' })
+      const none = leavable()
+
+      expect({ emptied, followed, idle, last, none, overlapped, sent })
+        .toMatchInlineSnapshot(`
+          {
+            "emptied": false,
+            "followed": false,
+            "idle": false,
+            "last": false,
+            "none": false,
+            "overlapped": false,
+            "sent": true,
+          }
+        `)
+    })
+
     test('records a sign-out in progress from its first run to its last, with the latest scope and the logouts that run', () => {
       const actor = createActor(machines.session).start()
 
@@ -4085,6 +4119,12 @@ describe('machines.session', () => {
     // The runner sends it only while a sign-out of this instance runs.
     'signOut.interrupt': (snapshot) =>
       snapshot.context.signingOut ? [{ type: 'signOut.interrupt' }] : [],
+    // The runner sends it only for a run without `everywhere`, which emptied the session.
+    'signOut.send': (snapshot) =>
+      snapshot.context.signingOut?.pending === 0 &&
+      snapshot.context.logouts.running === 0
+        ? [{ type: 'signOut.send' }]
+        : [],
     // At most two runs overlap, so the traversal is finite.
     'signOut.start': (snapshot) =>
       (snapshot.context.signingOut?.runs ?? 0) < 2
@@ -4157,6 +4197,7 @@ describe('machines.session', () => {
             ...events['signOut.join'](snapshot),
             ...events['signOut.reject'](snapshot),
             ...events['signOut.remote'](snapshot),
+            ...events['signOut.send'](snapshot),
             ...events['signOut.start'](snapshot),
             ...(snapshot.matches('signedIn') ? [expiry] : []),
           ],
