@@ -351,7 +351,9 @@ export declare namespace prepare {
  * Reads the JSON response of a sign-in that carried the authorization request. A refusal with the
  * `Tempo-Id-Signed-In` header came after the session started, so it is marked `signedIn`. A
  * `rejected` refusal before it names `options.redirectUri` in its message, since the app never
- * passed that redirect URI.
+ * passed that redirect URI. A success response that is no sign-in, such as the JSON of a proxy, throws
+ * `server_error` with the status of the response. Without the header, the user may not be signed in,
+ * so that error keeps the session.
  */
 export async function read<value>(
   response: Response,
@@ -359,7 +361,15 @@ export async function read<value>(
 ): Promise<value> {
   const { redirectUri } = options
   try {
-    return await Api.json<value>(response)
+    const body = await Api.json<value>(response)
+    if (!answers(body))
+      throw new RequestError({
+        code: 'server_error',
+        message:
+          "Invalid response: the sign-in response holds no result or no user. Check the instance's `url`, then sign in again.",
+        status: response.status,
+      })
+    return body
   } catch (error) {
     if (response.headers.get('Tempo-Id-Signed-In') === 'true')
       return Api.signedIn(error)
@@ -390,6 +400,21 @@ export declare namespace read {
      */
     redirectUri?: string | undefined
   }
+}
+
+/**
+ * Returns whether `body` is the response of a sign-in: the `result` with its `user`, or the `next`
+ * step of a passkey without a user.
+ */
+function answers(body: unknown) {
+  if (typeof body !== 'object' || body === null) return false
+  const { next, result, user } = body as {
+    next?: { type?: unknown } | null | undefined
+    result?: { type?: unknown } | null | undefined
+    user?: { id?: unknown } | null | undefined
+  }
+  if (typeof next?.type === 'string') return true
+  return typeof result?.type === 'string' && typeof user?.id === 'string'
 }
 
 /**

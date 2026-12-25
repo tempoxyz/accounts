@@ -1,7 +1,7 @@
 /**
  * Runs the `email` plugin without Tempo ID: what `email.sendCode` and `email.signIn` throw for a
  * request without a response, in a browser and on a backend, and for a success response that ends
- * before its body.
+ * before its body, or whose body holds no result.
  * @module
  */
 import * as Fs from 'node:fs'
@@ -31,8 +31,12 @@ describe('email', () => {
   }
 
   // An instance with a session, whose Tempo ID accepts the code, then closes the connection before
-  // the body it announced. Other requests receive an empty JSON object.
-  async function dropped(headers: Record<string, string>) {
+  // the body it announced. With `body`, it answers with that JSON text instead. Other requests receive
+  // an empty JSON object.
+  async function dropped(
+    headers: Record<string, string>,
+    options: { body?: string | undefined } = {},
+  ) {
     const requests: string[] = []
     const server = Http.createServer((request, response) => {
       requests.push(`${request.method} ${request.url}`)
@@ -41,6 +45,13 @@ describe('email', () => {
         if (request.url !== '/v1/auth/code/verify') {
           response.writeHead(200, { 'content-type': 'application/json' })
           return response.end('{}')
+        }
+        if (options.body !== undefined) {
+          response.writeHead(200, {
+            ...headers,
+            'content-type': 'application/json',
+          })
+          return response.end(options.body)
         }
         response.writeHead(200, {
           ...headers,
@@ -218,6 +229,69 @@ describe('email', () => {
           },
           "signedIn": false,
           "status": 0,
+        }
+      `)
+    } finally {
+      await close()
+    }
+  })
+
+  test('signIn throws RequestError with the status of the response, without signedIn, and keeps the session, when the success response without Tempo-Id-Signed-In holds no result', async () => {
+    for (const body of ['{}', 'null', '{"result":{"type":"authorization"}}']) {
+      const { accounts, close, requests } = await dropped({}, { body })
+
+      try {
+        const error = await accounts.email
+          .signIn({ code: '123456', email: 'user@example.com' })
+          .catch((error: unknown) => error)
+
+        expect(error).toMatchInlineSnapshot(
+          `[Accounts.RequestError: Invalid response: the sign-in response holds no result or no user. Check the instance's \`url\`, then sign in again.]`,
+        )
+        expect({
+          requests,
+          session: (await accounts.session.get())?.user,
+          signedIn: (error as Accounts.RequestError).signedIn,
+          status: (error as Accounts.RequestError).status,
+        }).toMatchInlineSnapshot(`
+          {
+            "requests": [
+              "POST /v1/auth/code/verify",
+            ],
+            "session": {
+              "email": "user@example.com",
+              "id": "user_1",
+            },
+            "signedIn": false,
+            "status": 200,
+          }
+        `)
+      } finally {
+        await close()
+      }
+    }
+  })
+
+  test('signIn marks the error signedIn, and ends the session, when the success response with Tempo-Id-Signed-In holds no result', async () => {
+    const { accounts, close } = await dropped(
+      { 'tempo-id-signed-in': 'true' },
+      { body: '{}' },
+    )
+
+    try {
+      const error = await accounts.email
+        .signIn({ code: '123456', email: 'user@example.com' })
+        .catch((error: unknown) => error)
+
+      expect({
+        session: await accounts.session.get(),
+        signedIn: (error as Accounts.RequestError).signedIn,
+        status: (error as Accounts.RequestError).status,
+      }).toMatchInlineSnapshot(`
+        {
+          "session": undefined,
+          "signedIn": true,
+          "status": 200,
         }
       `)
     } finally {
