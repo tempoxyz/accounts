@@ -1,6 +1,7 @@
 /**
  * Tests `Actions.fetch` and `Actions.authorize` without a server: the URL that a request outside a
- * page names, the DPoP token that no key of the instance binds, and the refusal of an access key.
+ * page names, the DPoP token that no key of the instance binds, the refusal of an access key, and the
+ * deadline of an authorization.
  * @module
  */
 import * as Esbuild from 'esbuild'
@@ -1190,6 +1191,76 @@ describe('authorize', () => {
       ]
     `)
   })
+
+  test('throws RequestError with status 0 when the authorization receives no response, or no body, within its deadline', async () => {
+    const requests: string[] = []
+    const run = async (handler: Http.RequestListener) => {
+      const server = Http.createServer((request, response) => {
+        requests.push(`${request.method} ${request.url}`)
+        handler(request, response)
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      onTestFinished(() => {
+        server.closeAllConnections()
+        server.close()
+      })
+      const auth = Accounts.from({
+        clientId: 'client_test',
+        redirectUri: 'https://app.example.com/callback',
+        url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      })
+      const started = Date.now()
+      const error = await Actions.authorize(auth, { check: false }).catch(
+        (error: unknown) => error,
+      )
+      return {
+        error:
+          error instanceof Accounts.RequestError
+            ? { code: error.code, message: error.message, status: error.status }
+            : String(error),
+        timely: Date.now() - started < 27_000,
+      }
+    }
+
+    const [silent, stalled] = await Promise.all([
+      // Tempo ID accepts the authorization, and never answers it.
+      run(() => {}),
+      // Tempo ID answers with a status, whose body never ends.
+      run((_request, response) => {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.write('{')
+      }),
+    ])
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /v1/authorize",
+        "POST /v1/authorize",
+      ]
+    `)
+    expect(silent).toMatchInlineSnapshot(`
+      {
+        "error": {
+          "code": "server_error",
+          "message": "The authorization received no response. Check the connection, then authorize again.",
+          "status": 0,
+        },
+        "timely": true,
+      }
+    `)
+    expect(stalled).toMatchInlineSnapshot(`
+      {
+        "error": {
+          "code": "server_error",
+          "message": "The response ended before its body arrived. Check the connection, then retry the request.",
+          "status": 0,
+        },
+        "timely": true,
+      }
+    `)
+  }, 35_000)
 })
 
 /** Starts a server on a free port of `127.0.0.1` until the test ends, and returns its origin. */
