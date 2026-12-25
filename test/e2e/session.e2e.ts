@@ -442,6 +442,58 @@ test.describe('session', () => {
     })
   })
 
+  test('lets one tab delete the default store while another holds a session, and a new tab load', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    await page.goto(passive)
+    await enter(page, { code, email })
+    const tab = await context.newPage()
+    await tab.goto(passive)
+    await expect(tab.locator('#status')).toHaveText('signedIn')
+
+    await test.step('deletes the database without a wait for the open tabs', async () => {
+      const outcome = await tab.evaluate(
+        () =>
+          new Promise<string>((resolve) => {
+            const request = indexedDB.deleteDatabase('tempo-id')
+            request.onblocked = () => resolve('blocked')
+            request.onsuccess = () => resolve('deleted')
+          }),
+      )
+
+      expect.soft(outcome).toBe('deleted')
+      await capture('deleted', tab)
+    })
+
+    await test.step('shows a new tab signed out, since the store holds no session', async () => {
+      const next = await context.newPage()
+      await next.goto(passive)
+
+      await expect(next.locator('#status')).toHaveText('signedOut')
+      await capture('new tab', next)
+    })
+
+    await test.step('saves the next sign-in of an open tab, which a reload restores', async () => {
+      await Playwright.run(page, { name: 'Sign out' })
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await page.bringToFront()
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.approve(await Playwright.dialog(page))
+      expect((await Playwright.outcome(page, { name: 'Sign in' })).state).toBe(
+        'fulfilled',
+      )
+      await page.reload()
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      await capture('restored')
+    })
+  })
+
   test('ends the browser’s Tempo ID session with `everywhere`, and the session of another app with it', async ({
     capture,
     code,
