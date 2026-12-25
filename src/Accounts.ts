@@ -692,10 +692,12 @@ export type Config = {
    * alone. A popup's item, which its callback page reads, also stays in IndexedDB, which every
    * window of the origin shares, as `dialog.callback` describes. If the browser closes the default
    * store's IndexedDB connection, such as when it deletes the site's data, the next read or write
-   * opens a new one. If the store refuses a sign-in's save, the sign-in rejects with the store's
-   * error, holds no session, and revokes its refresh token at `POST /oauth2/revoke`. In a browser, a
-   * store with `json`, such as `Store.redis`, cannot hold the access key that a sign-in generates,
-   * so that sign-in throws a `TypeError` before any request.
+   * opens a new one. If another page deletes the `tempo-id` database, the instance closes its
+   * connection for the deletion, and also opens a new one. If the store refuses a sign-in's save,
+   * the sign-in rejects with the store's error, holds no session, and revokes its refresh token at
+   * `POST /oauth2/revoke`. In a browser, a store with `json`, such as `Store.redis`, cannot hold
+   * the access key that a sign-in generates, so that sign-in throws a `TypeError` before any
+   * request.
    */
   store?: Store | undefined
   /**

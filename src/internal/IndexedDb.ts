@@ -8,8 +8,8 @@ import type { Store } from '../Store.js'
 /** Opens a store in the page's IndexedDB. */
 export function create(): create.ReturnType {
   // The browser can close the connection, such as when it deletes the site's data, and a closed
-  // connection refuses every transaction. A closed or failed connection opens again at the next
-  // request.
+  // connection refuses every transaction. The store also closes it for another page that deletes the
+  // database. A closed or failed connection opens again at the next request.
   let database: Promise<IDBDatabase> | undefined
 
   /** Returns the open connection, or opens one. */
@@ -19,10 +19,18 @@ export function create(): create.ReturnType {
       const request = indexedDB.open('tempo-id')
       request.onupgradeneeded = () => request.result.createObjectStore(store)
       request.onsuccess = () => {
-        request.result.onclose = () => {
+        const connection = request.result
+        const release = () => {
           if (database === opened) database = undefined
         }
-        resolve(request.result)
+        connection.onclose = release
+        // A deletion waits until every connection closes, and each later `open`, such as a new
+        // tab's, waits for the deletion. The transactions that started still complete.
+        connection.onversionchange = () => {
+          release()
+          connection.close()
+        }
+        resolve(connection)
       }
       request.onerror = () => reject(request.error)
     })
