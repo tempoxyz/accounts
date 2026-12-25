@@ -1212,12 +1212,9 @@ describe('authorize', () => {
         url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
       })
       const started = Date.now()
-      const error = await Promise.race([
-        Actions.authorize(auth, { check: false }).catch(
-          (error: unknown) => error,
-        ),
-        new Promise((resolve) => setTimeout(() => resolve('pending'), 30_000)),
-      ])
+      const error = await Actions.authorize(auth, { check: false }).catch(
+        (error: unknown) => error,
+      )
       return {
         error:
           error instanceof Accounts.RequestError
