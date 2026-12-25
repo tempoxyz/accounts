@@ -83,7 +83,8 @@ export function passkey(options: passkey.Options = {}) {
       // a failed read, so each later call reads again.
       let confirmed: { key: string; promise: Promise<boolean> } | undefined
       // The prompts of sign-ins and registrations that run, other than autofill ones. The browser
-      // runs one ceremony at a time, so `signIn` throws before its options request while one runs.
+      // runs one ceremony at a time, so `signIn` and `register` throw before their options request
+      // while one runs.
       const prompts = new Set<Prompt>()
 
       // Returns whether the prompt runs. An aborted prompt counts as ended at once, also where `getFn`
@@ -92,9 +93,16 @@ export function passkey(options: passkey.Options = {}) {
         return !signal?.aborted && Date.now() < expiresAt
       }
 
-      // Returns whether a prompt of the instance runs.
-      function prompting(): boolean {
-        return [...prompts].some(runs)
+      // Throws while a prompt of the instance runs. The browser would refuse another prompt after the
+      // options request, so the call sends none.
+      function assertUnprompted(): void {
+        if (![...prompts].some(runs)) return
+        throw Object.assign(
+          new Error(
+            'Another passkey prompt is pending on the page. Complete or close it, then try again.',
+          ),
+          { name: 'AbortError' },
+        )
       }
 
       // Runs `show`, whose prompt takes `request`, and holds the prompt in `prompts` until it ends.
@@ -381,8 +389,10 @@ export function passkey(options: passkey.Options = {}) {
          *   receives no CORS grant, so its options request also receives no response, and the
          *   message names that cause.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
-         *   lets it time out, or when another passkey prompt of the page is pending. The session
-         *   does not change.
+         *   lets it time out, or when another passkey prompt of the page is pending, such as at a
+         *   second click. That prompt continues. The session does not change. While a prompt of this
+         *   plugin's sign-ins or registrations runs, other than an autofill one, the call throws
+         *   before any request. It throws for another prompt after the options request.
          * @throws {Error} Named `InvalidStateError`, when the authenticator already holds one of
          *   the user's passkeys, before any request after the options. Offer a sign-in with that
          *   passkey. The session does not change.
@@ -430,6 +440,7 @@ export function passkey(options: passkey.Options = {}) {
                 'Invalid account: a passkey registration creates a Tempo Account, which `account: false` creates none of. Create the instance without `account`.',
               status: 0,
             })
+          assertUnprompted()
           // Only an access key needs the stored chain. Load it beside the sign-out mark.
           const reading =
             parameters.accessKey === undefined
@@ -859,14 +870,7 @@ export function passkey(options: passkey.Options = {}) {
                   name: 'AbortError',
                 })
           if (signal?.aborted) throw reason()
-          // The browser would refuse the prompt after the options request, so the call sends none.
-          if (prompting())
-            throw Object.assign(
-              new Error(
-                'Another passkey prompt is pending on the page. Complete or close it, then try again.',
-              ),
-              { name: 'AbortError' },
-            )
+          assertUnprompted()
           // The request names the instance's chain, so the stored selection loads first. The store
           // also holds the session, so after a failed read its save fails too, and the sign-in
           // rejects before the passkey prompt. An entry that holds no valid value fails its own read
