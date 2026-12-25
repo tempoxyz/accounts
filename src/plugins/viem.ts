@@ -244,8 +244,10 @@ export declare namespace RetryClosedError {
  * access key. While a transaction of the instance attaches it, the fill of another that attaches it
  * waits until the first transaction's receipt or failure, for up to 5 seconds. A fill that no
  * signature follows within 1 second, such as a preview, holds no later fill. Once the first lands,
- * the node refuses the second fill as registered, and Viem fills it again without the key
- * authorization. A receipt of a transaction that attaches
+ * the second fills without the key authorization. On a `store` with `lock`, the fills of other
+ * instances wait too. After the wait, a transaction with a nonce of its own, such as an MPP charge,
+ * reads the mark of the access key in the store. For any other, the node refuses the fill as
+ * registered, and Viem fills it again. A receipt of a transaction that attaches
  * it, or a fill that the node refuses for a registered access key, marks the access key in the
  * instance and in its `store`, or else in the `store` of `backend({ store })`. The next
  * transaction of the session after a synchronous send, such as `token.transferSync`, and of a
@@ -438,8 +440,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // and each restore builds a new account, whose own manager attaches the authorization again,
       // which the node refuses. The store keeps the set across page loads.
       const registrations = new Set<string>()
-      // The registrations that a transaction of this instance made, which a fill that waited for its
-      // hold trusts without the node. A mark of the store can be stale, such as after a reset of a
+      // The registrations that a transaction of this instance made, or that another instance marked
+      // while a fill of this one waited for the store's lock. A fill that waited for its hold trusts
+      // them without the node. An older mark of the store can be stale, such as after a reset of a
       // local chain, so the node decides a fill that carries an authorization that only it covers.
       const registeredHere = new Set<string>()
       // The store reads of registration marks in progress, by registration, which `hydrate` starts
@@ -709,6 +712,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         registrations.add(name)
       }
 
+      /** Adds `name` to the registrations that a waiting fill trusts without the node. */
+      function trust(name: string) {
+        if (registeredHere.size >= registeredLimit)
+          registeredHere.delete(registeredHere.values().next().value!)
+        registeredHere.add(name)
+      }
+
       /**
        * Records `registration` in the instance at once, and starts its write to the store. The
        * transaction waits for no write.
@@ -723,9 +733,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // the mark that `follow` deleted back for good.
         if (departed.has(name)) return
         remember(name)
-        if (registeredHere.size >= registeredLimit)
-          registeredHere.delete(registeredHere.values().next().value!)
-        registeredHere.add(name)
+        trust(name)
         // The write only saves a request of a later instance, and a remote store such as Redis
         // takes a round trip, so nothing awaits it, and a failed write changes nothing else.
         write(name, async () =>
@@ -784,9 +792,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       function hydrateAccessKey(
         accessKey: NonNullable<Session.Any['accessKey']>,
       ) {
+        readMark(markName(accessKey))
+      }
+
+      /** Reads the store's mark `name` into `registrations`, unless a read of it is in progress. */
+      function readMark(name: string) {
         const held = store()
         if (!held) return
-        const name = markName(accessKey)
         if (registrations.has(name) || reads_mark.has(name)) return
         // A failed read changes nothing. A fill of the access key waits for the read in progress, since
         // a fill that attaches a registered access key's authorization is refused and sent again.
@@ -933,10 +945,23 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * Waits until no other transaction carries the authorization of the registration `name`, and
        * holds it for the fill that starts. Returns the hold's count, and the function that reports
        * the fill's result to its own hold, or `undefined` once a transaction of this instance
-       * registered the access key. The hold lasts while its transaction can still register the access key, as
-       * `machines.hold` describes, and at most {@link turnLimit}.
+       * registered the access key, or one of another instance did during the wait. The hold lasts
+       * while its transaction can still register the access key, as `machines.hold` describes, and at
+       * most {@link turnLimit}.
        */
-      async function hold(name: string, signal?: AbortSignal) {
+      async function hold(
+        name: string,
+        options: {
+          /**
+           * Whether the fill names a nonce of its own, such as an expiring one, so it can start beside
+           * the next fill. A fill of the protocol nonce leaves the mark to the node, whose refusal
+           * spaces the fills of two instances.
+           */
+          independent: boolean
+          signal: AbortSignal | undefined
+        },
+      ) {
+        const { independent, signal } = options
         if (signal?.aborted) throw Signal.aborted(signal)
         // Two instances on one store, such as two runs of a CLI on `Store.file`, replicas on
         // `Store.redis`, or the instances of a server's requests on one `Store.memory`, hold no
@@ -973,6 +998,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // The transaction that held the registration registered the access key, so the fill
         // carries no authorization, and takes no hold.
         if (registeredHere.has(name)) return undefined
+        const waiting = performance.now()
         actor.send({ type: 'fill.start' })
         // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
         const { holds } = actor.getSnapshot().context
@@ -999,6 +1025,24 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             if (signal?.aborted) throw Signal.aborted(signal)
           })
         if (signal?.aborted) throw Signal.aborted(signal)
+        // A long wait means that another instance held the lock, whose transaction can have
+        // registered the access key since this instance read the mark. The mark then saves the fill
+        // that the node would refuse. A deletion of the mark in progress leaves the fill to the node.
+        if (
+          independent &&
+          locks &&
+          performance.now() - waiting >= contendedWait &&
+          !writes.has(name)
+        ) {
+          readMark(name)
+          await reads_mark.get(name)
+          if (signal?.aborted) throw Signal.aborted(signal)
+          if (registrations.has(name)) {
+            trust(name)
+            actor.send({ hold: holds, type: 'fill.refused' })
+            return undefined
+          }
+        }
         return {
           hold: holds,
           settle: (type: 'fill.done' | 'fill.refused') =>
@@ -1302,12 +1346,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               })()
               // The fill waits for an earlier transaction that carries the same authorization. Once
               // that one lands, Viem fills it again without the authorization.
-              let held = carried ? await hold(carried, signal) : undefined
+              const { nonceKey } = (signed ?? {}) as { nonceKey?: unknown }
+              const holding = {
+                independent:
+                  !!carried &&
+                  typeof nonceKey === 'string' &&
+                  BigInt(nonceKey) !== 0n,
+                signal,
+              }
+              let held = carried ? await hold(carried, holding) : undefined
               // `hold` returns no hold for a registration it saw marked, but the mark can go before
               // the fill resumes. The fill then waits for the hold again, so no fill sends the
               // authorization without a hold, and none refuses it once the mark went.
               while (carried && !held && !registeredHere.has(carried))
-                held = await hold(carried, signal)
+                held = await hold(carried, holding)
               // A transaction of this instance registered the access key while this fill waited for
               // its hold, so the node would refuse the authorization. The fill refuses it as the node
               // does, without the request, and Viem's recovery fills it again without it.
@@ -4777,6 +4829,14 @@ const registeredLimit = 10_000
  * stalls, such as on a store that queues commands while it reconnects, then changes nothing.
  */
 const markReadLimit = 1_000
+
+/**
+ * How long a fill waits for the store's lock of a registration before it reads the mark again, in
+ * milliseconds. A free lock takes one round trip to the store, which is shorter, so the first
+ * transaction of an access key reads nothing more. A hold of another instance spans at least a fill
+ * and a send.
+ */
+const contendedWait = 50
 
 /** The namespace that the `device` plugin adds to an instance, absent without the plugin. */
 type Devices = Partial<Plugin.Namespaces<readonly [ReturnType<typeof device>]>>

@@ -291,6 +291,47 @@ describe('viem', () => {
     `)
   })
 
+  test('fills once without the authorization, across two instances on one shared store, such as two charges of a server on one `Store.memory`, after a wait for the transaction that registered the access key', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const store = Store.memory()
+    // A charge of mppx takes an expiring nonce, so it can start beside another.
+    const charge = { ...transaction, nonceKey: 'expiring' } as const
+    const log: string[] = []
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const a = sharedInstance({ landed, log, name: 'a', owner, store })
+    await a.dialog.signIn()
+    const b = sharedInstance({ log, name: 'b', owner, store })
+    await b.session.get()
+
+    const first = a.viem.sendTransactionSync(charge)
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    const second = b.viem.sendTransactionSync(charge)
+    await expect.poll(() => log.includes('b:lock')).toBe(true)
+    // The second instance waits as long as the send of another process on a remote node takes.
+    const waiting = performance.now()
+    await expect.poll(() => performance.now() - waiting).toBeGreaterThan(200)
+    land()
+    await Promise.all([first, second])
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "a:lock",
+        "a:locked",
+        "a:fill:authorization",
+        "a:send",
+        "b:lock",
+        "a:receipt",
+        "b:locked",
+        "b:fill:none",
+        "b:send",
+        "b:receipt",
+      ]
+    `)
+  })
+
   test('waits for the lock of a registration that another process holds, and fills only once it ends the lock', async () => {
     const { accounts, hold } = await stalled()
     const release = await hold()
@@ -5797,10 +5838,12 @@ function sharedInstance(options: {
   log: string[]
   name: string
   owner: `0x${string}`
-  path: string
+  /** The file of the instance's `Store.file`. Ignored with `store`. */
+  path?: string | undefined
+  store?: Store.Store | undefined
 }) {
   const { landed, log, name, owner, path } = options
-  const store = File.create(path)
+  const store = options.store ?? File.create(path!)
   return Accounts.create({
     chain: 42431,
     clientId: 'https://app.example.com',
