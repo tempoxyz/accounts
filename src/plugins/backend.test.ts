@@ -10,6 +10,7 @@ import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Consumers from 'node:stream/consumers'
 import { Address, Base64, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
@@ -1721,6 +1722,61 @@ describe('backend', () => {
     expect(await store.getItem(`tempo-id:session:${id}`)).toMatchInlineSnapshot(
       `undefined`,
     )
+  })
+
+  test('returns undefined for a session whose access key expired before Tempo ID answers the revocation, which runs in keySet.defer', async () => {
+    const requests: string[] = []
+    const answer = Promise.withResolvers<void>()
+    const url = await listen((request, response) => {
+      void Consumers.text(request).then(async (body) => {
+        requests.push(
+          `${request.url} ${new URLSearchParams(body).get('token')}`,
+        )
+        await answer.promise
+        response.end()
+      })
+    })
+    const deferred: Promise<unknown>[] = []
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      keySet: { defer: (promise) => void deferred.push(promise) },
+      plugins: [backend({ store: Store.memory() })],
+      url,
+    })
+    const { id } = await accounts.backend.save({
+      session: session({ expiry: -60, refreshToken: 'refresh-token' }),
+    })
+
+    const reads = Promise.all([
+      accounts.backend.get({ id }),
+      accounts.backend.get({ id }),
+    ])
+    await expect.poll(() => requests.length).toBe(1)
+    const first = await Promise.race([
+      reads.then(() => 'read'),
+      new Promise((resolve) => setImmediate(resolve, 'revocation pending')),
+    ])
+    answer.resolve()
+    await Promise.all(deferred)
+
+    expect({
+      deferred: deferred.length,
+      first,
+      reads: await reads,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "deferred": 1,
+        "first": "read",
+        "reads": [
+          undefined,
+          undefined,
+        ],
+        "requests": [
+          "/oauth2/revoke refresh-token",
+        ],
+      }
+    `)
   })
 
   test('drops the access token at a redirect to another origin in a runtime whose fetch keeps it', async () => {

@@ -634,7 +634,8 @@ export type Config = {
    * `AccessToken.create`: a cache that instances share, and a function that keeps background work
    * running. A verifier with `cache` starts from its copy, such as in a new Worker isolate, and
    * fetches the set only without one. `defer` also keeps background writes of the `viem` plugin's
-   * access key registration marks running after a response; a synchronous throw from `defer` is
+   * access key registration marks running after a response, and the `backend` plugin's revocation of
+   * the refresh token of a session whose access key expired; a synchronous throw from `defer` is
    * ignored and leaves the work to run. `KeySet.cacheApi` of `accounts/cloudflare` returns the
    * capabilities of a Worker. Absent, each verifier keeps the set in memory, and leaves its
    * background fetches and writes to run.
