@@ -1106,9 +1106,21 @@ export function redirect(options: redirect.Options = {}) {
               })
               // Another instance of the page on the store applied the result, so this one reads its
               // session from the store, once the store holds it. The message of that save arrives
-              // later than the read that waits here. A failed read leaves the session to the message.
-              const adopt = async (applying: Promise<void>) => {
+              // later than the read that waits here. An instance whose own read followed the save
+              // holds the session already, and reads nothing more. A failed read leaves the session
+              // to the message.
+              const adopt = async (
+                applying: Promise<void>,
+                receivedAt?: number,
+              ) => {
                 await applying
+                const held = context.session.get()
+                if (
+                  held?.receivedAt !== undefined &&
+                  receivedAt !== undefined &&
+                  held.receivedAt >= receivedAt
+                )
+                  return
                 await context.session
                   .reload({ hooks: true })
                   .catch(() => undefined)
@@ -1126,7 +1138,9 @@ export function redirect(options: redirect.Options = {}) {
                   if (typeof error === 'object' && error !== null) {
                     const applying = applied.get(error)
                     if (applying) {
-                      await adopt(applying)
+                      // Of the failures, only a guest selection saves a session.
+                      if (SignIn.guestSelected(context, error))
+                        await adopt(applying)
                       return undefined
                     }
                     applied.set(error, saved)
@@ -1146,7 +1160,7 @@ export function redirect(options: redirect.Options = {}) {
                 // chain, which applies once, so an instance created after a sign-out restores no session.
                 if (!result) return
                 const applying = applied.get(result)
-                if (applying) return await adopt(applying)
+                if (applying) return await adopt(applying, result.receivedAt)
                 applied.set(result, saved)
                 // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
                 // redirect that started before it restores no session, as a silent sign-in after it

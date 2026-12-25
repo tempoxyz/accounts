@@ -4317,7 +4317,7 @@ describe('create', () => {
     `)
   })
 
-  test('runs `onSaved` once the store holds the session, and before the sign-in hooks, which can wait for another instance that reads it', async () => {
+  test('runs `onSaved` once the store holds the session, and before the sign-in hooks, which can wait for another instance that reads it, also when it throws', async () => {
     const store = Store.memory()
     const calls: string[] = []
     const session = Session.from({
@@ -4352,6 +4352,7 @@ describe('create', () => {
         onSaved() {
           calls.push('saved')
           settle()
+          throw new Error('onSaved')
         },
       })
       .commit(session)
