@@ -1728,6 +1728,7 @@ describe('backend', () => {
     const requests: string[] = []
     const answer = Promise.withResolvers<void>()
     const url = await listen((request, response) => {
+      // Node awaits no request listener, and the answer waits until the test releases it.
       void Consumers.text(request).then(async (body) => {
         requests.push(
           `${request.url} ${new URLSearchParams(body).get('token')}`,
