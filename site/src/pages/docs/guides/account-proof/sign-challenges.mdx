@@ -303,7 +303,7 @@ Each use case sets the <SourceLink name="signIn.method.challenge" path="src/plug
 
 ### Fetch the challenge in the dialog
 
-A function as <SourceLink name="signIn.method.challenge" path="src/plugins/dialog.ts">`challenge`</SourceLink> returns the challenge after the dialog opens. The call then comes before any `await` of the click handler, as the dialog's popup fallback needs. Its signal aborts once the call ends.
+A function as <SourceLink name="signIn.method.challenge" path="src/plugins/dialog.ts">`challenge`</SourceLink> returns the challenge after the dialog opens. The call then comes before any `await` of the click handler, as the dialog's popup fallback needs. Its signal aborts once the call ends. If the function returns no challenge, such as after a failed request, the call rejects with `invalid_field`, and no session starts.
 
 :::code-group
 

@@ -42,6 +42,7 @@ export async function authorizeUrl(
   options: authorizeUrl.Options,
 ): Promise<authorizeUrl.ReturnType> {
   const { accessKey, readLoginHint } = options
+  if (options.challenge !== undefined) assertChallenge(options.challenge)
   const redirectUri = (() => {
     const named = options.redirectUri ?? auth.redirectUri
     if (named !== undefined) return named
@@ -272,6 +273,45 @@ export declare namespace challengeParameters {
   }
 }
 
+/**
+ * Throws `invalid_request` with the reason `invalid_field` and status 0 for a `challenge` that is no
+ * message: an empty string, or a value of another type, such as the absent field of a failed
+ * response. A request without its message would succeed without the signature.
+ */
+export function assertChallenge(
+  challenge: unknown,
+): asserts challenge is string {
+  if (typeof challenge === 'string' && challenge !== '') return
+  throw new RequestError({
+    code: 'invalid_request',
+    field: 'challenge',
+    message:
+      'Missing challenge: the message is empty or not a string. Pass the message to sign, and throw from a function that receives none.',
+    reason: 'invalid_field',
+    status: 0,
+  })
+}
+
+/**
+ * Runs the function `challenge` of a request, and returns its message. Rejects as
+ * {@link assertChallenge} throws for a function that resolves without a message.
+ */
+export async function issueChallenge(
+  challenge: (signal: AbortSignal) => Promise<string>,
+  options: issueChallenge.Options,
+): Promise<string> {
+  const message = await challenge(options.signal)
+  assertChallenge(message)
+  return message
+}
+
+export declare namespace issueChallenge {
+  type Options = {
+    /** Aborts once the call that requested the message ends. */
+    signal: AbortSignal
+  }
+}
+
 /** Returns the authorization request, with a key authorization request when `accessKey` is set. */
 export function request(
   auth: Config,
@@ -295,6 +335,7 @@ export function request(
   },
 ) {
   const { accessKey, challenge, organization } = options
+  if (challenge !== undefined) assertChallenge(challenge)
   return {
     // A challenge without an access key names the instance's chain, whose view of the account signs
     // it, and any account that signs it in place of the selected one.

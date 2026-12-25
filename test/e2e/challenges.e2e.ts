@@ -395,7 +395,7 @@ test.describe('challenges', () => {
 
       await test.step('rejects once the function rejects, with no dialog', async () => {
         await Playwright.start(page, { name })
-        await Playwright.issue(page, { refuse: true })
+        await Playwright.issue(page, { answer: 'refusal' })
 
         expect(await Playwright.outcome(page, { name })).toMatchObject({
           state: 'rejected',
@@ -407,6 +407,62 @@ test.describe('challenges', () => {
         )
         await expect(Playwright.prompt(page)).toHaveCount(0)
         await capture('rejected')
+      })
+    })
+
+    test('refuses a function that returns no message, with no page of Tempo ID', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      await Web.enter_dialog(page, { capture, code, email, fund: false })
+
+      await test.step('rejects with the reason once the function returns, with no dialog', async () => {
+        await Playwright.start(page, { name })
+        await Playwright.issue(page, { answer: 'absent' })
+
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'invalid_request',
+            reason: 'invalid_field',
+            status: 0,
+          },
+        })
+        await expect(Playwright.prompt(page)).toHaveCount(0)
+        await capture('refused')
+      })
+    })
+
+    test('refuses an empty message without a gesture, with no offer of a popup', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const name = 'Sign a message in a popup'
+      await Web.enter_dialog(page, {
+        capture,
+        code,
+        email,
+        fund: false,
+        message: '',
+      })
+
+      await test.step('rejects with the reason at the call, with no dialog', async () => {
+        await Playwright.call(page, { name })
+
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'invalid_request',
+            reason: 'invalid_field',
+            status: 0,
+          },
+        })
+        await expect(Playwright.prompt(page)).toHaveCount(0)
+        await capture('refused')
       })
     })
 
