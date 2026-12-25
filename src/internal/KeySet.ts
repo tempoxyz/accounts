@@ -70,7 +70,8 @@ export type Runtime = {
   /**
    * Keeps a promise of background work running after the response, such as the `waitUntil` of a
    * Worker. Verifiers pass background key set fetches to it, and the `viem` plugin passes
-   * background writes of access key registration marks. The promise never rejects, and a
+   * background writes of access key registration marks. The `backend` plugin passes the revocation of
+   * a session whose access key expired. The promise never rejects, and a
    * synchronous throw is ignored while the work runs. Defaults to a function that leaves the promise
    * to run.
    */
