@@ -371,7 +371,7 @@ To check a change of spending limit, get the connector's provider with `getProvi
 | `revoke`, `deposit`         | Tempo ID's revocation page, and the parts of its deposit page                    |
 | `device`, `funding`         | Tempo ID's device page, and the funding page that follows its approval           |
 | `grant`                     | The notes of a sign-in form or an approval page: what the user grants or signs   |
-| `issue`                     | Return, or refuse, the message of a sign-in whose challenge is a function        |
+| `issue`                     | Answer a challenge function with its message, no message, or a refusal           |
 | `form`                      | The email field of Tempo ID's sign-in form, which shows with no Tempo ID session |
 | `failure`                   | The error that the page shows in place of its controls                           |
 | `idle`                      | Wait until the page holds no user gesture                                        |

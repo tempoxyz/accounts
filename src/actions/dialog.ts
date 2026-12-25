@@ -37,6 +37,7 @@ import {
   authorizeUrl,
   challengeParameters,
   fundingParameters,
+  issueChallenge,
   permissions,
   pushes,
   resources,
@@ -783,12 +784,11 @@ async function authorize<
   // frame receives the challenge once it arrives, and checks the request only then.
   const deferred =
     defers === true && mode === 'iframe' && typeof rest.challenge === 'function'
-  // An async function turns a callback that throws into a rejection, which ends the call as a failed
-  // request does, with its cleanup.
+  // A callback that throws, or returns no message, rejects, which ends the call as a failed request
+  // does, with its cleanup.
   const message =
     deferred && typeof rest.challenge === 'function'
-      ? (async (challenge: (signal: AbortSignal) => Promise<string>) =>
-          challenge(ending.signal))(rest.challenge)
+      ? issueChallenge(rest.challenge, { signal: ending.signal })
       : undefined
   message?.catch(() => {})
   // Only the blank popup has a handle that always reports a user close. Navigation can sever it.
@@ -837,7 +837,9 @@ async function authorize<
               challenge: await (() => {
                 if (deferred) return undefined
                 if (typeof rest.challenge === 'function')
-                  return rest.challenge(ending.signal)
+                  return issueChallenge(rest.challenge, {
+                    signal: ending.signal,
+                  })
                 return rest.challenge
               })(),
               display: 'popup',
@@ -1170,7 +1172,8 @@ export declare namespace signIn {
      * A message, which `challengeSignature` signs as `address`, as in `redirect.createUrl`, or a
      * function that returns it. The function runs after the dialog or the popup opens, so a popup
      * opens within the gesture also when the message comes from a request, such as a backend's. Its
-     * signal aborts once the call ends, such as when a later sign-in replaces it.
+     * signal aborts once the call ends, such as when a later sign-in replaces it. A message that is
+     * empty or absent, such as from a failed response, rejects the call with `invalid_field`.
      */
     challenge?: string | ((signal: AbortSignal) => Promise<string>) | undefined
     /**
