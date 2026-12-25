@@ -633,6 +633,7 @@ describe('machines.session', () => {
       actor.send({ type: 'signOut.answer' })
       const answered = sent()
       actor.send({ at: 3, type: 'signOut.send' })
+      const late = sent()
       actor.send({ everywhere: true, type: 'signOut.start' })
       const followed = sent()
       actor.send({ at: 4, type: 'signOut.send' })
@@ -648,6 +649,7 @@ describe('machines.session', () => {
         followed,
         idle,
         last,
+        late,
         none,
         overlapped,
         waiting,
@@ -658,6 +660,7 @@ describe('machines.session', () => {
           "followed": undefined,
           "idle": undefined,
           "last": undefined,
+          "late": undefined,
           "none": undefined,
           "overlapped": undefined,
           "waiting": 2,

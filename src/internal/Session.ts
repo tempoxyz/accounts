@@ -5212,11 +5212,14 @@ export namespace machines {
           signingOut: { ...signingOut, pending: signingOut.pending - 1 },
         }
       }),
-      /** Records that no request of the sign-out runs, so the page waits for its writes. */
+      /**
+       * Records that no request of the sign-out runs, so the page waits for its writes. A send that
+       * the runner reports after the answer, such as behind a slow store, then records nothing.
+       */
       answer: assign((args) => {
         const { signingOut } = args.context
-        if (signingOut?.sent === undefined) return {}
-        return { signingOut: { ...signingOut, sent: undefined } }
+        if (!signingOut) return {}
+        return { signingOut: { ...signingOut, sent: false as const } }
       }),
       /** Counts a message of another context that arrived during a sign-out here. */
       interrupt: assign((args) => ({
@@ -5399,6 +5402,7 @@ export namespace machines {
         assertEvent(args.event, 'signOut.send')
         const { signingOut } = args.context
         if (!signingOut || signingOut.runs > 1) return {}
+        if (signingOut.sent === false) return {}
         return { signingOut: { ...signingOut, sent: args.event.at } }
       }),
       /** Counts a run of `onSignIn` hooks that settled. */
@@ -5784,10 +5788,10 @@ export namespace machines {
             runs: number
             /**
              * When the only run started to wait only for a revocation that outlives the page, in
-             * milliseconds since the epoch. Absent while the page's departure aborts a request or a
-             * write of a run.
+             * milliseconds since the epoch. `false` from the answer until the run ends, while its last
+             * writes run. Absent while the page's departure aborts a request of a run.
              */
-            sent?: number | undefined
+            sent?: false | number | undefined
           }
         | undefined
       /** The number of `onSignIn` hook runs in progress on this instance. */
@@ -6068,7 +6072,7 @@ export namespace machines {
    * page, in milliseconds since the epoch. The page can then leave. Returns `undefined` otherwise.
    */
   export function sent(snapshot: session.Snapshot): number | undefined {
-    return snapshot.context.signingOut?.sent
+    return snapshot.context.signingOut?.sent || undefined
   }
 
   /**
