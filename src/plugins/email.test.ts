@@ -237,7 +237,12 @@ describe('email', () => {
   })
 
   test('signIn throws RequestError with the status of the response, without signedIn, and keeps the session, when the success response without Tempo-Id-Signed-In holds no result', async () => {
-    for (const body of ['{}', 'null', '{"result":{"type":"authorization"}}']) {
+    for (const body of [
+      '{}',
+      'null',
+      '{"next":{"type":"page"}}',
+      '{"result":{"type":"authorization"}}',
+    ]) {
       const { accounts, close, requests } = await dropped({}, { body })
 
       try {
@@ -269,6 +274,41 @@ describe('email', () => {
       } finally {
         await close()
       }
+    }
+  })
+
+  test('signIn revokes the refresh token of a success response that holds tokens without their user', async () => {
+    const { accounts, close, requests } = await dropped(
+      {},
+      {
+        body: JSON.stringify({
+          result: {
+            authorization: {
+              tokens: { access_token: 'access', refresh_token: 'refresh' },
+              type: 'tokens',
+            },
+            type: 'authorization',
+          },
+        }),
+      },
+    )
+
+    try {
+      const error = await accounts.email
+        .signIn({ code: '123456', email: 'user@example.com' })
+        .catch((error: unknown) => error)
+
+      expect((error as Error).name).toMatchInlineSnapshot(
+        `"Accounts.RequestError"`,
+      )
+      expect(requests.slice(0, 2)).toMatchInlineSnapshot(`
+        [
+          "POST /v1/auth/code/verify",
+          "POST /oauth2/revoke",
+        ]
+      `)
+    } finally {
+      await close()
     }
   })
 

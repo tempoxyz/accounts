@@ -351,9 +351,11 @@ export declare namespace prepare {
  * Reads the JSON response of a sign-in that carried the authorization request. A refusal with the
  * `Tempo-Id-Signed-In` header came after the session started, so it is marked `signedIn`. A
  * `rejected` refusal before it names `options.redirectUri` in its message, since the app never
- * passed that redirect URI. A success response that is no sign-in, such as the JSON of a proxy, throws
- * `server_error` with the status of the response. Without the header, the user may not be signed in,
- * so that error keeps the session.
+ * passed that redirect URI.
+ *
+ * A success response that is no sign-in, such as the JSON of a proxy, throws `server_error` with the
+ * status of the response. Without the header, the user may not be signed in, so that error keeps the
+ * session.
  */
 export async function read<value>(
   response: Response,
@@ -403,17 +405,25 @@ export declare namespace read {
 }
 
 /**
- * Returns whether `body` is the response of a sign-in: the `result` with its `user`, or the `next`
- * step of a passkey without a user.
+ * Returns whether `body` is the response of a sign-in: the `result` with its `user`, or the email step
+ * of a passkey without a user. A body that holds tokens is one too, so the caller reads it, and
+ * revokes the tokens of a malformed one.
  */
 function answers(body: unknown) {
   if (typeof body !== 'object' || body === null) return false
   const { next, result, user } = body as {
-    next?: { type?: unknown } | null | undefined
-    result?: { type?: unknown } | null | undefined
+    next?: { link?: unknown; type?: unknown } | null | undefined
+    result?:
+      | {
+          authorization?: { tokens?: unknown } | null | undefined
+          type?: unknown
+        }
+      | null
+      | undefined
     user?: { id?: unknown } | null | undefined
   }
-  if (typeof next?.type === 'string') return true
+  if (result?.authorization?.tokens) return true
+  if (next?.type === 'email' && typeof next.link === 'string') return true
   return typeof result?.type === 'string' && typeof user?.id === 'string'
 }
 
