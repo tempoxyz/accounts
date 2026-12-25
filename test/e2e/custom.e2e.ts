@@ -378,6 +378,61 @@ test.describe('custom', () => {
       })
     })
 
+    test('signs in from the passkey button while an autofill sign-in waits, which ends the autofill', async ({
+      authenticator,
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const passkey = await Web.enroll(page, {
+        authenticator,
+        capture,
+        code,
+        email,
+      })
+
+      await test.step('starts an autofill sign-in, which waits for the user', async () => {
+        await Playwright.run(page, { name: 'Sign out everywhere' })
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await authenticator.presence(false)
+        await Promise.all([
+          page.waitForResponse(
+            (response) =>
+              new URL(response.url()).pathname === '/v1/auth/passkey/options',
+          ),
+          Playwright.run(page, { name: 'Start an autofill sign-in' }),
+        ])
+        await capture('autofill waits')
+      })
+
+      await test.step('signs in from the button', async () => {
+        await authenticator.presence(true)
+        const session = await Playwright.run(page, {
+          name: 'Sign in with a passkey',
+        })
+
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: { email, key: { account: passkey.account } },
+        })
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await capture('signed in from the button')
+      })
+
+      await test.step('ends the autofill sign-in with an `AbortError`', async () => {
+        const autofill = await Playwright.run(page, {
+          name: 'Autofill sign-in',
+        })
+
+        expect(autofill).toMatchObject({
+          state: 'rejected',
+          value: { name: 'AbortError' },
+        })
+        await capture('autofill ended')
+      })
+    })
+
     test('requests the options of a passkey sign-in before the click, which then sends one request', async ({
       authenticator,
       capture,

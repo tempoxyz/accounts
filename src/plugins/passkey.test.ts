@@ -3024,14 +3024,14 @@ describe('passkey', () => {
     const start = (
       options: {
         mediation?: 'conditional' | undefined
-        onPrompt?: (() => void) | undefined
+        onPrompt?: ((request: { signal?: AbortSignal }) => void) | undefined
         timeout?: number | undefined
       } = {},
     ) => {
       const { mediation, onPrompt, timeout } = options
       const ends: (() => void)[] = []
       const requests: string[] = []
-      const prompt = () =>
+      const prompt = (request: unknown) =>
         new Promise<never>((_, reject) => {
           ends.push(() =>
             reject(
@@ -3041,7 +3041,7 @@ describe('passkey', () => {
               ),
             ),
           )
-          onPrompt?.()
+          onPrompt?.(request as { signal?: AbortSignal })
         })
       const accounts = Accounts.create({
         chain: 42431,
@@ -3173,6 +3173,90 @@ describe('passkey', () => {
           "during": "AbortError: Another passkey prompt is pending on the page. Complete or close it, then try again.",
           "registered": "AbortError",
           "requests": [],
+        }
+      `)
+    })
+
+    test('ends an autofill sign-in once another prompt of the instance shows, also of a prepared sign-in, which takes no signal', async () => {
+      const settled = (promise: Promise<unknown>) =>
+        promise.then(
+          () => 'settled',
+          (error: Error) => error.name,
+        )
+      const register = (accounts: ReturnType<typeof start>['accounts']) =>
+        accounts.passkey.register({
+          registration: {
+            expiresAt: Date.now() + 60_000,
+            options: {
+              publicKey: {
+                challenge: `0x${'00'.repeat(16)}`,
+                pubKeyCredParams: [{ alg: -7, type: 'public-key' }],
+                rp: { id: 'app.example.com', name: 'Tempo' },
+                user: { displayName: 'user', id: 'AAAA', name: 'user' },
+              },
+            },
+          },
+        })
+
+      // The browser refuses a prompt while an autofill one is pending, so the autofill prompt ends
+      // before the next one shows.
+      const outcome = async (options: {
+        autofill: (accounts: ReturnType<typeof start>['accounts']) => unknown
+        next: (accounts: ReturnType<typeof start>['accounts']) => unknown
+      }) => {
+        const pending: boolean[] = []
+        const signals: (AbortSignal | undefined)[] = []
+        const { accounts, ends } = start({
+          mediation: 'conditional',
+          onPrompt: (request) => {
+            pending.push(signals.some((signal) => !signal?.aborted))
+            signals.push(request.signal)
+          },
+        })
+        const autofill = settled(options.autofill(accounts) as Promise<unknown>)
+        await expect.poll(() => ends.length).toBe(1)
+        const next = settled(options.next(accounts) as Promise<unknown>)
+        await expect.poll(() => ends.length).toBe(2)
+        ends.forEach((end) => end())
+        return {
+          autofill: await autofill,
+          next: await next,
+          pending: pending[1],
+        }
+      }
+
+      expect({
+        prepared: await outcome({
+          autofill: (accounts) =>
+            accounts.passkey
+              .prepare({
+                accessKey: false,
+                available: true,
+                mediation: 'conditional',
+              })
+              .signIn(),
+          next: register,
+        }),
+        signIn: await outcome({
+          autofill: (accounts) =>
+            accounts.passkey.signIn({
+              accessKey: false,
+              mediation: 'conditional',
+            }),
+          next: register,
+        }),
+      }).toMatchInlineSnapshot(`
+        {
+          "prepared": {
+            "autofill": "AbortError",
+            "next": "AbortError",
+            "pending": false,
+          },
+          "signIn": {
+            "autofill": "AbortError",
+            "next": "AbortError",
+            "pending": false,
+          },
         }
       `)
     })
