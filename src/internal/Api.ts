@@ -307,6 +307,14 @@ export async function clientAuthentication(
 }
 
 /**
+ * Milliseconds that each `POST /v1/authorize` waits for its response and body, so a stalled
+ * authorization settles, and a page that renews its session leaves `pending` or `reauthorizing`.
+ * The request issues tokens, so the deadline is as long as {@link exchangeTimeout}, and a slow
+ * answer still arrives.
+ */
+export const authorizeTimeout = 25_000
+
+/**
  * Milliseconds after its fetch that a code exchange waits for its response and body, so a stalled
  * request settles, and the callback's page leaves `pending`. The code is single-use, so an exchange
  * that ends after Tempo ID redeemed the code cannot be retried. The deadline is as long as

@@ -408,7 +408,7 @@ export async function post(
   const headers = { ...(await redemption(auth)), ...Login.header(auth.url) }
   // A change during the proof of the redemption also sends no request.
   if (superseded?.()) throw new SupersededError()
-  const response = await Api.post(auth, '/v1/authorize', {
+  const response = await send(auth, {
     headers,
     json: {
       ...json,
@@ -450,6 +450,51 @@ export declare namespace post {
   }
 
   type ReturnType = sign.ReturnType
+}
+
+/**
+ * Sends one `POST /v1/authorize`, and returns its response once the body arrived. A request without a
+ * response after `Api.authorizeTimeout` throws `server_error` with status 0. The deadline covers one
+ * request, so a passkey prompt between two requests never counts.
+ */
+async function send(auth: Config, options: send.Options) {
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), Api.authorizeTimeout)
+  try {
+    const response = await Api.post(auth, '/v1/authorize', {
+      ...options,
+      signal: controller.signal,
+    })
+    // The timer covers the body too. A body that fails here fails again for the caller's read, whose
+    // error names it.
+    await response
+      .clone()
+      .arrayBuffer()
+      .catch(() => undefined)
+    return response
+  } catch (error) {
+    // The abort is the deadline's, not the user's, so no `AbortError` leaves the call.
+    if (!controller.signal.aborted || error instanceof RequestError) throw error
+    throw new RequestError({
+      cause: error,
+      code: 'server_error',
+      message:
+        'The authorization received no response. Check the connection, then authorize again.',
+      status: 0,
+    })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+declare namespace send {
+  type Options = {
+    /** The request's headers, such as the DPoP proof of the redemption. */
+    headers: Record<string, string>
+    /** The authorization request, with the passkey step's assertion on its repeat. */
+    json: object
+  }
 }
 
 /**
@@ -565,7 +610,7 @@ export async function sign(
   if (superseded?.()) throw new SupersededError()
   // The step's expiry keeps the digest that the passkey signed, in place of a new default. A step
   // without one signs an access key that never expires, which an expiry of 0 requests.
-  const response = await Api.post(auth, '/v1/authorize', {
+  const response = await send(auth, {
     headers,
     json: {
       ...json,

@@ -173,9 +173,9 @@ export class StoreRequiredError extends Error {
  * expired. It calls `accounts.authorize` with no sign-in, for the same account and limits. If
  * several tabs on the store reconnect at once, one tab renews, and the others connect its session.
  *
- * If the renewal fails, such as without a Tempo ID session in the browser, wagmi stays
- * disconnected. A local session, a guest session, or a session without an access key never
- * renews. A page without a stored session sends no request.
+ * If the renewal fails, such as without a Tempo ID session in the browser or without a response
+ * within 25 seconds, wagmi stays disconnected. A local session, a guest session, or a session
+ * without an access key never renews. A page without a stored session sends no request.
  *
  * wagmi's actions use the instance's Viem client, so they sign as the `viem` plugin does. The
  * access key signs transactions, messages, and typed data. The account's owner signs messages and
