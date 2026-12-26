@@ -2,8 +2,7 @@
  * Tests which transaction requests name the deposit of a channel.
  * @module
  */
-import { encodeFunctionData } from 'viem'
-import { Abis, Addresses } from 'viem/tempo'
+import { Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Deposit from './Deposit.js'
 
@@ -13,34 +12,25 @@ const hash = `0x${'11'.repeat(32)}` as const
 
 const pathUsd = '0x20c0000000000000000000000000000000000000'
 
-const open = {
-  data: encodeFunctionData({
-    abi: Abis.tip20ChannelReserve,
-    args: [account, account, pathUsd, 50_000n, hash, account],
-    functionName: 'open',
-  }),
-  to: Addresses.tip20ChannelReserve,
-}
+const open = Actions.channel.open.call({
+  authorizedSigner: account,
+  deposit: 50_000n,
+  payee: account,
+  token: pathUsd,
+})
 
-const topUp = {
-  data: encodeFunctionData({
-    abi: Abis.tip20ChannelReserve,
-    args: [
-      {
-        authorizedSigner: account,
-        expiringNonceHash: hash,
-        operator: account,
-        payee: account,
-        payer: account,
-        salt: hash,
-        token: pathUsd,
-      },
-      20_000n,
-    ],
-    functionName: 'topUp',
-  }),
-  to: Addresses.tip20ChannelReserve,
-}
+const topUp = Actions.channel.topUp.call({
+  additionalDeposit: 20_000n,
+  channel: {
+    authorizedSigner: account,
+    expiringNonceHash: hash,
+    operator: account,
+    payee: account,
+    payer: account,
+    salt: hash,
+    token: pathUsd,
+  },
+})
 
 describe('from', () => {
   test('returns the deposit of a call that opens or tops up a channel', () => {

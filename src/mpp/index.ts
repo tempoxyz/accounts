@@ -2542,8 +2542,8 @@ export declare namespace mpp {
      *   from its iterator for an automatic top-up. For an automatic top-up of `ws`, mppx closes
      *   the WebSocket instead.
      * @throws {LimitError} For a request, stream, or top-up whose deposit the node refuses for the
-     *   access key's limit, with the refusal as `cause`, after one read of the limit that is left. A
-     *   stream of `sse` throws it from its iterator for an automatic top-up. For an automatic top-up
+     *   access key's limit, with the refusal as `cause`, after one round that reads the access key and
+     *   the limit that is left. A stream of `sse` throws it from its iterator for an automatic top-up. For an automatic top-up
      *   of `ws`, mppx closes the WebSocket instead. A deposit that `autoSwap` swaps into receives the
      *   chain's own error.
      * @throws {ChainError} For a session challenge on another chain than the payer's, except during `close()`.
@@ -3760,8 +3760,8 @@ function create(options: {
    * Returns {@link LimitError} for the chain's refusal of a charge within the signed limits, or of a
    * channel's deposit, that the spent limit does not cover, with the limit that is left. Only a
    * refusal reads the limit, so a payment that the chain takes sends no more requests. With
-   * `options.mark`, the read of the access key runs in the same round, and marks an error whose
-   * access key the chain holds with part of the limit spent, so a retry reads the chain no more.
+   * `options.mark`, or for a deposit, the read of the access key runs in the same round, and marks an
+   * error whose access key the chain holds with part of the limit spent, so a retry reads the chain no more.
    * Returns `undefined` for any other error, and after a failed read of the limit.
    */
   async function spent(
@@ -3790,7 +3790,7 @@ function create(options: {
       account: keyed.address,
     }
     const [metadata, read] = await Promise.all([
-      options.mark
+      options.mark || options.intent === 'session'
         ? Actions.accessKey
             .getMetadata(client, parameters)
             .catch(() => undefined)
@@ -3799,20 +3799,25 @@ function create(options: {
         .getRemainingLimit(client, { ...parameters, token: charge.token })
         .catch(() => undefined),
     ])
-    // A limit that covers the charge refused another spend, such as network fees in the token.
-    if (!read || read.remaining >= charge.amount) return undefined
+    if (!read) return undefined
     const signed = limits?.find((entry) =>
       Address.isEqual(entry.token, charge.token),
     )
+    // The chain reads 0 for an access key that it does not hold, which registers with its signed
+    // limits. A charge above a signed limit rejects before its fill, so only a deposit reads this.
+    const unheld =
+      options.intent === 'session' &&
+      metadata &&
+      !Address.isEqual(metadata.address, keyed.accessKeyAddress)
+    const remaining = unheld ? BigInt(signed?.limit ?? 0) : read.remaining
+    // A limit that covers the charge refused another spend, such as network fees in the token.
+    if (remaining >= charge.amount) return undefined
     const limited = new LimitError({
       amount: formatUnits(charge.amount, 6),
       cause: error,
       intent: options.intent,
       // The chain reads 0 for a token that no limit names.
-      limit:
-        signed || read.remaining > 0n
-          ? formatUnits(read.remaining, 6)
-          : undefined,
+      limit: signed || remaining > 0n ? formatUnits(remaining, 6) : undefined,
       token: charge.token,
     })
     // The chain registers an access key that it does not hold with its signed limits, so only an
@@ -4190,7 +4195,10 @@ function create(options: {
       // deposit is one transfer. Its refusal for the access key's limit names no amount, so the
       // amount comes from the refused transaction. Only the node's refusal, which the transport
       // marks, counts.
-      const refused = async (error: unknown): Promise<never> => {
+      const refused = async (
+        error: unknown,
+        options: { signal?: AbortSignal | null | undefined } = {},
+      ): Promise<never> => {
         const requested =
           error instanceof Error &&
           /^Chain ID not allowed: (\d+)\.$/.exec(error.message)?.[1]
@@ -4209,11 +4217,14 @@ function create(options: {
           })
         const limited =
           failure?.kind === 'limit'
-            ? await spent(error, {
-                charge: depositOf(error),
-                intent: 'session',
-                mark: false,
-              })
+            ? await Signal.abortable(
+                spent(error, {
+                  charge: depositOf(error),
+                  intent: 'session',
+                  mark: false,
+                }),
+                { signal: options.signal ?? undefined },
+              )
             : undefined
         throw limited ?? error
       }
@@ -4235,7 +4246,10 @@ function create(options: {
         fetch: {
           value: (input: RequestInfo | URL, init?: RequestInit) => {
             const options = orderedInit(init)
-            return manager.fetch(input, options).catch(refused)
+            const signal = SessionManager.signalOf(input, init)
+            return manager
+              .fetch(input, options)
+              .catch((error: unknown) => refused(error, { signal }))
           },
         },
         sse: {
@@ -4244,6 +4258,7 @@ function create(options: {
             init?: Parameters<mpp.SessionManager['sse']>[1],
           ) => {
             const options = orderedInit(init)
+            const signal = SessionManager.signalOf(input, init)
             return manager
               .sse(input, options)
               .then((stream) =>
@@ -4251,11 +4266,11 @@ function create(options: {
                   try {
                     yield* stream
                   } catch (error) {
-                    await refused(error)
+                    await refused(error, { signal })
                   }
                 })(),
               )
-              .catch(refused)
+              .catch((error: unknown) => refused(error, { signal }))
           },
         },
         topUp: {
@@ -4264,7 +4279,11 @@ function create(options: {
         },
         ws: {
           value: (...args: Parameters<mpp.SessionManager['ws']>) =>
-            manager.ws(...args).catch(refused),
+            manager
+              .ws(...args)
+              .catch((error: unknown) =>
+                refused(error, { signal: args[1]?.signal }),
+              ),
         },
       }) as mpp.SessionManager
     },

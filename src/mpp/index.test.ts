@@ -1076,19 +1076,44 @@ describe('mpp', () => {
   test("rejects a request of a session manager whose deposit the access key's limit does not cover with mpp.LimitError", async () => {
     const token = '0x20c0000000000000000000000000000000000000'
     const methods: string[] = []
+    const controller = new AbortController()
+    // Whether the app aborts during the limit read, which the node then never answers.
+    let leaving = false
     let registered = false
-    let remaining = 20_000n
+    const remaining = 20_000n
     const transport = custom(
       {
         // oxlint-disable-next-line typescript/require-await
-        async request(request: { method: string }) {
+        async request(request: { method: string; params?: unknown }) {
           methods.push(request.method)
-          if (request.method === 'eth_call')
+          if (request.method === 'eth_call') {
+            if (leaving) {
+              controller.abort(new Error('The user left the page.'))
+              return new Promise(() => undefined)
+            }
+            const [call] = request.params as [{ data: Hex.Hex }]
+            const { args, functionName } = decodeFunctionData({
+              abi: Abis.accountKeychain,
+              data: call.data,
+            })
+            if (functionName === 'getKey')
+              return encodeFunctionResult({
+                abi: Abis.accountKeychain,
+                functionName,
+                result: {
+                  enforceLimits: registered,
+                  expiry: 0n,
+                  isRevoked: false,
+                  keyId: registered ? args[1] : zeroAddress,
+                  signatureType: 0,
+                },
+              })
             return encodeFunctionResult({
               abi: Abis.accountKeychain,
               functionName: 'getRemainingLimitWithPeriod',
-              result: [remaining, 0n],
+              result: [registered ? remaining : 0n, 0n],
             })
+          }
           if (request.method !== 'eth_fillTransaction')
             throw new Error(`The node does not answer ${request.method}.`)
           // The node refuses the key authorization of an access key that it holds, so Viem fills
@@ -1138,56 +1163,67 @@ describe('mpp', () => {
       })) as typeof globalThis.fetch
 
     // Returns the error of a request with an access key whose limit names `limited`.
-    const refusal = async (limited: Address.Address) => {
+    const refusal = async (
+      limited: Address.Address,
+      limit = 1_000_000n,
+      signal?: AbortSignal,
+    ) => {
       methods.length = 0
       const error = await instance({ fetch, transport })
         .mpp({
           session: session({
             expiry: 3600,
-            limits: [{ limit: 1_000_000n, token: limited }],
+            limits: [{ limit, token: limited }],
           }),
         })
         .session()
-        .fetch('https://mpp.test/paid')
+        .fetch('https://mpp.test/paid', signal ? { signal } : undefined)
         .catch((error: unknown) => error)
       return {
         amount: (error as LimitError).amount,
         cause: (error as Error).cause instanceof Error,
         limit: (error as LimitError).limit,
+        message: (error as Error).message.split('\n')[0],
         methods: [...methods],
         name: (error as Error).name,
       }
     }
 
-    // The endpoint suggests a deposit of 0.05, of which the limit leaves 0.02.
-    const spent = await refusal(token)
-    // An earlier run registered the access key.
-    registered = true
-    const again = await refusal(token)
-    registered = false
+    // The endpoint suggests a deposit of 0.05. The chain holds no access key yet, so its whole signed
+    // limit is left.
+    const unheld = await refusal(token, 40_000n)
     // The chain holds no limit of a token that the access key's limits do not name.
-    remaining = 0n
     const unnamed = await refusal('0x20c000000000000000000000f37de3740adec032')
+    // An earlier run registered the access key, and spent its limit down to 0.02.
+    registered = true
+    const spent = await refusal(token)
+    leaving = true
+    const aborted = await refusal(token, undefined, controller.signal)
 
-    expect({ again, spent, unnamed }).toMatchInlineSnapshot(`
+    expect(aborted.message).toMatchInlineSnapshot(`"The user left the page."`)
+    expect({ spent, unheld, unnamed }).toMatchInlineSnapshot(`
       {
-        "again": {
-          "amount": "0.05",
-          "cause": true,
-          "limit": "0.02",
-          "methods": [
-            "eth_fillTransaction",
-            "eth_fillTransaction",
-            "eth_call",
-          ],
-          "name": "mpp.LimitError",
-        },
         "spent": {
           "amount": "0.05",
           "cause": true,
           "limit": "0.02",
+          "message": "The deposit of 0.05 exceeds the access key's limit of 0.02 left for token 0x20C0000000000000000000000000000000000000. Sign in with an access key whose limit covers the deposit.",
           "methods": [
             "eth_fillTransaction",
+            "eth_fillTransaction",
+            "eth_call",
+            "eth_call",
+          ],
+          "name": "mpp.LimitError",
+        },
+        "unheld": {
+          "amount": "0.05",
+          "cause": true,
+          "limit": "0.04",
+          "message": "The deposit of 0.05 exceeds the access key's limit of 0.04 left for token 0x20C0000000000000000000000000000000000000. Sign in with an access key whose limit covers the deposit.",
+          "methods": [
+            "eth_fillTransaction",
+            "eth_call",
             "eth_call",
           ],
           "name": "mpp.LimitError",
@@ -1196,8 +1232,10 @@ describe('mpp', () => {
           "amount": "0.05",
           "cause": true,
           "limit": undefined,
+          "message": "The deposit is in token 0x20C0000000000000000000000000000000000000, of which the access key holds no limit that a deposit spends. Sign in with an access key whose limits name the token.",
           "methods": [
             "eth_fillTransaction",
+            "eth_call",
             "eth_call",
           ],
           "name": "mpp.LimitError",

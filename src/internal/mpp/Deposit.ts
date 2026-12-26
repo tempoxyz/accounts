@@ -57,7 +57,9 @@ export function create(): create.ReturnType {
             ) {
               const [request] = (args.params ?? []) as readonly unknown[]
               const deposit = from(request)
+              // A transport can throw one error for several requests, so the latest one decides.
               if (deposit) refused.set(error, deposit)
+              else refused.delete(error)
             }
             throw error
           }
