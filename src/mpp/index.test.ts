@@ -1073,6 +1073,177 @@ describe('mpp', () => {
     )
   })
 
+  test("rejects a request of a session manager whose deposit the access key's limit does not cover with mpp.LimitError", async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const methods: string[] = []
+    const controller = new AbortController()
+    // Whether the app aborts during the limit read, which the node then never answers.
+    let leaving = false
+    let registered = false
+    const remaining = 20_000n
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string; params?: unknown }) {
+          methods.push(request.method)
+          if (request.method === 'eth_call') {
+            if (leaving) {
+              controller.abort(new Error('The user left the page.'))
+              return new Promise(() => undefined)
+            }
+            const [call] = request.params as [{ data: Hex.Hex }]
+            const { args, functionName } = decodeFunctionData({
+              abi: Abis.accountKeychain,
+              data: call.data,
+            })
+            if (functionName === 'getKey')
+              return encodeFunctionResult({
+                abi: Abis.accountKeychain,
+                functionName,
+                result: {
+                  enforceLimits: registered,
+                  expiry: 0n,
+                  isRevoked: false,
+                  keyId: registered ? args[1] : zeroAddress,
+                  signatureType: 0,
+                },
+              })
+            return encodeFunctionResult({
+              abi: Abis.accountKeychain,
+              functionName: 'getRemainingLimitWithPeriod',
+              result: [registered ? remaining : 0n, 0n],
+            })
+          }
+          if (request.method !== 'eth_fillTransaction')
+            throw new Error(`The node does not answer ${request.method}.`)
+          // The node refuses the key authorization of an access key that it holds, so Viem fills
+          // the transaction again without it.
+          if (registered && methods.length === 1)
+            throw Object.assign(
+              new Error(
+                'keychain validation failed: AccountKeychainError(KeyAlreadyExists(KeyAlreadyExists))',
+              ),
+              { code: -32003 },
+            )
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.accountKeychain,
+                errorName: 'SpendingLimitExceeded',
+              }),
+              message: 'execution reverted',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'limit',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: token,
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        sessionProtocol: 'v2',
+        suggestedDeposit: '0.05',
+        unitType: 'request',
+      },
+    })
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async () =>
+      new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      })) as typeof globalThis.fetch
+
+    // Returns the error of a request with an access key whose limit names `limited`.
+    const refusal = async (
+      limited: Address.Address,
+      limit = 1_000_000n,
+      signal?: AbortSignal,
+    ) => {
+      methods.length = 0
+      const error = await instance({ fetch, transport })
+        .mpp({
+          session: session({
+            expiry: 3600,
+            limits: [{ limit, token: limited }],
+          }),
+        })
+        .session()
+        .fetch('https://mpp.test/paid', signal ? { signal } : undefined)
+        .catch((error: unknown) => error)
+      return {
+        amount: (error as LimitError).amount,
+        cause: (error as Error).cause instanceof Error,
+        limit: (error as LimitError).limit,
+        message: (error as Error).message.split('\n')[0],
+        methods: [...methods],
+        name: (error as Error).name,
+      }
+    }
+
+    // The endpoint suggests a deposit of 0.05. The chain holds no access key yet, so its whole signed
+    // limit is left.
+    const unheld = await refusal(token, 40_000n)
+    // The chain holds no limit of a token that the access key's limits do not name.
+    const unnamed = await refusal('0x20c000000000000000000000f37de3740adec032')
+    // An earlier run registered the access key, and spent its limit down to 0.02.
+    registered = true
+    const spent = await refusal(token)
+    leaving = true
+    const aborted = await refusal(token, undefined, controller.signal)
+
+    expect(aborted.message).toMatchInlineSnapshot(`"The user left the page."`)
+    expect({ spent, unheld, unnamed }).toMatchInlineSnapshot(`
+      {
+        "spent": {
+          "amount": "0.05",
+          "cause": true,
+          "limit": "0.02",
+          "message": "The deposit of 0.05 exceeds the access key's limit of 0.02 left for token 0x20C0000000000000000000000000000000000000. Sign in with an access key whose limit covers the deposit.",
+          "methods": [
+            "eth_fillTransaction",
+            "eth_fillTransaction",
+            "eth_call",
+            "eth_call",
+          ],
+          "name": "mpp.LimitError",
+        },
+        "unheld": {
+          "amount": "0.05",
+          "cause": true,
+          "limit": "0.04",
+          "message": "The deposit of 0.05 exceeds the access key's limit of 0.04 left for token 0x20C0000000000000000000000000000000000000. Sign in with an access key whose limit covers the deposit.",
+          "methods": [
+            "eth_fillTransaction",
+            "eth_call",
+            "eth_call",
+          ],
+          "name": "mpp.LimitError",
+        },
+        "unnamed": {
+          "amount": "0.05",
+          "cause": true,
+          "limit": undefined,
+          "message": "The deposit is in token 0x20C0000000000000000000000000000000000000, of which the access key holds no limit that a deposit spends. Sign in with an access key whose limits name the token.",
+          "methods": [
+            "eth_fillTransaction",
+            "eth_call",
+            "eth_call",
+          ],
+          "name": "mpp.LimitError",
+        },
+      }
+    `)
+  })
+
   test('rejects the iteration of a stream with mpp.BalanceError for an automatic top-up whose deposit the node refuses for the balance', async () => {
     const held = session({ expiry: 3600 })
     const chainId = 42431
@@ -4980,6 +5151,25 @@ describe('mpp', () => {
         "limit": "0.079289",
         "token": "0x20c0000000000000000000006a37DA5C996874BE",
       }
+    `)
+  })
+
+  test('names the deposit in mpp.LimitError of a session', () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+
+    expect([
+      new LimitError({
+        amount: '0.05',
+        intent: 'session',
+        limit: '0.02',
+        token,
+      }).message,
+      new LimitError({ amount: '0.05', intent: 'session', token }).message,
+    ]).toMatchInlineSnapshot(`
+      [
+        "The deposit of 0.05 exceeds the access key's limit of 0.02 left for token 0x20c0000000000000000000000000000000000000. Sign in with an access key whose limit covers the deposit.",
+        "The deposit is in token 0x20c0000000000000000000000000000000000000, of which the access key holds no limit that a deposit spends. Sign in with an access key whose limits name the token.",
+      ]
     `)
   })
 
