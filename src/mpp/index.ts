@@ -1164,9 +1164,16 @@ export function mpp(options: mpp.Options = {}) {
             // only at a `use_dpop_nonce` refusal (RFC 9449 §9). It carries the same credential, which
             // pays once only. Without the resend, a transfer that the app already sent in `push` mode
             // buys nothing. If the session ended since, the caller gets the refusal. An x402 payment
-            // goes out once.
+            // goes out once. So does a payment of a JSON-RPC call, which can hold its credential in the
+            // body, and whose answer can hold a new challenge without a 402.
             const charged = attempt.challenge !== undefined || paid(request)
-            if (options.resend !== false && !x402(request) && owner) {
+            const replays = paid(request) && !rpc(request)
+            if (
+              options.resend !== false &&
+              (!charged || replays) &&
+              !x402(request) &&
+              owner
+            ) {
               const subject = Session.subject(owner)
               resends.set(result, async () => {
                 const accessToken = await (charged
@@ -2073,9 +2080,9 @@ export declare namespace mpp {
      * more with a request, and the request goes again. If an endpoint refuses a DPoP
      * proof with `use_dpop_nonce`, the request goes again once with the nonce of its `DPoP-Nonce`
      * header. A paid request then carries the same payment credential, which pays once only, and
-     * a new challenge in the answer pays nothing more. An x402 payment goes out once. Each
-     * later DPoP request to the origin signs one proof with the nonce of its last `DPoP-Nonce`
-     * header. A paid request to an endpoint without mppx's `requiresAuth`, which takes the
+     * a new challenge in the answer pays nothing more. An x402 payment, and a payment of an MCP call
+     * over HTTP, go out once. Each later DPoP request to the origin signs one proof with the nonce
+     * of its last `DPoP-Nonce` header. A paid request to an endpoint without mppx's `requiresAuth`, which takes the
      * credential in `Authorization`, carries no identity. A payer of a fixed `session` or a named
      * `account` sends none. Defaults to no identity.
      *
@@ -2662,6 +2669,18 @@ function owns(
     return false
   return [current.accessKey, ...(current.accessKeys ?? [])].some(
     (held) => held && Address.isEqual(held.account, account),
+  )
+}
+
+/**
+ * Returns whether mppx reads the request as an MCP call over HTTP, by its `Mcp-Method` header or by
+ * an `Accept` header of JSON and an event stream.
+ */
+function rpc(request: Request) {
+  if (request.headers.has('mcp-method')) return true
+  const accept = request.headers.get('accept')?.toLowerCase() ?? ''
+  return (
+    accept.includes('application/json') && accept.includes('text/event-stream')
   )
 }
 

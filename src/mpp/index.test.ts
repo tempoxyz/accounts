@@ -6869,10 +6869,13 @@ describe('mpp', () => {
     `)
   })
 
-  test('sends the same payment credential once more to an origin of `identity.scope` whose DPoP nonce changed since its challenge, and pays no second challenge', async () => {
+  test('sends the same payment credential once more to an origin of `identity.scope` whose DPoP nonce changed since its challenge, except of an MCP call, and pays no second challenge', async () => {
     // Runs a payment at an endpoint whose nonce changes after its challenge. The endpoint answers the
     // second send of the credential with `answer`: its content, another refusal, or a new challenge.
-    async function run(answer: 'challenge' | 'content' | 'refusal') {
+    async function run(
+      answer: 'challenge' | 'content' | 'refusal',
+      init: RequestInit = {},
+    ) {
       const { dpop, store } = await dpopSession()
       const endpoint = server({ requiresAuth: true })
       const credentials: (string | null)[] = []
@@ -6912,7 +6915,7 @@ describe('mpp', () => {
         identity: { scope: ['https://mpp.test'] },
         store,
       })
-      const response = await accounts.fetch('https://mpp.test/fortune')
+      const response = await accounts.fetch('https://mpp.test/fortune', init)
       return {
         credentials: new Set(credentials).size,
         requests,
@@ -6920,13 +6923,16 @@ describe('mpp', () => {
       }
     }
 
-    const [challenge, content, refusal] = await Promise.all([
+    const [challenge, content, mcp, refusal] = await Promise.all([
       run('challenge'),
       run('content'),
+      run('content', {
+        headers: { accept: 'application/json, text/event-stream' },
+      }),
       run('refusal'),
     ])
 
-    expect({ challenge, content, refusal }).toMatchInlineSnapshot(`
+    expect({ challenge, content, mcp, refusal }).toMatchInlineSnapshot(`
       {
         "challenge": {
           "credentials": 1,
@@ -6947,6 +6953,15 @@ describe('mpp', () => {
             "paid nonce-2 accepted",
           ],
           "status": 200,
+        },
+        "mcp": {
+          "credentials": 1,
+          "requests": [
+            "unpaid undefined refused",
+            "unpaid nonce-1 accepted",
+            "paid nonce-1 refused",
+          ],
+          "status": 401,
         },
         "refusal": {
           "credentials": 1,
