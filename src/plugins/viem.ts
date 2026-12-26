@@ -3841,11 +3841,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         return client
       }
 
-      // The clients that send a payment of `pay` with the session's access key, one for each chain.
-      // On a page, a low balance shows the deposit page, and the access key sends again. The payment
-      // page takes each other refusal, so no other screen of a retry shows. Outside a page, no
-      // payment page exists, so with the `device` plugin a spent limit retries through its grant.
-      const payers = new Map<number, viem.Client>()
+      // The retry of a payment of `pay` with the session's access key. On a page, a low balance shows
+      // the deposit page, and the access key sends again. The payment page takes each other refusal,
+      // so no other screen of a retry shows. Outside a page, no payment page exists, so with the
+      // `device` plugin a spent limit retries through its grant.
       const payerRetry = page
         ? { accessKey: false, limit: false }
         : { balance: false }
@@ -3896,21 +3895,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (signal?.aborted) throw Signal.aborted(signal)
         // The session that the transfer starts with, whose user and account send it.
         const started = context.session.get()
-        // A fixed session's client signs for one request, and a signal ends the deposit page of one
-        // payment, so no cache keeps either client. A transfer that sends again after a retry
-        // retries no more, so a refusal holds no grant of its own.
+        // A client retries a refusal only while the node took no transaction of the client since the
+        // send. So each payment sends through a client of its own, and the transaction of a
+        // concurrent payment stops no retry. A transfer that sends again after a retry retries no
+        // more, so a refusal holds no grant of its own.
         const client = (() => {
           if (session) return create({ chainId, session })
           if (again) return create({ chainId, retry: false })
-          if (signal && payerRetry)
-            return create({ chainId, retry: { ...payerRetry, signal } })
-          let cached = payers.get(chainId)
-          if (!cached)
-            payers.set(
-              chainId,
-              (cached = create({ chainId, retry: payerRetry })),
-            )
-          return cached
+          return create({
+            chainId,
+            retry: signal ? { ...payerRetry, signal } : payerRetry,
+          })
         })()
 
         try {
@@ -4272,7 +4267,7 @@ export declare namespace viem {
      * refusal of a call also rejects with its error if the node took a transaction of another
      * call of the same client since the call started. A refusal first waits for each transaction
      * that the client sent, and that has no answer yet. A transaction of another client changes
-     * nothing, such as one of another chain, or an `mpp` payment.
+     * nothing, such as one of another chain, a payment of `accounts.pay`, or an `mpp` payment.
      *
      * A retry covers only the actions that send a transaction from the client's account. Actions
      * that send nothing reject as they are, such as `estimateGas`, `fillTransaction`,

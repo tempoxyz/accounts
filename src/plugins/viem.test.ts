@@ -1439,6 +1439,129 @@ describe('viem', () => {
     )
   })
 
+  test('pay starts the device grant of a spent limit outside a page while another payment of the instance lands', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const requests: string[] = []
+    // The server refuses the code request, so its error shows that the grant started.
+    const tempoId = Http.createServer((request, response) => {
+      requests.push(request.url!)
+      response.writeHead(404)
+      response.end()
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 4217])}`,
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 4217,
+              limits: [{ limit: 5_000_000n, token }],
+              owner: Secp256k1.randomPrivateKey(),
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const sent: string[] = []
+    const node = payTransport({ sent, sponsored: true })({})
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          transport: custom(
+            {
+              // The limit holds one payment, so the node refuses each transaction after the first
+              // send.
+              async request(args) {
+                if (
+                  sent.includes('eth_sendRawTransactionSync') &&
+                  [
+                    'eth_estimateGas',
+                    'eth_fillTransaction',
+                    'eth_sendRawTransactionSync',
+                  ].includes(args.method)
+                )
+                  throw Object.assign(
+                    new Error(
+                      'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                    ),
+                    { code: 3, data: '0x8a9e71ea' },
+                  )
+                // The fill of the second payment can find the access key registered, and Viem then
+                // reads the nonce and the fees.
+                if (args.method === 'eth_getTransactionCount') return '0x8'
+                if (args.method === 'eth_maxPriorityFeePerGas') return '0x1'
+                if (args.method === 'eth_getBlockByNumber')
+                  return {
+                    baseFeePerGas: '0x1',
+                    number: '0x1',
+                    timestamp: '0x1',
+                  }
+                const result = await node.request(args)
+                if (args.method !== 'eth_fillTransaction') return result
+                // The concurrent payment names a nonce of its own, which the fill keeps.
+                const [request] = args.params as [
+                  { nonce?: string; nonceKey?: string },
+                ]
+                const { nonce = '0x7', nonceKey = '0x0' } = request
+                return { ...result, tx: { ...result.tx, nonce, nonceKey } }
+              },
+            },
+            { retryCount: 0 },
+          ),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const pay = () =>
+      accounts
+        .pay({
+          amount: '3',
+          to: '0x0000000000000000000000000000000000000001',
+          token,
+        })
+        .then(
+          () => 'paid',
+          (error: Error) => error.name,
+        )
+    const results = await Promise.all([pay(), pay()])
+
+    expect({
+      requests,
+      results: results.toSorted(),
+      sends: sent.filter((method) => method === 'eth_sendRawTransactionSync')
+        .length,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/device/code",
+        ],
+        "results": [
+          "Accounts.RequestError",
+          "paid",
+        ],
+        "sends": 1,
+      }
+    `)
+  })
+
   test('requests a new access key at a retry for the old lifetime or expiry, and for at least the time that the approval and the deposit can take', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const
     const requested: (number | undefined)[] = []
