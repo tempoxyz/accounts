@@ -7408,6 +7408,15 @@ export namespace machines {
   }
 
   /**
+   * Returns whether the last change kept the grant of the held session, such as a token refresh,
+   * also one that another tab saved. A sign-in and a sign-out return `false`.
+   */
+  export function updated(snapshot: session.Snapshot) {
+    const { grant, session, version } = snapshot.context
+    return session !== undefined && grant.version < version
+  }
+
+  /**
    * Returns the number of sign-ins that set the instance's session. A count that grew during a
    * sign-in shows that the sign-in set its session, also after a sign-out ended it.
    */
