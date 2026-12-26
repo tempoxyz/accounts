@@ -2698,7 +2698,6 @@ describe('mpp', () => {
             "fill",
             "send",
             "paid call",
-            "receipt",
             "getRemainingLimitWithPeriod",
           ],
         }
@@ -2726,7 +2725,6 @@ describe('mpp', () => {
           "fill",
           "send",
           "paid call",
-          "receipt",
           "getRemainingLimitWithPeriod",
         ],
       }
@@ -2741,6 +2739,15 @@ describe('mpp', () => {
     })
 
     expect((error as Response).status).toMatchInlineSnapshot(`500`)
+  })
+
+  test("rejects a charge of `fetch` with the reason of the request's signal once it aborts during the receipt read of a failed charge", async () => {
+    const { error } = await collision({
+      controller: new AbortController(),
+      failure: 'response',
+    })
+
+    expect(error).toMatchInlineSnapshot(`[Error: The user left the page.]`)
   })
 
   test('keeps the failure of an MCP tool call whose charge reverts within the limit, once a later charge spent the limit', async () => {
@@ -8315,7 +8322,10 @@ async function collision(options: {
   })
   if (options.failure === 'response') {
     const error = await payer
-      .fetch('http://mpp.test/fortune')
+      .fetch(
+        'http://mpp.test/fortune',
+        options.controller ? { signal: options.controller.signal } : undefined,
+      )
       .catch((error: unknown) => error)
     return { error, requests }
   }

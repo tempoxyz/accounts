@@ -155,7 +155,11 @@ function merchant(options: {
  * Returns the payer of a backend's session, with a merchant that broadcasts the charges of 0.6
  * only once two of them arrive.
  */
-function backendPayer(options: { session: Session.Session }) {
+function backendPayer(options: {
+  /** Who broadcasts a charge's transaction. Defaults to the merchant, `'pull'`. */
+  mode?: 'pull' | 'push' | undefined
+  session: Session.Session
+}) {
   const accounts = Accounts.create({
     chain: Chain.chain.id,
     clientId: 'https://app.example.com',
@@ -166,6 +170,7 @@ function backendPayer(options: { session: Session.Session }) {
           recipient: privateKeyToAddress(generatePrivateKey()),
           together: '0.6',
         }),
+        mode: options.mode,
       }),
     ],
     store: Store.memory(),
@@ -591,6 +596,31 @@ test.describe('mpp', () => {
           '200',
           `mpp.LimitError: The charge of 0.6 exceeds the access key's limit of <left> left for token ${pathUsd}. Sign in with an access key whose limit covers the charge.`,
         ])
+        await capture('rejected with LimitError')
+      })
+    })
+
+    test('rejects a charge in push mode with LimitError once its fee spends part of the limit', async ({
+      capture,
+      page,
+    }) => {
+      // The charge spends the whole limit, and the network fee in the same token exceeds it, so the
+      // transaction that the server broadcasts lands and reverts.
+      const owner = generatePrivateKey()
+      await Chain.fund({ address: privateKeyToAddress(owner) })
+      const payer = backendPayer({
+        mode: 'push',
+        session: backendSession({ limit: parseUnits('1', 6), owner }),
+      })
+
+      await test.step('rejects a charge of the whole limit with LimitError', async () => {
+        const outcome = await payer.fetch('https://merchant.test/1').then(
+          (response) => String(response.status),
+          (error: Error) => error.name,
+        )
+        await show(page, [outcome])
+
+        expect(outcome).toBe('mpp.LimitError')
         await capture('rejected with LimitError')
       })
     })
