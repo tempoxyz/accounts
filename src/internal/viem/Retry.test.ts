@@ -882,6 +882,24 @@ describe('cover', () => {
     `)
   })
 
+  test('keeps the raise of the call that starts the sign-in for a sum above 256 bits', () => {
+    expect(
+      Retry.cover(
+        { amount: 20_000_000n, token: pathUsd },
+        {
+          limits,
+          spends: [spend, { amount: 2n ** 256n - 1n, token: pathUsd }],
+          token: pathUsd,
+        },
+      ),
+    ).toMatchInlineSnapshot(`
+      {
+        "amount": 20000000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
   test('counts no spend of another token, and raises no token that the access key does not limit', () => {
     const other = { amount: 90_000_000n, token: otherToken } as const
 

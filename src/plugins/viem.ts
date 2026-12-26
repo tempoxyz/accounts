@@ -2861,6 +2861,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           /** The call's identity in `waiting`, which each pass of its fix keeps. */
           call: object
           chainId: number
+          /** The result of `paying`, from an earlier pass of the same failure. Absent before it settles. */
+          charged?: boolean | undefined
           /** The error of the failure, which a rejection throws or names as its cause. */
           error: unknown
           /** The resolved fee token address of the client that sent the call. */
@@ -2963,7 +2965,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // Whether the token of the named spend pays the call's fees, once read. The read starts here
         // and settles before a hold, which follows a read of the limit or a sign-in. Unread, a hold
         // reserves the fee allowance.
-        let charged: boolean | undefined
+        let charged = options.charged
         if (named && !sponsored && !feeToken)
           void (paying ??= pays(named.token, {
             account: address,
@@ -2987,15 +2989,21 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 token: named.token,
               }
             : undefined
-        if (failure.kind === 'limit')
+        /** Counts the call's spend in the limit of the next sign-in that starts while it waits. */
+        const count = () => {
+          if (failure.kind !== 'limit') return
           waiting.set(options.call, {
             address,
             chainId,
+            session: before,
+            signal,
             spend: () =>
               named
                 ? Retry.share(named, { charged, feeToken, sponsored })
                 : undefined,
           })
+        }
+        count()
         // Holds the call's send with the session's access key, once the checks of that access key
         // before it settled, and returns the end of the hold. With `checks`, a named spend of a
         // refused limit waits for the sends that hold the access key, such as that of the call that
@@ -3040,11 +3048,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     !(await band(limits, checkSignal))
                   if (signal?.aborted) throw Signal.aborted(signal)
                   same()
-                  if (!fits)
+                  if (!fits) {
+                    // Before the check ends, so the sign-in that waits for it counts the call.
+                    count()
                     return {
                       spent: read.spent ? keyId : undefined,
                       status: 'refused' as const,
                     }
+                  }
                 }
                 if (signal?.aborted) throw Signal.aborted(signal)
                 held()
@@ -3101,14 +3112,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // Sends again with the access key that another call's sign-in granted, if its limit holds
         // the call's spend, else signs in again from it.
         const again = async (): Promise<Retry.Held | undefined> => {
+          // The access key can hold the spend, so no sign-in counts the call until its check refuses it.
+          waiting.delete(options.call)
           const checked = await resend(true)
           if (checked.status === 'ok') return checked.held
+          // The checks of the other calls that waited are in the queue already. The next sign-in
+          // starts after them, so its limit covers exactly those that the access key refuses.
+          const refusing = accessKeyOn(same(), { chainId })
+          if (refusing)
+            await resends.check(
+              refusing.keyAuthorization.keyId,
+              () => Promise.resolve(),
+              { signal },
+            )
           return await fix_joined(
             failure.kind === 'limit' && checked.spent
               ? { ...failure, spent: checked.spent }
               : failure,
             {
               ...options,
+              charged,
               paying,
               state: same(),
             },
@@ -3380,11 +3403,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                                 chainId,
                               })?.keyAuthorization.limits,
                               spends: [...waiting.values()].flatMap((entry) => {
-                                if (
-                                  entry.chainId !== chainId ||
-                                  !Address.isEqual(entry.address, address)
-                                )
-                                  return []
+                                const joins =
+                                  entry.chainId === chainId &&
+                                  Address.isEqual(entry.address, address) &&
+                                  !!entry.session &&
+                                  holds(context.session.get(), entry.session, {
+                                    chainId,
+                                  })
+                                if (!joins || entry.signal?.aborted) return []
                                 return entry.spend() ?? []
                               }),
                               token: named.token,
@@ -3504,7 +3530,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        */
       async function fix_waiting(
         failure: Retry.Failure,
-        options: Omit<Parameters<typeof fix_joined>[1], 'call'>,
+        options: Omit<Parameters<typeof fix_joined>[1], 'call' | 'charged'>,
       ) {
         const call = {}
         try {
@@ -4853,6 +4879,10 @@ type Waiting = {
   address: `0x${string}`
   /** The chain of the call. */
   chainId: number
+  /** The session that the call started with. A sign-in counts only the calls of its own session. */
+  session: Session.Any | undefined
+  /** The call's signal. A sign-in counts no call that left. */
+  signal: AbortSignal | undefined
   /** Returns what the call spends of a shared limit, as `Retry.share` returns it. */
   spend: () => Retry.Spend | undefined
 }

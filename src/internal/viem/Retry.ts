@@ -9,7 +9,13 @@
  */
 import { Address, Value } from 'ox'
 import { TokenId } from 'ox/tempo'
-import { decodeFunctionData, formatUnits, type Hex, type Transport } from 'viem'
+import {
+  decodeFunctionData,
+  formatUnits,
+  type Hex,
+  maxUint256,
+  type Transport,
+} from 'viem'
 import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
 import { RequestError } from '../../Accounts.js'
@@ -917,6 +923,8 @@ export function cover(
   const sum = spends
     .filter((spend) => Address.isEqual(spend.token, token))
     .reduce((total, spend) => total + spend.amount, 0n)
+  // No limit holds more than 256 bits, so each call then requests its own.
+  if (sum > maxUint256) return raise
   const lacking = sum - BigInt(entry.limit)
   return lacking > (raise?.amount ?? 0n) ? { amount: lacking, token } : raise
 }
