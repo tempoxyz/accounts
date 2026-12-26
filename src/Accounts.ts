@@ -4028,7 +4028,8 @@ export function create<
         // another user's or another resource's token.
         const subject = Session.subject(initial.session)
         // A relative URL resolves against the page once, so the request, its resend and the key of
-        // its API name one URL, also when the page changes its path during the call.
+        // its API name one URL, also when the page changes its path during the call. The copy keeps
+        // `onSend`, which the `viem` plugin passes.
         const request = { ...parameters, url: pinned(parameters.url) }
         const key = apiOf(request.url)
         /**

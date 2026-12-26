@@ -79,6 +79,7 @@ export async function fetch(
       nonce,
       url,
     })
+    options.onSend?.()
     const headers = Api.requestHeaders(init.headers, { tokenHeaders })
     const proved = 'dpop' in tokenHeaders
     // The nonce of the next proof after a redirect. A redirect can name a new nonce (RFC 9449 §8.2).
@@ -139,6 +140,11 @@ export declare namespace fetch {
      * `fetch` that follows redirects itself. Absent, each call starts without a nonce.
      */
     nonces?: Pick<Map<string, string>, 'get' | 'set'> | undefined
+    /**
+     * Runs right before each request that carries the access token, so a caller tells a failed
+     * request from a failure before it. Absent, the call reports none.
+     */
+    onSend?: (() => void) | undefined
   }
 
   type Parameters = {
