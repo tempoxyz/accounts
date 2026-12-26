@@ -1134,7 +1134,13 @@ export async function start(
   const refreshed = refresh?.()
   const target = refreshed ? await refreshed : url
   Verifier.save(auth, pending)
-  window.location.assign(target)
+  // A silent redirect that returns to the page's own URL replaces its history entry, since a second
+  // entry of the URL would return Back to the app. Any other page keeps its entry, so Back returns
+  // to it.
+  const { href } = window.location
+  if (pending.silent && new URL(pending.redirectUri, href).href === href)
+    window.location.replace(target)
+  else window.location.assign(target)
 }
 
 export declare namespace start {

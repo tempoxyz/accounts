@@ -158,6 +158,66 @@ test.describe('redirect', () => {
     })
   })
 
+  test('returns from a silent sign-in without a history entry of its own, so Back opens the page before the app', async ({
+    capture,
+    page,
+  }) => {
+    const before = `${Apps.web.url}${Apps.web.paths.custom}`
+    await page.goto(before)
+    await page.goto(url)
+    const entries = await page.evaluate(() => history.length)
+
+    await test.step('returns to the page at the same history entry', async () => {
+      await Playwright.start(page, { name: 'Sign in silently' })
+
+      await page.waitForURL(`${url}?*`)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(page.url()).toBe(url)
+      expect(await page.evaluate(() => history.length)).toBe(entries)
+      await capture('signed out')
+    })
+
+    await test.step('returns to the page with Back from Tempo ID’s sign-in page, which keeps an entry', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await page.waitForURL(`${TempoId.url}/**`)
+      await page.goBack()
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(page.url()).toBe(url)
+      await capture('back from Tempo ID')
+    })
+
+    await test.step('opens the page before the app with Back', async () => {
+      await page.goBack()
+
+      expect(page.url()).toBe(before)
+      await capture('before the app')
+    })
+  })
+
+  test('keeps the history entry of a page other than the redirect URI at a silent sign-in, so Back returns to it', async ({
+    capture,
+    page,
+  }) => {
+    const other = `${url}?retry=0`
+    await page.goto(other)
+
+    await test.step('returns to the redirect URI', async () => {
+      await Playwright.start(page, { name: 'Sign in silently' })
+
+      await page.waitForURL(url)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await capture('signed out')
+    })
+
+    await test.step('returns to the page with Back', async () => {
+      await page.goBack()
+
+      expect(page.url()).toBe(other)
+      await capture('back')
+    })
+  })
+
   test('rolls back the silent sign-in throttle when the start refuses a store in memory before leaving the page', async ({
     capture,
     page,

@@ -1470,7 +1470,8 @@ export declare namespace redirect {
        * OpenID Connect's `prompt=none`. Without a Tempo ID session, the callback restores no session,
        * and no error. It skips the default access key and takes no `accessKey`, `challenge`, or
        * `funding`. A tab tries at most once an hour, so a page that calls it at each load never
-       * loops. After a failed pushed request, it waits a minute.
+       * loops. After a failed pushed request, it waits a minute. Without `open`, a call at the
+       * redirect URI itself replaces the page's history entry, so Back opens the page before it.
        *
        * With `open`, a sign-out before it returns `undefined` without a request. Without `open`,
        * the callback's page restores no session after a sign-out without `everywhere`, and revokes
