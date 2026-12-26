@@ -5,7 +5,11 @@
  */
 import { Bytes, Hex } from 'ox'
 import type * as Accounts from '../Accounts.js'
-import { RedirectUriRequiredError, SupersededError } from '../Accounts.js'
+import {
+  RedirectUriRequiredError,
+  RequestError,
+  SupersededError,
+} from '../Accounts.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import type * as Funding from '../internal/Funding.js'
@@ -429,6 +433,8 @@ export function redirect(options: redirect.Options = {}) {
          *     and status 0, for a `store` that sets `local`, such as `Store.memory`. The page load
          *     at the return empties such a store. Keep the state in a store that persists across
          *     page loads, such as the default.
+         *   - Without `open`, with `server_error` and status 0, in a browser without a connection,
+         *     before the page leaves.
          *   - Without `open`, before the navigation, when `par` is `true` and `POST /oauth2/par`
          *     refuses a pushed request, with its `reason`:
          *     [`invalid_client`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_client),
@@ -703,6 +709,16 @@ export function redirect(options: redirect.Options = {}) {
         // trip before the URL. A sign-in that returns before it builds the URL awaits no load, so
         // the catch keeps its failed load from an unhandled rejection.
         const load = () => {
+          // Without a connection, the browser would replace the page with its own error page, so the
+          // page stays. The refusal comes before the load, since a browser can keep a failed one until
+          // a reload, and before the mark of a silent sign-in, so the tab tries again once online.
+          if (!open && navigator.onLine === false)
+            throw new RequestError({
+              code: 'server_error',
+              message:
+                'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.',
+              status: 0,
+            })
           const actions = import('../actions/redirect.js')
           void actions.catch(() => undefined)
           return actions
