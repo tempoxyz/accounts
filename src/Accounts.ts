@@ -811,6 +811,8 @@ export type Accounts<
        * so it keeps working. The passkey signs once. The session's account then becomes the
        * upgraded account.
        *
+       * @throws {RequestError} With `server_error` and status 0, when the upgrade receives no
+       *   response, such as offline. `cause` holds the platform's error. Upgrade the account again.
        * @throws {RequestError} When Tempo ID refuses the upgrade, with one of these `reason`
        *   values, which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md)
        *   describes:
