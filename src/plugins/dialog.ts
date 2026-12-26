@@ -782,7 +782,8 @@ export function create<const options extends dialog.Options = {}>(
          *   - With `server_error` and status 0, in a browser without a connection, before the
          *     dialog or the popup opens.
          *   - With `server_error` and status 0, when the instance pushes its requests, with `par`,
-         *     and `POST /oauth2/par` receives no response, such as offline.
+         *     and `POST /oauth2/par` receives no response and body within 25 seconds, such as
+         *     offline.
          *   - With `invalid_request`, when the `state` of the callback or of the posted
          *     authorization does not match the pending sign-in. Start the sign-in again.
          *   - With `invalid_request` and the `field` `response_mode`, when the frame or the popup

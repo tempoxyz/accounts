@@ -438,8 +438,8 @@ export function redirect(options: redirect.Options = {}) {
          *     [`rate_limited`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#rate_limited),
          *     or the reason of a
          *     [key rule](https://github.com/tempoxyz/id/blob/main/docs/errors.md#access-key-rules).
-         *   - With `server_error` and status 0, when a push receives no response, such as offline,
-         *     also with `open`.
+         *   - With `server_error` and status 0, when a push receives no response and body within 25
+         *     seconds, such as offline, also with `open`.
          *   - With `open`, with `invalid_request`, when the callback's `state` does not match the
          *     pending sign-in. Start the sign-in again. With the `field` `url` and before any
          *     request, the URL that `open` resolves with is not a valid absolute URL, or its scheme,
