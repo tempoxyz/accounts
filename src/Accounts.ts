@@ -78,7 +78,8 @@ import type * as TempoAccount from './internal/TempoAccount.js'
  * - A payment of `accounts.pay` outside a page that the chain refuses, since it holds the access key
  *   revoked or expired, or does not hold it, with the chain's refusal as `cause`.
  * - A charge of `accounts.fetch` or of a payer of `accounts.mpp` that the chain refuses, since it holds
- *   the access key revoked, with the chain's refusal as `cause`.
+ *   the access key revoked, with the chain's refusal as `cause`. A charge outside the access key's
+ *   signed limits reads the revocation before it signs, so its error holds no `cause`.
  * - A charge of `accounts.fetch` or of a payer of `accounts.mpp` for the instance's session whose access
  *   key on the chain expired, while another of its access keys holds.
  */
