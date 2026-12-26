@@ -904,6 +904,61 @@ test.describe('cli', () => {
       })
     })
 
+    test('requests one device code for the transfers that wait on the approval of a higher limit', async ({
+      capture,
+      cli,
+      code,
+      email,
+      page,
+      terminal,
+    }) => {
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const session = await enter(page, {
+        args: ['--limit', '1'],
+        capture,
+        cli,
+        code,
+        email,
+        terminal,
+      })
+      await Chain.fund({ address: session.key!.account })
+
+      await test.step('sends 4 transfers of 9 OUSD after at most two approvals', async () => {
+        const send = cli.start({
+          args: ['send', recipient, '9', '--times', '4'],
+        })
+        const codes = () => send.lines.filter((line) => prompt.test(line))
+        let ended = false
+        void send.result.finally(() => (ended = true)).catch(() => undefined)
+
+        // The first code can cover the first transfer alone, since it can print before the node
+        // refuses the others. The next one covers each transfer that waits.
+        for (let approved = 0; !ended;) {
+          await expect
+            .poll(() => ended || codes().length > approved, { timeout: 20_000 })
+            .toBe(true)
+          if (ended) break
+          await page.goto(prompt.exec(codes()[approved]!)![1]!)
+          const device = await Playwright.device(page)
+          await Playwright.approve(page)
+          await expect(device.approved).toBeVisible()
+          approved++
+        }
+        const result = await send.result
+
+        expect(result.outcome).toMatchObject({
+          state: 'fulfilled',
+          value: { status: 'success' },
+        })
+        expect(
+          await Chain.balance({ address: recipient, token: Chain.ousd }),
+        ).toBe(36_000_000n)
+        expect(codes().length).toBeLessThanOrEqual(2)
+        await capture('approved')
+        await terminal('sent')
+      })
+    })
+
     test('rejects a transfer above the limit when the user denies the device code', async ({
       capture,
       cli,

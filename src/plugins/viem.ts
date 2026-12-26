@@ -407,6 +407,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The failure that each screen resolves, the account of its deposit, and, outside a page, the
       // balance that its deposit reaches.
       const resolving = new WeakMap<machines.screen.Actor, Screen>()
+      // The spend of each call that waits for a fix of a spent limit, by the call, until its fix
+      // settles. A sign-in for a higher limit covers them, so the user approves one for all.
+      const waiting = new Map<object, Waiting>()
       // The sends that each retry lets an access key send again, until each settles. A check of a
       // spent limit reads the chain after them, and a sign-in commits the access key that replaces
       // theirs only after them, so none signs with an access key that its check did not read.
@@ -1484,7 +1487,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           classify: retry.classify,
           errorName: retry.errorName,
           fix: (failure, options) =>
-            fix_joined(failure, {
+            fix_waiting(failure, {
               ...options,
               feeToken: feeTokenOf(options.chainId),
               parameters: undefined,
@@ -2197,9 +2200,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * for a new access key with the session's access key's limits and scopes, for an access key or
        * its limit. Outside a page, a device grant takes the place of both: for a balance, its funding
        * hint opens the deposit page after the approval, and the fix sets `options.screen.funding`,
-       * which each call of the screen waits for. With `options.raise`, the limit of its token adds
-       * its amount, and the sign-in
-       * always shows, also for an expired access key. The new access key keeps the old one's
+       * which each call of the screen waits for. If `options.raise` returns an amount, the limit of
+       * its token adds it, and the sign-in always shows, also for an expired access key. The new access key keeps the old one's
        * expiry while it is more than {@link approvalTime} ahead, and {@link depositLimit} more where a
        * deposit follows the approval. Otherwise it takes the instance's `accessKey` expiry.
        * Without one, it takes the old one's lifetime from now, as a renewal does, and at least that
@@ -2219,8 +2221,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
            * at the approval. Absent for a call that sends again only after a deposit.
            */
           hold?: ((session: Session.Any) => void) | undefined
-          /** The amount that the new access key's limit of its token adds to the old limit. */
-          raise?: Retry.Spend | undefined
+          /**
+           * Returns the amount that the new access key's limit of its token adds to the old limit.
+           * It counts the calls that wait as the screen starts.
+           */
+          raise: () => Retry.Spend | undefined
           /** The balance that a deposit needs, in the token's units. Absent for no deposit. */
           needs: Promise<bigint> | undefined
           /** The screen, whose `funding` the fix sets outside a page. */
@@ -2237,11 +2242,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           error,
           hold,
           needs,
-          raise,
           screen,
           signal,
           state,
         } = options
+        const raise = options.raise()
         // The screens load from chunks of their own, so a bundle of the client holds them only once
         // a transaction fails.
         if (failure.kind === 'balance' && page) {
@@ -2839,7 +2844,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * resolves share it: a deposit of one token to one account on one chain, or one sign-in on one
        * chain.
        * A spent limit requests a higher limit for a send above the whole limit that Viem's error
-       * names. It rejects with `options.error`, without a screen, for a call above the whole limit
+       * names. The limit also covers the calls that wait as the sign-in starts, so they share it. It
+       * rejects with `options.error`, without a screen, for a call above the whole limit
        * without that error, and for a refusal without an amount when the access key spent none of
        * its limits. It resolves without a screen once an earlier sign-in replaced the access key, and
        * the limit that the chain holds for the new access key holds the spend.
@@ -2852,6 +2858,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         options: {
           /** The Tempo Account that a deposit funds. */
           address: `0x${string}`
+          /** The call's identity in `waiting`, which each pass of its fix keeps. */
+          call: object
           chainId: number
           /** The error of the failure, which a rejection throws or names as its cause. */
           error: unknown
@@ -2979,6 +2987,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 token: named.token,
               }
             : undefined
+        if (failure.kind === 'limit')
+          waiting.set(options.call, { address, chainId, spend: holdSpend })
         // Holds the call's send with the session's access key, once the checks of that access key
         // before it settled, and returns the end of the hold. With `checks`, a named spend of a
         // refused limit waits for the sends that hold the access key, such as that of the call that
@@ -3354,7 +3364,25 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                               }
                             },
                       needs,
-                      raise,
+                      // The calls that wait now would each start a sign-in of their own after this
+                      // one, so its limit holds their spends too.
+                      raise: () =>
+                        named && failure.kind === 'limit'
+                          ? Retry.cover(raise, {
+                              limits: accessKeyOn(context.session.get(), {
+                                chainId,
+                              })?.keyAuthorization.limits,
+                              spends: [...waiting.values()].flatMap((entry) => {
+                                if (
+                                  entry.chainId !== chainId ||
+                                  !Address.isEqual(entry.address, address)
+                                )
+                                  return []
+                                return entry.spend() ?? []
+                              }),
+                              token: named.token,
+                            })
+                          : raise,
                       screen,
                       signal: args.signal,
                       state: before,
@@ -3461,6 +3489,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             state: page ? options.state : same(),
           },
         )
+      }
+
+      /**
+       * Resolves `failure` as {@link fix_joined} does, and counts the call's spend in the limit of
+       * each sign-in that starts while the call waits.
+       */
+      async function fix_waiting(
+        failure: Retry.Failure,
+        options: Omit<Parameters<typeof fix_joined>[1], 'call'>,
+      ) {
+        const call = {}
+        try {
+          return await fix_joined(failure, { ...options, call })
+        } finally {
+          waiting.delete(call)
+        }
       }
 
       /**
@@ -3809,7 +3853,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // A prepared request that an app sends holds the account that its preparation bound.
           follows: (account) => isBound(account) || isPinned(account),
           fix: (failure, error, parameters, state) =>
-            fix_joined(failure, {
+            fix_waiting(failure, {
               address: extended.account.address,
               chainId,
               error,
@@ -4045,7 +4089,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             )
             const retrySignal = retries === false ? signal : retries.signal
             // A retry that rejects with the error itself fixes nothing, so the error below takes it.
-            const fixed = await fix_joined(
+            const fixed = await fix_waiting(
               { kind: 'limit', spent },
               {
                 address: client.account.address,
@@ -4794,6 +4838,16 @@ type Screen = {
   failure: Retry.Failure
   /** Outside a page, the balance that the deposit reaches. */
   funding?: { amount: bigint; token: `0x${string}` } | undefined
+}
+
+/** A call that waits for a fix of a spent limit. */
+type Waiting = {
+  /** The Tempo Account that the call sends from. */
+  address: `0x${string}`
+  /** The chain of the call. */
+  chainId: number
+  /** Returns what the call spends of its limit, with its fee, or `undefined` for an unknown spend. */
+  spend: () => Retry.Spend | undefined
 }
 
 /**

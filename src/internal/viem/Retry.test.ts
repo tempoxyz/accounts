@@ -832,6 +832,68 @@ describe('raise', () => {
   })
 })
 
+describe('cover', () => {
+  const limits = [{ limit: 10_000_000n, token: pathUsd }] as const
+  const spend = { amount: 20_100_000n, token: pathUsd } as const
+
+  test('raises the limit by what it lacks of the spends of every call that waits', () => {
+    expect(
+      Retry.cover(
+        { amount: 20_000_000n, token: pathUsd },
+        { limits, spends: [spend, spend, spend], token: pathUsd },
+      ),
+    ).toMatchInlineSnapshot(`
+      {
+        "amount": 50300000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test('raises a limit that holds each spend alone, but not their sum', () => {
+    expect(
+      Retry.cover(undefined, {
+        limits,
+        spends: [
+          { amount: 6_000_000n, token: pathUsd },
+          { amount: 7_000_000n, token: pathUsd },
+        ],
+        token: pathUsd,
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "amount": 3000000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test('keeps the raise of a call that waits alone', () => {
+    expect(
+      Retry.cover(
+        { amount: 20_000_000n, token: pathUsd },
+        { limits, spends: [spend], token: pathUsd },
+      ),
+    ).toMatchInlineSnapshot(`
+      {
+        "amount": 20000000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test('counts no spend of another token, and raises no token that the access key does not limit', () => {
+    const other = { amount: 90_000_000n, token: otherToken } as const
+
+    expect(
+      Retry.cover(undefined, { limits, spends: [other], token: pathUsd }),
+    ).toMatchInlineSnapshot(`undefined`)
+    expect(
+      Retry.cover(undefined, { limits, spends: [other], token: otherToken }),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+})
+
 describe('rest', () => {
   const limits = [
     { limit: '0x2dc6c0', token: pathUsd },

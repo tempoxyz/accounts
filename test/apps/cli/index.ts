@@ -23,7 +23,7 @@
  * | `poll [to amount]`   | Sends one poll of the saved device code, then a transfer with its key      |
  * | `proof`              | Prints the session's access token and key authorization, for a verifier    |
  * | `refresh`            | Refreshes the session's tokens                                             |
- * | `send <to> <amount>` | Sends OUSD with the session's access key                                   |
+ * | `send <to> <amount>` | Sends OUSD with the session's access key, or `--times` transfers at once   |
  * | `wait-aborted`       | Waits on a grant with an already-aborted signal after its code expires      |
  * | `whoami`             | Prints the session                                                         |
  *
@@ -44,6 +44,7 @@
  * | `--resource`        | The registered resource that the sign-in's tokens are for                    |
  * | `--sign-out`        | Signs out at the first line of the input, while the sign-in waits            |
  * | `--sign-out-other`  | Signs out in a second instance, which reads the file, as `--sign-out` does   |
+ * | `--times`           | The count of transfers that `send` starts at once. Defaults to `1`           |
  *
  * ```sh
  * node --import tsx index.ts login
@@ -280,16 +281,20 @@ const commands = {
     return describe(await context.accounts.session.refresh())
   },
   async send(context) {
-    const { accounts, args } = context
+    const { accounts, args, flags } = context
     const [to, amount] = args as [`0x${string}`, string]
     // A new process reads its session from the file first, and the client sends only with one.
     await signedIn(accounts)
 
-    const { receipt } = await accounts.token.transferSync({
-      amount: parseUnits(amount, 6),
-      to,
-      token: Addresses.ousd,
-    })
+    const [{ receipt }] = (await Promise.all(
+      Array.from({ length: Number(flags.times) }, () =>
+        accounts.token.transferSync({
+          amount: parseUnits(amount, 6),
+          to,
+          token: Addresses.ousd,
+        }),
+      ),
+    )) as [Awaited<ReturnType<typeof accounts.token.transferSync>>]
     return { status: receipt.status, transactionHash: receipt.transactionHash }
   },
   async 'wait-aborted'(context) {
@@ -454,6 +459,7 @@ function parse() {
       resource: { type: 'string' },
       'sign-out': { type: 'boolean' },
       'sign-out-other': { type: 'boolean' },
+      times: { default: '1', type: 'string' },
     },
   })
 }

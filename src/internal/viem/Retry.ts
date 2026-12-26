@@ -891,6 +891,50 @@ export declare namespace raise {
 }
 
 /**
+ * Returns the raise of a sign-in that several calls wait for, so one new access key holds the spend of
+ * each. Returns `raise`, that of the call that starts the sign-in, if the old limit and `raise`
+ * already hold `options.spends` together. Otherwise it returns what the old limit lacks of their
+ * sum, so the new limit holds no more than the calls spend.
+ *
+ * @example
+ * ```ts
+ * const spend = { amount: 20_000_000n, token }
+ * const raise = Retry.cover(undefined, {
+ *   limits: [{ limit: 30_000_000n, token }],
+ *   spends: [spend, spend, spend],
+ *   token,
+ * })
+ * // { amount: 30000000n, token }
+ * ```
+ */
+export function cover(
+  raise: Spend | undefined,
+  options: cover.Options,
+): Spend | undefined {
+  const { limits, spends, token } = options
+  const entry = limits?.find((limit) => Address.isEqual(limit.token, token))
+  if (!entry) return raise
+  const sum = spends
+    .filter((spend) => Address.isEqual(spend.token, token))
+    .reduce((total, spend) => total + spend.amount, 0n)
+  const lacking = sum - BigInt(entry.limit)
+  return lacking > (raise?.amount ?? 0n) ? { amount: lacking, token } : raise
+}
+
+export declare namespace cover {
+  type Options = {
+    /** The whole limits of the access key that the sign-in replaces. */
+    limits:
+      | readonly { limit: bigint | `0x${string}`; token: `0x${string}` }[]
+      | undefined
+    /** What each call that waits spends of a limit, with its fee. */
+    spends: readonly Spend[]
+    /** The token of the call that starts the sign-in, whose limit rises. */
+    token: `0x${string}`
+  }
+}
+
+/**
  * Returns the address of the fee token that the transaction request of `parameters` picks:
  * `parameters.feeToken`, else `parameters.chain?.feeToken` when `parameters.chain` is passed
  * (which overrides the client's chain in Viem), else `options.fallback`. Returns `undefined` when

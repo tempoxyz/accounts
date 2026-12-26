@@ -227,7 +227,7 @@ A spec of the program imports `test` from `test/Cli.ts`, which adds two fixtures
 | `poll [to amount]`   | Sends one poll of the saved device code, then a transfer with its key   |
 | `proof`              | Prints the session's access token and key authorization, for a verifier |
 | `refresh`            | Refreshes the session's tokens                                          |
-| `send <to> <amount>` | Sends OUSD with the session's access key                                |
+| `send <to> <amount>` | Sends OUSD with the session's access key. `--times` starts several      |
 | `whoami`             | Prints the session                                                      |
 
 - Each command ends its output with one line of JSON: what its action returned or threw. `result.outcome` holds it, in the shape of a page's outcome. A command that throws exits with code 1.

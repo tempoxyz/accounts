@@ -805,6 +805,267 @@ describe('viem', () => {
     `)
   }, 20_000)
 
+  test('requests one more access key for every transfer that waits on the approval of a higher limit, whose limit holds each one', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKey = createAccessKey({
+      chainId: 42431,
+      limits: [{ limit: 10_000_000n, token }],
+      owner,
+    })
+    // What each access key may still send, as the node holds it.
+    const remaining = new Map([
+      [accessKey.keyAuthorization.keyId.toLowerCase(), 10_000_000n],
+    ])
+    const refused = Object.assign(
+      new Error(
+        'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+      ),
+      { code: 3, data: '0x8a9e71ea' },
+    )
+    let refusals = 0
+
+    // Tempo ID approves each grant once the node refused the four transfers, and signs the access
+    // key that the grant requests.
+    const requested: bigint[] = []
+    let authorization:
+      | {
+          address: `0x${string}`
+          chainId: `0x${string}`
+          expiry: number
+          keyType: 'p256' | 'secp256k1'
+          limits: readonly { limit: `0x${string}`; token: `0x${string}` }[]
+        }
+      | undefined
+    const tempoId = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        const parameters = new URLSearchParams(body)
+        const respond = (status: number, value: unknown) => {
+          response.writeHead(status, { 'content-type': 'application/json' })
+          response.end(JSON.stringify(value))
+        }
+        if (request.url === '/device/code') {
+          authorization = JSON.parse(
+            Base64.toString(parameters.get('key_authorization')!),
+          ) as NonNullable<typeof authorization>
+          requested.push(BigInt(authorization.limits[0]!.limit))
+          return respond(200, {
+            device_code: 'code',
+            expires_in: 60,
+            interval: 0.02,
+            user_code: 'ABCD-EFGH',
+            verification_uri: 'https://id.tempo.xyz/device',
+          })
+        }
+        if (request.url !== '/oauth2/token') return respond(200, {})
+        if (refusals < 4)
+          return respond(400, { error: 'authorization_pending' })
+        const { limits } = authorization!
+        const unsigned = KeyAuthorization.from({
+          address: authorization!.address,
+          chainId: BigInt(authorization!.chainId),
+          expiry: authorization!.expiry,
+          limits: limits.map((entry) => ({
+            limit: BigInt(entry.limit),
+            token: entry.token,
+          })),
+          type: authorization!.keyType,
+        })
+        remaining.set(
+          authorization!.address.toLowerCase(),
+          BigInt(limits[0]!.limit),
+        )
+        const claims = {
+          aud: 'cli:acme-example',
+          email: 'user@example.com',
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          iss: url,
+          sub: 'user_1',
+        }
+        respond(200, {
+          access_token: 'access-token',
+          account: accessKey.account,
+          expires_in: 3600,
+          id_token: `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`,
+          key_authorization: KeyAuthorization.toRpc(
+            KeyAuthorization.from(unsigned, {
+              signature: Secp256k1.sign({
+                payload: KeyAuthorization.getSignPayload(unsigned),
+                privateKey: owner,
+              }),
+            }),
+          ),
+        })
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+
+    const amount = (data: `0x${string}`) =>
+      decodeFunctionData({ abi: Abis.tip20, data }).args![1] as bigint
+    const answer = (args: { method: string; params?: unknown }) => {
+      const [first] = (args.params ?? []) as readonly unknown[]
+      if (args.method === 'eth_chainId') return '0xa5bf'
+      if (args.method === 'eth_call') {
+        const { args: values, functionName } = decodeFunctionData({
+          abi: Abis.accountKeychain,
+          data: (first as { data: `0x${string}` }).data,
+        })
+        const keyId = values![1] as `0x${string}`
+        const left = remaining.get(keyId.toLowerCase()) ?? 0n
+        if (functionName === 'getKey')
+          return encodeFunctionResult({
+            abi: Abis.accountKeychain,
+            functionName,
+            result: {
+              enforceLimits: true,
+              expiry: 2n ** 40n,
+              isRevoked: false,
+              keyId,
+              signatureType: 0,
+            },
+          })
+        if (functionName === 'getRemainingLimitWithPeriod')
+          return encodeFunctionResult({
+            abi: Abis.accountKeychain,
+            functionName,
+            result: [left, 0n],
+          })
+        throw new Error(`Unexpected call: ${functionName}`)
+      }
+      if (args.method === 'eth_fillTransaction') {
+        const request = first as {
+          calls: readonly { data: `0x${string}` }[]
+          keyId: string
+        }
+        if (
+          amount(request.calls[0]!.data) >
+          remaining.get(request.keyId.toLowerCase())!
+        ) {
+          refusals++
+          throw refused
+        }
+        return {
+          raw: '0x',
+          tx: {
+            ...request,
+            chainId: '0xa5bf',
+            gas: '0x186a0',
+            maxFeePerGas: '0x3b9aca00',
+            maxPriorityFeePerGas: '0x1',
+            nonce: '0x7',
+            nonceKey: '0x0',
+            type: '0x76',
+          },
+        }
+      }
+      if (args.method === 'eth_sendRawTransactionSync') {
+        const { calls } = TxEnvelopeTempo.deserialize(
+          first as TxEnvelopeTempo.Serialized,
+        )
+        const keyId = authorization!.address.toLowerCase()
+        // Each transfer also spends a fee of 0.01 from the limit of its token.
+        remaining.set(
+          keyId,
+          remaining.get(keyId)! - amount(calls[0]!.data!) - 10_000n,
+        )
+        return {
+          blockHash: `0x${'22'.repeat(32)}`,
+          blockNumber: '0x1',
+          contractAddress: null,
+          cumulativeGasUsed: '0x5208',
+          effectiveGasPrice: '0x1',
+          from: accessKey.account,
+          gasUsed: '0x5208',
+          logs: [],
+          logsBloom: `0x${'00'.repeat(256)}`,
+          status: '0x1',
+          to: token,
+          transactionHash: `0x${'11'.repeat(32)}`,
+          transactionIndex: '0x0',
+          type: '0x76',
+        }
+      }
+      throw new Error(`Unexpected request: ${args.method}`)
+    }
+    const transport = custom(
+      {
+        request: (args: { method: string; params?: unknown }) =>
+          Promise.resolve().then(() => answer(args)),
+      },
+      { retryCount: 0 },
+    )
+
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`,
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const later: Promise<{ status: string }>[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({
+          onCode() {
+            // The other transfers start while the first one waits for its approval.
+            if (!later.length) later.push(send(), send(), send())
+          },
+        }),
+        viem({ transport }),
+      ],
+      store,
+      url,
+    })
+    const send = () =>
+      accounts.viem.sendTransactionSync({
+        ...Actions.token.transfer.call({
+          amount: 20_000_000n,
+          to: '0x00000000000000000000000000000000000000b0',
+          token,
+        }),
+        feeToken: token,
+      })
+    await accounts.session.get()
+
+    const first = await send()
+    const receipts = [first, ...(await Promise.all(later))]
+
+    expect(receipts.map((receipt) => receipt.status)).toMatchInlineSnapshot(`
+      [
+        "success",
+        "success",
+        "success",
+        "success",
+      ]
+    `)
+    // The first limit adds the first transfer to the old limit of 10. The second one holds the three
+    // others, with a fee allowance of 0.1 each.
+    expect(requested).toMatchInlineSnapshot(`
+      [
+        30000000n,
+        60300000n,
+      ]
+    `)
+  })
+
   test('starts the device funding retry with the reverted required balance when the RPC balance read fails', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const
     const deviceRequests: Record<string, string>[] = []
