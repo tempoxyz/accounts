@@ -191,6 +191,7 @@ export async function signIn<
         !SignIn.unlisted(error, { field: 'account.chain' })
       )
         throw error
+      options.onChainUnlisted?.()
       return { ...(await send(false)), unlisted: true }
     }
   })()
@@ -361,6 +362,11 @@ export declare namespace signIn {
      * The call first runs the passkey's ceremony.
      */
     link?: string | undefined
+    /**
+     * Runs once Tempo ID refuses the chain of the account's view as unlisted, before the request
+     * without the chain, so a sign-in that then fails, such as for a wrong code, reports it too.
+     */
+    onChainUnlisted?: (() => void) | undefined
     /**
      * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
      * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the

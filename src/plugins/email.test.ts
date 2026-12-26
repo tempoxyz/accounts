@@ -992,6 +992,75 @@ describe('email', () => {
     }
   })
 
+  test('signIn sends no chain that Tempo ID refused as unlisted in an earlier sign-in with a wrong code', async () => {
+    // Tempo ID refuses the unlisted chain before it reads the code, then refuses the code.
+    const verifies: string[] = []
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        const json = JSON.parse(body) as { account?: { chain: number } }
+        verifies.push(json.account ? 'chain' : 'no chain')
+        response.setHeader('content-type', 'application/json')
+        response.statusCode = json.account ? 400 : 401
+        response.end(
+          JSON.stringify(
+            json.account
+              ? {
+                  error: 'invalid_request',
+                  field: 'account.chain',
+                  reason: 'invalid_field',
+                }
+              : { error: 'invalid_grant', reason: 'invalid_code' },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        accessKey: false,
+        chain: 1337,
+        clientId: 'tempo-example-web',
+        plugins: [email()],
+        store,
+        url: `http://127.0.0.1:${port}`,
+      })
+    const signIn = (accounts: ReturnType<typeof create>) =>
+      accounts.email
+        .signIn({ code: '123456', email: 'user@example.com' })
+        .catch((error: Accounts.RequestError) => error.reason)
+    const [first, second] = [create(), create()]
+    try {
+      const reasons = [
+        await signIn(first),
+        await signIn(first),
+        await signIn(second),
+      ]
+
+      expect({ reasons, verifies }).toMatchInlineSnapshot(`
+        {
+          "reasons": [
+            "invalid_code",
+            "invalid_code",
+            "invalid_code",
+          ],
+          "verifies": [
+            "chain",
+            "no chain",
+            "no chain",
+            "no chain",
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('sendCode sends its request from the chunks that a page loads with the plugin, so the code request waits for no chunk of the sign-in', async () => {
     // A page's bundler splits each dynamic import into chunks, which the browser fetches at the
     // import. The page loads the entry's chunks and their static imports before any call.
