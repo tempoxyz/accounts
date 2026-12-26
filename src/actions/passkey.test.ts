@@ -9,6 +9,7 @@ import { Authentication, Registration } from 'ox/webauthn'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import type { Config, RequestError } from '../Accounts.js'
+import * as Dpop from '../internal/Dpop.js'
 import * as Passkey from './passkey.js'
 
 const base64url = { pad: false, url: true } as const
@@ -231,6 +232,46 @@ describe('register', () => {
         "reason": "session_changed",
         "status": 409,
       }
+    `)
+  })
+
+  test('throws SupersededError, and sends no verify request, once a change supersedes the registration during its DPoP proof', async () => {
+    const { accessKey, auth, createFn, getFn } = await setup()
+    const key = await Dpop.create()
+    const paths: string[] = []
+    let superseded = false
+
+    const error = await Passkey.register(
+      {
+        ...auth,
+        dpop: {
+          jwk: key.jwk,
+          // The proof reads the private key after both ceremonies, and signs asynchronously.
+          get privateKey() {
+            superseded = true
+            return key.privateKey
+          },
+        },
+        fetch: (input, init) => {
+          paths.push(new URL(String(input)).pathname)
+          return auth.fetch!(input, init)
+        },
+      },
+      {
+        accessKey: { account: accessKey, expiry: 0 },
+        createFn: createFn as never,
+        getFn: getFn as never,
+        superseded: () => superseded,
+      },
+    ).catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.]`,
+    )
+    expect(paths).toMatchInlineSnapshot(`
+      [
+        "/v1/account/passkey/options",
+      ]
     `)
   })
 

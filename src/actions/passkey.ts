@@ -372,7 +372,7 @@ export async function register<
   // that binds the account, which the new passkey's public key derives, so the page derives that
   // proof challenge. A server without either returns the proof step. A failure before the proof
   // leaves the passkey unstored, so the authenticator drops it.
-  const assertion = await (async () => {
+  const { assertion, headers } = await (async () => {
     try {
       const proof = await (async () => {
         if (prepared.proof)
@@ -407,14 +407,17 @@ export async function register<
         )
         return Authentication.deserializeOptions(next.options)
       })()
-      // Tempo ID stores the passkey at the verify request, so a change before it leaves none stored.
       if (superseded?.()) throw new SupersededError()
       const signed = await Authentication.sign(
         // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.
         getFn ? ({ ...proof, getFn } as never) : proof,
       ).catch(Headless.closed)
+      // The authorization's code redeems in the verify request.
+      const headers = headless ? await Headless.redemption(auth) : undefined
+      // Tempo ID stores the passkey at the verify request, so a change during the prompt or the
+      // proof of the redemption leaves none stored.
       if (superseded?.()) throw new SupersededError()
-      return Authentication.serializeResponse(signed)
+      return { assertion: Authentication.serializeResponse(signed), headers }
     } catch (error) {
       forget(created)
       throw error
@@ -435,8 +438,7 @@ export async function register<
     }),
     '/v1/account/passkey/verify',
     {
-      // The authorization's code redeems in the same request.
-      ...(headless ? { headers: await Headless.redemption(auth) } : {}),
+      ...(headers ? { headers } : {}),
       json: {
         assertion,
         ...(chain !== undefined ? { chain } : {}),
@@ -660,9 +662,10 @@ export declare namespace register {
     sessionId?: string | undefined
     /**
      * Returns whether a later change, such as a sign-out, superseded the registration. If it returns
-     * `true` before the creation prompt, or around the proof prompt, the call throws
-     * `Accounts.SupersededError`, and Tempo ID stores no passkey. Absent, nothing supersedes the
-     * registration.
+     * `true` before the request that stores the passkey, the call throws
+     * `Accounts.SupersededError`, and Tempo ID stores none. After that request, the call shows no
+     * prompt for `challenge`, and returns the authorization with `challengeError`, so the caller can
+     * revoke its tokens. Absent, nothing supersedes the registration.
      */
     superseded?: Headless.complete.Options['superseded']
   } & (Options.WithAccessKey<accessKey> | Options.WithoutAccessKey)
