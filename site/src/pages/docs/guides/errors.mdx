@@ -277,6 +277,8 @@ If the app's fetch function throws or rejects a passkey options request, <Source
 
 In a browser without a connection, <SourceLink name="signIn" path="src/plugins/dialog.ts">`dialog.signIn`</SourceLink>, <SourceLink name="revokeAccessKey" path="src/plugins/dialog.ts">`dialog.revokeAccessKey`</SourceLink>, and <SourceLink name="updateAccessKey" path="src/plugins/dialog.ts">`dialog.updateAccessKey`</SourceLink> open no dialog, and throw <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> with `server_error` and status 0. The app shows its message.
 
+A <SourceLink name="signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink> without `open` throws the same error in such a browser, and the page stays.
+
 :::code-group
 
 ```tsx [SignIn.tsx]

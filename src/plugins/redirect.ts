@@ -5,7 +5,11 @@
  */
 import { Bytes, Hex } from 'ox'
 import type * as Accounts from '../Accounts.js'
-import { RedirectUriRequiredError, SupersededError } from '../Accounts.js'
+import {
+  RedirectUriRequiredError,
+  RequestError,
+  SupersededError,
+} from '../Accounts.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import type * as Funding from '../internal/Funding.js'
@@ -429,6 +433,8 @@ export function redirect(options: redirect.Options = {}) {
          *     and status 0, for a `store` that sets `local`, such as `Store.memory`. The page load
          *     at the return empties such a store. Keep the state in a store that persists across
          *     page loads, such as the default.
+         *   - Without `open`, with `server_error` and status 0, in a browser without a connection,
+         *     before the page leaves.
          *   - Without `open`, before the navigation, when `par` is `true` and `POST /oauth2/par`
          *     refuses a pushed request, with its `reason`:
          *     [`invalid_client`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_client),
@@ -730,6 +736,16 @@ export function redirect(options: redirect.Options = {}) {
           // A refused silent sign-in returns to the page, which would start another one, so a tab
           // tries once an hour. A throttled tab returns before the reads.
           if (silent && !silentAllowed(config)) return undefined
+          // Without a connection, the browser would replace the page with its own error page, so the
+          // page stays. The refusal comes before the mark of a silent sign-in, so the tab tries again
+          // once online.
+          if (navigator.onLine === false)
+            throw new RequestError({
+              code: 'server_error',
+              message:
+                'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.',
+              status: 0,
+            })
           const loaded = actions ?? load()
           // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
           // that runs, such as at a switch of account, revokes its refresh token first. The

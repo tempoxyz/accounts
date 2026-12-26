@@ -302,6 +302,58 @@ test.describe('redirect', () => {
     })
   })
 
+  test('rejects a sign-in of an offline browser with server_error, and stays on the page', async ({
+    capture,
+    context,
+    errors,
+    page,
+  }) => {
+    const refused = {
+      state: 'rejected',
+      value: {
+        code: 'server_error',
+        message:
+          'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.',
+        name: 'Accounts.RequestError',
+        status: 0,
+      },
+    }
+    // A page whose service worker answers its own requests holds the redirect's scripts offline.
+    await page.goto(url)
+    await Playwright.run(page, { name: 'Prefetch' })
+    await context.setOffline(true)
+
+    await test.step('refuses a silent sign-in, and stays on the page', async () => {
+      expect(
+        await Playwright.run(page, { name: 'Sign in silently' }),
+      ).toMatchObject(refused)
+      expect(page.url()).toBe(url)
+      await capture('silent sign-in refused')
+    })
+
+    await test.step('refuses an interactive sign-in, and stays on the page', async () => {
+      expect(await Playwright.run(page, { name: 'Sign in' })).toMatchObject(
+        refused,
+      )
+      expect(page.url()).toBe(url)
+      await capture('sign-in refused')
+    })
+
+    await test.step('signs in silently once the browser is online, since the refusal spent no try', async () => {
+      await context.setOffline(false)
+      // The browser logs the loads that failed offline.
+      errors.splice(0)
+      const authorize = page.waitForRequest(`${TempoId.url}/oauth2/authorize*`)
+      await Playwright.start(page, { name: 'Sign in silently' })
+      await authorize
+
+      await page.waitForURL(`${url}?*`)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(page.locator('#failure')).toHaveCount(0)
+      await capture('signed out')
+    })
+  })
+
   test('sends the redirect URI that the app sets while a silent sign-in reads the store', async ({
     capture,
     page,
