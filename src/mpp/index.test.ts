@@ -5489,14 +5489,20 @@ describe('mpp', () => {
     `)
   })
 
-  test('sends a request of a session manager once more to an origin of `identity.scope` that refuses its DPoP nonce, and a streamed body once', async () => {
+  test('sends a request of a session manager once more to an origin of `identity.scope` that refuses its DPoP nonce, and a streamed body once, also while a stream of the manager reads', async () => {
     const { dpop, store } = await dpopSession()
     const api = nonceApi()
+    const events = new TransformStream<Uint8Array, Uint8Array>()
     const accounts = instance({
       dpop,
       // The API names no nonce of the next proof on a success, so it refuses each request once.
       fetch: async (input, init) => {
-        const response = await api.fetch(input, init)
+        const request = new Request(input, init)
+        if (new URL(request.url).pathname === '/events')
+          return new Response(events.readable, {
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        const response = await api.fetch(request)
         if (response.ok) response.headers.delete('dpop-nonce')
         return response
       },
@@ -5504,32 +5510,46 @@ describe('mpp', () => {
       store,
     })
     const manager = accounts.mpp.session()
-    const send = (body: BodyInit) => {
+    const send = async (body: BodyInit) => {
       // Node needs `duplex` for a stream, which the DOM's type does not name.
       const init = { body, duplex: 'half', method: 'POST' }
-      return manager.fetch('https://api.example.com/notes', init)
+      const url = 'https://api.example.com/notes'
+      return (await manager.fetch(url, init)).status
     }
 
     const text = await send('text')
     const streamed = await send(new Blob(['streamed']).stream())
+    const stream = await manager.sse('https://api.example.com/events')
+    const read = stream[Symbol.asyncIterator]().next()
+    // Each direct request changes the nonce of the API, so it refuses the next one of the manager.
+    await api.fetch('https://api.example.com/notes')
+    const overlapping = await send(new Blob(['overlapping']).stream())
+    await events.writable.close()
+    await read
+    await api.fetch('https://api.example.com/notes')
     const last = await send('last')
 
     expect({
       requests: api.requests.map((request) => request.body),
-      statuses: [text.status, streamed.status, last.status],
+      statuses: { last, overlapping, streamed, text },
     }).toMatchInlineSnapshot(`
       {
         "requests": [
           "text",
           "text",
           "streamed",
+          "",
+          "overlapping",
+          "",
+          "last",
           "last",
         ],
-        "statuses": [
-          200,
-          401,
-          200,
-        ],
+        "statuses": {
+          "last": 200,
+          "overlapping": 401,
+          "streamed": 401,
+          "text": 200,
+        },
       }
     `)
   })

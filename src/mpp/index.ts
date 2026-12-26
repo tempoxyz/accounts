@@ -1059,8 +1059,8 @@ export function mpp(options: mpp.Options = {}) {
       /**
        * Returns the prover of the instance's session for `options.identity`, or `undefined` without
        * it. Each request reads the session's current tokens, and none once `ended` returns true.
-       * With `options.resend` off, the prover never resends a refused request. A function decides at
-       * each send.
+       * With `options.resend` off, the prover never resends a refused request. With a function, which
+       * decides at each send, one prover of the two that return takes the request.
        */
       function prover(
         ended: () => boolean,
@@ -1238,15 +1238,25 @@ export function mpp(options: mpp.Options = {}) {
         } satisfies ReturnType<typeof TempoId.Client.prover>
         // mppx copies each request of a prover with `retry` before it sends it, so it can resend
         // it. A copy of a streamed body holds the whole upload in memory, so a request that cannot
-        // go again takes the prover without `retry`. mppx reads `retry` at each send.
-        return {
-          ...identity,
-          get retry() {
-            if (!copies()) return undefined
-            return (...args: Parameters<typeof identity.retry>) =>
-              identity.retry(...args)
+        // go again takes the prover without `retry`.
+        const once = { ...identity, retry: undefined }
+        if (typeof resend !== 'function') return [resend ? identity : once]
+        // mppx selects the provers of a request by their scope as the send starts, and keeps them
+        // until the response. So a later answer of `copies` changes no send in progress.
+        return [
+          {
+            ...identity,
+            get scope() {
+              return copies() ? scope : []
+            },
           },
-        }
+          {
+            ...once,
+            get scope() {
+              return copies() ? [] : scope
+            },
+          },
+        ]
       }
 
       function payer(
@@ -1950,20 +1960,28 @@ export function mpp(options: mpp.Options = {}) {
         // signs one also during a `close`, so the check refuses each signature once the session
         // ends.
         const paying = { count: 0 }
-        // Whether the identity can send a refused request again. A session manager sends every
-        // request through one prover, and a copy of a streamed body holds the whole upload in
-        // memory. So the call that starts while no other is in progress decides for each call that
-        // overlaps it, and mppx reads one answer before and after each send.
-        let copies = true
-        const start = (value: boolean) => {
-          if (closing.count === 0 && paying.count === 0) copies = value
+        // The requests in progress with a streamed body, of which a copy holds the whole upload in
+        // memory. mppx sends one request of a manager at a time, so a send during one is its own, or
+        // one of a stream or a top-up, whose refusal then goes to the caller.
+        const streaming = { count: 0 }
+        const sending = async <value>(
+          args: Parameters<typeof copyable>,
+          send: () => Promise<value>,
+        ) => {
+          if (copyable(...args)) return send()
+          streaming.count += 1
+          try {
+            return await send()
+          } finally {
+            streaming.count -= 1
+          }
         }
         const manager = counted(
           payer(overrides, {
             check: () => {
               if (closing.count === 0 || paying.count > 0) check()
             },
-            resend: () => copies,
+            resend: () => streaming.count === 0,
           }).session(answered(parameters, { paying })),
           { paying },
         )
@@ -1992,7 +2010,6 @@ export function mpp(options: mpp.Options = {}) {
         return Object.create(manager, {
           close: {
             value: async (...args: Parameters<mpp.SessionManager['close']>) => {
-              start(true)
               closing.count += 1
               try {
                 return await manager.close(...args)
@@ -2003,29 +2020,17 @@ export function mpp(options: mpp.Options = {}) {
           },
           fetch: {
             value: (...args: Parameters<mpp.SessionManager['fetch']>) =>
-              funded(
-                () => {
-                  start(copyable(...args))
-                  return manager.fetch(...args)
-                },
-                {
-                  replayable: () => resendable(...args),
-                  signal: SessionManager.signalOf(...args),
-                },
-              ).catch(rethrow),
+              funded(() => sending(args, () => manager.fetch(...args)), {
+                replayable: () => resendable(...args),
+                signal: SessionManager.signalOf(...args),
+              }).catch(rethrow),
           },
           sse: {
             value: (...args: Parameters<mpp.SessionManager['sse']>) =>
-              funded(
-                () => {
-                  start(copyable(...args))
-                  return manager.sse(...args)
-                },
-                {
-                  replayable: () => resendable(...args),
-                  signal: SessionManager.signalOf(...args),
-                },
-              ).catch(rethrow),
+              funded(() => sending(args, () => manager.sse(...args)), {
+                replayable: () => resendable(...args),
+                signal: SessionManager.signalOf(...args),
+              }).catch(rethrow),
           },
           topUp: {
             value: (...args: Parameters<mpp.SessionManager['topUp']>) => {
@@ -2037,22 +2042,15 @@ export function mpp(options: mpp.Options = {}) {
                   throw new Error(
                     "Invalid top-up: the session's channel changed while the top-up waited. Call `topUp` again, which tops up the current channel.",
                   )
-                start(true)
                 return manager.topUp(...args)
               }).catch(rethrow)
             },
           },
           ws: {
             value: (...args: Parameters<mpp.SessionManager['ws']>) =>
-              funded(
-                () => {
-                  start(true)
-                  return manager.ws(...args)
-                },
-                {
-                  signal: args[1]?.signal,
-                },
-              ).catch(rethrow),
+              funded(() => manager.ws(...args), {
+                signal: args[1]?.signal,
+              }).catch(rethrow),
           },
         }) as mpp.SessionManager
       }
@@ -3072,7 +3070,7 @@ function create(options: {
   fetch: typeof globalThis.fetch | undefined
   getClient: (parameters: { chainId?: number | undefined }) => Client
   /** Sends the session's Tempo ID identity with each request. Absent, the payer sends none. */
-  identity: ReturnType<typeof TempoId.Client.prover> | undefined
+  identity: readonly ReturnType<typeof TempoId.Client.prover>[] | undefined
   /**
    * Records the registration that a signed transaction attached, once the chain confirms it, after
    * the endpoint reports that the transaction landed.
@@ -3362,7 +3360,7 @@ function create(options: {
   const http = MppxTransport.http()
   const mppx = Mppx.create({
     ...(fetch ? { fetch } : {}),
-    ...(identity ? { identity: [identity] } : {}),
+    ...(identity ? { identity } : {}),
     // mppx flattens the nested arrays. Each type holds its method without the method too, so the
     // type of `orderChallenges` admits both offers.
     methods: [
