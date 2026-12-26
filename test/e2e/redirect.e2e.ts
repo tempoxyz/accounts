@@ -318,8 +318,28 @@ test.describe('redirect', () => {
         status: 0,
       },
     }
-    // A page whose service worker answers its own requests holds the redirect's scripts offline.
+    const scripts: string[] = []
+    page.on('request', (request) => {
+      const { pathname } = new URL(request.url())
+      if (/\/redirect-[\w-]+\.js$/.test(pathname)) scripts.push(pathname)
+    })
     await page.goto(url)
+    await expect(page.locator('#status')).toHaveText('signedOut')
+
+    await test.step('refuses an interactive sign-in before it loads the scripts of the redirect', async () => {
+      scripts.splice(0)
+      await context.setOffline(true)
+
+      expect(await Playwright.run(page, { name: 'Sign in' })).toMatchObject(
+        refused,
+      )
+      expect(page.url()).toBe(url)
+      expect(scripts).toEqual([])
+      await capture('refused before the load')
+    })
+
+    // A page whose service worker answers its own requests holds the redirect's scripts offline.
+    await context.setOffline(false)
     await Playwright.run(page, { name: 'Prefetch' })
     await context.setOffline(true)
 
@@ -341,8 +361,12 @@ test.describe('redirect', () => {
 
     await test.step('signs in silently once the browser is online, since the refusal spent no try', async () => {
       await context.setOffline(false)
-      // The browser logs the loads that failed offline.
-      errors.splice(0)
+      // The browser logs only the loads that failed offline.
+      expect(
+        errors
+          .splice(0)
+          .filter((error) => !error.includes('ERR_INTERNET_DISCONNECTED')),
+      ).toEqual([])
       const authorize = page.waitForRequest(`${TempoId.url}/oauth2/authorize*`)
       await Playwright.start(page, { name: 'Sign in silently' })
       await authorize

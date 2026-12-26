@@ -709,6 +709,16 @@ export function redirect(options: redirect.Options = {}) {
         // trip before the URL. A sign-in that returns before it builds the URL awaits no load, so
         // the catch keeps its failed load from an unhandled rejection.
         const load = () => {
+          // Without a connection, the browser would replace the page with its own error page, so the
+          // page stays. The refusal comes before the load, since a browser can keep a failed one until
+          // a reload, and before the mark of a silent sign-in, so the tab tries again once online.
+          if (!open && navigator.onLine === false)
+            throw new RequestError({
+              code: 'server_error',
+              message:
+                'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.',
+              status: 0,
+            })
           const actions = import('../actions/redirect.js')
           void actions.catch(() => undefined)
           return actions
@@ -736,16 +746,6 @@ export function redirect(options: redirect.Options = {}) {
           // A refused silent sign-in returns to the page, which would start another one, so a tab
           // tries once an hour. A throttled tab returns before the reads.
           if (silent && !silentAllowed(config)) return undefined
-          // Without a connection, the browser would replace the page with its own error page, so the
-          // page stays. The refusal comes before the mark of a silent sign-in, so the tab tries again
-          // once online.
-          if (navigator.onLine === false)
-            throw new RequestError({
-              code: 'server_error',
-              message:
-                'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.',
-              status: 0,
-            })
           const loaded = actions ?? load()
           // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
           // that runs, such as at a switch of account, revokes its refresh token first. The
