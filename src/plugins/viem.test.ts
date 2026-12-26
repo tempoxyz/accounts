@@ -3286,6 +3286,120 @@ describe('viem', () => {
     expect(pending).toMatchInlineSnapshot(`undefined`)
   })
 
+  describe('a first transfer of the whole limit', () => {
+    /**
+     * Sends `amount` with an access key of a limit of 1, and returns the outcome and the
+     * transactions that the node received. The node fills each transaction, as a Tempo node does
+     * for a transfer whose fee the limit lacks.
+     */
+    async function send(options: {
+      amount: bigint
+      feeToken?: `0x${string}` | undefined
+      registered?: boolean | undefined
+      sponsored?: boolean | undefined
+    }) {
+      const { amount, feeToken, registered, sponsored = false } = options
+      const token = '0x20c0000000000000000000000000000000000000'
+      const session = Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          limits: [
+            { limit: 1_000_000n, token },
+            ...(feeToken ? [{ limit: 1_000_000n, token: feeToken }] : []),
+          ],
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      const sent: string[] = []
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({ store: Store.memory() }),
+          viem({ transport: payTransport({ feeToken, sent, sponsored }) }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+      const client = accounts.viem({ session })
+      if (registered)
+        await (
+          client.account as Account.AccessKeyAccount
+        ).keyAuthorizationManager!.remove({
+          accessKey: KeyAuthorization.fromRpc(
+            session.accessKey!.keyAuthorization,
+          ).address,
+          address: session.accessKey!.account,
+          chainId: 4217,
+        })
+
+      const outcome = await Actions.token
+        .transferSync(client, {
+          amount,
+          to: '0x0000000000000000000000000000000000000001',
+          token,
+        })
+        .then(
+          (result) => result.receipt.status,
+          (error: BaseError) =>
+            (
+              error.walk((cause) =>
+                /Exceeded|Reverted/.test((cause as Error).name),
+              ) ?? error
+            ).name,
+        )
+      return {
+        outcome,
+        sends: sent.filter((method) => method === 'eth_sendRawTransactionSync')
+          .length,
+      }
+    }
+
+    test('rejects with the spent limit before the send, since the limit also pays the fee', async () => {
+      expect(await send({ amount: 1_000_000n })).toMatchInlineSnapshot(`
+        {
+          "outcome": "AccessKeySpendingLimitExceededError",
+          "sends": 0,
+        }
+      `)
+    })
+
+    test('sends an amount below the limit, whose fee the limit can hold', async () => {
+      const { sends } = await send({ amount: 999_999n })
+
+      expect(sends).toMatchInlineSnapshot(`1`)
+    })
+
+    test('sends the whole limit when a fee payer or another token pays the fee', async () => {
+      expect(await send({ amount: 1_000_000n, sponsored: true }))
+        .toMatchInlineSnapshot(`
+        {
+          "outcome": "success",
+          "sends": 1,
+        }
+      `)
+      expect(
+        await send({
+          amount: 1_000_000n,
+          feeToken: '0x20c0000000000000000000000000000000000001',
+        }),
+      ).toMatchInlineSnapshot(`
+        {
+          "outcome": "success",
+          "sends": 1,
+        }
+      `)
+    })
+
+    test('sends the whole limit of an access key that the chain holds, whose limit an update can raise', async () => {
+      const { sends } = await send({ amount: 1_000_000n, registered: true })
+
+      expect(sends).toMatchInlineSnapshot(`1`)
+    })
+  })
+
   test('keeps the registration mark of an access key after a payment above the balance, so the next fill attaches no key authorization', async () => {
     const store = Store.memory()
     const token = Tokens.ousd(4217).address

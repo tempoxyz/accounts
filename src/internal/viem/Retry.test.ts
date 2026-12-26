@@ -1049,6 +1049,151 @@ describe('keeps', () => {
   })
 })
 
+describe('exhausts', () => {
+  const to = '0x0000000000000000000000000000000000000002'
+
+  /** Returns a call that sends `amount` of `token`. */
+  function transfer(amount: bigint, token: `0x${string}` = pathUsd) {
+    const { data, to: contract } = Actions.token.transfer.call({
+      amount,
+      to,
+      token,
+    })
+    return { data, to: contract }
+  }
+
+  const limit = { limit: '0xf4240', token: pathUsd } as const
+  const other = { limit: '0xf4240', token: otherToken } as const
+  const filled = { feeToken: null, gas: '0x5208', maxFeePerGas: '0x1' } as const
+
+  const rows: readonly {
+    name: string
+    request: unknown
+    reverts: boolean
+    transaction: Retry.exhausts.Options['transaction']
+  }[] = [
+    {
+      name: 'a transfer of the whole limit',
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { limits: [limit] },
+      },
+      reverts: true,
+      transaction: filled,
+    },
+    {
+      name: 'a batch that sums to the whole limit',
+      request: {
+        calls: [transfer(400_000n), transfer(600_000n)],
+        keyAuthorization: { limits: [limit] },
+      },
+      reverts: true,
+      transaction: filled,
+    },
+    {
+      name: 'a transfer below the limit',
+      request: {
+        calls: [transfer(999_999n)],
+        keyAuthorization: { limits: [limit] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'an access key that the chain holds, whose request carries no authorization',
+      request: { calls: [transfer(1_000_000n)] },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'an access key without limits',
+      request: { calls: [transfer(1_000_000n)], keyAuthorization: {} },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a fee payer that signs later',
+      request: {
+        calls: [transfer(1_000_000n)],
+        feePayer: true,
+        keyAuthorization: { limits: [limit] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a fill that a fee payer signed',
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { limits: [limit] },
+      },
+      reverts: false,
+      transaction: { ...filled, feePayerSignature: { r: '0x1', s: '0x1' } },
+    },
+    {
+      name: 'a fee that another token pays',
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { limits: [limit, other] },
+      },
+      reverts: false,
+      transaction: { ...filled, feeToken: otherToken },
+    },
+    {
+      name: 'several limits and the transferred token as the fee token',
+      request: {
+        calls: [transfer(1_000_000n)],
+        feeToken: pathUsd,
+        keyAuthorization: { limits: [limit, other] },
+      },
+      reverts: true,
+      transaction: filled,
+    },
+    {
+      name: 'several limits and no fee token, which another limit can pay',
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { limits: [limit, other] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a chain that charges no fee',
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { limits: [limit] },
+      },
+      reverts: false,
+      transaction: { ...filled, maxFeePerGas: '0x0' },
+    },
+    {
+      name: 'a call that is no transfer',
+      request: {
+        calls: [{ data: '0x', to: pathUsd }],
+        keyAuthorization: { limits: [limit] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a response without a transaction',
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { limits: [limit] },
+      },
+      reverts: false,
+      transaction: undefined,
+    },
+  ]
+
+  test.each(rows)('returns $reverts for $name', (row) => {
+    const { request, reverts, transaction } = row
+
+    expect(Retry.exhausts(request, { transaction })).toBe(reverts)
+  })
+})
+
 describe('headless', () => {
   const holder = '0x14791697260E4c9A71f18484C9f997B308e59325'
   const accessKey = { account: holder, chainId: 4217 } as const

@@ -660,6 +660,60 @@ export declare namespace refused {
 }
 
 /**
+ * Returns whether the chain reverts the transaction that the node filled from `request`, since its
+ * TIP-20 transfers spend a whole limit that also pays its network fee. The node fills such a
+ * transaction, and the chain takes its fee from the limit before the calls run.
+ *
+ * Only a request that carries the key authorization counts, since the chain then holds no spend and
+ * no other limit of the access key. A fee payer, or a fee token other than the transferred one,
+ * leaves the limit whole. Without a named fee token, an access key with several limits can pay from
+ * another one, so the function returns `false`.
+ *
+ * @example
+ * ```ts
+ * const reverts = Retry.exhausts(request, { transaction }) // true
+ * ```
+ */
+export function exhausts(request: unknown, options: exhausts.Options): boolean {
+  const { transaction } = options
+  if (!request || typeof request !== 'object' || !transaction) return false
+  const { feePayer, feeToken, keyAuthorization } = request as {
+    feePayer?: unknown
+    feeToken?: unknown
+    keyAuthorization?:
+      | { limits?: readonly { limit: Hex; token: Hex }[] | null | undefined }
+      | undefined
+  }
+  const limits = keyAuthorization?.limits
+  if (!limits || feePayer || transaction.feePayerSignature) return false
+  // A local chain can charge no fee, and the limit then holds the transfers.
+  if (!BigInt(transaction.gas ?? 0) || !BigInt(transaction.maxFeePerGas ?? 0))
+    return false
+
+  const spend = transferred(request)
+  const entry =
+    spend && limits.find((limit) => Address.isEqual(limit.token, spend.token))
+  if (!entry || spend.amount < BigInt(entry.limit)) return false
+  const payer = transaction.feeToken ?? feeToken
+  if (typeof payer !== 'string') return limits.length === 1
+  return Address.isEqual(payer as Address.Address, entry.token)
+}
+
+export declare namespace exhausts {
+  type Options = {
+    /** The transaction of the node's fill, in its RPC form. Absent for a response without one. */
+    transaction:
+      | {
+          feePayerSignature?: unknown
+          feeToken?: unknown
+          gas?: Hex | undefined
+          maxFeePerGas?: Hex | undefined
+        }
+      | undefined
+  }
+}
+
+/**
  * Returns the token and the amount that a transaction request sends with TIP-20 `transfer` and
  * `transferWithMemo` calls: the one of its one call, or the sum of a batch whose every call is one
  * of the same token. Returns `undefined` for another request, such as a batch with another call,
