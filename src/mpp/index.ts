@@ -4345,7 +4345,11 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
   // A null or absent `init.body` keeps the body of the `Request`.
   if (init?.body !== undefined && init.body !== null)
     return Api.resendable(init.body as RequestInit['body'])
-  return !(input instanceof Request && input.body instanceof ReadableStream)
+  // A `Request` or a stream of another realm, such as of an iframe, fails `instanceof`, so the shape
+  // of its body decides.
+  const body =
+    typeof input === 'object' && 'body' in input ? input.body : undefined
+  return typeof body?.getReader !== 'function'
 }
 
 /**
