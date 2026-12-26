@@ -41,6 +41,7 @@ import {
 import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
 import * as AccessKey from '../internal/AccessKey.js'
+import * as DeviceStore from '../internal/DeviceStore.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as TempoAccount from '../internal/TempoAccount.js'
 import * as ViemSettings from '../internal/ViemSettings.js'
@@ -283,6 +284,70 @@ describe('viem', () => {
         "a:send",
         "b:lock",
         "a:receipt",
+        "b:locked",
+        "b:fill:authorization",
+        "b:send",
+        "b:receipt",
+      ]
+    `)
+  })
+
+  test("fills the first transaction of a second instance on the device's secure store without the authorization once another instance registered the access key", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const secureStore = deviceStorage()
+    // Each instance creates its own store, as two `expo` presets of one app do.
+    const a = sharedInstance({
+      log,
+      name: 'a',
+      owner,
+      store: DeviceStore.create(secureStore),
+    })
+    await a.dialog.signIn()
+    const b = sharedInstance({
+      log,
+      name: 'b',
+      owner,
+      store: DeviceStore.create(secureStore),
+    })
+    // The second instance reads the store before the chain registers the access key.
+    await b.session.get()
+
+    await a.viem.sendTransactionSync(transaction)
+    await b.viem.sendTransactionSync(transaction)
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "a:lock",
+        "a:locked",
+        "a:fill:authorization",
+        "a:send",
+        "a:receipt",
+        "b:fill:none",
+        "b:send",
+        "b:receipt",
+      ]
+    `)
+  })
+
+  test("attaches a new access key's authorization in a second instance after another instance registered the earlier access key", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const store = Store.memory()
+    const a = sharedInstance({ log, name: 'a', owner, store })
+    const b = sharedInstance({ log, name: 'b', owner, store })
+    await a.dialog.signIn()
+    await b.session.get()
+    await a.viem.sendTransactionSync(transaction)
+    log.length = 0
+
+    // The sign-in replaces the access key, which the chain does not hold yet.
+    await b.dialog.signIn()
+    await b.viem.sendTransactionSync(transaction)
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "b:lock",
         "b:locked",
         "b:fill:authorization",
         "b:send",
@@ -5787,20 +5852,38 @@ const transaction = {
   feeToken: '0x20c0000000000000000000000000000000000001',
 } as const
 
+/** Returns the functions of a device's secure store that the store of `expo` calls, in memory. */
+function deviceStorage(): DeviceStore.create.SecureStore {
+  const values = new Map<string, string>()
+  return {
+    deleteItemAsync(key) {
+      values.delete(key)
+      return Promise.resolve()
+    },
+    getItemAsync: (key) => Promise.resolve(values.get(key) ?? null),
+    setItemAsync(key, value) {
+      values.set(key, value)
+      return Promise.resolve()
+    },
+  }
+}
+
 /**
- * Returns an instance of one process on the `Store.file` at `path`, with its own handle on the
- * file, signed in by `owner`. Its transport records each fill, send, and receipt in `log`, and
- * holds the receipt until `landed` resolves. Its store records each lock of a registration's hold.
+ * Returns an instance of one process on `store`, or on the `Store.file` at `path`, with its own
+ * handle on the file, signed in by `owner`. Its transport records each fill, send, and receipt in
+ * `log`, and holds the receipt until `landed` resolves. Its store records each lock of a
+ * registration's hold.
  */
-function sharedInstance(options: {
-  landed?: Promise<void> | undefined
-  log: string[]
-  name: string
-  owner: `0x${string}`
-  path: string
-}) {
-  const { landed, log, name, owner, path } = options
-  const store = File.create(path)
+function sharedInstance(
+  options: {
+    landed?: Promise<void> | undefined
+    log: string[]
+    name: string
+    owner: `0x${string}`
+  } & ({ path: string } | { store: Store.Store }),
+) {
+  const { landed, log, name, owner } = options
+  const store = 'store' in options ? options.store : File.create(options.path)
   return Accounts.create({
     chain: 42431,
     clientId: 'https://app.example.com',
