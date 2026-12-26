@@ -717,7 +717,9 @@ export function mpp(options: mpp.Options = {}) {
             nonceResent.add(request!)
             // The resend holds a new proof with the nonce, and goes out once more at most. The cancel
             // goes unawaited, since a tee of the body that the app's fetch keeps unread holds it open.
-            response.body?.cancel().catch(() => {})
+            // The refusal of a paid request stays readable until the answer of its resend.
+            const charged = paid(copy)
+            if (!charged) response.body?.cancel().catch(() => {})
             const resent = new Headers(copy.headers)
             const tokenHeaders = await Api.tokenHeaders(instance.config, {
               accessToken: latest.accessToken,
@@ -742,7 +744,12 @@ export function mpp(options: mpp.Options = {}) {
             }
             const result = await identity(again, init)
             if (adoptionResent.has(again)) adoptionResent.add(request!)
-            return result
+            // mppx pays a 402 with another credential, also one that answers a paid request. The
+            // credential of this one can have paid already, such as with a transfer in `push` mode, so
+            // the caller gets the refusal in place of a second payment.
+            const unused = charged && result.status === 402 ? result : response
+            unused.body?.cancel().catch(() => {})
+            return unused === result ? response : result
           }
         : fetch
       instance.session.subscribe((next, before) => {
@@ -1155,9 +1162,9 @@ export function mpp(options: mpp.Options = {}) {
             const owner = context.session.get()
             // mppx sends no paid request again. The wrapper sends one with a payment credential again
             // only at a `use_dpop_nonce` refusal (RFC 9449 §9). It carries the same credential, which
-            // pays once only, so the resend cannot pay twice. Without it, a transfer that the app
-            // already sent in `push` mode buys nothing. If the session ended since, the caller gets the
-            // refusal. An x402 payment goes out once.
+            // pays once only. Without the resend, a transfer that the app already sent in `push` mode
+            // buys nothing. If the session ended since, the caller gets the refusal. An x402 payment
+            // goes out once.
             const charged = attempt.challenge !== undefined || paid(request)
             if (options.resend !== false && !x402(request) && owner) {
               const subject = Session.subject(owner)
@@ -2065,7 +2072,8 @@ export declare namespace mpp {
      * process on the same store. If the endpoint refuses those tokens too, the tokens refresh once
      * more with a request, and the request goes again. If an endpoint refuses a DPoP
      * proof with `use_dpop_nonce`, the request goes again once with the nonce of its `DPoP-Nonce`
-     * header. A paid request then carries the same payment credential, which pays once only. Each
+     * header. A paid request then carries the same payment credential, which pays once only, and
+     * a new challenge in the answer pays nothing more. An x402 payment goes out once. Each
      * later DPoP request to the origin signs one proof with the nonce of its last `DPoP-Nonce`
      * header. A paid request to an endpoint without mppx's `requiresAuth`, which takes the
      * credential in `Authorization`, carries no identity. A payer of a fixed `session` or a named

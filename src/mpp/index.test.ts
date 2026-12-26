@@ -6869,10 +6869,10 @@ describe('mpp', () => {
     `)
   })
 
-  test('sends the same payment credential once more to an origin of `identity.scope` whose DPoP nonce changed since its challenge, and returns the refusal of the second one', async () => {
-    // Runs a payment at an endpoint whose nonce changes after its challenge, and with `rotates`
-    // after each refusal of a credential too.
-    async function run(rotates: boolean) {
+  test('sends the same payment credential once more to an origin of `identity.scope` whose DPoP nonce changed since its challenge, and pays no second challenge', async () => {
+    // Runs a payment at an endpoint whose nonce changes after its challenge. The endpoint answers the
+    // second send of the credential with `answer`: its content, another refusal, or a new challenge.
+    async function run(answer: 'challenge' | 'content' | 'refusal') {
       const { dpop, store } = await dpopSession()
       const endpoint = server({ requiresAuth: true })
       const credentials: (string | null)[] = []
@@ -6900,12 +6900,14 @@ describe('mpp', () => {
               },
               status: 401,
             })
-            if (credential && rotates) nonce = 'nonce-3'
+            if (credential && answer === 'refusal') nonce = 'nonce-3'
             return response
           }
-          if (credential) return new Response('paid')
+          if (credential && answer === 'content') return new Response('paid')
           nonce = 'nonce-2'
-          return await endpoint.fetch(request)
+          const headers = new Headers(request.headers)
+          headers.delete('payment-authorization')
+          return await endpoint.fetch(new Request(request, { headers }))
         },
         identity: { scope: ['https://mpp.test'] },
         store,
@@ -6918,11 +6920,25 @@ describe('mpp', () => {
       }
     }
 
-    const [once, rotating] = await Promise.all([run(false), run(true)])
+    const [challenge, content, refusal] = await Promise.all([
+      run('challenge'),
+      run('content'),
+      run('refusal'),
+    ])
 
-    expect({ once, rotating }).toMatchInlineSnapshot(`
+    expect({ challenge, content, refusal }).toMatchInlineSnapshot(`
       {
-        "once": {
+        "challenge": {
+          "credentials": 1,
+          "requests": [
+            "unpaid undefined refused",
+            "unpaid nonce-1 accepted",
+            "paid nonce-1 refused",
+            "paid nonce-2 accepted",
+          ],
+          "status": 401,
+        },
+        "content": {
           "credentials": 1,
           "requests": [
             "unpaid undefined refused",
@@ -6932,7 +6948,7 @@ describe('mpp', () => {
           ],
           "status": 200,
         },
-        "rotating": {
+        "refusal": {
           "credentials": 1,
           "requests": [
             "unpaid undefined refused",
