@@ -137,6 +137,25 @@ describe('device', () => {
   })
 
   test('signIn names the access key `Unknown device` in a Cloudflare Worker, whose `node:os` returns `localhost` as each hostname', async () => {
+    // The server records the `device` parameter of each code request, and refuses the request.
+    const devices: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        devices.push(new URLSearchParams(body).get('device'))
+        response.statusCode = 400
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          JSON.stringify({ error: 'invalid_request', reason: 'rejected' }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(async () => {
+      await new Promise((resolve) => server.close(resolve))
+    })
+    const { port } = server.address() as Net.AddressInfo
     const output = await Esbuild.build({
       bundle: true,
       conditions: ['workerd', 'worker', 'browser'],
@@ -151,22 +170,17 @@ describe('device', () => {
           "import { device } from './device.ts'",
           'export default {',
           '  async fetch() {',
-          '    const devices = []',
           '    const accounts = Accounts.create({',
           "      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },",
           '      chain: 42431,',
           "      clientId: 'cli:acme-example',",
-          // The function records the `device` parameter of each code request, and refuses it.
-          '      fetch: async (_, init) => {',
-          "        devices.push(init.body.get('device'))",
-          "        return Response.json({ error: 'invalid_request' }, { status: 400 })",
-          '      },',
           '      plugins: [device({ onCode: () => {} })],',
           '      store: Store.memory(),',
+          `      url: 'http://127.0.0.1:${port}',`,
           '    })',
           "    await accounts.device.signIn({ device: 'Build server' }).catch(() => {})",
           '    await accounts.device.signIn().catch(() => {})',
-          '    return Response.json(devices)',
+          '    return new Response()',
           '  },',
           '}',
         ].join('\n'),
@@ -176,34 +190,29 @@ describe('device', () => {
       write: false,
     })
     // `no_global_navigator` removes `navigator`, so the check holds without it.
-    const devices = await Promise.all(
-      [['nodejs_compat'], ['nodejs_compat', 'no_global_navigator']].map(
-        async (flags) => {
-          const miniflare = new Miniflare(
-            convertV4MiniflareOptions({
-              compatibilityDate: '2026-10-01',
-              compatibilityFlags: flags,
-              modules: true,
-              script: output.outputFiles[0]!.text,
-            }),
-          )
-          onTestFinished(() => miniflare.dispose())
-          const response = await miniflare.dispatchFetch('http://localhost/')
-          return response.json()
-        },
-      ),
-    )
+    for (const flags of [
+      ['nodejs_compat'],
+      ['nodejs_compat', 'no_global_navigator'],
+    ]) {
+      const miniflare = new Miniflare(
+        convertV4MiniflareOptions({
+          compatibilityDate: '2026-10-01',
+          compatibilityFlags: flags,
+          modules: true,
+          script: output.outputFiles[0]!.text,
+        }),
+      )
+      onTestFinished(() => miniflare.dispose())
+      const response = await miniflare.dispatchFetch('http://localhost/')
+      await response.body?.cancel()
+    }
 
     expect(devices).toMatchInlineSnapshot(`
       [
-        [
-          "Build server",
-          "Unknown device",
-        ],
-        [
-          "Build server",
-          "Unknown device",
-        ],
+        "Build server",
+        "Unknown device",
+        "Build server",
+        "Unknown device",
       ]
     `)
   }, 20_000)
