@@ -265,6 +265,103 @@ describe('email', () => {
     `)
   })
 
+  test('sendCode and signIn throw RequestError with status 0, on a page and on a backend, when Tempo ID sends no response, or no body, within 25 seconds', async () => {
+    // Tempo ID accepts each request, and never answers it, or never ends its body.
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.headers['x-stall'] !== 'body') return
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.write('{"result":')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const create = (options: Pick<Accounts.from.Options, 'clientSecret'>) =>
+      Accounts.create({
+        accessKey: false,
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        plugins: [email()],
+        store: Store.memory(),
+        url: `http://127.0.0.1:${port}`,
+        ...options,
+      })
+    const page = create({})
+    const backend = create({ clientSecret: 'client-secret' })
+    const stalled = Accounts.create({
+      accessKey: false,
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: (input, init) =>
+        fetch(input, {
+          ...init,
+          headers: {
+            ...(init?.headers as Record<string, string>),
+            'x-stall': 'body',
+          },
+        }),
+      plugins: [email()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+    const address = 'user@example.com'
+    const settled: Record<string, unknown> = {}
+
+    try {
+      for (const [name, call] of Object.entries({
+        'backend sendCode': backend.email.sendCode({ email: address }),
+        'backend signIn': backend.email.signIn({
+          code: '123456',
+          email: address,
+        }),
+        'page sendCode': page.email.sendCode({ email: address }),
+        'page signIn': page.email.signIn({ code: '123456', email: address }),
+        'page signIn, body': stalled.email.signIn({
+          code: '123456',
+          email: address,
+        }),
+      }))
+        void call.catch((error: Accounts.RequestError) => {
+          settled[name] = [error.message, error.signedIn, error.status]
+        })
+
+      await expect
+        .poll(() => Object.keys(settled).length, { timeout: 30_000 })
+        .toBe(5)
+      expect(settled).toMatchInlineSnapshot(`
+        {
+          "backend sendCode": [
+            "The code request received no response. Check the connection, and request the code again.",
+            false,
+            0,
+          ],
+          "backend signIn": [
+            "The sign-in received no response. Check the connection, and sign in again. If the code is refused, request a new code.",
+            false,
+            0,
+          ],
+          "page sendCode": [
+            "The code request received no response. Check the connection, and request the code again.",
+            false,
+            0,
+          ],
+          "page signIn": [
+            "The sign-in received no response. Check the connection, and sign in again. If the code is refused, request a new code.",
+            false,
+            0,
+          ],
+          "page signIn, body": [
+            "The response ended before its body arrived. Check the connection, then retry the request.",
+            false,
+            0,
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }, 40_000)
+
   test('signIn drops the characters other than digits of a pasted code, on a page and on a backend, before its request', async () => {
     const codes: unknown[] = []
     // Records the code of each sign-in request, which then fails with a network error.

@@ -71,6 +71,7 @@ export async function signIn<
   const offline = Api.answered(auth, {
     message:
       'The sign-in received no response. Check the connection, and sign in again. If the code is refused, request a new code.',
+    timeout: Api.emailTimeout,
   })
   const assertion = await (async () => {
     if (!link) return undefined

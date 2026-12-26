@@ -255,8 +255,9 @@ export function post(
 
 /**
  * Returns `auth` with a `fetch` that throws {@link RequestError} with status 0 and `message`
- * when `fetch` throws synchronously or rejects. The original error is its `cause`. A caller after
- * the user signs in, such as the code exchange, marks the error `signedIn` itself.
+ * when `fetch` throws synchronously or rejects, or when `timeout` ends before the response. The
+ * original error is its `cause`. A caller after the user signs in, such as the code exchange, marks
+ * the error `signedIn` itself.
  */
 export function answered(
   auth: Accounts.Config,
@@ -265,8 +266,24 @@ export function answered(
   return {
     ...auth,
     fetch: (async (input, init) => {
+      const { timeout } = options
+      // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller.
+      const controller =
+        timeout === undefined ? undefined : new AbortController()
+      const timer = controller && setTimeout(() => controller.abort(), timeout)
       try {
-        return await (auth.fetch ?? globalThis.fetch)(input, init)
+        const response = await (auth.fetch ?? globalThis.fetch)(
+          input,
+          controller ? { ...init, signal: controller.signal } : init,
+        )
+        // The timer covers the body too. A body that fails here fails again at the caller's read,
+        // whose error describes it.
+        if (controller)
+          await response
+            .clone()
+            .arrayBuffer()
+            .catch(() => undefined)
+        return response
       } catch (error) {
         throw new RequestError({
           cause: error,
@@ -274,6 +291,8 @@ export function answered(
           message: options.message,
           status: 0,
         })
+      } finally {
+        clearTimeout(timer)
       }
     }) satisfies typeof globalThis.fetch,
   }
@@ -283,6 +302,11 @@ export declare namespace answered {
   type Options = {
     /** The message of the error for a request without a response: the fault, then the fix. */
     message: string
+    /**
+     * Milliseconds that each request waits for its response and body. Absent, a stalled request
+     * waits as long as the runtime does.
+     */
+    timeout?: number | undefined
   }
 }
 
@@ -305,6 +329,13 @@ export async function clientAuthentication(
   if (auth.clientSecret) return { client_secret: auth.clientSecret }
   return {}
 }
+
+/**
+ * Milliseconds that each request of an emailed-code sign-in waits for its response and body, so a
+ * stalled request settles, and the app's form accepts another try. The request can issue tokens, so
+ * the deadline is as long as {@link exchangeTimeout}, and a slow answer still arrives.
+ */
+export const emailTimeout = 25_000
 
 /**
  * Milliseconds after its fetch that a code exchange waits for its response and body, so a stalled

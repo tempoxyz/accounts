@@ -165,7 +165,7 @@ export function email(options: email.Options = {}) {
          *   third-party app, such as an origin, without client authentication. The call reads no
          *   store and sends no request.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when the request
-         *   receives no response, such as offline.
+         *   receives no response and body within 25 seconds, such as offline.
          *
          * @example
          * ```ts
@@ -321,7 +321,8 @@ export function email(options: email.Options = {}) {
          * @throws {Accounts.RequestError} With `server_error` and `status` 200, when the sign-in
          *   response holds an ID token that the app cannot read.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
-         *   receives no response, such as offline. Before the code verifies, `signedIn` is `false`
+         *   receives no response, such as offline. The request that carries the code waits 25
+         *   seconds for its response and body. Before the code verifies, `signedIn` is `false`
          *   and the session does not change. The request may have spent the code, so if Tempo ID
          *   refuses it with `invalid_code`, request a new code. On a page, if the body of a success
          *   response after the code verified does not arrive, `signedIn` is `true`, and the code is
