@@ -11,6 +11,7 @@ import {
   concat,
   custom,
   defineChain,
+  encodeErrorResult,
   formatUnits,
   http,
   type LocalAccount,
@@ -20,6 +21,7 @@ import {
 } from 'viem'
 import { getTransaction, getTransactionReceipt } from 'viem/actions'
 import {
+  Abis,
   type Account,
   Actions,
   createClient,
@@ -1222,6 +1224,43 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // here could adopt a newer session that then sends. The call's rejection starts it.
                 throw refusal()
               return await instance.request(args, options)
+            },
+          } as ReturnType<Transport>
+        }
+      }
+
+      /**
+       * Returns `value`, whose fill refuses a transaction that would spend the whole limit of a new
+       * access key and its fee, as the node refuses a transfer above the limit. The node fills it,
+       * and the chain would revert it and keep the fee. The retry of `limit` then requests a higher
+       * limit before any send. The fill shows whether a fee payer signs, so the check sends nothing.
+       */
+      function limit(value: Transport): Transport {
+        return (parameters) => {
+          const instance = value(parameters)
+          return {
+            ...instance,
+            async request(args, options) {
+              const result = await instance.request(args, options)
+              if (args.method !== 'eth_fillTransaction') return result
+              const { tx: transaction } = (result ?? {}) as {
+                tx?: Retry.exhausts.Options['transaction']
+              }
+              const [request] = (args.params ?? []) as readonly unknown[]
+              if (!Retry.exhausts(request, { transaction })) return result
+              throw new RpcRequestError({
+                body: { method: args.method, params: args.params },
+                error: {
+                  code: 3,
+                  data: encodeErrorResult({
+                    abi: Abis.accountKeychain,
+                    errorName: 'SpendingLimitExceeded',
+                  }),
+                  message:
+                    'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                },
+                url: '',
+              })
             },
           } as ReturnType<Transport>
         }
@@ -3515,7 +3554,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const reads = (() => {
           // A fixed session's client sends no token of the instance's session to the relay route.
           const value = watch(
-            transport ?? own.transport(chainId, { token: !session }),
+            limit(transport ?? own.transport(chainId, { token: !session })),
             chainId,
           )
           // The clock shows an expired access key, so its transaction never reaches the node, which
@@ -4016,9 +4055,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             }))
           if (!resolvable && !limited) throw error
           if (page) return undefined
-          // The node's estimate holds a transfer whose fee the limit lacks, so no retry of the
-          // client sees a refusal. Outside a page, a client that raises a limit, as with the `device`
-          // plugin, retries the reverted transfer once, such as an amount of the whole limit.
+          // The node's estimate holds a transfer whose fee the limit lacks. After the first
+          // transaction of the access key, no retry of the client sees a refusal. Outside a page, a
+          // client that raises a limit, as with the `device` plugin, retries the reverted transfer
+          // once, such as an amount of the whole limit.
           // Tempo ID grants no access key of a local session, so its spent limit takes the error below.
           // An access key that the client's own retry granted during the send spent its one retry of
           // the limit, so its spent limit takes the error below too.
@@ -4408,6 +4448,13 @@ export declare namespace viem {
          * again from the new access key. Tempo ID can refuse that limit, such as with
          * `limit_exceeds_maximum`. A call's own amount above the whole limit, such as that of a
          * mint, can be no spend of the limit, so the call rejects with its error, without a screen.
+         *
+         * The first transaction of an access key whose transfers spend the whole limit of the token
+         * that also pays its fee counts as refused too. The node fills it, but the chain would take
+         * the fee first, revert the transfer, and keep the fee. So the client rejects it before the
+         * send, with `SpendingLimitExceeded` and no further request, also without this retry. After
+         * that first transaction, the chain holds the limit, which an update can raise, so the
+         * client sends such a transfer.
          *
          * For a refusal of the fee payment, or without an amount and token, the retry reads the
          * chain in one round. A transaction that the access key spent none of its limits for then
