@@ -200,6 +200,10 @@ export class StoreRequiredError extends Error {
  * ended connection of the owning config. If configs share a connector object, cleanup can emit
  * again for a listener that may belong to another config.
  *
+ * If a sign-in through the instance completes during the sign-out of `disconnect`, its session
+ * stays, and wagmi connects it once `disconnect` returns. Another wallet's connection stays current,
+ * and without wagmi's storage, `connect` and `reconnect` connect the session.
+ *
  * If the sign-out rejects, such as for a revocation with status 0, 429, or
  * 5xx, the session still ends, and the provider emits `disconnect`. wagmi stays connected, so its
  * next `disconnect` revokes the refresh token. If that revocation receives no answer either, the
@@ -789,8 +793,8 @@ type Base = Accounts.Accounts<readonly [ReturnType<typeof viem>]>
 /** The options of the connector's `connectIfChosen`. */
 type ChosenOptions = {
   /**
-   * Whether an expiry ended wagmi's connection of this connector before the session, so the
-   * connector held the current connection. Defaults to `false`.
+   * Whether the connector held wagmi's current connection before the session, such as one that an
+   * expiry or wagmi's own `disconnect` ended. Defaults to `false`.
    */
   resumes?: boolean | undefined
 }
@@ -1864,6 +1868,17 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         // Even a config without a connection installs its setup callback at disconnect.
         if (event === 'connect' && registration?.event === 'setup') {
           detached.set(listener, registration.disconnect)
+          // wagmi's `disconnect` removes the connection once the connector's call returns, also when
+          // a sign-in set a new session during the sign-out. wagmi removes it in this task, so the
+          // new session connects after it.
+          const snapshot = disconnects.getSnapshot()
+          if (
+            machines.connected(snapshot) &&
+            snapshot.context.handlers.some(
+              (entry) => entry.disconnect === registration.disconnect,
+            )
+          )
+            queueMicrotask(resume)
           return
         }
         if (event !== registration?.event) return
@@ -1877,6 +1892,13 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             true,
           )
       }
+    }
+
+    /** Connects wagmi to the held session again, after its `disconnect` removed the connection. */
+    function resume() {
+      const address = addressOf(context?.session.get())
+      if (address)
+        void connectIfChosen([Address.checksum(address)], { resumes: true })
     }
 
     /** Keeps the callback pair while either end still follows the emitter. */
@@ -3098,6 +3120,11 @@ export namespace machines {
 
     /** A snapshot of the machine. */
     type Snapshot = SnapshotFrom<typeof disconnect>
+  }
+
+  /** Returns whether the connector's connection follows the instance's session. */
+  export function connected(snapshot: disconnect.Snapshot) {
+    return snapshot.matches('connected')
   }
 
   /** Returns whether wagmi's connection ended at the expiry of the session's access keys. */

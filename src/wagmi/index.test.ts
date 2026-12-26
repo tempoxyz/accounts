@@ -2267,6 +2267,75 @@ describe('tempoId', () => {
     expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
   })
 
+  test.each([1, 2])(
+    'connects the session of a sign-in during the sign-out of %i calls of `disconnect`',
+    async (calls) => {
+      const release = Promise.withResolvers<void>()
+      const config = tabs({
+        plugins: [
+          Plugin.from({
+            hooks: { beforeSignOut: () => release.promise },
+            id: 'hold',
+          }),
+        ],
+      })()
+      const connector = config.connectors[0]!
+      await connect(config, { connector, signIn })
+      const instance = await connector.getInstance()
+
+      // The session empties at once, and each call waits for the end of the sign-out.
+      const disconnecting = Array.from({ length: calls }, () =>
+        disconnect(config),
+      )
+      await expect.poll(() => connector.getAccounts()).toEqual([])
+      await signIn(instance as unknown as Parameters<typeof signIn>[0])
+      release.resolve()
+      await Promise.all(disconnecting)
+
+      await expect.poll(() => getConnection(config).status).toBe('connected')
+      expect(getConnection(config).addresses).toEqual(
+        await connector.getAccounts(),
+      )
+      // The connection follows the session, so the next call ends both.
+      await disconnect(config)
+      expect({
+        accounts: await connector.getAccounts(),
+        status: getConnection(config).status,
+      }).toMatchInlineSnapshot(`
+        {
+          "accounts": [],
+          "status": "disconnected",
+        }
+      `)
+    },
+  )
+
+  test("keeps another wallet's connection after a sign-in during the sign-out of `disconnect`", async () => {
+    const release = Promise.withResolvers<void>()
+    const config = tabs({
+      plugins: [
+        Plugin.from({
+          hooks: { beforeSignOut: () => release.promise },
+          id: 'hold',
+        }),
+      ],
+    })()
+    const [connector, wallet] = config.connectors
+    await connect(config, { connector: wallet! })
+    await connect(config, { connector: connector!, signIn } as never)
+    const instance = await connector!.getInstance()
+
+    const disconnecting = disconnect(config, { connector: connector! })
+    await expect.poll(() => connector!.getAccounts()).toEqual([])
+    await signIn(instance as unknown as Parameters<typeof signIn>[0])
+    release.resolve()
+    await disconnecting
+    // The connector reads wagmi's storage once before it connects.
+    await config.storage!.getItem('store')
+
+    expect(getConnection(config).connector?.id).toMatchInlineSnapshot(`"mock"`)
+  })
+
   test('emits one disconnect when two calls end the restored connection', async () => {
     const tab = tabs()
     const first = tab()
@@ -6370,8 +6439,10 @@ describe('machines.disconnect', () => {
  * `tempoId` connector, which signs in through `accounts/test` with no request, and wagmi's
  * `mock` connector as another wallet, since `injected` needs a window. The configs share one
  * `Store.memory()` and one wagmi storage, as the tabs of a page share IndexedDB and `localStorage`.
+ * `plugins` follow the `dialog` plugin of each instance.
  */
-function tabs() {
+function tabs(options: { plugins?: readonly Plugin.Option[] } = {}) {
+  const { plugins = [] } = options
   const store = Store.memory()
   const local = new Map<string, string>()
   return () =>
@@ -6380,7 +6451,7 @@ function tabs() {
       connectors: [
         tempoId({
           clientId: 'https://app.example.com',
-          plugins: [Test.dialog()],
+          plugins: [Test.dialog(), ...plugins],
           store,
           url: 'http://127.0.0.1:9',
         }),
