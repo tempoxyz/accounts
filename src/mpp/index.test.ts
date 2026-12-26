@@ -6869,6 +6869,83 @@ describe('mpp', () => {
     `)
   })
 
+  test('sends the same payment credential once more to an origin of `identity.scope` whose DPoP nonce changed since its challenge, and returns the refusal of the second one', async () => {
+    // Runs a payment at an endpoint whose nonce changes after its challenge, and with `rotates`
+    // after each refusal of a credential too.
+    async function run(rotates: boolean) {
+      const { dpop, store } = await dpopSession()
+      const endpoint = server({ requiresAuth: true })
+      const credentials: (string | null)[] = []
+      const requests: string[] = []
+      let nonce = 'nonce-1'
+      const accounts = instance({
+        dpop,
+        fetch: async (input, init) => {
+          const request = new Request(input, init)
+          const credential = request.headers.get('payment-authorization')
+          const proof = request.headers.get('dpop') ?? ''
+          const sent = JSON.parse(
+            Base64.toString(proof.split('.')[1] ?? ''),
+          ) as { nonce?: string | undefined }
+          const refused = sent.nonce !== nonce
+          requests.push(
+            `${credential ? 'paid' : 'unpaid'} ${sent.nonce} ${refused ? 'refused' : 'accepted'}`,
+          )
+          if (credential) credentials.push(credential)
+          if (refused) {
+            const response = new Response(null, {
+              headers: {
+                'dpop-nonce': nonce,
+                'www-authenticate': 'DPoP error="use_dpop_nonce"',
+              },
+              status: 401,
+            })
+            if (credential && rotates) nonce = 'nonce-3'
+            return response
+          }
+          if (credential) return new Response('paid')
+          nonce = 'nonce-2'
+          return await endpoint.fetch(request)
+        },
+        identity: { scope: ['https://mpp.test'] },
+        store,
+      })
+      const response = await accounts.fetch('https://mpp.test/fortune')
+      return {
+        credentials: new Set(credentials).size,
+        requests,
+        status: response.status,
+      }
+    }
+
+    const [once, rotating] = await Promise.all([run(false), run(true)])
+
+    expect({ once, rotating }).toMatchInlineSnapshot(`
+      {
+        "once": {
+          "credentials": 1,
+          "requests": [
+            "unpaid undefined refused",
+            "unpaid nonce-1 accepted",
+            "paid nonce-1 refused",
+            "paid nonce-2 accepted",
+          ],
+          "status": 200,
+        },
+        "rotating": {
+          "credentials": 1,
+          "requests": [
+            "unpaid undefined refused",
+            "unpaid nonce-1 accepted",
+            "paid nonce-1 refused",
+            "paid nonce-2 refused",
+          ],
+          "status": 401,
+        },
+      }
+    `)
+  })
+
   test('sends a request with an x402 payment header to an origin of `identity.scope` once, at a `use_dpop_nonce` refusal, as mppx sends a paid request', async () => {
     const { dpop, store } = await dpopSession()
     const api = nonceApi()

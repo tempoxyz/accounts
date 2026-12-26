@@ -559,8 +559,8 @@ export function mpp(options: mpp.Options = {}) {
       // The DPoP nonce of each origin of `identity.scope` that refused a proof with
       // `use_dpop_nonce` (RFC 9449 §9), so each later proof to it holds the current nonce.
       const nonces = new Map<string, string>()
-      // The unpaid requests of the prover that can go again, each with the read of the access token
-      // and the ID token of its resend. mppx resends a refused request once, so the wrapper below
+      // The requests of the prover that can go again, each with the read of the access token and
+      // the ID token of its resend. mppx resends a refused request once, so the wrapper below
       // sends a DPoP request again at a `use_dpop_nonce` refusal, as `session.fetch` does, and a
       // request with the tokens of `adoption` at a refusal of them. The resend of mppx stays for a
       // refusal of the access token.
@@ -625,6 +625,7 @@ export function mpp(options: mpp.Options = {}) {
               const requestedAt = request && requested.get(request)
               if (
                 !copy ||
+                paid(copy) ||
                 !refusedToken ||
                 refusedToken !== adoption ||
                 requestedAt === undefined
@@ -1152,18 +1153,19 @@ export function mpp(options: mpp.Options = {}) {
             }
             requested.set(result, requestedAt)
             const owner = context.session.get()
-            // A paid request never goes again, since its credential can pay once only. mppx also counts
-            // an x402 header as a payment.
-            if (
-              options.resend !== false &&
-              !attempt.challenge &&
-              !paid(request) &&
-              !x402(request) &&
-              owner
-            ) {
+            // mppx sends no paid request again. The wrapper sends one with a payment credential again
+            // only at a `use_dpop_nonce` refusal (RFC 9449 §9). It carries the same credential, which
+            // pays once only, so the resend cannot pay twice. Without it, a transfer that the app
+            // already sent in `push` mode buys nothing. If the session ended since, the caller gets the
+            // refusal. An x402 payment goes out once.
+            const charged = attempt.challenge !== undefined || paid(request)
+            if (options.resend !== false && !x402(request) && owner) {
               const subject = Session.subject(owner)
               resends.set(result, async () => {
-                const accessToken = await read()
+                const accessToken = await (charged
+                  ? read().catch(() => undefined)
+                  : read())
+                if (accessToken === undefined) return undefined
                 const latest = context.session.get()
                 if (!latest || Session.subject(latest) !== subject)
                   return undefined
@@ -2062,12 +2064,12 @@ export declare namespace mpp {
      * sends no request if the store holds tokens received after the request, such as from another
      * process on the same store. If the endpoint refuses those tokens too, the tokens refresh once
      * more with a request, and the request goes again. If an endpoint refuses a DPoP
-     * proof with `use_dpop_nonce`, an unpaid request goes again once with the nonce of its
-     * `DPoP-Nonce` header. Each later DPoP request to the origin signs one proof with the nonce
-     * of its last `DPoP-Nonce` header. A paid request to an endpoint
-     * without mppx's `requiresAuth`, which takes the credential in `Authorization`, carries no
-     * identity. A payer of a fixed `session` or a named `account` sends none. Defaults to no
-     * identity.
+     * proof with `use_dpop_nonce`, the request goes again once with the nonce of its `DPoP-Nonce`
+     * header. A paid request then carries the same payment credential, which pays once only. Each
+     * later DPoP request to the origin signs one proof with the nonce of its last `DPoP-Nonce`
+     * header. A paid request to an endpoint without mppx's `requiresAuth`, which takes the
+     * credential in `Authorization`, carries no identity. A payer of a fixed `session` or a named
+     * `account` sends none. Defaults to no identity.
      *
      * @example
      * ```ts
