@@ -3913,6 +3913,39 @@ describe('machines.session', () => {
       })
   })
 
+  describe('updated', () => {
+    const first = { id: 'first', source: 'local', version: 1 } as const
+    const second = { id: 'second', source: 'local', version: 2 } as const
+    const cases = [
+      ['a sign-in', { grant: second, session: renewed, type: 'set' }, false],
+      ['a sign-out', { type: 'signOut' }, false],
+      [
+        'a token refresh',
+        { session: renewed, type: 'set', update: true },
+        true,
+      ],
+      [
+        "another tab's sign-in",
+        { grantId: 'second', session: renewed, signIn: true, type: 'adopt' },
+        false,
+      ],
+      [
+        "another tab's token refresh",
+        { grantId: 'first', session: renewed, signIn: false, type: 'adopt' },
+        true,
+      ],
+    ] as const
+
+    for (const [name, event, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const actor = createActor(machines.session).start()
+        actor.send({ grant: first, session: renewed, type: 'set' })
+        actor.send(event)
+
+        expect(machines.updated(actor.getSnapshot())).toBe(expected)
+      })
+  })
+
   describe('switches', () => {
     const cases = [
       ["another user's session", other, renewed, true],
