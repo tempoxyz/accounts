@@ -43,14 +43,8 @@ export function modules() {
   const process = Reflect.get(globalThis, 'process') as Process | undefined
   if (typeof process?.getBuiltinModule !== 'function') return undefined
   // With `nodejs_compat`, a Worker's `node:fs` keeps its files in the memory of one isolate, which
-  // other isolates never read and an eviction drops. A file there would lose each session. workerd
-  // defines `WebSocketPair` under each flag, and `navigator` only under `global_navigator`.
-  if (
-    typeof Reflect.get(globalThis, 'WebSocketPair') === 'function' ||
-    (Reflect.get(globalThis, 'navigator') as Navigator | undefined)
-      ?.userAgent === 'Cloudflare-Workers'
-  )
-    return undefined
+  // other isolates never read and an eviction drops. A file there would lose each session.
+  if (worker()) return undefined
   const loaded = {
     Fs: process.getBuiltinModule('node:fs/promises'),
     Os: process.getBuiltinModule('node:os'),
@@ -85,6 +79,18 @@ export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   if (cwd.includes('\uFFFD') && !same(cwd, '.'))
     throw new WorkingDirectoryError({ path: full })
   return `${cwd}${Path.sep}${full}`
+}
+
+/**
+ * Returns whether the runtime is a Cloudflare Worker, whose Node modules describe no machine. workerd
+ * defines `WebSocketPair` under each flag, and `navigator` only under `global_navigator`.
+ */
+export function worker() {
+  return (
+    typeof Reflect.get(globalThis, 'WebSocketPair') === 'function' ||
+    (Reflect.get(globalThis, 'navigator') as Navigator | undefined)
+      ?.userAgent === 'Cloudflare-Workers'
+  )
 }
 
 /** Thrown for a relative path under a working directory whose name is not UTF-8. */
