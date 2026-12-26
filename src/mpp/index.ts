@@ -1053,18 +1053,22 @@ export function mpp(options: mpp.Options = {}) {
        * subscription reads no balance before its dialog. With `signing.page`, Tempo ID's payment page
        * pays a charge of the instance's session that no access key pays, in a page, and an abort of
        * `signing.signal` closes it. A payer with a signal is not cached. With `signing.resend` off, the
-       * identity never resends a refused request, as for a streamed body.
+       * identity never resends a refused request, as for a streamed body. A function decides at each
+       * send, as for a session manager, and needs `signing.check`, since no name holds it.
        */
       /**
        * Returns the prover of the instance's session for `options.identity`, or `undefined` without
        * it. Each request reads the session's current tokens, and none once `ended` returns true.
-       * With `options.resend` off, the prover never resends a refused request.
+       * With `options.resend` off, the prover never resends a refused request. A function decides at
+       * each send.
        */
       function prover(
         ended: () => boolean,
-        options: { resend?: boolean | undefined } = {},
+        options: { resend?: boolean | (() => boolean) | undefined } = {},
       ) {
         if (!scope) return undefined
+        const { resend = true } = options
+        const copies = typeof resend === 'function' ? resend : () => resend
         // An abort of `signal` rejects the wait at once, also while the access token waits for its
         // refresh, as `session.fetch` does. The refresh continues for other calls. An aborted
         // signal starts no read, whose rejection no caller would handle.
@@ -1155,7 +1159,7 @@ export function mpp(options: mpp.Options = {}) {
             // A paid request never goes again, since its credential can pay once only. mppx also counts
             // an x402 header as a payment.
             if (
-              options.resend !== false &&
+              copies() &&
               !attempt.challenge &&
               !paid(request) &&
               !x402(request) &&
@@ -1234,10 +1238,15 @@ export function mpp(options: mpp.Options = {}) {
         } satisfies ReturnType<typeof TempoId.Client.prover>
         // mppx copies each request of a prover with `retry` before it sends it, so it can resend
         // it. A copy of a streamed body holds the whole upload in memory, so a request that cannot
-        // go again takes the prover without `retry`.
-        return options.resend === false
-          ? { ...identity, retry: undefined }
-          : identity
+        // go again takes the prover without `retry`. mppx reads `retry` at each send.
+        return {
+          ...identity,
+          get retry() {
+            if (!copies()) return undefined
+            return (...args: Parameters<typeof identity.retry>) =>
+              identity.retry(...args)
+          },
+        }
       }
 
       function payer(
@@ -1246,7 +1255,7 @@ export function mpp(options: mpp.Options = {}) {
           balance?: boolean | undefined
           check?: (() => void) | undefined
           page?: boolean | undefined
-          resend?: boolean | undefined
+          resend?: boolean | (() => boolean) | undefined
           signal?: AbortSignal | undefined
         } = {},
       ) {
@@ -1806,9 +1815,6 @@ export function mpp(options: mpp.Options = {}) {
             check: () => {
               if (closing.count === 0 || paying.count > 0) check()
             },
-            // A session manager sends each request through one prover, which mppx reads at each
-            // send, so the prover keeps no `retry`, and a streamed body has no copy in memory.
-            resend: false,
           }).session(answered(parameters, { paying })),
           { paying },
         )
@@ -1944,14 +1950,20 @@ export function mpp(options: mpp.Options = {}) {
         // signs one also during a `close`, so the check refuses each signature once the session
         // ends.
         const paying = { count: 0 }
+        // Whether the identity can send a refused request again. A session manager sends every
+        // request through one prover, and a copy of a streamed body holds the whole upload in
+        // memory. So the call that starts while no other is in progress decides for each call that
+        // overlaps it, and mppx reads one answer before and after each send.
+        let copies = true
+        const start = (value: boolean) => {
+          if (closing.count === 0 && paying.count === 0) copies = value
+        }
         const manager = counted(
           payer(overrides, {
             check: () => {
               if (closing.count === 0 || paying.count > 0) check()
             },
-            // A session manager sends each request through one prover, which mppx reads at each
-            // send, so the prover keeps no `retry`, and a streamed body has no copy in memory.
-            resend: false,
+            resend: () => copies,
           }).session(answered(parameters, { paying })),
           { paying },
         )
@@ -1980,6 +1992,7 @@ export function mpp(options: mpp.Options = {}) {
         return Object.create(manager, {
           close: {
             value: async (...args: Parameters<mpp.SessionManager['close']>) => {
+              start(true)
               closing.count += 1
               try {
                 return await manager.close(...args)
@@ -1990,17 +2003,29 @@ export function mpp(options: mpp.Options = {}) {
           },
           fetch: {
             value: (...args: Parameters<mpp.SessionManager['fetch']>) =>
-              funded(() => manager.fetch(...args), {
-                replayable: () => resendable(...args),
-                signal: SessionManager.signalOf(...args),
-              }).catch(rethrow),
+              funded(
+                () => {
+                  start(copyable(...args))
+                  return manager.fetch(...args)
+                },
+                {
+                  replayable: () => resendable(...args),
+                  signal: SessionManager.signalOf(...args),
+                },
+              ).catch(rethrow),
           },
           sse: {
             value: (...args: Parameters<mpp.SessionManager['sse']>) =>
-              funded(() => manager.sse(...args), {
-                replayable: () => resendable(...args),
-                signal: SessionManager.signalOf(...args),
-              }).catch(rethrow),
+              funded(
+                () => {
+                  start(copyable(...args))
+                  return manager.sse(...args)
+                },
+                {
+                  replayable: () => resendable(...args),
+                  signal: SessionManager.signalOf(...args),
+                },
+              ).catch(rethrow),
           },
           topUp: {
             value: (...args: Parameters<mpp.SessionManager['topUp']>) => {
@@ -2012,15 +2037,22 @@ export function mpp(options: mpp.Options = {}) {
                   throw new Error(
                     "Invalid top-up: the session's channel changed while the top-up waited. Call `topUp` again, which tops up the current channel.",
                   )
+                start(true)
                 return manager.topUp(...args)
               }).catch(rethrow)
             },
           },
           ws: {
             value: (...args: Parameters<mpp.SessionManager['ws']>) =>
-              funded(() => manager.ws(...args), {
-                signal: args[1]?.signal,
-              }).catch(rethrow),
+              funded(
+                () => {
+                  start(true)
+                  return manager.ws(...args)
+                },
+                {
+                  signal: args[1]?.signal,
+                },
+              ).catch(rethrow),
           },
         }) as mpp.SessionManager
       }
@@ -2064,7 +2096,8 @@ export declare namespace mpp {
      * more with a request, and the request goes again. If an endpoint refuses a DPoP
      * proof with `use_dpop_nonce`, an unpaid request goes again once with the nonce of its
      * `DPoP-Nonce` header. Each later DPoP request to the origin signs one proof with the nonce
-     * of its last `DPoP-Nonce` header. A paid request to an endpoint
+     * of its last `DPoP-Nonce` header. The requests of a session manager go again as those of
+     * `fetch` do. A request with a streamed body goes out once. A paid request to an endpoint
      * without mppx's `requiresAuth`, which takes the credential in `Authorization`, carries no
      * identity. A payer of a fixed `session` or a named `account` sends none. Defaults to no
      * identity.
