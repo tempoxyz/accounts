@@ -4,6 +4,8 @@
  * before its body.
  * @module
  */
+import * as Esbuild from 'esbuild'
+import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -991,6 +993,68 @@ describe('email', () => {
       await new Promise((resolve) => server.close(resolve))
     }
   })
+
+  test('signIn in a tab that sent a code before another tab met the refusal of the chain sends no chain, on a store without connect', async () => {
+    // The two instances stand for two tabs on the default store, which has no `connect`. A browser
+    // worker has `WorkerGlobalScope` and the `location` of its script, so the instances run as on a
+    // page.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import { email } from './plugins/email.ts'",
+          "import * as Store from './Store.ts'",
+          'globalThis.WorkerGlobalScope = class {}',
+          "globalThis.location = new URL('https://app.example/worker.js')",
+          'const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url")',
+          "const user = { email: 'user@example.com', sub: 'user_1' }",
+          'const verifies = []',
+          '// Tempo ID refuses the chain as unlisted, and signs in without it.',
+          'const fetch = async (input, init) => {',
+          '  const request = new Request(input, init)',
+          "  if (new URL(request.url).pathname !== '/v1/auth/code/verify') return Response.json({})",
+          '  const { account } = await request.json()',
+          "  verifies.push(account ? 'chain' : 'no chain')",
+          "  if (account) return Response.json({ error: 'invalid_request', field: 'account.chain', reason: 'invalid_field' }, { status: 400 })",
+          "  const claims = { ...user, aud: 'tempo-example-web', exp: Math.floor(Date.now() / 1000) + 600, iss: 'http://127.0.0.1:9' }",
+          "  const id_token = ['e30', encode(claims), 'c2ln'].join('.')",
+          '  const tokens = { access_token: crypto.randomUUID(), expires_in: 3600, id_token, refresh_token: crypto.randomUUID() }',
+          "  return Response.json({ result: { authorization: { tokens, type: 'tokens' }, type: 'authorization' }, user: { id: user.sub } })",
+          '}',
+          'const { getItem, removeItem, setItem } = Store.memory()',
+          'const store = Store.from({ getItem, removeItem, setItem })',
+          "const create = () => Accounts.create({ accessKey: false, chain: 1337, clientId: 'tempo-example-web', fetch, plugins: [email()], store, url: 'http://127.0.0.1:9' })",
+          'const [first, second] = [create(), create()]',
+          'await Promise.all([first, second].map((accounts) => accounts.email.sendCode({ email: user.email })))',
+          "await first.email.signIn({ code: '123456', email: user.email })",
+          "await second.email.signIn({ code: '123456', email: user.email })",
+          'console.log(JSON.stringify(verifies))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: Path.resolve(import.meta.dirname, '..'),
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      [
+        "chain",
+        "no chain",
+        "no chain",
+      ]
+    `)
+  }, 20_000)
 
   test('sendCode sends its request from the chunks that a page loads with the plugin, so the code request waits for no chunk of the sign-in', async () => {
     // A page's bundler splits each dynamic import into chunks, which the browser fetches at the
