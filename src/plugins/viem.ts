@@ -3980,26 +3980,35 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const live =
             started && holds(now, started, { chainId }) ? now : undefined
           const after = session ?? live ?? started
-          // The retry's own error ends the payment, such as a close of the deposit page, or a refusal
-          // or a failure of its device grant. Viem's error holds it among its causes, and its own
-          // cause can be the node's refusal, which would otherwise show the payment page.
+          // The signal that ends the client's retry: the payment's, else that of the plugin's `retry`.
+          const ending = (() => {
+            if (signal) return signal
+            const { retry } = resolve(chainId)
+            return typeof retry === 'object' ? retry.signal : undefined
+          })()
+          // The retry's own error ends the payment, such as a close of the deposit page, a refusal or a
+          // failure of its device grant, or the reason of an abort. Viem's error holds it among its
+          // causes, and its own cause can be the node's refusal, which would otherwise show the
+          // payment page. An abort that ended no retry stays out of the causes, so a transfer that the
+          // node may have taken rejects with its own error.
           const ended = (() => {
             const seen = new Set<unknown>()
-            let current = error
-            while (current instanceof Error && !seen.has(current)) {
+            let current: unknown = error
+            while (current !== undefined && !seen.has(current)) {
               if (
                 current instanceof RequestError ||
                 current instanceof RetryAccountError ||
                 current instanceof RetryClosedError ||
-                current instanceof SupersededError
+                current instanceof SupersededError ||
+                (ending && Signal.caused(ending, { error: current }))
               )
-                return current
+                return { error: current }
               seen.add(current)
-              current = current.cause
+              current = current instanceof Error ? current.cause : undefined
             }
             return undefined
           })()
-          if (ended) throw ended
+          if (ended) throw ended.error
           const resolvable =
             retry.classify(error) !== undefined ||
             retry.errorName(error) === 'CallNotAllowed'

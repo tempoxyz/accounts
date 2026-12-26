@@ -20,6 +20,25 @@ export function aborted(signal: AbortSignal): unknown {
   })
 }
 
+/**
+ * Returns whether `options.error` is what an abort of `signal` rejected with: its reason, or for
+ * React Native's `AbortSignal`, the `AbortError` that {@link aborted} returns.
+ *
+ * @example
+ * ```ts
+ * if (Signal.caused(signal, { error: error.cause })) throw error.cause
+ * ```
+ */
+export function caused(
+  signal: AbortSignal,
+  options: { error: unknown },
+): boolean {
+  const { error } = options
+  if (!signal.aborted) return false
+  if (signal.reason !== undefined) return error === signal.reason
+  return error instanceof Error && error.name === 'AbortError'
+}
+
 /** Resolves `value`, or rejects with the reason of `options.signal` once it aborts. */
 export async function abortable<value>(
   value: Promise<value>,
