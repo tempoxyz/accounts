@@ -935,6 +935,37 @@ export declare namespace cover {
 }
 
 /**
+ * Returns what a call that spends `spend` takes of the limit of a new access key that it shares with
+ * other calls: the spend, and the fee allowance if the limit pays the fee too. Returns `undefined`
+ * for a call whose fee another token pays, or before `options.charged` is known. The limit of that
+ * other token can hold the fee of one call and not of several, so such a call shares no access key.
+ *
+ * @example
+ * ```ts
+ * const share = Retry.share(spend, { charged: true, feeToken: undefined, sponsored: false })
+ * // { amount: spend.amount + Retry.fees, token: spend.token }
+ * ```
+ */
+export function share(spend: Spend, options: share.Options): Spend | undefined {
+  const { charged, feeToken, sponsored } = options
+  if (sponsored) return spend
+  if (feeToken ? !Address.isEqual(feeToken, spend.token) : !charged)
+    return undefined
+  return { amount: spend.amount + fees, token: spend.token }
+}
+
+export declare namespace share {
+  type Options = {
+    /** Whether the token of the spend pays the account's fees. Absent before its read settles. */
+    charged: boolean | undefined
+    /** The fee token that the call or its client names. Absent, `charged` decides. */
+    feeToken: `0x${string}` | undefined
+    /** Whether a relay or a fee payer pays the fee. */
+    sponsored: boolean
+  }
+}
+
+/**
  * Returns the address of the fee token that the transaction request of `parameters` picks:
  * `parameters.feeToken`, else `parameters.chain?.feeToken` when `parameters.chain` is passed
  * (which overrides the client's chain in Viem), else `options.fallback`. Returns `undefined` when

@@ -894,6 +894,45 @@ describe('cover', () => {
   })
 })
 
+describe('share', () => {
+  const spend = { amount: 2_000_000n, token: pathUsd } as const
+
+  test.each([
+    {
+      name: "adds the fee allowance for a call whose fee the spend's token pays, by name",
+      options: { charged: undefined, feeToken: pathUsd, sponsored: false },
+      share: { amount: 2_100_000n, token: pathUsd },
+    },
+    {
+      name: "adds the fee allowance for a call whose fee the spend's token pays, by the account's fee token",
+      options: { charged: true, feeToken: undefined, sponsored: false },
+      share: { amount: 2_100_000n, token: pathUsd },
+    },
+    {
+      name: 'adds no fee for a sponsored call',
+      options: { charged: undefined, feeToken: otherToken, sponsored: true },
+      share: { amount: 2_000_000n, token: pathUsd },
+    },
+    {
+      name: 'shares no access key with a call whose fee another named token pays',
+      options: { charged: true, feeToken: otherToken, sponsored: false },
+      share: undefined,
+    },
+    {
+      name: "shares no access key with a call whose fee the account's other fee token pays",
+      options: { charged: false, feeToken: undefined, sponsored: false },
+      share: undefined,
+    },
+    {
+      name: 'shares no access key before the read of the fee token settles',
+      options: { charged: undefined, feeToken: undefined, sponsored: false },
+      share: undefined,
+    },
+  ] as const)('$name', ({ options, share }) => {
+    expect(Retry.share(spend, options)).toEqual(share)
+  })
+})
+
 describe('rest', () => {
   const limits = [
     { limit: '0x2dc6c0', token: pathUsd },

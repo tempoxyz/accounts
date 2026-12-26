@@ -585,7 +585,7 @@ A payment of <SourceLink name="pay" path="src/Accounts.ts">`accounts.pay`</Sourc
 | Spent limit | A new access key with a higher limit of the token                                          |
 | Low balance | A new access key with the same limits, and a deposit on Tempo ID's page after the approval |
 
-If several transfers of one token wait for a higher limit, the next grant covers all of them, so the user approves one code for them.
+If several transfers of one token wait for a higher limit, the next grant covers all of them, so the user approves one code for them. A transfer whose fee another token pays requests its own code.
 
 After a deposit grant, the transfer waits up to 10 minutes for the deposit. If the user denies the code, or no deposit arrives, the transfer rejects with <SourceLink name="RetryClosedError" path="src/plugins/viem.ts">`Plugins.viem.RetryClosedError`</SourceLink>. If the session holds another user or Tempo Account after the approval, the transfer rejects with <SourceLink name="RetryAccountError" path="src/plugins/viem.ts">`Plugins.viem.RetryAccountError`</SourceLink>.
 

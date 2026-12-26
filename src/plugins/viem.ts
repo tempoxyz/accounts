@@ -2988,7 +2988,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               }
             : undefined
         if (failure.kind === 'limit')
-          waiting.set(options.call, { address, chainId, spend: holdSpend })
+          waiting.set(options.call, {
+            address,
+            chainId,
+            spend: () =>
+              named
+                ? Retry.share(named, { charged, feeToken, sponsored })
+                : undefined,
+          })
         // Holds the call's send with the session's access key, once the checks of that access key
         // before it settled, and returns the end of the hold. With `checks`, a named spend of a
         // refused limit waits for the sends that hold the access key, such as that of the call that
@@ -4846,7 +4853,7 @@ type Waiting = {
   address: `0x${string}`
   /** The chain of the call. */
   chainId: number
-  /** Returns what the call spends of its limit, with its fee, or `undefined` for an unknown spend. */
+  /** Returns what the call spends of a shared limit, as `Retry.share` returns it. */
   spend: () => Retry.Spend | undefined
 }
 
