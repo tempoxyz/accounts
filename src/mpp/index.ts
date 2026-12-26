@@ -2380,7 +2380,8 @@ export declare namespace mpp {
      *   request waits for its 402 challenge. For a charge that the chain refuses, since it holds the access key revoked, with the chain's refusal as
      *   `cause`, after a retry of the `accessKey` kind, if one runs. If no such retry, payment page,
      *   or dialog pays it, a later charge of the same access key throws it at its challenge, before
-     *   the access key signs or any read of the chain. In a browser,
+     *   the access key signs or any read of the chain. For a charge outside the signed limits, once
+     *   the read of the chain's limits finds the access key revoked, without a `cause`. In a browser,
      *   Tempo ID's payment page pays a charge of such an instance's session, if one transfer in
      *   `push` mode pays the charge. The error is then thrown only once a challenge needs an access
      *   key.
@@ -2964,8 +2965,11 @@ declare namespace maxDepositOf {
  * chain in one round confirms it. The chain registers an access key that it does not hold yet with
  * the signed limits. For an access key that it holds, its remaining limit decides, since
  * `updateLimit` can raise it. A limit of `options.fee` pays only network fees, so it covers no
- * charge, unless the chain holds more than the signed limit. A failed read, or a revoked access
- * key, throws nothing, so the charge reports the chain's own refusal.
+ * charge, unless the chain holds more than the signed limit. A failed read throws nothing, so the
+ * charge reports the chain's own refusal.
+ *
+ * @throws {Accounts.AccessKeyRequiredError} For an access key that the chain holds revoked, of which
+ *   no limit covers a charge.
  */
 async function assertLimit(options: {
   account: Account.AccessKeyAccount
@@ -2996,11 +3000,13 @@ async function assertLimit(options: {
   if (!read) return
   const [metadata, { remaining }] = read
 
+  // The chain clears the address of an access key that it holds revoked.
+  if (metadata.isRevoked) throw new Accounts.AccessKeyRequiredError()
   const held = Address.isEqual(metadata.address, account.accessKeyAddress)
   // No scope calls the token of a limit that pays only fees, so what is left of the signed limit
   // sends nothing. More than the signed limit is a limit that the chain raised.
   const sends = fee === undefined || remaining > fee
-  if (held && (metadata.isRevoked || (sends && amount <= remaining))) return
+  if (held && sends && amount <= remaining) return
   // The chain holds no limit of a token that the signed limits do not name, unless `updateLimit`
   // raised one. It reads 0 both for no limit and for a raised limit that is spent, so the error
   // names no limit for either. Its message states only that no limit spends the token, which also
@@ -3233,7 +3239,10 @@ function create(options: {
           })
         } catch (error) {
           // The access key cannot pay the charge, so the payment page pays it from the account.
-          if (!(error instanceof LimitError) || !remote) throw error
+          const uncovered =
+            error instanceof LimitError ||
+            error instanceof Accounts.AccessKeyRequiredError
+          if (!uncovered || !remote) throw error
           return await remote()
         }
     }

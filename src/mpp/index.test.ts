@@ -292,6 +292,73 @@ describe('mpp', () => {
     `)
   })
 
+  test("rejects a charge above the access key's whole limit with Accounts.AccessKeyRequiredError once the chain holds the access key revoked", async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const reads: string[] = []
+    // The chain's keychain clears each field of a revoked access key but `isRevoked`.
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string; params?: unknown }) {
+          if (request.method !== 'eth_call')
+            throw new Error(`The node does not answer ${request.method}.`)
+          const [call] = request.params as [{ data: Hex.Hex }]
+          const { functionName } = decodeFunctionData({
+            abi: Abis.accountKeychain,
+            data: call.data,
+          })
+          reads.push(functionName)
+          if (functionName === 'getKey')
+            return encodeFunctionResult({
+              abi: Abis.accountKeychain,
+              functionName,
+              result: {
+                enforceLimits: false,
+                expiry: 0n,
+                isRevoked: true,
+                keyId: zeroAddress,
+                signatureType: 0,
+              },
+            })
+          return encodeFunctionResult({
+            abi: Abis.accountKeychain,
+            functionName: 'getRemainingLimitWithPeriod',
+            result: [0n, 0n],
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const endpoint = server({ amount: '1' })
+
+    const error = await instance({ fetch: endpoint.fetch, transport })
+      .mpp({
+        session: session({
+          expiry: 3600,
+          limits: [{ limit: 500_000n, token }],
+        }),
+      })
+      .fetch('http://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect({
+      credentials: endpoint.credentials,
+      error: (error as Error).name,
+      reads,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": "Accounts.AccessKeyRequiredError",
+        "reads": [
+          "getKey",
+          "getRemainingLimitWithPeriod",
+        ],
+      }
+    `)
+  })
+
   test.each(['fixed', 'instance'] as const)(
     'refuses a request of a session manager of the %s session with Accounts.AccessKeyRequiredError once the chain holds its access key revoked',
     async (kind) => {
