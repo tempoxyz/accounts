@@ -5,6 +5,7 @@
  */
 import * as Accounts from '../Accounts.js'
 import type * as EmailActions from '../actions/email.js'
+import * as Api from '../internal/Api.js'
 import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as EmailCode from '../internal/EmailCode.js'
@@ -110,15 +111,23 @@ export function email(options: email.Options = {}) {
       // instance that read the stored refusals before it sends no refused chain either. The
       // returned function holds the listener while the instance lives.
       const post = store?.connect?.(unlistedKey(config), hold)
+      // A page's store without `connect`, such as IndexedDB, delivers no refusal of another tab, so
+      // each sign-in there reads the stored refusals again.
+      const rereads = !!store && !post && Api.page() !== undefined
       // The read of the stored refusals, shared by every sign-in. A failed read clears it, so the
-      // next sign-in reads again.
+      // next sign-in reads again, as does each read where `rereads` holds.
       let loadingUnlisted: Promise<void> | undefined
       function loadUnlisted() {
         loadingUnlisted ??= (async () => {
           hold(await store?.getItem(unlistedKey(config)))
-        })().catch(() => {
-          loadingUnlisted = undefined
-        })
+        })().then(
+          () => {
+            if (rereads) loadingUnlisted = undefined
+          },
+          () => {
+            loadingUnlisted = undefined
+          },
+        )
         return loadingUnlisted
       }
 
@@ -187,7 +196,8 @@ export function email(options: email.Options = {}) {
           // so the form can accept the code as soon as the request succeeds.
           void import('../actions/email.js').catch(() => undefined)
           void context.chain.load().catch(() => undefined)
-          void loadUnlisted()
+          // Where each sign-in reads the refusals itself, a read here serves none.
+          if (!rereads) void loadUnlisted()
           return sent
         },
         /**
@@ -198,7 +208,9 @@ export function email(options: email.Options = {}) {
          *
          * After Tempo ID refuses the chain, a sign-in on it sends no chain for 10 minutes, also on
          * another instance on the same `store`. An instance that read the store before hears the
-         * refusal through the store's `connect`, such as that of `Store.memory`.
+         * refusal through the store's `connect`, such as that of `Store.memory`. On a page, each
+         * sign-in on a store without `connect`, such as the default store, reads the refusals again,
+         * so it skips a chain that Tempo ID refused in another tab.
          *
          * A new user of an app whose first account is a passkey holds no account to sign the access
          * key. On the page of an app with `tempo-id:sign`, Tempo ID then returns the passkey
@@ -365,7 +377,8 @@ export function email(options: email.Options = {}) {
           )
           const loading = reading.then(() => undefined)
           const change = context.session.change({ loading })
-          // The stored refusals load once, beside the chain's first read.
+          // The stored refusals load beside the chain's first read. Where `rereads` holds, each
+          // sign-in reads them, else only the first one does.
           const [read] = await Promise.all([reading, loadUnlisted()])
           // The sign-in sent nothing, so the error ends no session, whatever it is.
           if (
