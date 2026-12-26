@@ -278,9 +278,9 @@ export class RequestError extends Error {
    */
   readonly claim: Claim.Pending | undefined
   /**
-   * The OAuth error code, such as `invalid_authorization_details`, or `server_error` for a refusal
-   * without one, such as a gateway's error page, or for a success response without a JSON body. A redirect in place of a response
-   * has `redirect_refused`, and a retry meets the same redirect.
+   * The OAuth error code, such as `invalid_authorization_details`. A refusal without one, such as a
+   * gateway's error, has `server_error`, and so does a success response without a JSON body. A
+   * redirect in place of a response has `redirect_refused`, and a retry meets the same redirect.
    */
   readonly code: string
   /** The request field at fault, as a dotted path, such as `key_authorization.limits.0.limit`. */

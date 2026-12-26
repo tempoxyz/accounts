@@ -209,8 +209,8 @@ export type ErrorBody = {
 
 /**
  * Returns a {@link RequestError} for an OAuth error response, or a refusal without a body. A gateway
- * in front of Tempo ID can answer with an object in `error`, such as `{ code, message }`, which is no
- * OAuth error, so the refusal has `server_error` and names the status.
+ * in front of Tempo ID can answer with an object in `error`, such as `{ code, message }`. That is no
+ * OAuth error code, so the refusal has `server_error`, and its message names the status.
  */
 export function error(body: Partial<ErrorBody>, options: { status: number }) {
   const code = typeof body.error === 'string' ? body.error : undefined
