@@ -5489,6 +5489,71 @@ describe('mpp', () => {
     `)
   })
 
+  test('sends a request of a session manager once more to an origin of `identity.scope` that refuses its DPoP nonce, and a streamed body once, also while a stream of the manager reads', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    const events = new TransformStream<Uint8Array, Uint8Array>()
+    const accounts = instance({
+      dpop,
+      // The API names no nonce of the next proof on a success, so it refuses each request once.
+      fetch: async (input, init) => {
+        const request = new Request(input, init)
+        if (new URL(request.url).pathname === '/events')
+          return new Response(events.readable, {
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        const response = await api.fetch(request)
+        if (response.ok) response.headers.delete('dpop-nonce')
+        return response
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+    const manager = accounts.mpp.session()
+    const send = async (body: BodyInit) => {
+      // Node needs `duplex` for a stream, which the DOM's type does not name.
+      const init = { body, duplex: 'half', method: 'POST' }
+      const url = 'https://api.example.com/notes'
+      return (await manager.fetch(url, init)).status
+    }
+
+    const text = await send('text')
+    const streamed = await send(new Blob(['streamed']).stream())
+    const stream = await manager.sse('https://api.example.com/events')
+    const read = stream[Symbol.asyncIterator]().next()
+    // Each direct request changes the nonce of the API, so it refuses the next one of the manager.
+    await api.fetch('https://api.example.com/notes')
+    const overlapping = await send(new Blob(['overlapping']).stream())
+    await events.writable.close()
+    await read
+    await api.fetch('https://api.example.com/notes')
+    const last = await send('last')
+
+    expect({
+      requests: api.requests.map((request) => request.body),
+      statuses: { last, overlapping, streamed, text },
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "text",
+          "text",
+          "streamed",
+          "",
+          "overlapping",
+          "",
+          "last",
+          "last",
+        ],
+        "statuses": {
+          "last": 200,
+          "overlapping": 401,
+          "streamed": 401,
+          "text": 200,
+        },
+      }
+    `)
+  })
+
   test('signs once per request after the API supplies a DPoP nonce', async () => {
     const { dpop, store } = await dpopSession()
     const api = nonceApi()
@@ -5524,11 +5589,11 @@ describe('mpp', () => {
     `)
   })
 
-  test('refreshes the access token and sends the current nonce from `fetch` to an origin of `identity.scope` that refuses the DPoP nonce and the access token in either order, as `session.fetch` does', async () => {
+  test('refreshes the access token and sends the current nonce from `fetch` and from a session manager to an origin of `identity.scope` that refuses the DPoP nonce and the access token in either order, as `session.fetch` does', async () => {
     const dpop = await Dpop.create()
     // Runs a request against Tempo ID's token endpoint and an API that refuses the first access
     // token and each proof without the nonce `nonce-1`, with the check of the nonce first or not.
-    async function run(nonceFirst: boolean) {
+    async function run(options: { manager: boolean; nonceFirst: boolean }) {
       const requests: string[] = []
       let origin = ''
       // The token of each version binds the instance's DPoP key, and names Tempo ID's origin.
@@ -5585,7 +5650,7 @@ describe('mpp', () => {
           () => nonce !== 'nonce-1' && refuse('use_dpop_nonce'),
           () => version === 1 && refuse('invalid_token'),
         ]
-        if (!nonceFirst) checks.reverse()
+        if (!options.nonceFirst) checks.reverse()
         if (checks.some((check) => check())) return
         response.end('notes')
       })
@@ -5621,14 +5686,44 @@ describe('mpp', () => {
         store,
         url: origin,
       })
-      const response = await accounts.mpp().fetch(`${origin}/notes`)
+      const payer = options.manager ? accounts.mpp.session() : accounts.mpp()
+      const response = await payer.fetch(`${origin}/notes`)
       return { requests, status: response.status }
     }
 
-    const [nonceFirst, tokenFirst] = await Promise.all([run(true), run(false)])
+    const [nonceFirst, tokenFirst, manager_nonceFirst, manager_tokenFirst] =
+      await Promise.all([
+        run({ manager: false, nonceFirst: true }),
+        run({ manager: false, nonceFirst: false }),
+        run({ manager: true, nonceFirst: true }),
+        run({ manager: true, nonceFirst: false }),
+      ])
 
-    expect({ nonceFirst, tokenFirst }).toMatchInlineSnapshot(`
+    expect({
+      manager_nonceFirst,
+      manager_tokenFirst,
+      nonceFirst,
+      tokenFirst,
+    }).toMatchInlineSnapshot(`
       {
+        "manager_nonceFirst": {
+          "requests": [
+            "GET /notes token 1 nonce undefined",
+            "GET /notes token 1 nonce nonce-1",
+            "POST /oauth2/token",
+            "GET /notes token 2 nonce nonce-1",
+          ],
+          "status": 200,
+        },
+        "manager_tokenFirst": {
+          "requests": [
+            "GET /notes token 1 nonce undefined",
+            "POST /oauth2/token",
+            "GET /notes token 2 nonce undefined",
+            "GET /notes token 2 nonce nonce-1",
+          ],
+          "status": 200,
+        },
         "nonceFirst": {
           "requests": [
             "GET /notes token 1 nonce undefined",
