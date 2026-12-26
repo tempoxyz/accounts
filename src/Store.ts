@@ -17,10 +17,8 @@ export type Store = {
    * the function that posts a message to them. Each listener receives each message in a later
    * microtask. The store holds no listener of an instance that the app dropped. An instance's
    * session posts each saved change through it, so another instance's sign-out empties its session
-   * at once. The `viem` plugin posts the registration of each access key through it, so another
-   * instance's next transaction attaches no key authorization. On a page or in a browser worker,
-   * the instance posts the session's change to its other tabs and workers through a
-   * `BroadcastChannel` too.
+   * at once. On a page or in a browser worker, the instance posts the change to its other tabs and
+   * workers through a `BroadcastChannel` too.
    * `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` of `accounts/cloudflare`, the store of `accounts/expo`, and the default store of a `cli:` client ID set it. Absent, an instance outside a page or a browser worker reads another's sign-out only from
    * the store. Without `WeakRef`, `Store.memory` omits it.
    */

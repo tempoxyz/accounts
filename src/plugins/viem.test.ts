@@ -41,7 +41,6 @@ import {
 import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
 import * as AccessKey from '../internal/AccessKey.js'
-import * as DeviceStore from '../internal/DeviceStore.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as TempoAccount from '../internal/TempoAccount.js'
 import * as ViemSettings from '../internal/ViemSettings.js'
@@ -292,24 +291,13 @@ describe('viem', () => {
     `)
   })
 
-  test("fills the first transaction of a second instance on the device's secure store without the authorization once another instance registered the access key", async () => {
+  test('fills the first transaction of a second instance without the authorization once another instance on the store registered the access key', async () => {
     const owner = Secp256k1.randomPrivateKey()
     const log: string[] = []
-    const secureStore = deviceStorage()
-    // Each instance creates its own store, as two `expo` presets of one app do.
-    const a = sharedInstance({
-      log,
-      name: 'a',
-      owner,
-      store: DeviceStore.create(secureStore),
-    })
+    const store = Store.memory()
+    const a = sharedInstance({ log, name: 'a', owner, store })
     await a.dialog.signIn()
-    const b = sharedInstance({
-      log,
-      name: 'b',
-      owner,
-      store: DeviceStore.create(secureStore),
-    })
+    const b = sharedInstance({ log, name: 'b', owner, store })
     // The second instance reads the store before the chain registers the access key.
     await b.session.get()
 
@@ -5851,22 +5839,6 @@ const transaction = {
   calls: [{ data: '0x', to: '0x00000000000000000000000000000000000000aa' }],
   feeToken: '0x20c0000000000000000000000000000000000001',
 } as const
-
-/** Returns the functions of a device's secure store that the store of `expo` calls, in memory. */
-function deviceStorage(): DeviceStore.create.SecureStore {
-  const values = new Map<string, string>()
-  return {
-    deleteItemAsync(key) {
-      values.delete(key)
-      return Promise.resolve()
-    },
-    getItemAsync: (key) => Promise.resolve(values.get(key) ?? null),
-    setItemAsync(key, value) {
-      values.set(key, value)
-      return Promise.resolve()
-    },
-  }
-}
 
 /**
  * Returns an instance of one process on `store`, or on the `Store.file` at `path`, with its own
