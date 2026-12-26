@@ -3,7 +3,7 @@
  * @module
  */
 import { Authentication, type Types } from 'ox/webauthn'
-import { type Config, RequestError } from '../Accounts.js'
+import { type Config, RequestError, SupersededError } from '../Accounts.js'
 import type { Authorization } from '../internal/Authorization.js'
 import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
@@ -58,7 +58,7 @@ export async function signIn<
   auth: Config,
   options: signIn.Options<accessKey>,
 ): Promise<signIn.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>> {
-  const { createFn, email, getFn, link } = options
+  const { createFn, email, getFn, link, superseded } = options
   EmailCode.firstParty(auth)
   // A code without 6 digits throws before any request, or the prompt of `link`'s passkey.
   const code = Code.from(options.code)
@@ -67,6 +67,10 @@ export async function signIn<
   // links nothing for the next person, who cannot sign with it. Its options carry the authorization
   // request, so the same assertion signs the access key.
   const prepared = await Headless.prepare(auth, options)
+  // A superseded sign-in keeps none of its result, so no prompt or request follows the change.
+  const proceed = () => {
+    if (superseded?.()) throw new SupersededError()
+  }
   // A request without a response may have spent the code.
   const offline = Api.answered(auth, {
     message:
@@ -84,6 +88,7 @@ export async function signIn<
         },
       }),
     )
+    proceed()
     const deserialized = Authentication.deserializeOptions(requested.options)
     return Authentication.serializeResponse(
       await Authentication.sign(
@@ -115,13 +120,16 @@ export async function signIn<
     user: { id: string }
   }
   const send = async (withChain: boolean) => {
+    // The sign-in carries the authorization, whose code Tempo ID redeems in the same request.
+    const headers = await Headless.redemption(auth)
+    // The code stays valid for a sign-in that a change superseded before the request.
+    proceed()
     // Tempo ID issues the tokens during the request, so their lifetime counts from its start.
     const sentAt = Date.now()
     // The sign-in authorizes in the same request, after the code signed the user in. `accessKey`
     // decides both the type and the runtime value of the result.
     const response = await Api.post(offline, '/v1/auth/code/verify', {
-      // The sign-in carries the authorization, whose code Tempo ID redeems in the same request.
-      headers: await Headless.redemption(auth),
+      headers,
       json: {
         code,
         email,
@@ -207,6 +215,7 @@ export async function signIn<
   if (creation && prepared.accessKey && options.accessKey) {
     // Only a new user registers here, so the email plugin's bundle loads the passkey actions on demand.
     const { register } = await import('./passkey.js')
+    proceed()
     const registered = await register(auth, {
       accessKey: { ...options.accessKey, account: prepared.accessKey.signer },
       challenge: options.challenge,
@@ -216,13 +225,15 @@ export async function signIn<
       registration: RegistrationOptions.bind(
         RegistrationOptions.from(creation, { requestedAt }),
       ),
-    }).catch((error: unknown) =>
+      superseded,
+    }).catch((error: unknown) => {
+      if (error instanceof SupersededError) throw error
       // A dismissed or failed ceremony leaves the new user signed in without an account.
-      Api.signedIn(error, {
+      return Api.signedIn(error, {
         message:
           'Passkey account registration failed after the sign-in, such as a dismissed prompt. The user is signed in without an account, so register a passkey with `accessKey`, which needs no new code.',
-      }),
-    )
+      })
+    })
     const { authorization } = registered
     // The registration's tokens become the session, so they must be the code's user's.
     // A mismatch revokes the registration's refresh token, which no session holds, as
@@ -262,6 +273,7 @@ export async function signIn<
     lifetime: prepared.lifetime,
     request: options,
     sentAt,
+    superseded,
   })
   // A response without the accounts, as where `GET /v1/account` refuses them, leaves `account` out.
   // The page then reads them with `Actions.account.get`, whose refusal does not discard the
@@ -373,6 +385,12 @@ export declare namespace signIn {
      * sign-in, which `Actions.passkey.register` takes. Defaults to `false`.
      */
     registration?: boolean | undefined
+    /**
+     * Returns whether a later change, such as a sign-out, superseded the sign-in. If it returns
+     * `true`, the call throws `Accounts.SupersededError` before its next prompt or request. A code
+     * that no request sent stays valid. Absent, nothing supersedes the sign-in.
+     */
+    superseded?: Headless.complete.Options['superseded']
   }
 
   /**

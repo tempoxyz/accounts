@@ -332,7 +332,8 @@ export function email(options: email.Options = {}) {
          * @throws {Authentication.SignFailedError} From `ox/webauthn`, when that ceremony fails
          *   otherwise. The code stays valid.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
-         *   this sign-in was pending.
+         *   this sign-in was pending. The call then shows no further passkey prompt, and creates no
+         *   passkey. If it sent no request with the code, the code stays valid.
          * @throws {Error} Without client authentication, with the store's error, when the store's
          *   read fails. The call throws before any request, since the session's save would fail
          *   too, so the code stays valid. A stored chain selection that throws
@@ -418,6 +419,7 @@ export function email(options: email.Options = {}) {
               link,
               organization: parameters.organization,
               registration: parameters.registration,
+              superseded: change.overtaken,
             }
             const EmailActions = await import('../actions/email.js')
             const result = await EmailActions.signIn(config, request)
