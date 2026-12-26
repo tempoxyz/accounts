@@ -21,6 +21,7 @@ import { Mppx, Store as MppxStore, tempo } from 'mppx/server'
 import { Address, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import { createClient, http, parseUnits } from 'viem'
+import { Account, Actions } from 'viem/tempo'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -592,6 +593,44 @@ test.describe('mpp', () => {
           `mpp.LimitError: The charge of 0.6 exceeds the access key's limit of <left> left for token ${pathUsd}. Sign in with an access key whose limit covers the charge.`,
         ])
         await capture('rejected with LimitError')
+      })
+    })
+
+    test('rejects a charge above the limit with AccessKeyRequiredError once the owner revokes the access key', async ({
+      capture,
+      page,
+    }) => {
+      const owner = generatePrivateKey()
+      const address = privateKeyToAddress(owner)
+      await Chain.fund({ address })
+      const session = backendSession({ limit: parseUnits('0.5', 6), owner })
+      const payer = backendPayer({ session })
+
+      await test.step('pays a charge of 0.1, whose transaction registers the access key', async () => {
+        const response = await payer.fetch('https://merchant.test/0.1')
+        await show(page, [String(response.status)])
+
+        expect(response.status).toBe(200)
+        await capture('paid 0.1')
+      })
+
+      await test.step('rejects a charge of 1 with AccessKeyRequiredError after the revocation', async () => {
+        await Actions.accessKey.revokeSync(
+          createClient({
+            account: Account.fromSecp256k1(owner),
+            chain: Chain.chain,
+            transport: http(Chain.rpcUrl),
+          }),
+          { accessKey: session.accessKey!.keyAuthorization.keyId! },
+        )
+        const outcome = await payer.fetch('https://merchant.test/1').then(
+          (response) => String(response.status),
+          (error: Error) => error.name,
+        )
+        await show(page, [outcome])
+
+        expect(outcome).toBe('Accounts.AccessKeyRequiredError')
+        await capture('rejected with AccessKeyRequiredError')
       })
     })
 
