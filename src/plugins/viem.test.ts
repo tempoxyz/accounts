@@ -2266,6 +2266,66 @@ describe('viem', () => {
     `)
   })
 
+  test("sends each fill to the relay once, with the access token, when the instance's `fetch` rejects with an `Error` offline, as Expo's does", async () => {
+    // Viem sends a failed fill 4 times. A `fetch` of a browser or Node rejects with a `TypeError`,
+    // and Expo's with an `Error`.
+    const offline = async (error: Error) => {
+      const authorizations: (string | null)[] = []
+      const accounts = relayInstance({
+        fetch: (_, init) => {
+          authorizations.push(new Headers(init?.headers).get('authorization'))
+          return Promise.reject(error)
+        },
+        store: await sessionStore(),
+      })
+      await accounts.session.get()
+      await fill(accounts).catch(() => undefined)
+      return authorizations
+    }
+
+    const [expo, browser] = await Promise.all([
+      offline(new Error('fetch failed: The connection appears to be offline.')),
+      offline(new TypeError('Failed to fetch')),
+    ])
+
+    expect({ browser, expo }).toMatchInlineSnapshot(`
+      {
+        "browser": [
+          "Bearer access-token",
+          "Bearer access-token",
+          "Bearer access-token",
+          "Bearer access-token",
+        ],
+        "expo": [
+          "Bearer access-token",
+          "Bearer access-token",
+          "Bearer access-token",
+          "Bearer access-token",
+        ],
+      }
+    `)
+  })
+
+  test('sends a fill to the relay without a token after a store that fails the read of the session', async () => {
+    const route = relayRoute()
+    const store = await sessionStore()
+    const accounts = relayInstance({
+      fetch: route.fetch,
+      store: {
+        ...store,
+        getItem: () => Promise.reject(new Error('The device is locked.')),
+      },
+    })
+
+    await fill(accounts)
+
+    expect(route.authorizations).toMatchInlineSnapshot(`
+      [
+        null,
+      ]
+    `)
+  })
+
   test("sends no fill through the relay's `fetch` for a `relay` object without a URL, such as from an unset variable", async () => {
     const route = relayRoute()
     const store = await sessionStore()
