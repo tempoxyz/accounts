@@ -728,7 +728,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (departed.has(name)) return
         // A live instance on the store reads the mark only at its start, so it hears it here. One
         // that heard the registration from another instance posts it no more.
-        if (!registrations.has(name)) listen(name)?.({ expiresAt })
+        // The transaction landed already, so a post that throws, such as a custom store's, never
+        // rejects it.
+        if (!registrations.has(name))
+          try {
+            listen(name)?.({ expiresAt })
+          } catch {}
         remember(name)
         if (registeredHere.size >= registeredLimit)
           registeredHere.delete(registeredHere.values().next().value!)
@@ -817,8 +822,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const held = store()
         if (!held) return
         const name = markName(accessKey)
-        // The instance listens before it reads, so it misses no registration between the two.
-        listen(name)
+        // The instance listens before it reads, so it misses no registration between the two. A
+        // store whose `connect` throws still holds the mark.
+        try {
+          listen(name)
+        } catch {}
         if (registrations.has(name) || reads_mark.has(name)) return
         // A failed read changes nothing. A fill of the access key waits for the read in progress, since
         // a fill that attaches a registered access key's authorization is refused and sent again.

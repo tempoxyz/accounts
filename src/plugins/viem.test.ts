@@ -318,6 +318,45 @@ describe('viem', () => {
     `)
   })
 
+  test('resolves a landed transaction, and marks its registration, on a store whose post of the registration throws', async () => {
+    const log: string[] = []
+    const store = Store.memory()
+    const accounts = sharedInstance({
+      log,
+      name: 'a',
+      owner: Secp256k1.randomPrivateKey(),
+      store: Store.from({
+        ...store,
+        connect: (key, listener) =>
+          key.startsWith('tempo-id:registered:')
+            ? () => {
+                throw new Error('The channel closed.')
+              }
+            : store.connect!(key, listener),
+      }),
+    })
+    await accounts.dialog.signIn()
+
+    const { status } = await accounts.viem.sendTransactionSync(transaction)
+    await accounts.viem.sendTransactionSync(transaction)
+
+    expect({ log, status }).toMatchInlineSnapshot(`
+      {
+        "log": [
+          "a:lock",
+          "a:locked",
+          "a:fill:authorization",
+          "a:send",
+          "a:receipt",
+          "a:fill:none",
+          "a:send",
+          "a:receipt",
+        ],
+        "status": "success",
+      }
+    `)
+  })
+
   test("attaches a new access key's authorization in a second instance after another instance registered the earlier access key", async () => {
     const owner = Secp256k1.randomPrivateKey()
     const log: string[] = []
