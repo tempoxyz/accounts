@@ -2698,13 +2698,57 @@ describe('mpp', () => {
             "fill",
             "send",
             "paid call",
-            "receipt",
             "getRemainingLimitWithPeriod",
           ],
         }
       `)
     },
   )
+
+  test("rejects a charge of `fetch` in `push` mode that reverts once a concurrent charge spent the access key's limit with mpp.LimitError", async () => {
+    const { error, requests } = await collision({
+      failure: 'response',
+      mode: 'push',
+    })
+
+    expect({
+      amount: (error as LimitError).amount,
+      limit: (error as LimitError).limit,
+      name: (error as Error).name,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "amount": "3",
+        "limit": "2",
+        "name": "mpp.LimitError",
+        "requests": [
+          "fill",
+          "send",
+          "paid call",
+          "getRemainingLimitWithPeriod",
+        ],
+      }
+    `)
+  })
+
+  test("returns the endpoint's failure of a charge of `fetch` in `push` mode that reverts within the limit, once a later charge spent the limit", async () => {
+    const { error } = await collision({
+      failure: 'response',
+      later: true,
+      mode: 'push',
+    })
+
+    expect((error as Response).status).toMatchInlineSnapshot(`500`)
+  })
+
+  test("rejects a charge of `fetch` with the reason of the request's signal once it aborts during the receipt read of a failed charge", async () => {
+    const { error } = await collision({
+      controller: new AbortController(),
+      failure: 'response',
+    })
+
+    expect(error).toMatchInlineSnapshot(`[Error: The user left the page.]`)
+  })
 
   test('keeps the failure of an MCP tool call whose charge reverts within the limit, once a later charge spent the limit', async () => {
     const { error } = await collision({ failure: 'error', later: true })
@@ -8119,12 +8163,16 @@ function offer(chainId?: number) {
 /**
  * Returns the outcome of an MCP tool call whose charge of 3 lands in block 1 and reverts, beside a
  * concurrent charge of 3 of the access key's limit of 5, and the requests of the node and the tool.
+ * With the failure `response`, one `fetch` of an endpoint replaces the tool call.
  */
 async function collision(options: {
   /** Aborts at the receipt read, which the node then never answers. */
   controller?: AbortController | undefined
-  /** How the tool answers the paid call. A `charge` is an expired second one. */
-  failure: 'charge' | 'error' | 'result'
+  /**
+   * How the tool answers the paid call. A `charge` is an expired second one, and a `response` is
+   * the status 500 of an endpoint.
+   */
+  failure: 'charge' | 'error' | 'response' | 'result'
   /** Whether the concurrent charge lands after block 1, so another reason reverts the charge. */
   later?: boolean | undefined
   mode?: 'pull' | 'push' | undefined
@@ -8256,11 +8304,33 @@ async function collision(options: {
     },
   }
 
-  const error = await instance({ transport })
-    .mpp({
-      session: fixed,
-      ...(options.mode ? { mode: options.mode } : {}),
+  // oxlint-disable-next-line typescript/require-await
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (new Request(input, init).headers.has('authorization')) {
+      requests.push('paid call')
+      return new Response(null, { status: 500 })
+    }
+    const [challenge] = charge().data.challenges
+    return new Response(null, {
+      headers: { 'WWW-Authenticate': Challenge.serialize(challenge!) },
+      status: 402,
     })
+  }) as typeof globalThis.fetch
+  const payer = instance({ fetch, transport }).mpp({
+    session: fixed,
+    ...(options.mode ? { mode: options.mode } : {}),
+  })
+  if (options.failure === 'response') {
+    const error = await payer
+      .fetch(
+        'http://mpp.test/fortune',
+        options.controller ? { signal: options.controller.signal } : undefined,
+      )
+      .catch((error: unknown) => error)
+    return { error, requests }
+  }
+
+  const error = await payer
     .mcp(client)
     .callTool(
       { arguments: {}, name: 'fortune' },
