@@ -420,6 +420,11 @@ type Turn = {
   offers?: readonly Challenge.Challenge[] | undefined
   /** Whether the request sent a credential, whose transaction can land after a failed request. */
   sent?: boolean | undefined
+  /**
+   * Whether the payer's account signed the latest credential, or the transaction that it names by its
+   * hash. Tempo ID's payment page signs the transaction of its own credential.
+   */
+  signed?: boolean | undefined
 }
 
 /**
@@ -2393,7 +2398,8 @@ export declare namespace mpp {
      *   limits confirms it. In a browser, Tempo ID's payment page pays such a charge of the
      *   instance's session in place of the error, if one transfer in `push` mode pays the charge. A
      *   charge within the signed limits that the spent limit refuses throws it once the chain
-     *   refuses it, after one read of the limit that is left. A charge that can swap from another
+     *   refuses it, after one read of the limit that is left. In both modes, so does a charge whose
+     *   transaction reverts since a concurrent charge spent the limit. A charge that can swap from another
      *   token, through `autoSwap` or the endpoint's machine-token route, receives the chain's own
      *   error.
      * @throws {MaxAmountError} For a charge that costs more than `maxAmount`.
@@ -3474,6 +3480,9 @@ function create(options: {
     call.credential = payload.credential
     call.credentials = (call.credentials ?? 0) + 1
     call.sent = true
+    call.signed =
+      call.challenges?.get(Challenge.serialize(payload.challenge))
+        ?.credential !== undefined
   })
   mppx.onPaymentResponse((payload) => {
     // mppx passes a clone of an instance of the global Response, which tees its body. The observer
@@ -3905,7 +3914,9 @@ function create(options: {
         call.end?.()
         return response
       }
-      const receipt = call.credential ? receiptOf(call.credential) : undefined
+      const receipt = call.credential
+        ? receiptOf(call.credential, { pushed: call.signed })
+        : undefined
       // Another instance on the store can register the access key while this charge carries its
       // key authorization, so the endpoint's broadcast fails. The first transaction never lands
       // then, so the charge sends once more, without the key authorization.
