@@ -6869,6 +6869,114 @@ describe('mpp', () => {
     `)
   })
 
+  test('sends the same payment credential once more to an origin of `identity.scope` whose DPoP nonce changed since its challenge, except of an MCP call, and pays no second challenge', async () => {
+    // Runs a payment at an endpoint whose nonce changes after its challenge. The endpoint answers the
+    // second send of the credential with `answer`: its content, another refusal, or a new challenge.
+    async function run(
+      answer: 'challenge' | 'content' | 'refusal',
+      init: RequestInit = {},
+    ) {
+      const { dpop, store } = await dpopSession()
+      const endpoint = server({ requiresAuth: true })
+      const credentials: (string | null)[] = []
+      const requests: string[] = []
+      let nonce = 'nonce-1'
+      const accounts = instance({
+        dpop,
+        fetch: async (input, init) => {
+          const request = new Request(input, init)
+          const credential = request.headers.get('payment-authorization')
+          const proof = request.headers.get('dpop') ?? ''
+          const sent = JSON.parse(
+            Base64.toString(proof.split('.')[1] ?? ''),
+          ) as { nonce?: string | undefined }
+          const refused = sent.nonce !== nonce
+          requests.push(
+            `${credential ? 'paid' : 'unpaid'} ${sent.nonce} ${refused ? 'refused' : 'accepted'}`,
+          )
+          if (credential) credentials.push(credential)
+          if (refused) {
+            const response = new Response(null, {
+              headers: {
+                'dpop-nonce': nonce,
+                'www-authenticate': 'DPoP error="use_dpop_nonce"',
+              },
+              status: 401,
+            })
+            if (credential && answer === 'refusal') nonce = 'nonce-3'
+            return response
+          }
+          if (credential && answer === 'content') return new Response('paid')
+          nonce = 'nonce-2'
+          const headers = new Headers(request.headers)
+          headers.delete('payment-authorization')
+          return await endpoint.fetch(new Request(request, { headers }))
+        },
+        identity: { scope: ['https://mpp.test'] },
+        store,
+      })
+      const response = await accounts.fetch('https://mpp.test/fortune', init)
+      return {
+        credentials: new Set(credentials).size,
+        requests,
+        status: response.status,
+      }
+    }
+
+    const [challenge, content, mcp, refusal] = await Promise.all([
+      run('challenge'),
+      run('content'),
+      run('content', {
+        headers: { accept: 'application/json, text/event-stream' },
+      }),
+      run('refusal'),
+    ])
+
+    expect({ challenge, content, mcp, refusal }).toMatchInlineSnapshot(`
+      {
+        "challenge": {
+          "credentials": 1,
+          "requests": [
+            "unpaid undefined refused",
+            "unpaid nonce-1 accepted",
+            "paid nonce-1 refused",
+            "paid nonce-2 accepted",
+          ],
+          "status": 401,
+        },
+        "content": {
+          "credentials": 1,
+          "requests": [
+            "unpaid undefined refused",
+            "unpaid nonce-1 accepted",
+            "paid nonce-1 refused",
+            "paid nonce-2 accepted",
+          ],
+          "status": 200,
+        },
+        "mcp": {
+          "credentials": 1,
+          "requests": [
+            "unpaid undefined refused",
+            "unpaid nonce-1 accepted",
+            "paid nonce-1 refused",
+          ],
+          "status": 401,
+        },
+        "refusal": {
+          "credentials": 1,
+          "requests": [
+            "unpaid undefined refused",
+            "unpaid nonce-1 accepted",
+            "paid nonce-1 refused",
+            "paid nonce-2 refused",
+          ],
+          "status": 401,
+        },
+      }
+    `)
+  })
+
   test('sends a request with an x402 payment header to an origin of `identity.scope` once, at a `use_dpop_nonce` refusal, as mppx sends a paid request', async () => {
     const { dpop, store } = await dpopSession()
     const api = nonceApi()
