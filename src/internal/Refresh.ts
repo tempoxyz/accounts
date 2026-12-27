@@ -420,9 +420,11 @@ export async function refresh(
     const tokens = await (async () => {
       // A browser without a connection contacts no network, so an attempt and its retries would only
       // hold the call, and the lock that a sign-out waits for, until the last delay passes. While an
-      // unanswered send of another refresh can have rotated the token, the retries can still recover
-      // that rotation, so they stay. Outside a browser, `onLine` is absent.
-      if (globalThis.navigator?.onLine === false && earlier === undefined)
+      // unanswered send of another refresh can have rotated the token, also after a failed read of
+      // the rotations, the retries can still recover that rotation, so they stay. Outside a browser,
+      // `onLine` is absent.
+      const sent = !latest || earlier !== undefined
+      if (globalThis.navigator?.onLine === false && !sent)
         throw new RequestError({
           code: 'server_error',
           message:
