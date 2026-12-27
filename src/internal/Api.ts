@@ -207,19 +207,27 @@ export type ErrorBody = {
   signed_in?: boolean | undefined
 }
 
-/** Returns a {@link RequestError} for an OAuth error response, or a refusal without a body. */
+/**
+ * Returns a {@link RequestError} for an OAuth error response, or a refusal without a body. The token
+ * endpoint refuses a grant for its organization with `invalid_grant` and no `reason`, so the error
+ * takes the `reason` from the description.
+ */
 export function error(body: Partial<ErrorBody>, options: { status: number }) {
+  const refusal =
+    body.error === 'invalid_grant' && body.reason === undefined
+      ? Callback.organizationRefusal(body.error_description)
+      : undefined
   return new RequestError({
     // A malformed claim, such as one without an ID, is dropped, so no submission follows it.
     claim: Claim.fromResponse(body.claim),
     code: body.error ?? 'server_error',
-    field: body.field,
+    field: body.field ?? refusal?.field,
     message:
       body.error_description ??
       body.error ??
       `Request failed with status ${options.status}.`,
-    meta: body.meta,
-    reason: body.reason,
+    meta: body.meta ?? refusal?.meta,
+    reason: body.reason ?? refusal?.reason,
     signedIn: body.signed_in === true,
     status: options.status,
     uri: body.error_uri,

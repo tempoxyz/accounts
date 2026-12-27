@@ -1627,7 +1627,9 @@ export type Accounts<
        *
        * @throws {RequestError} When the token endpoint refuses the request:
        *   - `invalid_grant`: The refresh token was revoked, expired, or used more than 30 seconds
-       *     earlier. Sign in again. This code carries no `reason`. In a browser, the lock
+       *     earlier. Sign in again. This code carries a `reason` only for a refusal of the session's
+       *     organization: `organization_app_access_required`, `organization_membership_required`,
+       *     or `sso_required`. In a browser, the lock
        *     serializes the refreshes of the store across every tab, so the first refusal throws.
        *     So does a lock in a process on a store of that process alone, such as `Store.memory`,
        *     also without Web Locks, as in React Native. So do the lock file of `Store.file` and

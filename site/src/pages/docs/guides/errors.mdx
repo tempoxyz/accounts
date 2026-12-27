@@ -125,7 +125,7 @@ Each use case reads one property of <SourceLink name="RequestError" path="src/Ac
 
 ### Handle a refusal without a reason
 
-Tempo ID's OAuth endpoints return no <SourceLink name="RequestError.reason" path="src/Accounts.ts">`reason`</SourceLink>, so the app branches on the <SourceLink name="RequestError.code" path="src/Accounts.ts">`code`</SourceLink>. A refresh with a revoked or expired refresh token fails with `invalid_grant`.
+Tempo ID's OAuth endpoints return no <SourceLink name="RequestError.reason" path="src/Accounts.ts">`reason`</SourceLink>, so the app branches on the <SourceLink name="RequestError.code" path="src/Accounts.ts">`code`</SourceLink>. A refresh with a revoked or expired refresh token fails with `invalid_grant`. A refusal for the user's organization is the exception. The package reads its `reason` from the description, such as `sso_required`.
 
 If the sign-in response holds a malformed ID token, <SourceLink name="signIn" path="src/plugins/email.ts">`email.signIn`</SourceLink> throws `server_error` with status 200. Start a new sign-in.
 
