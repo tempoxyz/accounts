@@ -352,19 +352,22 @@ export function create(
    * the lock rejects before the refresh, such as a folder that refuses the lock file, the refresh
    * runs without it.
    */
-  async function exclusive(id: string, refused?: string) {
+  async function exclusive(
+    id: string,
+    options: Pick<get.Options, 'interrupted' | 'refused'> = {},
+  ) {
     // Without the lock, another process that shares the store can refresh the session meanwhile.
     const alone = !shared
-    if (!store.lock) return refresh(id, { alone, refused })
+    if (!store.lock) return refresh(id, { ...options, alone })
     let started = false
     return await store
       .lock(refreshKey(id), () => {
         started = true
-        return refresh(id, { alone: true, refused })
+        return refresh(id, { ...options, alone: true })
       })
       .catch((error: unknown) => {
         if (started) throw error
-        return refresh(id, { alone, refused })
+        return refresh(id, { ...options, alone })
       })
   }
 
@@ -454,9 +457,10 @@ export function create(
   async function exchange(options: {
     alone: boolean
     id: string
+    interrupted: boolean
     refreshToken: string
   }) {
-    const { alone, id, refreshToken } = options
+    const { alone, id, interrupted, refreshToken } = options
     // The start of the first fetch, which can start the replay window. A change of the system's time
     // never moves it.
     let sentAt: number | undefined
@@ -518,10 +522,11 @@ export function create(
       // A server error carries no answer, also with `invalid_grant`.
       const refuses = keeps(error) && error.code === 'invalid_grant'
       if (!keeps(error)) unanswered = error
-      // Tempo ID refuses the token while its rotation runs: one of an unanswered send, or one of
-      // another process that shares the store. Without either, a refusal is final.
+      // Tempo ID refuses the token while its rotation runs: one of an unanswered send, also of an
+      // interrupted read, or one of another process that shares the store. Without any, a refusal is
+      // final.
       const resend = refuses
-        ? !!unanswered || (shared && !refusal)
+        ? !!unanswered || interrupted || (shared && !refusal)
         : alone && !!unanswered && transient(error)
       if (refuses) refusal = error
       if (
@@ -547,16 +552,17 @@ export function create(
     options: {
       alone: boolean
       attempt?: number | undefined
+      interrupted?: boolean | undefined
       refused?: string | undefined
     },
   ): Promise<Stored | undefined> {
-    const { alone, attempt = 1, refused } = options
+    const { alone, attempt = 1, interrupted = false, refused } = options
     // Replicas may disagree on every read. Release the refresh lock rather than retry forever.
     function replacement(current: Stored | undefined) {
       if (!current || usable(current)) return current
       if (attempt >= expiryAttempts)
         throw new Error('Session expiry could not confirm the stored session.')
-      return refresh(id, { alone, attempt: attempt + 1, refused })
+      return refresh(id, { ...options, attempt: attempt + 1 })
     }
 
     const stored = await read(id)
@@ -634,7 +640,7 @@ export function create(
     unknown.add(refreshToken)
     const outcome = await (async () => {
       try {
-        return await exchange({ alone, id, refreshToken })
+        return await exchange({ alone, id, interrupted, refreshToken })
       } catch (error) {
         // Any other refusal returns before a rotation, so the session stays for the next request.
         if (error instanceof RequestError && keeps(error)) {
@@ -730,7 +736,10 @@ export function create(
     const refreshing =
       refreshes.get(id) ??
       (renewable(stored)
-        ? exclusive(id, refused ? options.refused : undefined)
+        ? exclusive(id, {
+            interrupted: options.interrupted,
+            refused: refused ? options.refused : undefined,
+          })
         : expire(id)
       ).finally(() => refreshes.delete(id))
     refreshes.set(id, refreshing)
@@ -1138,7 +1147,11 @@ export function create(
     },
     get,
     async headers(options) {
-      const session = await get({ id: options.id, refused: options.refused })
+      const session = await get({
+        id: options.id,
+        interrupted: options.interrupted,
+        refused: options.refused,
+      })
       if (!session || session.method === 'siwe') return undefined
       // Every API refuses a token that another DPoP key binds, so the request goes unsent.
       Api.checkBound(auth, { accessToken: session.accessToken })
@@ -1669,6 +1682,12 @@ export declare namespace get {
     /** The session ID. */
     id: string
     /**
+     * Whether an earlier read of the session ended without a result, such as at a reset of a Durable
+     * Object. Its refresh can still run at Tempo ID, so a refused refresh goes again after one and
+     * three more seconds before it ends the session. Defaults to `false`.
+     */
+    interrupted?: boolean | undefined
+    /**
      * An access token that an API refused. If the session still holds it, the read refreshes the
      * session, also while the token is fresh. Absent, only a token that expires within 30 seconds
      * refreshes.
@@ -1686,7 +1705,7 @@ export declare namespace get {
 }
 
 export declare namespace headers {
-  type Options = Pick<get.Options, 'refused'> & {
+  type Options = Pick<get.Options, 'interrupted' | 'refused'> & {
     /** The session ID. */
     id: string
     /** The request's method, which the DPoP proof names. */

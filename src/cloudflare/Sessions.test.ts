@@ -997,12 +997,18 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
       }
       void Consumers.text(request).then((body) => {
         const token = String(new URLSearchParams(body).get('refresh_token'))
-        const first = !sent.includes(token)
         sent.push(token)
+        const sends = sent.filter((entry) => entry === token)
         received.get(token)?.resolve()
         // The first refresh of each session stays unanswered, so the reset ends it.
-        if (first) return
+        if (sends.length === 1) return
         response.setHeader('content-type', 'application/json')
+        // The rotation of the first refresh still runs, which refuses the token.
+        if (sends.length === 2) {
+          response.statusCode = 400
+          response.end(JSON.stringify({ error: 'invalid_grant' }))
+          return
+        }
         response.end(
           JSON.stringify({
             access_token: `${token}-renewed`,
@@ -1050,6 +1056,8 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
         "sent": [
           "fetch",
           "fetch",
+          "fetch",
+          "get",
           "get",
           "get",
         ],

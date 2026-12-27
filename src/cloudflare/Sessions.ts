@@ -19,7 +19,8 @@ const maxNameSize = 1024
 /**
  * How long a read waits before it calls an object that reset again, in milliseconds. The object can
  * reset while Tempo ID rotates its refresh token, and Tempo ID refuses that token until the rotation
- * ends. The wait is as long as the one before the first resend of a refresh.
+ * ends. The wait is as long as the one before the first resend of a refresh, so most rotations end
+ * within it.
  */
 const resetDelay = 1_000
 
@@ -184,16 +185,19 @@ export function durableObject(
       async get(options) {
         if (!named(options.id)) return undefined
         const wire = Rpc.unwrap(
-          await reread(() => stub(options.id).get({ ...options, ...settings })),
+          await reread((read) =>
+            stub(options.id).get({ ...options, ...read, ...settings }),
+          ),
         )
         return wire && current(Rpc.fromWire(wire), options.id)
       },
       async headers(options) {
         if (!named(options.id)) return undefined
         return Rpc.unwrap(
-          await reread(() =>
+          await reread((read) =>
             stub(options.id).headers({
               ...options,
+              ...read,
               ...settings,
             }),
           ),
@@ -335,16 +339,20 @@ export declare namespace durableObject {
 
 /**
  * Returns the result of `fn`, a read of an object, and calls `fn` once more after
- * {@link resetDelay} if the object reset during the first call. A stub that threw can stay broken, so
- * `fn` takes a new stub at each call. An overloaded object receives no second call.
+ * {@link resetDelay} if the object reset during the first call. The second call passes `interrupted`,
+ * since the object that restarted does not know of the refresh that the reset ended. A stub that
+ * threw can stay broken, so `fn` takes a new stub at each call. An overloaded object receives no
+ * second call.
  */
-async function reread<value>(fn: () => Promise<value>): Promise<value> {
+async function reread<value>(
+  fn: (read: { interrupted?: true }) => Promise<value>,
+): Promise<value> {
   try {
-    return await fn()
+    return await fn({})
   } catch (error) {
     if (!reset(error)) throw error
     await new Promise((resolve) => setTimeout(resolve, resetDelay))
-    return fn()
+    return fn({ interrupted: true })
   }
 }
 

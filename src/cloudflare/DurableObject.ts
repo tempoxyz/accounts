@@ -361,7 +361,11 @@ export function sessions<env>(
       return Rpc.wrap(async () => (await this.#unchecked(options)).end(options))
     }
 
-    get(options: sessions.Call<{ id: string }>) {
+    get(
+      options: sessions.Call<
+        Pick<BackendSessions.get.Options, 'id' | 'interrupted'>
+      >,
+    ) {
       return Rpc.wrap(async () => {
         const session = await (await this.#sessions(options)).get(options)
         return session && Rpc.toWire(session)
@@ -681,9 +685,7 @@ export declare namespace sessions {
     ) => Promise<Rpc.Result<void>>
     /** Returns the session, after a refresh if necessary: a Tempo ID session, or a SIWE session. */
     get: (
-      options: Call<{
-        id: string
-      }>,
+      options: Call<Pick<BackendSessions.get.Options, 'id' | 'interrupted'>>,
     ) => Promise<
       Rpc.Result<
         | Rpc.Wire<BackendSessions.BackendSession | BackendSessions.SiweSession>
