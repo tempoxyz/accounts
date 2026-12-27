@@ -164,6 +164,7 @@ export async function authorize<
     new URL('/device/code', auth.url),
     {
       body,
+      headers: Api.formHeaders,
       method: 'POST',
       // A redirect would post the request to another origin, and each poll refuses it.
       redirect: 'manual',
@@ -645,6 +646,7 @@ export async function fund(
     new URL('/device/code', auth.url),
     {
       body,
+      headers: Api.formHeaders,
       method: 'POST',
       // A redirect would post the request to another origin.
       redirect: 'manual',
