@@ -1039,6 +1039,7 @@ describe('viem', () => {
       // The instances of one process hear each other through `connect`, and two processes do not.
       const { connect: _, ...store } = File.create(path)
       let requests = 0
+      let sent = 0
       const codes = Http.createServer((_request, response) => {
         requests++
         response.writeHead(404).end()
@@ -1084,6 +1085,46 @@ describe('viem', () => {
                         ),
                       )
                   }
+                  if (args.method === 'eth_fillTransaction') {
+                    const [request] = args.params as [Record<string, unknown>]
+                    return Promise.resolve({
+                      raw: '0x',
+                      tx: {
+                        ...request,
+                        chainId: '0xa5bf',
+                        gas: '0x186a0',
+                        maxFeePerGas: '0x3b9aca00',
+                        maxPriorityFeePerGas: '0x1',
+                        nonce: '0x7',
+                        nonceKey: '0x0',
+                        type: '0x76',
+                      },
+                    })
+                  }
+                  if (args.method === 'eth_sendRawTransactionSync') {
+                    const [serialized] = args.params as [
+                      TxEnvelopeTempo.Serialized,
+                    ]
+                    const { signature } =
+                      TxEnvelopeTempo.deserialize(serialized)
+                    if (signature) sent++
+                    return Promise.resolve({
+                      blockHash: `0x${'22'.repeat(32)}`,
+                      blockNumber: '0x1',
+                      contractAddress: null,
+                      cumulativeGasUsed: '0x5208',
+                      effectiveGasPrice: '0x1',
+                      from: first.accessKey!.account,
+                      gasUsed: '0x5208',
+                      logs: [],
+                      logsBloom: `0x${'00'.repeat(256)}`,
+                      status: '0x1',
+                      to: token,
+                      transactionHash: `0x${'11'.repeat(32)}`,
+                      transactionIndex: '0x0',
+                      type: '0x76',
+                    })
+                  }
                   return Promise.reject(
                     new Error('The node answers no other request.'),
                   )
@@ -1100,16 +1141,21 @@ describe('viem', () => {
       await accounts.session.get()
 
       await save(change === 'signIn' ? second : undefined)
-      const error = await accounts.viem.token
-        .transferSync({
-          amount: 6_000_000n,
-          to: '0x00000000000000000000000000000000000000b0',
-          token,
+      const error = await accounts.viem
+        .sendTransactionSync({
+          calls: [
+            Actions.token.transfer.call({
+              amount: 6_000_000n,
+              to: '0x00000000000000000000000000000000000000b0',
+              token,
+            }),
+          ],
         })
         .catch((error: unknown) => error)
       results[change] = {
         codeRequests: requests,
         fills: [...new Set(fills)],
+        sent,
         signedOut: error instanceof Accounts.SignedOutError,
       }
     }
@@ -1122,6 +1168,7 @@ describe('viem', () => {
             "first",
             "second",
           ],
+          "sent": 1,
           "signedOut": false,
         },
         "signOut": {
@@ -1129,6 +1176,7 @@ describe('viem', () => {
           "fills": [
             "first",
           ],
+          "sent": 0,
           "signedOut": true,
         },
       }
