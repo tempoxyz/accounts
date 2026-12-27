@@ -787,7 +787,7 @@ export function mpp(options: mpp.Options = {}) {
         // The retry reads the mark of each refused send, so it retries only a payment that the node
         // did not take.
         const client = createClient({
-          chain: settled(chain),
+          chain: settled(chain, registrations),
           transport: retry.transport(
             registrations.watch(transport(chainId, { token }), chainId, signal),
           ),
@@ -4348,15 +4348,20 @@ function shortfall(error: unknown): Retry.Failure | undefined {
 
 /**
  * Returns `chain`, whose preparation of a transaction ends at the node's refusal of a fill for an
- * access key that it holds revoked. A revoked access key never registers again, so Viem's own
+ * access key that it holds revoked, which `options.revocation` returns for a fill that Viem repeats
+ * without the key authorization. A revoked access key never registers again, so Viem's own
  * preparation would read the nonce and the fees, then the node would refuse its estimate too.
  */
-function settled(chain: Chain): Chain {
+function settled(
+  chain: Chain,
+  options: Pick<viem.Registrations, 'revocation'>,
+): Chain {
+  const { revocation } = options
   const prepare = (chain as { prepareTransactionRequest?: unknown })
     .prepareTransactionRequest
   if (!Array.isArray(prepare)) return chain
   // Viem types the hook's request by the chain's formatters, which a plain chain does not hold.
-  const [fn, options] = prepare as unknown as readonly [
+  const [fn, ...rest] = prepare as unknown as readonly [
     (request: unknown, args: { error?: unknown; phase: string }) => unknown,
     unknown,
   ]
@@ -4370,9 +4375,13 @@ function settled(chain: Chain): Chain {
           ExecutionError.from(args.error).errorName === 'KeyAlreadyRevoked'
         )
           throw args.error
+        if (args.phase === 'beforeFillParameters') {
+          const refusal = revocation(request)
+          if (refusal) throw refusal
+        }
         return fn(request, args)
       },
-      options,
+      ...rest,
     ],
   } as Chain
 }

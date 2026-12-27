@@ -1850,6 +1850,84 @@ describe('viem', () => {
     `)
   })
 
+  test('pay sends two fills with a fixed session whose registered access key the chain holds revoked, without a store, and no fallback reads of the nonce, the fees, or the gas', async () => {
+    const token = Tokens.ousd(4217).address
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          // The node refuses the key authorization of a registered access key first, then the
+          // revoked access key.
+          transport: custom(
+            {
+              request(args: {
+                method: string
+                params?: readonly { keyAuthorization?: unknown }[]
+              }) {
+                if (args.method === 'eth_chainId')
+                  return Promise.resolve('0x1079')
+                sent.push(args.method)
+                if (args.method === 'eth_getBlockByNumber')
+                  return Promise.resolve({
+                    baseFeePerGas: '0x1',
+                    number: '0x1',
+                  })
+                if (args.method === 'eth_getTransactionCount')
+                  return Promise.resolve('0x0')
+                if (args.method === 'eth_maxPriorityFeePerGas')
+                  return Promise.resolve('0x1')
+                return Promise.reject(
+                  Object.assign(
+                    new Error(
+                      args.params?.[0]?.keyAuthorization
+                        ? 'keychain precompile error: Account keychain error: KeyAlreadyExists(KeyAlreadyExists)'
+                        : 'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+                    ),
+                    { code: -32003 },
+                  ),
+                )
+              },
+            },
+            { retryCount: 0 },
+          ),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [{ limit: 100_000_000n, token }],
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: 'ousd',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
+
+    expect(error).toMatchInlineSnapshot(`"Accounts.AccessKeyRequiredError"`)
+    expect(sent).toMatchInlineSnapshot(`
+      [
+        "eth_fillTransaction",
+        "eth_fillTransaction",
+      ]
+    `)
+  })
+
   test('ignores a falsy client feeToken of 0n when raising the limit of a retried standalone transfer', async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()

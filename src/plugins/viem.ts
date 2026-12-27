@@ -484,6 +484,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // it. Of two transactions that carry one authorization at once, the node keeps one, so the
       // next fill waits, and then fills without it.
       const filling = new Map<string, machines.hold.Actor>()
+      // The node's refusal of the latest fill of each registration whose access key it holds revoked.
+      const revocations = new Map<string, unknown>()
       // The registration of each asynchronous send that carries an authorization, by its hash, until
       // a read of its receipt shows whether the chain applied it.
       const landing = new Map<string, Registration>()
@@ -578,6 +580,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   throw args.error
                 return (await fn(request, args)) ?? reattach(request, args)
               }
+              if (args.phase === 'beforeFillParameters') {
+                const refusal = revocation(request)
+                if (refusal) throw refusal
+              }
               const { nonce, nonceKey, parameters } = request
               // The client's own account signs a transaction only with an access key on the chain.
               // Without one, the signature of a send would reject after the fill, so the fill would
@@ -660,6 +666,32 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // the old `extend`, and the `feeToken` of Viem's `createClient` would drop the hook and the
         // chain's own fields, such as `rpcUrls`.
         return defineChain({ ...chain, ...hook } as Chain)
+      }
+
+      /**
+       * Returns the node's refusal of the fill of `request` for an access key that it holds revoked, or
+       * `undefined` for a filled request or another refusal. The node refuses the key authorization of
+       * a registered access key first, also of a revoked one, so only the fill without it shows the
+       * revocation. Viem passes that refusal to no hook, and would read the nonce and the fees, then
+       * estimate, before the node refuses the transaction again.
+       */
+      function revocation(request: Prepare.Request) {
+        const { account, gas, parameters } = request
+        const chainId = request.chainId ?? request.chain?.id
+        if (
+          gas !== undefined ||
+          !parameters?.includes('gas') ||
+          account?.source !== 'accessKey' ||
+          chainId === undefined
+        )
+          return undefined
+        return revocations.get(
+          registrationName({
+            accessKey: account.accessKeyAddress as `0x${string}`,
+            address: account.address as `0x${string}`,
+            chainId,
+          }),
+        )
       }
 
       /** Returns whether `request` attaches the key authorization of its access key. */
@@ -1283,6 +1315,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
                 return unattached.has(name) ? name : undefined
               })()
+              const attempted = (() => {
+                if (args.method !== 'eth_fillTransaction') return undefined
+                const request = signed as
+                  | { from?: unknown; keyId?: unknown }
+                  | undefined
+                if (
+                  typeof request?.from !== 'string' ||
+                  typeof request.keyId !== 'string'
+                )
+                  return undefined
+                return registrationName({
+                  accessKey: request.keyId as `0x${string}`,
+                  address: request.from as `0x${string}`,
+                  chainId,
+                })
+              })()
               const carried = (() => {
                 if (args.method !== 'eth_fillTransaction') return undefined
                 const request = signed as
@@ -1327,6 +1375,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
               }
               if (carried && signal?.aborted) throw Signal.aborted(signal)
+              if (attempted) revocations.delete(attempted)
               const result = await instance
                 .request(args, options)
                 // The node holds a sent transaction once the send settles, so a later fill reads the
@@ -1360,6 +1409,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   if (registration) {
                     const held = carrying.get(registration.name)
                     if (held) held.kept = true
+                  }
+                  // The preparation of the fill ends at this refusal, which Viem passes to no hook.
+                  if (
+                    attempted &&
+                    refusedWith(error, { name: 'KeyAlreadyRevoked' })
+                  ) {
+                    if (revocations.size >= registeredLimit)
+                      revocations.delete(revocations.keys().next().value!)
+                    revocations.set(attempted, error)
                   }
                   // Only a refusal for an access key that the chain does not hold shows that the mark
                   // is stale, so a later transaction attaches the authorization again. Any other
@@ -1475,6 +1533,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               .finally(() => reads_mark.delete(name))
             reads_mark.set(name, wait(read))
           },
+          revocation: (request: unknown) =>
+            revocation(request as Prepare.Request),
           track: (account: Account.AccessKeyAccount) =>
             track(account) as Account.AccessKeyAccount,
           turn,
@@ -4616,6 +4676,12 @@ export declare namespace viem {
      */
     landed: (signed: string, confirm: () => Promise<boolean>) => void
     /**
+     * Returns the node's refusal of the fill of `request`, a request of Viem's `beforeFillParameters`
+     * phase, for an access key that it holds revoked. Returns `undefined` for a filled request or
+     * another refusal.
+     */
+    revocation: (request: unknown) => unknown
+    /**
      * Returns `account`, whose key authorization stays unattached once the chain registered its
      * access key.
      */
@@ -5055,6 +5121,8 @@ declare namespace Prepare {
     chain?: { id: number } | undefined
     /** The chain ID of the request. */
     chainId?: number | undefined
+    /** The gas of the request, absent before a fill returns it. */
+    gas?: unknown
     /** The key authorization that the transaction carries. Absent before the fill attaches one. */
     keyAuthorization?: unknown
     /** The nonce of the request, absent when the node fills it. */
