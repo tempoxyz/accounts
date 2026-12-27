@@ -182,7 +182,7 @@ export async function refresh(
       (entry) => entry.from === sentDigest && !entry.to,
     )
     const pending = !latest || !!joined
-    // Whether no rotation that the store records can still run at Tempo ID, such as that of a refresh
+    // Whether no rotation that the store records can still run at Tempo ID. An example is a refresh
     // that an earlier launch of an app sent hours ago without an answer.
     const settled =
       !!latest && (!joined || Date.now() - joined.at > rotationSettle)
