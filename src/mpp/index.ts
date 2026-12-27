@@ -1827,25 +1827,25 @@ export function mpp(options: mpp.Options = {}) {
           fetch: {
             value: async (...args: Parameters<mpp.SessionManager['fetch']>) => {
               check()
-              return manager.fetch(...args).catch(rethrow)
+              return manager.fetch(...args)
             },
           },
           sse: {
             value: async (...args: Parameters<mpp.SessionManager['sse']>) => {
               check()
-              return manager.sse(...args).catch(rethrow)
+              return manager.sse(...args)
             },
           },
           topUp: {
             value: async (...args: Parameters<mpp.SessionManager['topUp']>) => {
               check()
-              return manager.topUp(...args).catch(rethrow)
+              return manager.topUp(...args)
             },
           },
           ws: {
             value: async (...args: Parameters<mpp.SessionManager['ws']>) => {
               check()
-              return manager.ws(...args).catch(rethrow)
+              return manager.ws(...args)
             },
           },
         }) as mpp.SessionManager
@@ -1993,14 +1993,14 @@ export function mpp(options: mpp.Options = {}) {
               funded(() => manager.fetch(...args), {
                 replayable: () => resendable(...args),
                 signal: SessionManager.signalOf(...args),
-              }).catch(rethrow),
+              }),
           },
           sse: {
             value: (...args: Parameters<mpp.SessionManager['sse']>) =>
               funded(() => manager.sse(...args), {
                 replayable: () => resendable(...args),
                 signal: SessionManager.signalOf(...args),
-              }).catch(rethrow),
+              }),
           },
           topUp: {
             value: (...args: Parameters<mpp.SessionManager['topUp']>) => {
@@ -2013,14 +2013,14 @@ export function mpp(options: mpp.Options = {}) {
                     "Invalid top-up: the session's channel changed while the top-up waited. Call `topUp` again, which tops up the current channel.",
                   )
                 return manager.topUp(...args)
-              }).catch(rethrow)
+              })
             },
           },
           ws: {
             value: (...args: Parameters<mpp.SessionManager['ws']>) =>
               funded(() => manager.ws(...args), {
                 signal: args[1]?.signal,
-              }).catch(rethrow),
+              }),
           },
         }) as mpp.SessionManager
       }
@@ -4151,6 +4151,8 @@ function create(options: {
       // mppx exposes chain-policy failures as plain errors; preserve all other failures. The node's
       // refusal of a channel's deposit for the balance names what the account lacks, since the
       // deposit is one transfer. Only the node's refusal, which the transport marks, counts.
+      // Each request, stream, and top-up rejects here, also the iteration of a stream, so a refusal of
+      // the access key rejects as for `fetch`.
       const refused = (error: unknown): never => {
         const requested =
           error instanceof Error &&
@@ -4168,7 +4170,7 @@ function create(options: {
             cause: error,
             token: failure.token,
           })
-        throw error
+        throw accessKeyRequired(error)
       }
       const manager = tempo.session.manager({
         ...(autoSwap !== undefined ? { autoSwap } : {}),
@@ -4390,14 +4392,6 @@ function accessKeyRequired(error: unknown) {
   if (!(error instanceof Error)) return error
   if (!Retry.refusesAccessKey(error)) return error
   return new Accounts.AccessKeyRequiredError({ cause: error })
-}
-
-/**
- * Throws the error that {@link accessKeyRequired} returns for `error`, for the `catch` of a session manager's
- * request, stream, and top-up, so they reject as `fetch` does.
- */
-function rethrow(error: unknown): never {
-  throw accessKeyRequired(error)
 }
 
 /**

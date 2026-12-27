@@ -617,10 +617,10 @@ export function bare(error: unknown): keyof typeof kinds | undefined {
  * ```
  */
 export function refusesAccessKey(error: Error): boolean {
-  const { errorName } = ExecutionError.from(error)
+  const name = bare(error) ?? ExecutionError.from(error).errorName
   return (
-    Object.hasOwn(kinds, errorName) &&
-    kinds[errorName as keyof typeof kinds] === 'accessKey'
+    Object.hasOwn(kinds, name) &&
+    kinds[name as keyof typeof kinds] === 'accessKey'
   )
 }
 

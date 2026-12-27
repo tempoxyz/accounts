@@ -1294,6 +1294,101 @@ describe('mpp', () => {
     `)
   })
 
+  test('rejects the iteration of a stream with Accounts.AccessKeyRequiredError for an automatic top-up that the node refuses for an expired access key', async () => {
+    const held = session({ expiry: 3600 })
+    const chainId = 42431
+    const escrow = Tip1034.Precompile.Protocol.tip20ChannelEscrow
+    const token = '0x20c0000000000000000000000000000000000000'
+    const descriptor = {
+      authorizedSigner: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: held.accessKey!.privateKey! }),
+      ),
+      expiringNonceHash: Bytes.toHex(Bytes.random(32)),
+      operator: '0x0000000000000000000000000000000000000000',
+      payee: '0x00000000000000000000000000000000000000aa',
+      payer: held.accessKey!.account,
+      salt: Bytes.toHex(Bytes.random(32)),
+      token,
+    } as const
+    const channelId = Tip1034.Precompile.Channel.computeId({
+      ...descriptor,
+      chainId,
+      escrow,
+    })
+    const channelStore = Tip1034.Client.createChannelStore()
+    await channelStore.set({
+      chainId,
+      channelId,
+      cumulativeAmount: 0n,
+      deposit: 10_000_000n,
+      descriptor,
+      escrow,
+      opened: true,
+      origin: 'https://mpp.test',
+    })
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'stream',
+      realm: 'mpp.test',
+      request: {
+        amount: '1',
+        chainId,
+        currency: token,
+        decimals: 6,
+        recipient: descriptor.payee,
+        sessionProtocol: 'v2',
+        unitType: 'chunk',
+      },
+    })
+    // The endpoint asks for a voucher above the channel's deposit, so the manager tops it up.
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!new Request(input, init).headers.has('authorization'))
+        return new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+          status: 402,
+        })
+      return new Response(
+        Tip1034.Precompile.Protocol.formatNeedVoucherEvent({
+          acceptedCumulative: '0',
+          channelId,
+          deposit: '10000000',
+          requiredCumulative: '20000000',
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      )
+    }) as typeof globalThis.fetch
+    // The node refuses each call of the access key, since it expired on the chain.
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: -32003,
+              message:
+                'keychain validation failed: AccountKeychainError(KeyExpired(KeyExpired))',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const manager = instance({ fetch, transport })
+      .mpp({ session: held })
+      .session({ channelStore })
+
+    const stream = await manager.sse('https://mpp.test/stream')
+    const error = await stream[Symbol.asyncIterator]()
+      .next()
+      .catch((error: unknown) => error)
+
+    expect((error as Error).name).toMatchInlineSnapshot(
+      `"Accounts.AccessKeyRequiredError"`,
+    )
+  })
+
   test("reads only the fixed session's active registration mark from the store of `backend({ store })` without the `viem` plugin", async () => {
     const memory = Store.memory()
     const reads: string[] = []
