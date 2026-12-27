@@ -10,6 +10,7 @@ import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { AbortController as NativeAbortController } from 'abort-controller'
@@ -2587,6 +2588,126 @@ describe('viem', () => {
         "nonceKey": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         "rpcUrls": [
           "http://127.0.0.1:9",
+        ],
+      }
+    `)
+  })
+
+  test('lands the transfers that two processes on one `Store.postgres` send at once', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const owner = Secp256k1.randomPrivateKey()
+    // The protocol nonce of the account on the node, which each landed transaction of it raises.
+    let nonce = 0
+    const fills: string[] = []
+    const sending = Promise.withResolvers<void>()
+    const filled = Promise.withResolvers<void>()
+    // Each process holds its own client of the table, so no memory links the two instances.
+    const start = (name: string) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          dialog({ privateKey: owner }),
+          viem({
+            transport: custom(
+              {
+                async request(args: { method: string; params?: unknown }) {
+                  const [first] = (args.params ?? []) as readonly unknown[]
+                  if (args.method === 'eth_chainId') return '0xa5bf'
+                  if (args.method === 'eth_fillTransaction') {
+                    const request = first as Record<string, unknown>
+                    fills.push(
+                      `${name}:${request.nonceKey ? 'expiring' : 'protocol'}`,
+                    )
+                    if (name === 'b') filled.resolve()
+                    return {
+                      raw: '0x',
+                      tx: {
+                        ...request,
+                        chainId: '0xa5bf',
+                        gas: '0x186a0',
+                        maxFeePerGas: '0x3b9aca00',
+                        maxPriorityFeePerGas: '0x1',
+                        nonce: request.nonceKey
+                          ? '0x0'
+                          : `0x${nonce.toString(16)}`,
+                        nonceKey: request.nonceKey ?? '0x0',
+                        type: '0x76',
+                      },
+                    }
+                  }
+                  if (args.method === 'eth_sendRawTransactionSync') {
+                    const envelope = TxEnvelopeTempo.deserialize(
+                      first as TxEnvelopeTempo.Serialized,
+                    )
+                    // The first process sends only once the second one filled its transfer.
+                    if (name === 'a' && !envelope.keyAuthorization) {
+                      sending.resolve()
+                      await filled.promise
+                    }
+                    if (!envelope.nonceKey) {
+                      if (Number(envelope.nonce ?? 0n) !== nonce)
+                        throw Object.assign(new Error('nonce too low'), {
+                          code: -32000,
+                        })
+                      nonce++
+                    }
+                    return {
+                      blockHash: `0x${'22'.repeat(32)}`,
+                      blockNumber: '0x1',
+                      contractAddress: null,
+                      cumulativeGasUsed: '0x5208',
+                      effectiveGasPrice: '0x1',
+                      from: `0x${'33'.repeat(20)}`,
+                      gasUsed: '0x5208',
+                      logs: [],
+                      logsBloom: `0x${'00'.repeat(256)}`,
+                      status: '0x1',
+                      to: `0x${'aa'.repeat(20)}`,
+                      transactionHash: `0x${'11'.repeat(32)}`,
+                      transactionIndex: '0x0',
+                      type: '0x76',
+                    }
+                  }
+                  throw new Error(`Unexpected request: ${args.method}`)
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store: Store.postgres({
+          query: (text, values) => database.query(text, [...values]),
+        }),
+        url: 'http://127.0.0.1:9',
+      })
+    const send = (accounts: ReturnType<typeof start>) =>
+      accounts.viem.sendTransactionSync(transaction).then(
+        (receipt) => receipt.status,
+        (error: BaseError) => error.shortMessage,
+      )
+    const a = start('a')
+    await a.dialog.signIn()
+    // The first transaction registers the access key, so no later one carries its authorization.
+    await send(a)
+    const b = start('b')
+    await b.session.get()
+    fills.length = 0
+
+    const first = send(a)
+    await sending.promise
+    const results = await Promise.all([first, send(b)])
+
+    expect({ fills, results }).toMatchInlineSnapshot(`
+      {
+        "fills": [
+          "a:expiring",
+          "b:expiring",
+        ],
+        "results": [
+          "success",
+          "success",
         ],
       }
     `)

@@ -234,10 +234,12 @@ export declare namespace RetryClosedError {
  * transaction of the same account is in flight in the instance, takes an expiring nonce, as Viem's
  * own transactions do within one turn of the event loop. A client of a fixed `session` takes an
  * expiring nonce for each such transaction that attaches no key authorization, since another
- * instance, such as that of another request of a Worker, can send for the session at once.
+ * instance, such as that of another request of a Worker, can send for the session at once. Outside
+ * a page, so does each client of an instance on a store that is not `local`, such as
+ * `Store.postgres`, since another process on the store can send for the session at once.
  * Concurrent requests of a server for one session thus each land, without a request more, once the
  * chain registered the access key. Expiring nonces put no order on transactions, so a transaction
- * of a fixed `session` that depends on an earlier one waits for that one's receipt, as
+ * of such a client that depends on an earlier one waits for that one's receipt, as
  * `token.transferSync` and the other synchronous actions do.
  *
  * The access key attaches its key authorization to transactions until the chain registers the
@@ -529,7 +531,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * the same protocol nonce, and the node keeps one of them. Viem detects only transactions that
        * start in one turn of the event loop, and a server's requests start in turns of their own. A
        * client of a fixed session is `shared`, since another instance, such as that of another
-       * request or replica, can send for the session at once. A send of `options.account`,
+       * request or replica, can send for the session at once. So is each client outside a page on a
+       * store that other processes read. A send of `options.account`,
        * the client's own account, that no access key signs rejects with `options.refusal` before
        * the fill, so the node receives no request.
        */
@@ -3601,7 +3604,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 if (!page) return lapse_current()
                 return new AccessKeyRequiredError()
               },
-              shared: Boolean(session),
+              // Another process on the store, such as another replica on `Store.postgres`, signs
+              // with the same access key, and no memory shows its transactions to this instance.
+              shared:
+                Boolean(session) ||
+                (!page && !!config.store && !config.store.local),
             }),
             transport: reads,
           },
