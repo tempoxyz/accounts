@@ -1013,6 +1013,128 @@ describe('viem', () => {
     `)
   })
 
+  test('sends a transfer above the limit with the access key that another process on a `Store.file` signed in for, and rejects it with SignedOutError once that process signed out, with no device grant', async () => {
+    const chainId = 42431
+    const token = Tokens.ousd(chainId).address
+    const owner = Secp256k1.randomPrivateKey()
+    const sessionOf = (limit: bigint, expiresIn: number) =>
+      Session.from({
+        accessKey: createAccessKey({
+          chainId,
+          limits: [{ limit, token }],
+          owner,
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + expiresIn,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+    const results: Record<string, unknown> = {}
+
+    for (const change of ['signIn', 'signOut'] as const) {
+      const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+      onTestFinished(() =>
+        Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+      )
+      const path = Path.join(directory, 'store.json')
+      // The instances of one process hear each other through `connect`, and two processes do not.
+      const { connect: _, ...store } = File.create(path)
+      let requests = 0
+      const codes = Http.createServer((_request, response) => {
+        requests++
+        response.writeHead(404).end()
+      })
+      await new Promise<void>((resolve) =>
+        codes.listen(0, '127.0.0.1', resolve),
+      )
+      onTestFinished(
+        () => new Promise<void>((resolve) => codes.close(() => resolve())),
+      )
+      const url = `http://127.0.0.1:${(codes.address() as { port: number }).port}`
+      const name = `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', chainId])}`
+      const first = sessionOf(5_000_000n, 3_600_000)
+      const second = sessionOf(50_000_000n, 3_601_000)
+      const save = (session: Session.Any | undefined) =>
+        File.create(path).setItem(name, { state: { session }, version: 0 })
+      const keyId = first.accessKey!.keyAuthorization.keyId.toLowerCase()
+      const fills: ('first' | 'second')[] = []
+      const accounts = Accounts.create({
+        chain: chainId,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: () => {} }),
+          viem({
+            transport: custom(
+              {
+                request(args: { method: string; params?: unknown }) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0xa5bf')
+                  if (args.method === 'eth_fillTransaction') {
+                    const own = JSON.stringify(args.params)
+                      .toLowerCase()
+                      .includes(keyId)
+                    fills.push(own ? 'first' : 'second')
+                    // The limit of the first access key is below the transfer.
+                    if (own)
+                      return Promise.reject(
+                        Object.assign(
+                          new Error(
+                            'execution reverted: SpendingLimitExceeded',
+                          ),
+                          { code: 3, data: '0x8a9e71ea' },
+                        ),
+                      )
+                  }
+                  return Promise.reject(
+                    new Error('The node answers no other request.'),
+                  )
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store: Store.from(store),
+        url,
+      })
+      await save(first)
+      await accounts.session.get()
+
+      await save(change === 'signIn' ? second : undefined)
+      const error = await accounts.viem.token
+        .transferSync({
+          amount: 6_000_000n,
+          to: '0x00000000000000000000000000000000000000b0',
+          token,
+        })
+        .catch((error: unknown) => error)
+      results[change] = {
+        codeRequests: requests,
+        fills: [...new Set(fills)],
+        signedOut: error instanceof Accounts.SignedOutError,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "signIn": {
+          "codeRequests": 0,
+          "fills": [
+            "first",
+            "second",
+          ],
+          "signedOut": false,
+        },
+        "signOut": {
+          "codeRequests": 0,
+          "fills": [
+            "first",
+          ],
+          "signedOut": true,
+        },
+      }
+    `)
+  })
+
   test("rejects the node's bare refusal of a spent limit with no device grant for a fee token outside the access key's limits, and signs in for a refusal with revert data", async () => {
     const ousd = Tokens.ousd(42431).address
     const path = '0x20c0000000000000000000000000000000000000' as const
