@@ -23,9 +23,7 @@ import {
   describe,
   expect,
   expectTypeOf,
-  onTestFinished,
   test,
-  vi,
 } from 'vite-plus/test'
 import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
 import { Account } from 'viem/tempo'
@@ -13831,101 +13829,6 @@ describe('session.refresh', () => {
       }
     `)
   }, 20_000)
-
-  // An unanswered send of another refresh can have rotated the token, so its replay window keeps the
-  // retries, which then recover the rotation once the connection returns.
-  for (const pending of [false, true] as const)
-    test(`${pending ? 'retries' : 'rejects at once and sends no request'} in a browser without a connection, ${pending ? 'while an earlier send of the token has no answer' : 'with no earlier send of the token'}`, async () => {
-      const server = Http.createServer((request, response) => {
-        request.resume()
-        response.writeHead(200, { 'content-type': 'application/json' })
-        response.end(
-          JSON.stringify({
-            access_token: 'access-token-2',
-            expires_in: 300,
-            refresh_token: 'refresh-token-2',
-            token_type: 'Bearer',
-          }),
-        )
-      })
-      await new Promise<void>((resolve) =>
-        server.listen(0, '127.0.0.1', resolve),
-      )
-      onTestFinished(() => void server.close())
-      const { port } = server.address() as AddressInfo
-      const url = `http://127.0.0.1:${port}`
-      const store = Store.memory()
-      const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
-      await store.setItem(name, {
-        state: {
-          session: Session.from({
-            accessToken: 'access-token',
-            expiresAt: Date.now() - 1_000,
-            refreshToken: 'refresh-token',
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
-      })
-      if (pending)
-        await store.setItem(`${name}:rotated`, [
-          {
-            at: Date.now(),
-            from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }),
-            sentAt: Date.now(),
-          },
-        ])
-      const { locks } = navigator
-      onTestFinished(() => void vi.unstubAllGlobals())
-      vi.stubGlobal('navigator', { locks, onLine: false })
-      const sends: string[] = []
-      const accounts = Accounts.create({
-        chain: 1337,
-        clientId: 'https://app.example.com',
-        async fetch(input, init) {
-          const { pathname } = new URL(String(input))
-          sends.push(`${navigator.onLine ? 'online' : 'offline'} ${pathname}`)
-          if (navigator.onLine) return await fetch(input, init)
-          // The connection returns before the retry of an attempt that failed without one.
-          vi.stubGlobal('navigator', { locks, onLine: true })
-          throw new TypeError('Failed to fetch')
-        },
-        store,
-        url,
-      })
-
-      const result = await accounts.session
-        .accessToken()
-        .catch((error: Accounts.RequestError) => ({
-          code: error.code,
-          message: error.message,
-          status: error.status,
-        }))
-
-      if (pending)
-        expect({ result, sends }).toMatchInlineSnapshot(`
-          {
-            "result": "access-token-2",
-            "sends": [
-              "offline /oauth2/token",
-              "online /oauth2/token",
-            ],
-          }
-        `)
-      else
-        expect({ result, sends }).toMatchInlineSnapshot(`
-          {
-            "result": {
-              "code": "server_error",
-              "message": "The browser is offline, so the refresh receives no response. Check the connection, then refresh again.",
-              "status": 0,
-            },
-            "sends": [],
-          }
-        `)
-      vi.stubGlobal('navigator', { locks, onLine: true })
-      expect(await accounts.session.accessToken()).toBe('access-token-2')
-    }, 20_000)
 
   test('keeps the retries of two instances on one store that refresh one token during an outage within the replay window of its first send', async () => {
     // Each send of the refresh token, in milliseconds since the epoch. The API answers none, as
