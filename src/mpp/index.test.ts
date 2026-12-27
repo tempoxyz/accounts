@@ -293,6 +293,55 @@ describe('mpp', () => {
   })
 
   test.each(['fixed', 'instance'] as const)(
+    'rejects a proof of the %s session with Accounts.AccessKeyRequiredError once the endpoint refuses it and the chain holds the access key revoked',
+    async (kind) => {
+      const { fetch, methods, transport } = keychain({ revoked: true })
+      const store = Store.memory()
+      if (kind === 'instance')
+        await store.setItem(name, {
+          state: { session: session({ expiry: 3600 }) },
+          version: 0,
+        })
+      const accounts = instance({ fetch, store, transport })
+      const payer =
+        kind === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) })
+          : accounts
+
+      const error = await payer.fetch('https://mpp.test/proof').then(
+        (response) => response.status,
+        (error: unknown) => error,
+      )
+
+      expect(error).toMatchInlineSnapshot(
+        `[Accounts.AccessKeyRequiredError: The call needs an access key, but the client's account holds no live access key on the chain. Sign in with an access key on the chain.]`,
+      )
+      expect(methods).toMatchInlineSnapshot(`
+        [
+          "eth_call",
+        ]
+      `)
+    },
+  )
+
+  test('returns the refusal of a proof whose access key the chain does not hold revoked', async () => {
+    const { fetch, methods, transport } = keychain({ revoked: false })
+    const accounts = instance({ fetch, transport })
+
+    const response = await accounts
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('https://mpp.test/proof')
+
+    expect(response.status).toMatchInlineSnapshot(`402`)
+    expect(await response.text()).toMatchInlineSnapshot(`"refused"`)
+    expect(methods).toMatchInlineSnapshot(`
+      [
+        "eth_call",
+      ]
+    `)
+  })
+
+  test.each(['fixed', 'instance'] as const)(
     'refuses a request of a session manager of the %s session with Accounts.AccessKeyRequiredError once the chain holds its access key revoked',
     async (kind) => {
       // The node refuses each call of the access key, as it refuses a revoked one.
@@ -8000,6 +8049,59 @@ function fill() {
     },
     { retryCount: 0 },
   )
+}
+
+/**
+ * Returns an endpoint that challenges each request for a proof and refuses each credential, and the
+ * transport of a node whose keychain holds each access key, revoked or not. `methods` records each
+ * request to the node.
+ */
+function keychain(options: {
+  /** Whether the keychain holds each access key revoked. */
+  revoked: boolean
+}) {
+  const methods: string[] = []
+  const challenge = Challenge.fromMethod(Methods.charge, {
+    id: 'proof',
+    realm: 'mpp.test',
+    request: {
+      amount: '0',
+      chainId: 42431,
+      currency: '0x20c0000000000000000000000000000000000000',
+      decimals: 6,
+      recipient: '0x00000000000000000000000000000000000000aa',
+    },
+  })
+  const transport = custom({
+    request(args: { method: string; params: readonly { data: Hex.Hex }[] }) {
+      methods.push(args.method)
+      const { args: parameters } = decodeFunctionData({
+        abi: Abis.accountKeychain,
+        data: args.params[0]!.data,
+      }) as { args: readonly Address.Address[] }
+      return Promise.resolve(
+        encodeFunctionResult({
+          abi: Abis.accountKeychain,
+          functionName: 'getKey',
+          result: {
+            enforceLimits: false,
+            expiry: options.revoked ? 0n : 4_000_000_000n,
+            isRevoked: options.revoked,
+            keyId: options.revoked ? zeroAddress : parameters[1]!,
+            signatureType: 0,
+          },
+        }),
+      )
+    },
+  })
+  const fetch: typeof globalThis.fetch = () =>
+    Promise.resolve(
+      new Response('refused', {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      }),
+    )
+  return { fetch, methods, transport }
 }
 
 /**
