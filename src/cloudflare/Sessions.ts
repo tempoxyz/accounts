@@ -3,7 +3,7 @@
  * a namespace.
  * @module
  */
-import { PendingNotFoundError } from '../Accounts.js'
+import { PendingNotFoundError, RequestError } from '../Accounts.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Dpop from '../internal/Dpop.js'
 import type { backend } from '../plugins/backend.js'
@@ -58,7 +58,8 @@ const maxNameSize = 1024
  * names a `redirectUri`.
  * @throws {Accounts.RequestError} From a returned operation, for a refusal that an object returns,
  * and with `invalid_dpop_proof` and status 400 when the instance's DPoP key differs from the DPoP
- * key of the object's `config`.
+ * key of the object's `config`. From `complete`, with `temporarily_unavailable` and status 503 when the
+ * object is overloaded, which keeps the sign-in in progress.
  * @throws {Permissions.TokenUnknownError} From `start`, when an object refuses the access key, as
  * `Permissions.resolve` does. The error keeps its class and message across RPC, as the other errors
  * of `Permissions` do.
@@ -119,9 +120,11 @@ export function durableObject(
         return current(
           Rpc.fromWire(
             Rpc.unwrap(
-              pending
-                ? await stub(options.id).redeem({ ...call, pending })
-                : await stub(options.id).complete(call),
+              await (
+                pending
+                  ? stub(options.id).redeem({ ...call, pending })
+                  : stub(options.id).complete(call)
+              ).catch(refuseOverload),
             ),
           ),
           options.id,
@@ -318,6 +321,23 @@ export declare namespace durableObject {
 
   /** The RPC methods of an object that the plugin calls. */
   type Stub = Omit<sessions.Instance, 'alarm'>
+}
+
+/**
+ * Throws the refusal of a callback for the `error` of an overloaded Durable Object, and any other
+ * `error` as it is. The runtime refuses the call before the object runs it, so the sign-in stays in
+ * progress, as after a failed read of the object's store.
+ */
+function refuseOverload(error: unknown): never {
+  if ((error as { overloaded?: unknown } | null)?.overloaded !== true)
+    throw error
+  throw new RequestError({
+    cause: error,
+    code: 'temporarily_unavailable',
+    message:
+      'Sign-in unavailable: its Durable Object is overloaded, and received no callback. Retry the callback later.',
+    status: 503,
+  })
 }
 
 /**

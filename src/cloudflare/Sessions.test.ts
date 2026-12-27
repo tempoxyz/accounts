@@ -187,6 +187,75 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
+  test('behavior: GET and POST /callback answer 503 temporarily_unavailable, and keep the pending cookies, when the object is overloaded, so a retry redeems the callback', async () => {
+    // Without a client secret, the object pushes no request, since nothing listens at the URL.
+    const result = await run(
+      [
+        'let overloaded = false',
+        'const refusing = {',
+        '  getByName: (name) =>',
+        '    overloaded',
+        '      ? new Proxy({}, { get: () => () => Promise.reject(Object.assign(new Error("Durable Object is overloaded. Too many requests queued."), { overloaded: true })) })',
+        '      : env.SESSIONS.getByName(name),',
+        '}',
+        "const origin = 'https://app.example.com'",
+        'const app = Accounts.create({',
+        '  clientId: origin,',
+        '  plugins: [backend({ sessions: Sessions.durableObject(refusing) })],',
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        'const cookies = (response) => response.headers.getSetCookie().map((cookie) => cookie.split(";")[0]).filter((pair) => !pair.endsWith("=")).join("; ")',
+        'const redirect = await app.handler.fetch(new Request(`${origin}/api/auth/login?returnTo=/notes`))',
+        'const dialog = await app.handler.fetch(new Request(`${origin}/api/auth/login`, { headers: { origin }, method: "POST" }))',
+        'const denial = (url) => `${origin}/api/auth/callback?error=access_denied&state=${new URL(url).searchParams.get("state")}`',
+        'const redirected = denial(redirect.headers.get("location"))',
+        'const shown = denial((await dialog.json()).url)',
+        'const callbacks = async () => {',
+        '  const responses = await Promise.all([',
+        '    app.handler.fetch(new Request(redirected, { headers: { cookie: cookies(redirect) } })),',
+        '    app.handler.fetch(new Request(`${origin}/api/auth/callback`, { body: JSON.stringify({ url: shown }), headers: { cookie: cookies(dialog), origin }, method: "POST" })),',
+        '  ].map((response) => response.catch((e) => new Response(null, { headers: { location: `throws ${e.name}` }, status: 500 }))))',
+        '  return Promise.all(responses.map(async (response) => [response.status, response.headers.get("location") ?? (await response.json()).error, response.headers.getSetCookie().length]))',
+        '}',
+        'overloaded = true',
+        'const failed = await callbacks()',
+        'overloaded = false',
+        'const retried = await callbacks()',
+        'return Response.json({ failed, retried })',
+      ],
+      { config: '() => ({})' },
+    )
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "failed": [
+          [
+            503,
+            "temporarily_unavailable",
+            0,
+          ],
+          [
+            503,
+            "temporarily_unavailable",
+            0,
+          ],
+        ],
+        "retried": [
+          [
+            302,
+            "/notes?error=access_denied",
+            5,
+          ],
+          [
+            400,
+            "access_denied",
+            4,
+          ],
+        ],
+      }
+    `)
+  })
+
   test('behavior: opens no object for a non-matching sealed callback, while consuming a matching refusal', async () => {
     const result = await run([
       "const secret = 'a-secret-of-at-least-32-characters!'",
