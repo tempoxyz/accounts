@@ -32,6 +32,7 @@ import { KeyAuthorization } from 'ox/tempo'
 import * as Accounts from './Accounts.js'
 import * as ClientAssertion from './internal/ClientAssertion.js'
 import * as DefaultAccounts from './internal/DefaultAccounts.js'
+import * as DeviceStore from './internal/DeviceStore.js'
 import * as Dpop from './internal/Dpop.js'
 import * as Refresh from './internal/Refresh.js'
 import * as StoreValue from './internal/StoreValue.js'
@@ -13768,6 +13769,93 @@ describe('session.refresh', () => {
           ],
         }
       `)
+  })
+
+  test('ends the session at the first refusal of a refresh token that an earlier launch sent without an answer, and sends it twice only within a minute of that send', async () => {
+    // Tempo ID refuses the refresh token, such as after a revocation while the app was closed.
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      requests.push(request.url!)
+      response.writeHead(400, { 'content-type': 'application/json' })
+      response.end('{"error":"invalid_grant"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    /** Refreshes in a launch whose store holds an unanswered refresh of `age` milliseconds ago. */
+    const relaunch = async (age: number) => {
+      requests.length = 0
+      const values = new Map<string, string>()
+      const store = DeviceStore.create({
+        deleteItemAsync(key) {
+          values.delete(key)
+          return Promise.resolve()
+        },
+        getItemAsync: (key) => Promise.resolve(values.get(key) ?? null),
+        setItemAsync(key, value) {
+          values.set(key, value)
+          return Promise.resolve()
+        },
+      })
+      const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
+      await Promise.all([
+        store.setItem(name, {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() - 1_000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        }),
+        store.setItem(`${name}:rotated`, [
+          {
+            at: Date.now() - age,
+            from: Hash.sha256(Bytes.fromString('refresh-token'), {
+              as: 'Hex',
+            }),
+            id: 'launch-1',
+            sentAt: Date.now() - age,
+          },
+        ]),
+      ])
+      const accounts = Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        store,
+        url,
+      })
+      const error = await accounts.session
+        .refresh()
+        .catch((error: unknown) => error)
+      return {
+        code: (error as Accounts.RequestError).code,
+        requests: requests.length,
+        status: accounts.session.status.get().status,
+      }
+    }
+
+    const hours = await relaunch(3_600_000)
+    const seconds = await relaunch(5_000)
+    server.close()
+
+    expect({ hours, seconds }).toMatchInlineSnapshot(`
+      {
+        "hours": {
+          "code": "invalid_grant",
+          "requests": 1,
+          "status": "signedOut",
+        },
+        "seconds": {
+          "code": "invalid_grant",
+          "requests": 2,
+          "status": "signedOut",
+        },
+      }
+    `)
   })
 
   test('sends one refresh for two instances on `Store.memory` in a runtime without Web Locks, such as React Native', async () => {

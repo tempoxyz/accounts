@@ -167,12 +167,12 @@ export async function refresh(
     // serializes every refresh of its token, and a refusal is final too. Without Web Locks, such as
     // in React Native, the store's own lock serializes them. A store that outlives the process, such
     // as `Store.durableObject`, can hold the pending rotation of a run that a restart ended while
-    // Tempo ID still rotates its token. A refusal of that token, or after a failed read of the
-    // rotations, is then not final. The store's own lock, such as the lock file of `Store.file`,
-    // serializes the refreshes of every process on a shared store. A refusal under it is final only
-    // while its check shows that no other process took it over or ran without it, since such a
-    // process can rotate the token at once. A lock without a check, such as the lease of
-    // `Store.redis`, keeps the retry.
+    // Tempo ID still rotates its token. A refusal of that token within `rotationSettle` of its
+    // record, or after a failed read of the rotations, is then not final. The store's own lock, such
+    // as the lock file of `Store.file`, serializes the refreshes of every process on a shared store. A
+    // refusal under it is final only while its check shows that no other process took it over or ran
+    // without it, since such a process can rotate the token at once. A lock without a check, such as
+    // the lease of `Store.redis`, keeps the retry.
     const sentDigest = Hash.sha256(Bytes.fromString(refreshToken), {
       as: 'Hex',
     })
@@ -182,6 +182,10 @@ export async function refresh(
       (entry) => entry.from === sentDigest && !entry.to,
     )
     const pending = !latest || !!joined
+    // Whether no rotation that the store records can still run at Tempo ID, such as that of a refresh
+    // that an earlier launch of an app sent hours ago without an answer.
+    const settled =
+      !!latest && (!joined || Date.now() - joined.at > rotationSettle)
     // A call that waited for the lock behind another context's retries shares a window from its
     // own start, so calls that start together on one store end together, while each still retries
     // its own unanswered send. A call that got the lock at once keeps its full retry schedule, also
@@ -197,7 +201,7 @@ export async function refresh(
     const final =
       spansContexts ||
       (context.config.store?.local === true &&
-        !pending &&
+        settled &&
         (locks || !!context.config.store.lock))
     // The check of the store's lock, where a refusal under it can be final.
     const check = !final && !pending && hold.store ? hold.check : undefined
@@ -678,6 +682,13 @@ const resendWindow = 10_000
  * rotated token returns the same tokens.
  */
 const retryWindow = 15_000
+
+/**
+ * The milliseconds after the record of a pending rotation in which Tempo ID can still rotate its
+ * token. The last send follows the record by at most `replayWindow`, 20 seconds, and the rest leaves
+ * Tempo ID time to answer it.
+ */
+const rotationSettle = 60_000
 
 /**
  * Returns whether a request failed without Tempo ID's answer: a network error, or a server error. A
