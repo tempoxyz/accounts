@@ -599,8 +599,20 @@ test.describe('session', () => {
       expect((await send('https://cdn.example.com/assets/')).state).toBe(
         'fulfilled',
       )
-      expect(requests).toEqual([new URL('notes', url).href])
+      expect(requests.splice(0)).toEqual([new URL('notes', url).href])
       await capture('another origin')
+    })
+
+    await test.step('resolves the URL against the page beside an element named `baseURI`', async () => {
+      await page.evaluate(() => {
+        const image = document.createElement('img')
+        image.name = 'baseURI'
+        document.body.append(image)
+      })
+
+      expect((await send('/nested/')).state).toBe('fulfilled')
+      expect(requests).toEqual([new URL('notes', url).href])
+      await capture('named element')
     })
   })
 

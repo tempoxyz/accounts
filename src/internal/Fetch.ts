@@ -168,7 +168,8 @@ export function baseUrl(): string | undefined {
   try {
     const page = globalThis.location?.href
     const base = globalThis.document?.baseURI
-    if (page === undefined || base === undefined) return page
+    // An element named `baseURI`, such as an image, hides the property of the document.
+    if (page === undefined || typeof base !== 'string') return page
     return new URL(base).origin === new URL(page).origin ? base : page
   } catch {
     return undefined
