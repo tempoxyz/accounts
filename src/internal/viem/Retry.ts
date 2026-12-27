@@ -606,6 +606,25 @@ export function bare(error: unknown): keyof typeof kinds | undefined {
 }
 
 /**
+ * Returns whether the node refused a transaction for its access key, since the chain holds the
+ * access key revoked or expired, or does not hold it. An access key that expired on the chain can
+ * still read as live on a device whose clock runs behind. Any error decodes, also one of another
+ * copy of Viem.
+ *
+ * @example
+ * ```ts
+ * if (Retry.refusesAccessKey(error)) throw new Accounts.AccessKeyRequiredError({ cause: error })
+ * ```
+ */
+export function refusesAccessKey(error: Error): boolean {
+  const { errorName } = ExecutionError.from(error)
+  return (
+    Object.hasOwn(kinds, errorName) &&
+    kinds[errorName as keyof typeof kinds] === 'accessKey'
+  )
+}
+
+/**
  * Returns the amount and token of the call that `error` refused for a spent limit, which Viem's
  * `AccessKeySpendingLimitExceededError` holds in the error or its causes. Returns `null` for that
  * error without both, such as a refusal of the fee payment.

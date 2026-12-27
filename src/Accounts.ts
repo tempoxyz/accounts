@@ -77,8 +77,9 @@ import type * as TempoAccount from './internal/TempoAccount.js'
  *   unless every access key of the session expired, which throws `Accounts.SignedOutError`.
  * - A payment of `accounts.pay` outside a page that the chain refuses, since it holds the access key
  *   revoked or expired, or does not hold it, with the chain's refusal as `cause`.
- * - A charge of `accounts.fetch` or of a payer of `accounts.mpp` that the chain refuses, since it holds
- *   the access key revoked, with the chain's refusal as `cause`.
+ * - A charge of `accounts.fetch`, or a payment of a payer of `accounts.mpp`, that the chain refuses,
+ *   since it holds the access key revoked or expired, or does not hold it, with the chain's refusal
+ *   as `cause`.
  * - A charge of `accounts.fetch` or of a payer of `accounts.mpp` for the instance's session whose access
  *   key on the chain expired, while another of its access keys holds.
  */

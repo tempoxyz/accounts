@@ -1694,7 +1694,7 @@ export function mpp(options: mpp.Options = {}) {
               })
                 .fetch(input, init)
                 .catch((error: unknown) => {
-                  throw revoked(error)
+                  throw accessKeyRequired(error)
                 })
             // mppx pays each 402 response of one request in turn, so a payment can fail after an
             // earlier one of the same request settled. The request sends again only before its
@@ -1724,7 +1724,7 @@ export function mpp(options: mpp.Options = {}) {
                 throw error
               }
             }
-            // The retry reads the chain's refusal of a revoked access key, so only a refusal that it
+            // The retry reads the chain's refusal of the access key, so only a refusal that it
             // leaves becomes the instance's error.
             return retried(send, {
               // A named account holds no access key, so only a deposit resolves its failure.
@@ -1735,7 +1735,7 @@ export function mpp(options: mpp.Options = {}) {
               replayable: () => !sent && resendable(input, init),
               signal: SessionManager.signalOf(input, init),
             }).catch((error: unknown) => {
-              throw revoked(error)
+              throw accessKeyRequired(error)
             })
           },
           // Each call resolves the payer, as `fetch` does, so a call after a load, a renewal, or a
@@ -1748,7 +1748,7 @@ export function mpp(options: mpp.Options = {}) {
                 .mcp(client)
                 .callTool(params, resultSchema, options)
                 .catch((error: unknown) => {
-                  throw revoked(error)
+                  throw accessKeyRequired(error)
                 })
             },
           }),
@@ -2377,10 +2377,11 @@ export declare namespace mpp {
      * @throws {Accounts.AccessKeyRequiredError} For a session without an access key. For the
      *   instance's session whose access key on the chain expired while another of its access keys
      *   holds, before any request, or before the access key signs a charge if it expires while the
-     *   request waits for its 402 challenge. For a charge that the chain refuses, since it holds the access key revoked, with the chain's refusal as
+     *   request waits for its 402 challenge. For a charge that the chain refuses, since it
+     *   holds the access key revoked or expired, or does not hold it, with the chain's refusal as
      *   `cause`, after a retry of the `accessKey` kind, if one runs. If no such retry, payment page,
-     *   or dialog pays it, a later charge of the same access key throws it at its challenge, before
-     *   the access key signs or any read of the chain. In a browser,
+     *   or dialog pays a charge of a revoked access key, a later charge of the same access key throws
+     *   it at its challenge, before the access key signs or any read of the chain. In a browser,
      *   Tempo ID's payment page pays a charge of such an instance's session, if one transfer in
      *   `push` mode pays the charge. The error is then thrown only once a challenge needs an access
      *   key.
@@ -2515,8 +2516,8 @@ export declare namespace mpp {
      * a plain `Error` for a replacement challenge on another chain.
      *
      * @throws {Accounts.AccessKeyRequiredError} For a request, stream, or top-up that the chain
-     *   refuses, since it holds the access key revoked, with the chain's refusal as `cause`, as
-     *   for `fetch`.
+     *   refuses, since it holds the access key revoked or expired, or does not hold it, with the
+     *   chain's refusal as `cause`, as for `fetch`.
      * @throws {BalanceError} For a request, stream, or top-up whose deposit the node refuses for
      *   the balance, with the refusal as `cause`, as for `fetch`. A stream of `sse` throws it
      *   from its iterator for an automatic top-up. For an automatic top-up of `ws`, mppx closes
@@ -4379,23 +4380,24 @@ function settled(chain: Chain): Chain {
 
 /**
  * Returns `Accounts.AccessKeyRequiredError` for the chain's refusal of a charge whose access key it
- * holds revoked, such as after a revocation on Tempo ID's connections page, with the refusal as
- * `cause`. Returns any other error as it is.
+ * holds revoked or expired, or does not hold, as `accounts.pay` does, with the refusal as `cause`:
+ * after a revocation on Tempo ID's connections page, or on a device whose clock is behind the
+ * chain's. Returns any other error as it is.
  */
-function revoked(error: unknown) {
+function accessKeyRequired(error: unknown) {
   // A Viem copy other than this package's, such as mppx's own, builds the refusal, so any error
   // decodes.
   if (!(error instanceof Error)) return error
-  if (ExecutionError.from(error).errorName !== 'KeyAlreadyRevoked') return error
+  if (!Retry.refusesAccessKey(error)) return error
   return new Accounts.AccessKeyRequiredError({ cause: error })
 }
 
 /**
- * Throws the error that {@link revoked} returns for `error`, for the `catch` of a session manager's
+ * Throws the error that {@link accessKeyRequired} returns for `error`, for the `catch` of a session manager's
  * request, stream, and top-up, so they reject as `fetch` does.
  */
 function rethrow(error: unknown): never {
-  throw revoked(error)
+  throw accessKeyRequired(error)
 }
 
 /**
