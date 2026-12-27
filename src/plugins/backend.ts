@@ -682,7 +682,8 @@ export function backend(options: backend.Options) {
          * @throws {Accounts.RequestError} With `server_error` and status 0, when the instance
          *   pushes its requests and `POST /oauth2/par` receives no response, such as offline. With
          *   `invalid_request` and the `field` `id`, before any request, for an `id` that is not 1
-         *   to 128 characters of `A-Z`, `a-z`, `0-9`, `-`, and `_`.
+         *   to 128 characters of `A-Z`, `a-z`, `0-9`, `-`, and `_`. With `temporarily_unavailable`,
+         *   status 503, and the store's error as `cause`, when the store fails to keep the sign-in.
          *
          * @example
          * ```ts

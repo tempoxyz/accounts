@@ -158,13 +158,13 @@ const relayScript = `(() => {
  * | Route | Serves |
  * | --- | --- |
  * | `POST /backchannel-logout` | Verifies the logout token that Tempo ID posts at the end of a Tempo ID session, ends each session of its `sid` that Tempo ID issued no later than the token, without a revocation, and answers 200. Answers 413 to a body above 64 KiB |
- * | `GET /login` | Starts a sign-in, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and redirects to Tempo ID. Passes the `loginHint` and `organization` query parameters, and `prompt=login`, to `backend.start` |
- * | `POST /login` | Starts a sign-in in the dialog, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and returns `{ url }` |
+ * | `GET /login` | Starts a sign-in, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and redirects to Tempo ID. Passes the `loginHint` and `organization` query parameters, and `prompt=login`, to `backend.start`. Answers 503 `temporarily_unavailable`, and sets no cookie, when the store fails |
+ * | `POST /login` | Starts a sign-in in the dialog, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and returns `{ url }`. Answers 503 `temporarily_unavailable`, and sets no cookie, when the store fails |
  * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo`. A silent sign-in of the user of the cookie's session keeps that session, and ends the new one. Answers 503 `temporarily_unavailable`, and keeps the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
  * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB, and 503 `temporarily_unavailable`, keeping the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
  * | `POST /logout` | Ends the session and each sign-in in progress, also a SIWE sign-in, deletes their cookies, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
  * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended. If the session store fails, answers 503 `temporarily_unavailable` and keeps the cookie |
- * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` for 10 minutes, and returns `{ message }` |
+ * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` for 10 minutes, and returns `{ message }`. Answers 503 `temporarily_unavailable`, and sets no cookie, when the store fails |
  * | `POST /siwe`, `POST /siwe/verify` | With `siwe`, verifies `{ address, message, signature }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method } }` |
  *
  * Any other method on these paths receives 405. `POST /login`, `POST /callback`, `POST /logout`,
@@ -245,7 +245,7 @@ export function create(options: create.Options): create.ReturnType {
    * requests a new sign-in, as `GET /login?prompt=login` does for a switch to another account. The
    * route drops any other `prompt`. A refusal of Tempo ID answers with its error body and status, or 503
    * `temporarily_unavailable` for a push without a response, a 408, a 429, a 5xx, or a response below 400
-   * without a valid body. It sets no cookie and redirects nowhere, so a page that sends a
+   * without a valid body. A failed store answers 503 too. It sets no cookie and redirects nowhere, so a page that sends a
    * signed-out user to this route does not loop. A fault of the instance, such as an expired
    * `accessKey.expiry`, throws, since its message states the fix.
    */
@@ -380,9 +380,18 @@ export function create(options: create.Options): create.ReturnType {
     const read = id
       ? await backend.get({ id }).catch((error: unknown) => {
           if (error instanceof RequestError) return error
-          throw error
+          // A stored value that holds no valid JSON fails at each read, so it reaches the host.
+          if (error instanceof StoreValue.InvalidValueError) throw error
+          return 'unavailable' as const
         })
       : undefined
+    // A failed store or Durable Object call says nothing about the session, so its cookie stays. A
+    // silent page with `organization` answers 503 too, since a later read of the route could succeed,
+    // and return a session of another organization.
+    if (read === 'unavailable')
+      return mode === 'silent' && organization === undefined
+        ? { type: 'signedOut' }
+        : { response: unavailable(), type: 'response' }
     const page = `${url.pathname}${url.search}`
     /** Returns the `Set-Cookie` value that deletes the session cookie. */
     const deletion = () =>
@@ -667,11 +676,18 @@ export function create(options: create.Options): create.ReturnType {
     const refusal = foreign(request)
     if (refusal) return refusal
 
-    const { id, sealed, url } = await backend.start({
-      display: 'popup',
-      par: false,
-      redirectUri: redirectUri(request),
-    })
+    const started = await backend
+      .start({
+        display: 'popup',
+        par: false,
+        redirectUri: redirectUri(request),
+      })
+      .catch((error: unknown) => {
+        if (BackendSessions.unspent(error)) return undefined
+        throw error
+      })
+    if (!started) return unavailable()
+    const { id, sealed, url } = started
     const headers = new Headers({ 'cache-control': 'no-store' })
     for (const cookie of pendingCookies(request, {
       entries: [
@@ -1171,10 +1187,12 @@ export function create(options: create.Options): create.ReturnType {
 
     const started = await actions
       .start({ address, chainId, request })
-      .catch((error) => {
+      .catch((error: unknown) => {
         if (invalid(error)) return error
+        if (BackendSessions.unspent(error)) return undefined
         throw error
       })
+    if (!started) return unavailable()
     if ('reason' in started) {
       if (started.reason === 'chain')
         return Response.json(
@@ -1599,6 +1617,7 @@ export function create(options: create.Options): create.ReturnType {
  * | A navigation without a session | `response`: a 302 to Tempo ID | `response`: a 302 to Tempo ID with `prompt=none`, if a hint cookie is present, else `signedOut` |
  * | Any other request without a session | `response`: a 401 `login_required` | `signedOut` |
  * | Any other request with an `Authorization` header, such as a bearer access token | `signedOut` | `signedOut` |
+ * | A request whose session the store fails to read | `response`: a 503 `temporarily_unavailable` | `signedOut`, or the 503 with `organization` |
  * | A request to the handler's own routes, such as `GET /callback` | `signedOut` | `signedOut` |
  * | A page that a refused sign-in returned to, with `error`, in the next 5 minutes, or with any `error` without a cookie | `response`: a 401 page that links to a new sign-in | `signedOut` |
  * | After a sign-out from the app | `response`: a 302 to Tempo ID with `prompt=login` | `signedOut` |
