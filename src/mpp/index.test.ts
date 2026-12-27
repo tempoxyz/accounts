@@ -7546,6 +7546,39 @@ describe('mpp', () => {
     `)
   })
 
+  test.each([
+    { limited: true, lost: true },
+    { limited: false, lost: true },
+    { limited: false, lost: false },
+  ])(
+    'sends the next charge at once, without the key authorization, after a charge that registered the access key and whose response failed: %j',
+    async (options) => {
+      const result = await registration({
+        ...options,
+        next: true,
+        other: false,
+      })
+      const next = 'next' in result ? result.next : undefined
+
+      // The turn of the failed charge lasts 5 seconds, which the next charge must not wait for.
+      expect({
+        credentials: result.credentials,
+        prompt: !!next && next.duration < 2_500,
+        status: next?.status,
+      }).toMatchInlineSnapshot(`
+        {
+          "credentials": [
+            true,
+            false,
+          ],
+          "prompt": true,
+          "status": 200,
+        }
+      `)
+    },
+    15_000,
+  )
+
   test("returns the endpoint's failure once the node answers a registration log whose transaction hash is no string", async () => {
     const result = await registration({ malformed: true, other: true })
 
@@ -8287,8 +8320,14 @@ async function registration(options: {
   during?: 'abort' | 'sign-in' | undefined
   /** Whether the height read reaches a node behind the block of the registration. */
   lag?: boolean | undefined
+  /** Whether the access key holds a limit of the token. Defaults to `true`. */
+  limited?: boolean | undefined
+  /** Whether the first paid request rejects, as for a lost connection, in place of a status 500. */
+  lost?: boolean | undefined
   /** Whether each registration log names a number as its transaction hash. */
   malformed?: boolean | undefined
+  /** Whether the payer sends another `fetch` once the first one settled. */
+  next?: boolean | undefined
   other: boolean
   /** Whether the `_meta` of the tool call holds a credential of the app. */
   own?: boolean | undefined
@@ -8299,7 +8338,9 @@ async function registration(options: {
   const owner = Secp256k1.randomPrivateKey()
   const fixed = session({
     expiry: 3600,
-    limits: [{ limit: 5_000_000n, token }],
+    ...(options.limited === false
+      ? {}
+      : { limits: [{ limit: 5_000_000n, token }] }),
     owner,
   })
   const account = fixed.accessKey!.account
@@ -8427,6 +8468,8 @@ async function registration(options: {
     // The chain refuses a key authorization of an access key that it holds.
     if (authorizes && registrations.length === 0)
       registrations.push(Hash.keccak256(signed))
+    if (credentials.length === 1 && options.lost)
+      throw new TypeError('fetch failed')
     if (credentials.length === 1)
       return new Response('The handler failed.', { status: 500 })
     return new Response('paid')
@@ -8500,9 +8543,17 @@ async function registration(options: {
   const response = await payer
     .fetch('http://mpp.test/paid')
     .catch((error: unknown) => error)
+  const started = performance.now()
+  const next = options.next
+    ? await payer.fetch('http://mpp.test/paid').then((response) => ({
+        duration: performance.now() - started,
+        status: response.status,
+      }))
+    : undefined
 
   return {
     credentials,
+    ...(next ? { next } : {}),
     ranges,
     status: response instanceof Response ? response.status : response,
   }
