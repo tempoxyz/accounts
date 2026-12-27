@@ -7550,6 +7550,9 @@ describe('mpp', () => {
     { limited: true, lost: true },
     { limited: false, lost: true },
     { limited: false, lost: false },
+    { concurrent: true, limited: false, lost: true },
+    { concurrent: true, limited: false, lost: false },
+    { limited: false, lost: false, stream: true },
   ])(
     'sends the next charge at once, without the key authorization, after a charge that registered the access key and whose response failed: %j',
     async (options) => {
@@ -8313,6 +8316,8 @@ async function collision(options: {
  * one call of an MCP tool of the endpoint replaces the `fetch`.
  */
 async function registration(options: {
+  /** Whether the next `fetch` starts beside the first one, and waits for its turn. */
+  concurrent?: boolean | undefined
   /**
    * What happens during the log read: an abort of the tool call, after which the node never answers,
    * or a sign-in of another user on the store of the payer's instance.
@@ -8331,6 +8336,8 @@ async function registration(options: {
   other: boolean
   /** Whether the `_meta` of the tool call holds a credential of the app. */
   own?: boolean | undefined
+  /** Whether the body of the first request is a stream, which cannot send again. */
+  stream?: boolean | undefined
   /** How the MCP tool answers a failure of the endpoint. Absent, the payer sends a `fetch`. */
   tool?: 'error' | 'result' | undefined
 }) {
@@ -8540,15 +8547,30 @@ async function registration(options: {
       )
     return { calls, credentials, ranges, status }
   }
-  const response = await payer
-    .fetch('http://mpp.test/paid')
+  const first = payer
+    .fetch(
+      'http://mpp.test/paid',
+      options.stream
+        ? ({
+            body: new Blob(['hello']).stream(),
+            duplex: 'half',
+            method: 'POST',
+          } as RequestInit)
+        : undefined,
+    )
     .catch((error: unknown) => error)
+  const beside = options.concurrent
+    ? payer.fetch('http://mpp.test/paid')
+    : undefined
+  const response = await first
   const started = performance.now()
   const next = options.next
-    ? await payer.fetch('http://mpp.test/paid').then((response) => ({
-        duration: performance.now() - started,
-        status: response.status,
-      }))
+    ? await (beside ?? payer.fetch('http://mpp.test/paid')).then(
+        (response) => ({
+          duration: performance.now() - started,
+          status: response.status,
+        }),
+      )
     : undefined
 
   return {

@@ -3916,15 +3916,13 @@ function create(options: {
       // Another instance on the store can register the access key while this charge carries its
       // key authorization, so the endpoint's broadcast fails. The first transaction never lands
       // then, so the charge sends once more, without the key authorization.
-      if (
+      const resends =
         !(init as { [resent]?: boolean | undefined } | undefined)?.[resent] &&
-        call.credential &&
         // A resend replays each payment of the request, so only a request that sent one credential
         // sends again.
         call.credentials === 1 &&
-        resendable(input, init) &&
-        (await superseded(call.credential))
-      ) {
+        resendable(input, init)
+      if (resends && call.credential && (await superseded(call.credential))) {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
         return created.fetch(input, {
@@ -3936,6 +3934,9 @@ function create(options: {
       // transaction lands and reverts, and the endpoint fails. The charge then rejects as one above
       // the limit that remains does before its signature.
       const limited = await reverted(receipt, call.charge)
+      // A request that cannot send again, such as one of a stream, read no registration above, so the
+      // next charge waits for this read, as after a lost response.
+      if (!resends && call.credential) record(call.credential)
       if (limited) {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
