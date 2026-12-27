@@ -230,6 +230,12 @@ export type FailOptions = {
    * refresh token that it sent, whatever the last attempt's error.
    */
   unanswered?: boolean | undefined
+  /**
+   * Whether the sign-in failed before it sent Tempo ID anything that can start a Tempo ID session,
+   * such as at a passkey prompt. An overtaken one then sends no logout, which would end a Tempo ID
+   * session that another app started since.
+   */
+  unsent?: boolean | undefined
 }
 
 /**
@@ -2751,6 +2757,8 @@ export function create(options: create.Options): create.ReturnType {
           if (session) await revokeRestored(session, started)
           return new SupersededError()
         }
+        // A sign-in that sent no credential started no Tempo ID session, so it has none to end.
+        if (failure.unsent) return new SupersededError()
         const current = context()
         if (current.signedOut === current.version) {
           const logout = machines.loggedOut({ current, started })
