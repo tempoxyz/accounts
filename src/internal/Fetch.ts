@@ -37,9 +37,9 @@ export async function fetch(
   options: fetch.Options,
 ): Promise<Response> {
   const { accessToken, init = {}, nonces } = options
-  // A relative URL resolves against the page, as `fetch` resolves it, so the proof names the URL
-  // that the request reaches. Only a relative URL reads `location`, whose getter throws in Deno
-  // without `--location`.
+  // A relative URL resolves against the document's base URL, as `fetch` resolves it, so the proof
+  // names the URL that the request reaches. Only a relative URL reads `location`, whose getter
+  // throws in Deno without `--location`.
   const url = (() => {
     // Outside a page, such as in React Native or Node, no URL resolves a relative one. The check
     // reads the scheme before `location` and before any parse, since React Native's own `URL`
@@ -49,7 +49,7 @@ export async function fetch(
     let index = 0
     while (text.charCodeAt(index) <= 0x20) index++
     if (!/^[a-z][a-z\d+.-]*:/i.test(text.slice(index))) {
-      const base = page()
+      const base = baseUrl()
       // The message never names the URL: its userinfo, query, or fragment can hold a token, and an
       // app shows or logs the message.
       if (base === undefined)
@@ -63,7 +63,7 @@ export async function fetch(
     } catch {
       // Outside a page, a malformed URL with a scheme throws its own error. The parse error holds
       // the whole URL in `input`, so the error replaces it and never names the URL.
-      const base = page()
+      const base = baseUrl()
       if (base === undefined)
         throw new TypeError(
           'Invalid URL: the URL is malformed. Pass a valid absolute URL.',
@@ -148,7 +148,9 @@ export declare namespace fetch {
      */
     init?: RequestInit | undefined
     /**
-     * The request's URL. A relative URL resolves against the page's URL, as `fetch` resolves it.
+     * The request's URL. A relative URL resolves against the document's base URL, such as of
+     * `<base href="/">`, as `fetch` resolves it. A base URL of another origin does not apply, so
+     * the access token stays at the page's origin.
      * Outside a page, such as in React Native, a relative URL throws a `TypeError`.
      */
     url: string | URL
@@ -156,12 +158,18 @@ export declare namespace fetch {
 }
 
 /**
- * Returns the page's URL, or `undefined` outside a page. A `location` getter that throws, as in
- * Deno without `--location`, counts as no page.
+ * Returns the URL that a relative URL resolves against: the document's base URL, such as of
+ * `<base href="/">`, or the page's URL in a worker. Returns the page's URL for a base URL of another
+ * origin, such as of a CDN, so a relative URL never sends the access token there. Returns
+ * `undefined` outside a page. A `location` getter that throws, as in Deno without `--location`,
+ * counts as no page.
  */
-function page(): string | undefined {
+export function baseUrl(): string | undefined {
   try {
-    return globalThis.location?.href
+    const page = globalThis.location?.href
+    const base = globalThis.document?.baseURI
+    if (page === undefined || base === undefined) return page
+    return new URL(base).origin === new URL(page).origin ? base : page
   } catch {
     return undefined
   }

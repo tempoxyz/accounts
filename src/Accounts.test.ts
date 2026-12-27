@@ -23,7 +23,9 @@ import {
   describe,
   expect,
   expectTypeOf,
+  onTestFinished,
   test,
+  vi,
 } from 'vite-plus/test'
 import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
 import { Account } from 'viem/tempo'
@@ -6204,6 +6206,57 @@ describe('session.fetch', () => {
           401,
         ],
       }
+    `)
+  })
+
+  test("resolves a relative URL against the document's base URL, as `fetch` does, and keeps the access token at the page's origin", async () => {
+    const requests: string[] = []
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch(input, init) {
+        const { headers, url } = new Request(input, init)
+        requests.push(`${url} ${headers.get('authorization')}`)
+        return Promise.resolve(Response.json({}))
+      },
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    onTestFinished(() => void vi.unstubAllGlobals())
+    vi.stubGlobal('location', new URL('https://app.example.com/users/42'))
+
+    // The base URL of a document without `<base>`, with `<base href="/">`, and with one of a CDN.
+    for (const baseURI of [
+      'https://app.example.com/users/42',
+      'https://app.example.com/',
+      'https://cdn.example.com/assets/',
+    ]) {
+      vi.stubGlobal('document', { baseURI })
+      await accounts.session.fetch({ url: 'api/me' })
+    }
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "https://app.example.com/users/api/me Bearer access-token",
+        "https://app.example.com/api/me Bearer access-token",
+        "https://app.example.com/users/api/me Bearer access-token",
+      ]
     `)
   })
 
