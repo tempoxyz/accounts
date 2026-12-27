@@ -100,7 +100,8 @@ export function create(options: create.Options): Handler.Handler {
     )
     // Viem's fill names no chain, so each request relays on the route's chain at that request.
     return Handler.from({
-      fetch: (request) => relay.fetch(request, { chainId: chainId() }),
+      // The function is async, so an error of `chainId` rejects.
+      fetch: async (request) => relay.fetch(request, { chainId: chainId() }),
     })
   })()
   if (!verifier) return route

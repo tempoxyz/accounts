@@ -355,6 +355,21 @@ describe('relay fee payer', () => {
     expect(fees.signed.length).toMatchInlineSnapshot(`1`)
   })
 
+  test('rejects with the fix for a `chainId` that the `viem` plugin does not define, and signs nothing', async () => {
+    const keys = await issuer()
+    const fees = feePayer()
+    const accounts = sponsor(keys, { account: fees.account, chainId: 999999 })
+
+    const result = await accounts.relay
+      .fetch(rpc(await keys.sign(), 'eth_fillTransaction', prepared()))
+      .then(failure, (error: Error) => error.message)
+
+    expect(result).toMatchInlineSnapshot(
+      `"Invalid chain: 999999 is not a chain of the viem plugin. Return its definition as \`chain\`."`,
+    )
+    expect(fees.signed.length).toMatchInlineSnapshot(`0`)
+  })
+
   test('sends a prepared fill to a plugin before `Relay.feePayer`, which then signs nothing', async () => {
     const keys = await issuer()
     const fees = feePayer()
@@ -1570,7 +1585,8 @@ function rpc(token: string, method: string, parameter: unknown) {
 /** Returns an instance on Tempo testnet whose relay route runs Viem's relay over a node that nothing serves. */
 function sponsor(
   keys: { fetch: typeof globalThis.fetch },
-  options: relay.Options.Viem.Account | relay.Options.Viem.Plugins,
+  options: (relay.Options.Viem.Account | relay.Options.Viem.Plugins) &
+    Pick<relay.Options.Viem, 'chainId'>,
 ) {
   return Accounts.create({
     clientId: 'https://app.example',

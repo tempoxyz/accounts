@@ -140,6 +140,15 @@ export function relay(options: relay.Options) {
       ] as unknown as viem.Settings
       // The instance's chain is read at each request, so the route follows `switchChain`.
       const chainId = () => options.chainId ?? instance.config.chainId
+      // Every chain of the `viem` plugin relays, also one that only its options define.
+      const defined = (id: number) => {
+        const chain = chainOf(id)
+        if (!chain)
+          throw new Error(
+            `Invalid chain: ${id} is not a chain of the viem plugin. Return its definition as \`chain\`.`,
+          )
+        return chain
+      }
       const guard = {
         authorize: options.authorize,
         url: options.url,
@@ -173,19 +182,14 @@ export function relay(options: relay.Options) {
         return RelayHandler.create({
           ...relayOptions,
           ...guard,
-          chainId,
-          getClient: (clientOptions: { chainId: number }) => {
-            // Every chain of the `viem` plugin relays, also one that only its options define.
-            const chain = chainOf(clientOptions.chainId)
-            if (!chain)
-              throw new Error(
-                `Invalid chain: ${clientOptions.chainId} is not a chain of the viem plugin. Return its definition as \`chain\`.`,
-              )
-            return createClient({
-              chain,
+          // Viem's relay answers an error of `getClient` with `Internal error`, which hides the fix, so
+          // the route checks its own chain before the relay runs.
+          chainId: () => defined(chainId()).id,
+          getClient: (clientOptions: { chainId: number }) =>
+            createClient({
+              chain: defined(clientOptions.chainId),
               transport: rpc(clientOptions.chainId),
-            })
-          },
+            }),
           plugins: account ? [Relay.feePayer({ account })] : plugins,
         })
       })()
