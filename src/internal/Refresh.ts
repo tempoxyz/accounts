@@ -20,7 +20,7 @@ import * as InternalSession from './Session.js'
  * session while the call reads the store, the call sends no request and returns the instance's
  * session.
  * If the process stopped between the writes of a rotation and of its session, the call sends the
- * recorded successor of the saved refresh token, where the lock serializes every refresh.
+ * recorded successor of the saved refresh token. It does so where the lock serializes every refresh.
  * If the session's access keys expire while the refresh runs, the session empties for renewal, the
  * new refresh token is revoked, and the call returns `undefined`.
  */
@@ -154,25 +154,13 @@ export async function refresh(
       spansContexts ||
       (context.config.store?.local === true &&
         (locks || !!context.config.store.lock))
-    // A process that stops between the writes of a rotation and of its session, such as an app that the
-    // device ends, leaves the rotated refresh token in the session. Its successor is in the rotations,
-    // and a resend of the rotated token would count as a reuse. The lock shows that no other context
-    // still saves that session, so the refresh saves the successor, and sends it.
-    const token =
-      serialized && refreshToken === loaded?.refreshToken
-        ? successor(rotations, { refreshToken })
-        : refreshToken
-    const session_ =
-      token === refreshToken ? current : { ...current, refreshToken: token }
-    if (session_ !== current) {
-      await context.session
-        .change({ hold, locked: true, update: true })
-        .commit(session_)
-      committed = true
-      // A sign-out or a sign-in during the save holds the session now.
-      if (signedOut() || context.session.get()?.refreshToken !== token)
-        return context.session.get()
-    }
+    // A process can stop between the writes of a rotation and of its session, such as an app that the
+    // device ends. The session then holds the rotated refresh token, whose resend counts as a reuse.
+    // The rotations hold its successor, which the refresh sends instead. The lock shows that no other
+    // context still saves the session of that successor.
+    const token = serialized
+      ? successor(rotations, { refreshToken })
+      : refreshToken
     // Another context saved other tokens during the reads, so its rotation can have completed
     // after the read of the rotations. The refresh then reads them again, after the session, so the
     // record of the pending rotation never drops that rotation, and the replay window of another
@@ -526,7 +514,8 @@ export async function refresh(
           stored = await context.session.reload().catch(() => undefined)
           // Only a store that still holds the sent token receives it again. Other tokens come from
           // another process's saved rotation, and an empty store or a failed read can be a sign-out.
-          if (stored?.refreshToken !== token || change.overtaken()) throw end()
+          if (stored?.refreshToken !== refreshToken || change.overtaken())
+            throw end()
           stored = undefined
           // A process that paused, or a send that hung, can pass the 30 seconds in which a rotated
           // token returns the same tokens. A later send reads as a reuse, which revokes every token.
@@ -568,7 +557,7 @@ export async function refresh(
       if (refusal || refused) {
         const latest =
           stored ?? (await context.session.reload().catch(() => undefined))
-        if (latest && latest.refreshToken !== token) {
+        if (latest && latest.refreshToken !== refreshToken) {
           // The change still completes, so a sign-out that overtook it skips the sent token, which
           // an unanswered attempt may have rotated. The newer session moved the version, so the
           // commit leaves it.
@@ -601,10 +590,10 @@ export async function refresh(
     // A refresh may omit the ID token, which still names the same user, so the session keeps it.
     // One that it returns names the user's role in the organization now.
     const session = {
-      ...session_,
+      ...current,
       ...tokens,
-      idToken: tokens.idToken ?? session_.idToken,
-      ...(session_.user ? { user: Api.refreshed(session_.user, tokens) } : {}),
+      idToken: tokens.idToken ?? current.idToken,
+      ...(current.user ? { user: Api.refreshed(current.user, tokens) } : {}),
     }
     return change.commit(session).then(
       () => {
