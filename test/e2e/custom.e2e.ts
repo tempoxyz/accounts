@@ -572,6 +572,92 @@ test.describe('custom', () => {
       })
     })
 
+    test('rejects a passkey sign-in and a registration of an offline browser with server_error, then sends its request once the browser is online, also through a sign-in prepared offline', async ({
+      authenticator,
+      capture,
+      context,
+      errors,
+      page,
+    }) => {
+      const refused = {
+        state: 'rejected',
+        value: {
+          code: 'server_error',
+          message:
+            'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.',
+          name: 'Accounts.RequestError',
+          status: 0,
+        },
+      }
+      const requests = ceremonies(page)
+      await page.goto(url)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      // The page loaded no script of the passkey flow, which the first call loads.
+      await context.setOffline(true)
+
+      await test.step('refuses the sign-in', async () => {
+        expect(
+          await Playwright.run(page, { name: 'Sign in with a passkey' }),
+        ).toMatchObject(refused)
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await capture('sign-in refused')
+      })
+
+      await test.step('refuses the registration', async () => {
+        expect(
+          await Playwright.run(page, { name: 'Register a passkey' }),
+        ).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'server_error',
+            message:
+              'The browser is offline, so the registration receives no response. Check the connection, then try again.',
+            name: 'Accounts.RequestError',
+            status: 0,
+          },
+        })
+        await capture('registration refused')
+      })
+
+      await test.step('prepares a sign-in with no uncaught error, and refuses it', async () => {
+        expect(
+          await Playwright.run(page, { name: 'Prepare a passkey sign-in' }),
+        ).toEqual({ state: 'fulfilled', value: { available: false } })
+        expect(
+          await Playwright.run(page, {
+            name: 'Sign in with the prepared passkey',
+          }),
+        ).toMatchObject(refused)
+        // The browser logs only the loads that failed offline.
+        expect(
+          errors
+            .splice(0)
+            .filter((error) => !error.includes('ERR_INTERNET_DISCONNECTED')),
+        ).toEqual([])
+        expect(requests).toEqual([])
+        await capture('prepared sign-in refused')
+      })
+
+      await test.step('requests the options of each sign-in once the browser is online', async () => {
+        await context.setOffline(false)
+        // Without a passkey, each ceremony ends as a closed prompt.
+        expect(await authenticator.credentials()).toEqual([])
+
+        for (const name of [
+          'Sign in with the prepared passkey',
+          'Sign in with a passkey',
+        ]) {
+          requests.splice(0)
+          expect(await Playwright.run(page, { name })).toMatchObject({
+            state: 'rejected',
+            value: closed,
+          })
+          expect(requests).toEqual(['POST /v1/auth/passkey/options'])
+        }
+        await capture('requested online')
+      })
+    })
+
     test('rejects a passkey sign-in that the authenticator refuses, then signs in once it verifies the user', async ({
       authenticator,
       capture,
