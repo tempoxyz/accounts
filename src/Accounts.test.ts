@@ -32,6 +32,7 @@ import { KeyAuthorization } from 'ox/tempo'
 import * as Accounts from './Accounts.js'
 import * as ClientAssertion from './internal/ClientAssertion.js'
 import * as DefaultAccounts from './internal/DefaultAccounts.js'
+import * as DeviceStore from './internal/DeviceStore.js'
 import * as Dpop from './internal/Dpop.js'
 import * as Refresh from './internal/Refresh.js'
 import * as StoreValue from './internal/StoreValue.js'
@@ -13768,6 +13769,108 @@ describe('session.refresh', () => {
           ],
         }
       `)
+  })
+
+  test('refreshes with the refresh token of the recorded rotation when the app stopped before the save of its session', async () => {
+    // Each refresh token rotates once. A rotated one is refused, as after its reuse interval.
+    const requests: string[] = []
+    let live = 0
+    const server = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const body = new URLSearchParams(Buffer.concat(chunks).toString())
+        const token = body.get('refresh_token') ?? body.get('token')
+        requests.push(`${request.url} ${token}`)
+        const granted = token === `refresh-token-${live}`
+        if (granted) live += 1
+        response.writeHead(granted ? 200 : 400, {
+          'content-type': 'application/json',
+        })
+        response.end(
+          JSON.stringify(
+            granted
+              ? {
+                  access_token: `access-token-${live}`,
+                  expires_in: 3600,
+                  refresh_token: `refresh-token-${live}`,
+                  token_type: 'Bearer',
+                }
+              : { error: 'invalid_grant' },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    // The secure store of the device, which outlives each launch of the app.
+    const values = new Map<string, string>()
+    /** Returns an instance of a new launch. With `stops`, no write of a refreshed session lands. */
+    const launch = (options: { stops?: boolean } = {}) =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        store: DeviceStore.create({
+          deleteItemAsync(key) {
+            values.delete(key)
+            return Promise.resolve()
+          },
+          getItemAsync: (key) => Promise.resolve(values.get(key) ?? null),
+          setItemAsync(key, value) {
+            if (!options.stops || !value.includes('"access-token-1"'))
+              values.set(key, value)
+            return Promise.resolve()
+          },
+        }),
+        url,
+      })
+    const stopped = launch({ stops: true })
+    await stopped.config.store!.setItem(
+      `tempo-id:session:["${url}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token-0',
+            expiresAt: Date.now() - 1_000,
+            refreshToken: 'refresh-token-0',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+
+    await stopped.session.refresh()
+    const accounts = launch()
+    const restored = await accounts.session.get()
+    const refreshed = await accounts.session
+      .refresh()
+      .finally(() => server.close())
+      .catch((error: unknown) => error)
+    const relaunched = await launch().session.get()
+
+    expect({
+      refreshed:
+        refreshed instanceof Error
+          ? refreshed.message
+          : (refreshed as Session.Session | undefined)?.accessToken,
+      relaunched: relaunched?.refreshToken,
+      requests,
+      restored: restored?.accessToken,
+      status: accounts.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "refreshed": "access-token-2",
+        "relaunched": "refresh-token-2",
+        "requests": [
+          "/oauth2/token refresh-token-0",
+          "/oauth2/token refresh-token-1",
+        ],
+        "restored": "access-token-0",
+        "status": "signedIn",
+      }
+    `)
   })
 
   test('sends one refresh for two instances on `Store.memory` in a runtime without Web Locks, such as React Native', async () => {

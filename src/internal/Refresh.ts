@@ -19,6 +19,8 @@ import * as InternalSession from './Session.js'
  * without a request when it holds another refresh token. If a sign-out in this instance empties the
  * session while the call reads the store, the call sends no request and returns the instance's
  * session.
+ * If the process stopped between the writes of a rotation and of its session, the call sends the
+ * recorded successor of the saved refresh token, where the lock serializes every refresh.
  * If the session's access keys expire while the refresh runs, the session empties for renewal, the
  * new refresh token is revoked, and the call returns `undefined`.
  */
@@ -141,6 +143,36 @@ export async function refresh(
       committed = true
       return context.session.get()
     }
+    const locks = !!(globalThis.navigator as { locks?: unknown } | undefined)
+      ?.locks
+    // Only a browser's Web Locks span every context on the store: its pages and workers, which
+    // also hold IndexedDB. Node's span the threads of one process only.
+    const spansContexts = typeof indexedDB !== 'undefined' && locks
+    // Whether the lock serializes every refresh of the store's token, so no other context rotates it
+    // while this refresh holds the lock.
+    const serialized =
+      spansContexts ||
+      (context.config.store?.local === true &&
+        (locks || !!context.config.store.lock))
+    // A process that stops between the writes of a rotation and of its session, such as an app that the
+    // device ends, leaves the rotated refresh token in the session. Its successor is in the rotations,
+    // and a resend of the rotated token would count as a reuse. The lock shows that no other context
+    // still saves that session, so the refresh saves the successor, and sends it.
+    const token =
+      serialized && refreshToken === loaded?.refreshToken
+        ? successor(rotations, { refreshToken })
+        : refreshToken
+    const session_ =
+      token === refreshToken ? current : { ...current, refreshToken: token }
+    if (session_ !== current) {
+      await context.session
+        .change({ hold, locked: true, update: true })
+        .commit(session_)
+      committed = true
+      // A sign-out or a sign-in during the save holds the session now.
+      if (signedOut() || context.session.get()?.refreshToken !== token)
+        return context.session.get()
+    }
     // Another context saved other tokens during the reads, so its rotation can have completed
     // after the read of the rotations. The refresh then reads them again, after the session, so the
     // record of the pending rotation never drops that rotation, and the replay window of another
@@ -154,15 +186,10 @@ export async function refresh(
       hold,
       locked: true,
       rotations: reread,
-      sent: refreshToken,
+      sent: token,
       update: true,
     })
     const latest = await reread
-    const locks = !!(globalThis.navigator as { locks?: unknown } | undefined)
-      ?.locks
-    // Only a browser's Web Locks span every context on the store: its pages and workers, which
-    // also hold IndexedDB. Node's span the threads of one process only.
-    const spansContexts = typeof indexedDB !== 'undefined' && locks
     // A local store, such as `Store.memory`, has no context outside the process, so a lock there
     // serializes every refresh of its token, and a refusal is final too. Without Web Locks, such as
     // in React Native, the store's own lock serializes them. A store that outlives the process, such
@@ -173,7 +200,7 @@ export async function refresh(
     // while its check shows that no other process took it over or ran without it, since such a
     // process can rotate the token at once. A lock without a check, such as the lease of
     // `Store.redis`, keeps the retry.
-    const sentDigest = Hash.sha256(Bytes.fromString(refreshToken), {
+    const sentDigest = Hash.sha256(Bytes.fromString(token), {
       as: 'Hex',
     })
     // The pending rotation of the sent token that another refresh recorded, such as another tab's,
@@ -188,12 +215,6 @@ export async function refresh(
     // after an earlier failed refresh or a pending rotation from another clock.
     const deadline =
       !!joined && waited >= retryDelays[0] ? startedAt + retryWindow : undefined
-    // Whether the lock serializes every refresh of the store's token, so no other context rotates it
-    // while this refresh holds the lock.
-    const serialized =
-      spansContexts ||
-      (context.config.store?.local === true &&
-        (locks || !!context.config.store.lock))
     const final =
       spansContexts ||
       (context.config.store?.local === true &&
@@ -369,7 +390,7 @@ export async function refresh(
               )
                 throw late
             },
-        refreshToken,
+        refreshToken: token,
         sent() {
           const start = windowStart()
           if (
@@ -505,8 +526,7 @@ export async function refresh(
           stored = await context.session.reload().catch(() => undefined)
           // Only a store that still holds the sent token receives it again. Other tokens come from
           // another process's saved rotation, and an empty store or a failed read can be a sign-out.
-          if (stored?.refreshToken !== refreshToken || change.overtaken())
-            throw end()
+          if (stored?.refreshToken !== token || change.overtaken()) throw end()
           stored = undefined
           // A process that paused, or a send that hung, can pass the 30 seconds in which a rotated
           // token returns the same tokens. A later send reads as a reuse, which revokes every token.
@@ -548,7 +568,7 @@ export async function refresh(
       if (refusal || refused) {
         const latest =
           stored ?? (await context.session.reload().catch(() => undefined))
-        if (latest && latest.refreshToken !== refreshToken) {
+        if (latest && latest.refreshToken !== token) {
           // The change still completes, so a sign-out that overtook it skips the sent token, which
           // an unanswered attempt may have rotated. The newer session moved the version, so the
           // commit leaves it.
@@ -581,10 +601,10 @@ export async function refresh(
     // A refresh may omit the ID token, which still names the same user, so the session keeps it.
     // One that it returns names the user's role in the organization now.
     const session = {
-      ...current,
+      ...session_,
       ...tokens,
-      idToken: tokens.idToken ?? current.idToken,
-      ...(current.user ? { user: Api.refreshed(current.user, tokens) } : {}),
+      idToken: tokens.idToken ?? session_.idToken,
+      ...(session_.user ? { user: Api.refreshed(session_.user, tokens) } : {}),
     }
     return change.commit(session).then(
       () => {
@@ -678,6 +698,24 @@ const resendWindow = 10_000
  * rotated token returns the same tokens.
  */
 const retryWindow = 15_000
+
+/**
+ * Returns the last refresh token that `rotations` record for the lineage of `refreshToken`, or
+ * `refreshToken` itself without a completed rotation of it.
+ */
+function successor(
+  rotations: readonly InternalSession.Rotation[] | undefined,
+  options: { refreshToken: string },
+) {
+  let token = options.refreshToken
+  for (const _ of rotations ?? []) {
+    const from = Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
+    const next = rotations?.find((entry) => entry.from === from)?.to
+    if (!next) break
+    token = next
+  }
+  return token
+}
 
 /**
  * Returns whether a request failed without Tempo ID's answer: a network error, or a server error. A
