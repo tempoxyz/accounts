@@ -314,6 +314,47 @@ test.describe('session', () => {
     })
   })
 
+  test('rejects a refresh in a browser without a connection at once, and refreshes once the connection returns', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+    const requests = grants(page)
+
+    await test.step('rejects with server_error and status 0, and sends no request', async () => {
+      await context.setOffline(true)
+      await Playwright.start(page, { name: 'Refresh' })
+
+      expect(
+        await Playwright.outcome(page, { name: 'Refresh', timeout: 2_000 }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: {
+          code: 'server_error',
+          name: 'Accounts.RequestError',
+          status: 0,
+        },
+      })
+      expect(requests).toEqual([])
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('offline')
+    })
+
+    await test.step('rotates the tokens with one request after the connection returns', async () => {
+      await context.setOffline(false)
+
+      expect((await Playwright.run(page, { name: 'Refresh' })).state).toBe(
+        'fulfilled',
+      )
+      expect(requests).toEqual(['refresh_token'])
+      await capture('refreshed')
+    })
+  })
+
   test('ends the session at a refresh whose refresh token Tempo ID revoked', async ({
     capture,
     code,

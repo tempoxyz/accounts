@@ -21,6 +21,8 @@ import * as InternalSession from './Session.js'
  * session.
  * If the session's access keys expire while the refresh runs, the session empties for renewal, the
  * new refresh token is revoked, and the call returns `undefined`.
+ * In a browser without a connection, the call throws at once, unless an unanswered send of another
+ * refresh can have rotated the token.
  */
 export async function refresh(
   context: Plugin.Context,
@@ -416,6 +418,17 @@ export async function refresh(
     // `invalid_client`, so no attempt rotated the token.
     let rotatedNothing = true
     const tokens = await (async () => {
+      // A browser without a connection contacts no network, so an attempt and its retries would only
+      // hold the call, and the lock that a sign-out waits for, until the last delay passes. While an
+      // unanswered send of another refresh can have rotated the token, the retries can still recover
+      // that rotation, so they stay. Outside a browser, `onLine` is absent.
+      if (globalThis.navigator?.onLine === false && earlier === undefined)
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            'The browser is offline, so the refresh receives no response. Check the connection, then refresh again.',
+          status: 0,
+        })
       for (const delay of retryDelays) {
         const result = await send().then(
           (tokens) => ({ tokens }),
