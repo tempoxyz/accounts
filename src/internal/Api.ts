@@ -1306,8 +1306,8 @@ async function readBody(response: Response): Promise<unknown> {
 
 /**
  * Returns whether a request body reads the same at a second send: absent, a string, a `Blob`, an
- * `ArrayBuffer` or a view of one, `FormData`, or `URLSearchParams`. A stream or an iterable reads
- * once.
+ * `ArrayBuffer` or a view of one, `FormData`, or `URLSearchParams`. A `Blob` can be an object with its
+ * members, such as a `File` of `expo-file-system`. A stream or an iterable reads once.
  */
 export function resendable(body: RequestInit['body']) {
   if (
@@ -1331,10 +1331,21 @@ export function resendable(body: RequestInit['body']) {
     // Not an ArrayBuffer.
   }
   try {
-    return typeof Reflect.get(Blob.prototype, 'size', body) === 'number'
+    if (typeof Reflect.get(Blob.prototype, 'size', body) === 'number')
+      return true
   } catch {
-    return false
+    // Not a Blob of the runtime.
   }
+
+  // Expo's `fetch` also sends an object that implements `Blob` without its constructor, such as a
+  // `File` of `expo-file-system`. Only a `Blob` has `slice`, so a `Response`, which reads once,
+  // does not pass.
+  const { arrayBuffer, size, slice } = body as Partial<Blob>
+  return (
+    typeof arrayBuffer === 'function' &&
+    typeof size === 'number' &&
+    typeof slice === 'function'
+  )
 }
 
 /**
