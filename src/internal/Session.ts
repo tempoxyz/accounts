@@ -4730,9 +4730,15 @@ function fromSaved(
   }
   const accessKey = rest.accessKey ?? earlierAccessKey
   const accessKeys = rest.accessKeys ?? earlierAccessKeys
-  const deserialized = account
-    ? options.module?.deserialize(account, { getFn: options.getFn })
-    : undefined
+  const deserialized = (() => {
+    if (!account) return undefined
+    // A store that shares records by reference can add an account after the module check.
+    if (!options.module)
+      throw new Error(
+        'The saved session changed during restore. Read the session again.',
+      )
+    return options.module.deserialize(account, { getFn: options.getFn })
+  })()
   return Session.from({
     ...(rest as Omit<Session.Any, 'account'>),
     ...(accessKey ? { accessKey } : {}),

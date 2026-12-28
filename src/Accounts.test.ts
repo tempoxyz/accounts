@@ -12249,6 +12249,56 @@ describe('session.get', () => {
     `)
   })
 
+  test('rejects a saved record whose account appears between the module check and the decode', async () => {
+    // This store shares records by reference. Add an account after the first read of the field.
+    const entries = new Map<string, unknown>()
+    const store = Store.from({
+      getItem: (key) => Promise.resolve(entries.get(key)),
+      removeItem(key) {
+        entries.delete(key)
+        return Promise.resolve()
+      },
+      setItem(key, value) {
+        entries.set(key, value)
+        return Promise.resolve()
+      },
+    })
+    const session = {
+      ...Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+      get account() {
+        queueMicrotask(() =>
+          Object.defineProperty(session, 'account', {
+            value: { address: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326' },
+          }),
+        )
+        return undefined
+      },
+    }
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: { session },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    await accounts.session.get()
+
+    expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+      `"signedOut"`,
+    )
+  })
+
   test("rejects while the module of the saved session's account does not load, such as during a dropped connection, and returns the session at the next call", async () => {
     // The program runs the package split into chunks, as an app's bundler splits it. The
     // chunk that rebuilds the account is missing during the first call, and back for the second.
