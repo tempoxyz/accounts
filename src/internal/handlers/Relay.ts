@@ -98,9 +98,12 @@ export function create(options: create.Options): Handler.Handler {
     const relay = Relay.create(
       relayOptions as Extract<Relay.create.Options, { client: unknown }>,
     )
-    // Viem's fill names no chain, so each request relays on the route's chain at that request.
     return Handler.from({
-      fetch: (request) => relay.fetch(request, { chainId: chainId() }),
+      async fetch(request) {
+        // Viem answers other methods with 405 without a chain lookup.
+        if (request.method !== 'POST') return relay.fetch(request)
+        return relay.fetch(request, { chainId: chainId() })
+      },
     })
   })()
   if (!verifier) return route

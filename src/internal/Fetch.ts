@@ -79,6 +79,7 @@ export async function fetch(
       nonce,
       url,
     })
+    options.onSend?.()
     const headers = Api.requestHeaders(init.headers, { tokenHeaders })
     const proved = 'dpop' in tokenHeaders
     // The nonce of the next proof after a redirect. A redirect can name a new nonce (RFC 9449 §8.2).
@@ -139,6 +140,11 @@ export declare namespace fetch {
      * `fetch` that follows redirects itself. Absent, each call starts without a nonce.
      */
     nonces?: Pick<Map<string, string>, 'get' | 'set'> | undefined
+    /**
+     * Runs right before each request that carries the access token, so a caller tells a failed
+     * request from a failure before it. Absent, the call reports none.
+     */
+    onSend?: (() => void) | undefined
   }
 
   type Parameters = {
@@ -160,9 +166,9 @@ export declare namespace fetch {
 /**
  * Returns the URL that a relative URL resolves against: the document's base URL, such as of
  * `<base href="/">`, or the page's URL in a worker. Returns the page's URL for a base URL of another
- * origin, such as of a CDN, so a relative URL never sends the access token there. Returns
- * `undefined` outside a page. A `location` getter that throws, as in Deno without `--location`,
- * counts as no page.
+ * origin, such as of a CDN, so a relative URL never sends the access token there. Returns it too for
+ * a page whose scheme has no origin, such as `app:`. Returns `undefined` outside a page. A `location`
+ * getter that throws, as in Deno without `--location`, counts as no page.
  */
 export function baseUrl(): string | undefined {
   try {
@@ -170,7 +176,9 @@ export function baseUrl(): string | undefined {
     const base = globalThis.document?.baseURI
     // An element named `baseURI`, such as an image, hides the property of the document.
     if (page === undefined || typeof base !== 'string') return page
-    return new URL(base).origin === new URL(page).origin ? base : page
+    const { origin } = new URL(page)
+    // Each URL whose scheme has no origin, such as of a native shell, serializes it as `null`.
+    return origin !== 'null' && new URL(base).origin === origin ? base : page
   } catch {
     return undefined
   }
