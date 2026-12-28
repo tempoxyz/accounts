@@ -13510,6 +13510,77 @@ describe('session.refresh', () => {
       `)
   }, 40_000)
 
+  test('reads the session and the rotations once, in one round, before the request of a new instance', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const memory = Store.memory()
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // Each read settles in a later task, as in a database, so the reads that start together share a
+    // round.
+    const rounds: string[][] = []
+    let open = 0
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch() {
+        rounds.push(['POST /oauth2/token'])
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      },
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          if (open === 0) rounds.push([])
+          rounds.at(-1)!.push(key.replace(name, 'session'))
+          open += 1
+          await new Promise((resolve) => setImmediate(resolve))
+          open -= 1
+          return await memory.getItem(key)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const session = await accounts.session.refresh()
+
+    expect({
+      refreshToken: session?.refreshToken,
+      rounds: rounds
+        .slice(0, rounds.findIndex(([call]) => call?.startsWith('POST')) + 1)
+        .map((calls) => calls.toSorted()),
+    }).toMatchInlineSnapshot(`
+      {
+        "refreshToken": "refresh-token-1",
+        "rounds": [
+          [
+            "session",
+            "session:chain",
+            "session:rotated",
+          ],
+          [
+            "POST /oauth2/token",
+          ],
+        ],
+      }
+    `)
+  })
+
   test('sends no retry whose slow client assertion ends past the replay window of the first fetch', async () => {
     const store = Store.memory()
     await store.setItem(
