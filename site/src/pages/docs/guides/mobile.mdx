@@ -16,7 +16,7 @@ An Expo app runs only on a device, so the page holds no demo. This component run
 
 ```tsx [App.tsx]
 import { Button, Text, View } from 'react-native'
-import { accounts } from './tempo.config.js'
+import { accounts } from './tempo.config'
 
 export function App() {
   const { isPending, session } = accounts.useSession()
@@ -110,7 +110,7 @@ An app has no page, so only the session's access key sends a payment of <SourceL
 
 ```tsx [SignIn.tsx]
 import { Button } from 'react-native'
-import { accounts } from './tempo.config.js'
+import { accounts } from './tempo.config'
 
 export function SignIn() {
   return (
@@ -165,7 +165,7 @@ If the read fails, such as while the device is locked, the hook throws the store
 
 ```tsx [App.tsx]
 import { Button, Text } from 'react-native'
-import { accounts } from './tempo.config.js'
+import { accounts } from './tempo.config'
 
 export function App() {
   const { isPending, session } = accounts.useSession() // [!code hl]
@@ -213,7 +213,7 @@ The session ends with its [access key](/docs/guides/access-keys). After the acce
 
 ```tsx [SignOut.tsx]
 import { Button } from 'react-native'
-import { accounts } from './tempo.config.js'
+import { accounts } from './tempo.config'
 
 export function SignOut() {
   return <Button onPress={() => accounts.signOut()} title="Sign out" />
@@ -259,7 +259,7 @@ React Native's default `fetch` can follow redirects even with `redirect: 'manual
 ```ts
 import { Accounts } from 'accounts/lite'
 import { passkey } from 'accounts/plugins/passkey'
-import { attest, getFn, store, transport } from './ios.js'
+import { attest, getFn, store, transport } from './ios'
 
 const accounts = Accounts.create({
   clientId: 'example-ios',
@@ -292,7 +292,7 @@ For a client that manages its own session, <SourceLink name="signInNative" path=
 
 ```tsx [SignIn.tsx]
 import { Button } from 'react-native'
-import { accounts } from './tempo.config.js'
+import { accounts } from './tempo.config'
 
 export function SignIn() {
   async function signIn() {
@@ -347,7 +347,7 @@ export const accounts = Accounts.create({
 
 ```tsx [SignIn.tsx]
 import { Button } from 'react-native'
-import { accounts } from './tempo.config.js'
+import { accounts } from './tempo.config'
 
 export function SignIn() {
   return (
@@ -391,7 +391,7 @@ export const accounts = Accounts.create({
 
 ```tsx [SignIn.tsx]
 import { Button } from 'react-native'
-import { accounts } from './tempo.config.js'
+import { accounts } from './tempo.config'
 
 export function SignIn() {
   return (
@@ -435,7 +435,7 @@ export const accounts = Accounts.create({
 
 ```tsx [SignIn.tsx]
 import { Button } from 'react-native'
-import { accounts } from './tempo.config.js'
+import { accounts } from './tempo.config'
 
 export function SignIn() {
   return (
@@ -507,7 +507,7 @@ An app without Expo passes <SourceLink name="redirect" path="src/plugins/redirec
 ```ts [tempo.config.ts]
 import { Accounts, Store } from 'accounts/lite'
 import { redirect } from 'accounts/plugins/redirect'
-import { keychain, openAuthSession } from './native.js'
+import { keychain, openAuthSession } from './native'
 
 export const accounts = Accounts.create({
   chain: 'testnet',

@@ -1,11 +1,13 @@
 /**
  * Tests the snippets of the documentation site as an app that copies them: the React
- * Native component of the "Getting started" page renders in Node, from the page's own source.
+ * Native component of the "Getting started" page renders in Node, from the page's own source, and
+ * Metro resolves each import of a file in the React Native snippets.
  * @module
  */
 import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
+import * as Module from 'node:module'
 import * as Path from 'node:path'
 import { describe, expect, test } from 'vite-plus/test'
 
@@ -30,6 +32,80 @@ const device: Record<string, string> = {
   'react-native-get-random-values': '',
 }
 
+describe('site/src/pages', () => {
+  test("imports each file of a React Native snippet by a name that Metro's resolver finds", () => {
+    // The resolver of the Metro that Expo depends on.
+    const resolver = [
+      'expo/package.json',
+      'metro-config',
+      'metro',
+      'metro-resolver',
+    ].reduce(
+      (from, name) => Module.createRequire(from).resolve(name),
+      Path.resolve(import.meta.dirname, '../examples/mobile/package.json'),
+    )
+    const { resolve } = Module.createRequire(import.meta.url)(resolver) as {
+      resolve: (context: object, name: string, platform: string) => unknown
+    }
+    const pages = Path.resolve(import.meta.dirname, '../site/src/pages')
+
+    const imports = Fs.readdirSync(pages, {
+      encoding: 'utf8',
+      recursive: true,
+    })
+      .filter((file) => file.endsWith('.mdx'))
+      .sort()
+      .flatMap((file) => {
+        const text = Fs.readFileSync(Path.join(pages, file), 'utf8')
+        const snippets = [
+          ...text.matchAll(/^```tsx?(?: \[[^\]]+\])?\n([\s\S]*?)\n```/gm),
+        ].map((match) => match[1]!)
+        return snippets
+          .filter(
+            (snippet) =>
+              file === 'docs/guides/mobile.mdx' ||
+              /from '(accounts\/expo|react-native)'/.test(snippet),
+          )
+          .flatMap((snippet) => [...snippet.matchAll(/from '(\.[^']+)'/g)])
+          .map((match) => ({ file, name: match[1]! }))
+      })
+    const unresolved = imports.filter((entry) => {
+      // Each file of the app is a TypeScript file.
+      const path = Path.join('/app', entry.name.replace(/\.jsx?$/, ''))
+      const files = [`${path}.ts`, `${path}.tsx`]
+      const context = {
+        assetExts: new Set(),
+        doesFileExist: (file: string) => files.includes(file),
+        fileSystemLookup: (file: string) =>
+          files.includes(file)
+            ? { exists: true, realPath: file, type: 'f' }
+            : { exists: false },
+        getPackage: () => null,
+        getPackageForModule: () => null,
+        mainFields: [],
+        originModulePath: '/app/index.ts',
+        preferNativePlatform: true,
+        redirectModulePath: (file: string) => file,
+        resolveAsset: () => undefined,
+        sourceExts: ['ts', 'tsx', 'js', 'jsx'],
+        unstable_conditionNames: [],
+        unstable_conditionsByPlatform: {},
+      }
+      try {
+        resolve(context, entry.name, 'android')
+        return false
+      } catch {
+        return true
+      }
+    })
+
+    expect(imports.length > 0).toMatchInlineSnapshot(`true`)
+    expect(
+      unresolved.map((entry) => `${entry.file} ${entry.name}`),
+    ).toMatchInlineSnapshot(`[]`)
+  })
+})
+
 describe('site/src/pages/index.mdx', () => {
   test('shows no sign-in on the first render of a returning user in the React Native walkthrough, while the session restores', async () => {
     const tab = page.split('<Tab title="React Native">')[1]!.split('</Tab>')[0]!
@@ -41,7 +117,7 @@ describe('site/src/pages/index.mdx', () => {
     const files: Record<string, string> = {
       ...device,
       './App.js': component!,
-      './tempo.config.js': instance!,
+      './tempo.config': instance!,
     }
     const output = await Esbuild.build({
       bundle: true,

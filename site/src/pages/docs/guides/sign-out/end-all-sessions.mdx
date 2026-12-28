@@ -174,7 +174,7 @@ With the <SourceLink name="redirect" path="src/plugins/redirect.ts">`redirect`</
 
 ```tsx [SignOut.tsx]
 import { Button } from 'react-native'
-import { accounts } from './tempo.config.js'
+import { accounts } from './tempo.config'
 
 export function SignOut() {
   return <Button onPress={() => accounts.signOut()} title="Sign out" /> // [!code hl]

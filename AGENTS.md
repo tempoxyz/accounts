@@ -277,7 +277,7 @@ Applies to docs, comments, TSDoc, interface copy, commits, and pull requests. Th
 - Show a list of pages or examples as cards (`PageCard`, `ExampleCard`), not as a table.
 - Check facts against the code. Update guides and TSDoc in the same change as the behavior.
 - Check each step against its example and the current `src/`. Run each demo in a browser.
-- Each snippet is a complete file that runs as copied. `tempo.config.ts` exports the `accounts` instance. Each later snippet that uses it is a code group of its file, which imports `./tempo.config.js`, and `tempo.config.ts`.
+- Each snippet is a complete file that runs as copied. `tempo.config.ts` exports the `accounts` instance. Each later snippet that uses it is a code group of its file, which imports `./tempo.config.js`, and `tempo.config.ts`. A React Native snippet imports `./tempo.config`, since Metro resolves no `.js` name to a `.ts` file.
 
 ## Testing Conventions
 

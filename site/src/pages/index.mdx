@@ -437,7 +437,7 @@ export const accounts = Accounts.create({
 
 ```tsx [App.tsx]
 import { Button, Text } from 'react-native'
-import { accounts } from './tempo.config.js'
+import { accounts } from './tempo.config'
 
 export function App() {
   const { isPending, session } = accounts.useSession()
@@ -495,7 +495,7 @@ The access key signs the transfer, so the user sees no prompt.
 
 ```tsx [Send.tsx]
 import { Button } from 'react-native'
-import { accounts } from './tempo.config.js'
+import { accounts } from './tempo.config'
 
 export function Send() {
   return (
