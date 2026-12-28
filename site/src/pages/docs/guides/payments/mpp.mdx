@@ -295,6 +295,8 @@ export default app
 
 A backend shows no screen, so a refused charge rejects with its error. If the balance does not cover a charge, the charge rejects with <SourceLink name="BalanceError" path="src/mpp/index.ts">`mpp.BalanceError`</SourceLink>, whose `amount` and `token` name what the Tempo Account lacks.
 
+If the chain holds the access key revoked or expired, or does not hold it, the charge rejects with <SourceLink name="AccessKeyRequiredError" path="src/Accounts.ts">`Accounts.AccessKeyRequiredError`</SourceLink>, whose `cause` is the refusal. The server then signs the user in again. A server whose clock runs behind the chain's can send such a charge before it reads the access key as expired.
+
 A 402 response whose every Tempo charge names another chain than the access key's rejects with <SourceLink name="ChainError" path="src/mpp/index.ts">`mpp.ChainError`</SourceLink> before the access key signs, on a page as on a backend.
 
 ### Prove who pays

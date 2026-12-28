@@ -58,6 +58,7 @@ import * as FeeAllowance from '../internal/FeeAllowance.js'
 import * as Charge from '../internal/mpp/Charge.js'
 import * as Init from '../internal/mpp/Init.js'
 import * as Payer from '../internal/mpp/Payer.js'
+import * as DefaultStore from '../internal/DefaultStore.js'
 import * as PaymentSession from '../internal/mpp/PaymentSession.js'
 import * as SessionManager from '../internal/mpp/SessionManager.js'
 import { attach, settings } from '../internal/ViemSettings.js'
@@ -68,7 +69,6 @@ import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import { RetryClosedError, viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
-import type * as Store from '../Store.js'
 
 /**
  * The Tempo Account holds less of a token than a payment costs.
@@ -1318,7 +1318,7 @@ export function mpp(options: mpp.Options = {}) {
           // account, or starts again, in this tab or another process, as the access key's payer below
           // does.
           const started = ends
-          const reads = !messaged(instance.config.store)
+          const reads = !DefaultStore.messaged(instance.config.store)
           const ended = () =>
             ends !== started ||
             !Guest.active({ current: context.session.get(), started: guest })
@@ -1427,7 +1427,8 @@ export function mpp(options: mpp.Options = {}) {
         // handler also runs the plugins' hooks, so a tab reads nothing. The instances on a `local`
         // store with `connect`, such as `Store.durableObject`, receive it as a message too.
         const held = overrides.session ? undefined : context.session.get()
-        const reads = held !== undefined && !messaged(instance.config.store)
+        const reads =
+          held !== undefined && !DefaultStore.messaged(instance.config.store)
         // A sign-out ends the payer for good, so a later sign-in of the same user does not resume
         // its access key for a request that started before the sign-out.
         const started = ends
@@ -1686,7 +1687,7 @@ export function mpp(options: mpp.Options = {}) {
           signal,
         })
         if (empty || context.session.get()) return
-        if (messaged(instance.config.store)) return
+        if (DefaultStore.messaged(instance.config.store)) return
         await Signal.abortable(
           context.session.reload({ hooks: true }).catch(() => undefined),
           { signal: options.signal },
@@ -1713,7 +1714,7 @@ export function mpp(options: mpp.Options = {}) {
               })
                 .fetch(input, init)
                 .catch((error: unknown) => {
-                  throw revoked(error)
+                  throw accessKeyRequired(error)
                 })
             // mppx pays each 402 response of one request in turn, so a payment can fail after an
             // earlier one of the same request settled. The request sends again only before its
@@ -1743,7 +1744,7 @@ export function mpp(options: mpp.Options = {}) {
                 throw error
               }
             }
-            // The retry reads the chain's refusal of a revoked access key, so only a refusal that it
+            // The retry reads the chain's refusal of the access key, so only a refusal that it
             // leaves becomes the instance's error.
             return retried(send, {
               // A named account holds no access key, so only a deposit resolves its failure.
@@ -1754,7 +1755,7 @@ export function mpp(options: mpp.Options = {}) {
               replayable: () => !sent && resendable(input, init),
               signal: SessionManager.signalOf(input, init),
             }).catch((error: unknown) => {
-              throw revoked(error)
+              throw accessKeyRequired(error)
             })
           },
           // Each call resolves the payer, as `fetch` does, so a call after a load, a renewal, or a
@@ -1767,7 +1768,7 @@ export function mpp(options: mpp.Options = {}) {
                 .mcp(client)
                 .callTool(params, resultSchema, options)
                 .catch((error: unknown) => {
-                  throw revoked(error)
+                  throw accessKeyRequired(error)
                 })
             },
           }),
@@ -1843,25 +1844,25 @@ export function mpp(options: mpp.Options = {}) {
           fetch: {
             value: async (...args: Parameters<mpp.SessionManager['fetch']>) => {
               check()
-              return manager.fetch(...args).catch(rethrow)
+              return manager.fetch(...args)
             },
           },
           sse: {
             value: async (...args: Parameters<mpp.SessionManager['sse']>) => {
               check()
-              return manager.sse(...args).catch(rethrow)
+              return manager.sse(...args)
             },
           },
           topUp: {
             value: async (...args: Parameters<mpp.SessionManager['topUp']>) => {
               check()
-              return manager.topUp(...args).catch(rethrow)
+              return manager.topUp(...args)
             },
           },
           ws: {
             value: async (...args: Parameters<mpp.SessionManager['ws']>) => {
               check()
-              return manager.ws(...args).catch(rethrow)
+              return manager.ws(...args)
             },
           },
         }) as mpp.SessionManager
@@ -1945,7 +1946,7 @@ export function mpp(options: mpp.Options = {}) {
           fresh = false
           if (signal?.aborted) throw Signal.aborted(signal)
           check()
-          if (messaged(instance.config.store)) return
+          if (DefaultStore.messaged(instance.config.store)) return
           if (exempt) return
           await Signal.abortable(
             context.session.reload().catch(() => undefined),
@@ -2025,7 +2026,7 @@ export function mpp(options: mpp.Options = {}) {
               return funded(() => sending(args, () => manager.fetch(...args)), {
                 replayable: () => resendable(...args),
                 signal: SessionManager.signalOf(...args),
-              }).catch(rethrow)
+              })
             },
           },
           sse: {
@@ -2035,7 +2036,7 @@ export function mpp(options: mpp.Options = {}) {
               return funded(() => sending(args, () => manager.sse(...args)), {
                 replayable: () => resendable(...args),
                 signal: SessionManager.signalOf(...args),
-              }).catch(rethrow)
+              })
             },
           },
           topUp: {
@@ -2049,14 +2050,14 @@ export function mpp(options: mpp.Options = {}) {
                     "Invalid top-up: the session's channel changed while the top-up waited. Call `topUp` again, which tops up the current channel.",
                   )
                 return manager.topUp(...args)
-              }).catch(rethrow)
+              })
             },
           },
           ws: {
             value: (...args: Parameters<mpp.SessionManager['ws']>) =>
               funded(() => manager.ws(...args), {
                 signal: args[1]?.signal,
-              }).catch(rethrow),
+              }),
           },
         }) as mpp.SessionManager
       }
@@ -2414,10 +2415,11 @@ export declare namespace mpp {
      * @throws {Accounts.AccessKeyRequiredError} For a session without an access key. For the
      *   instance's session whose access key on the chain expired while another of its access keys
      *   holds, before any request, or before the access key signs a charge if it expires while the
-     *   request waits for its 402 challenge. For a charge that the chain refuses, since it holds the access key revoked, with the chain's refusal as
+     *   request waits for its 402 challenge. For a charge that the chain refuses, since it
+     *   holds the access key revoked or expired, or does not hold it, with the chain's refusal as
      *   `cause`, after a retry of the `accessKey` kind, if one runs. If no such retry, payment page,
-     *   or dialog pays it, a later charge of the same access key throws it at its challenge, before
-     *   the access key signs or any read of the chain. In a browser,
+     *   or dialog pays a charge of a revoked access key, a later charge of the same access key throws
+     *   it at its challenge, before the access key signs or any read of the chain. In a browser,
      *   Tempo ID's payment page pays a charge of such an instance's session, if one transfer in
      *   `push` mode pays the charge. The error is then thrown only once a challenge needs an access
      *   key.
@@ -2552,8 +2554,8 @@ export declare namespace mpp {
      * a plain `Error` for a replacement challenge on another chain.
      *
      * @throws {Accounts.AccessKeyRequiredError} For a request, stream, or top-up that the chain
-     *   refuses, since it holds the access key revoked, with the chain's refusal as `cause`, as
-     *   for `fetch`.
+     *   refuses, since it holds the access key revoked or expired, or does not hold it, with the
+     *   chain's refusal as `cause`, as for `fetch`.
      * @throws {BalanceError} For a request, stream, or top-up whose deposit the node refuses for
      *   the balance, with the refusal as `cause`, as for `fetch`. A stream of `sse` throws it
      *   from its iterator for an automatic top-up. For an automatic top-up of `ws`, mppx closes
@@ -2707,12 +2709,6 @@ function paid(request: Request) {
 }
 
 /**
- * Returns whether the instance's session receives the changes of the store's other contexts as
- * messages: in a browser's tabs, and on a `local` store with `connect`, such as `Store.durableObject`, which
- * no other process reads. A read of the store before the message would apply another tab's
- * sign-out without the plugins' hooks, which the message's handler runs.
- */
-/**
  * Whether the SDK proved a request with a DPoP access token, and not the app beside a Bearer token,
  * for which the SDK signs no proof that holds a nonce.
  */
@@ -2727,12 +2723,6 @@ function unwrap(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
   let current = fetch as typeof fetch & { [wrapper]?: typeof fetch }
   while (current[wrapper]) current = current[wrapper]
   return current
-}
-
-function messaged(store: Store.Store | undefined) {
-  if (typeof document !== 'undefined')
-    return typeof BroadcastChannel !== 'undefined'
-  return store?.local === true && store.connect !== undefined
 }
 
 /**
@@ -4187,6 +4177,8 @@ function create(options: {
       // mppx exposes chain-policy failures as plain errors; preserve all other failures. The node's
       // refusal of a channel's deposit for the balance names what the account lacks, since the
       // deposit is one transfer. Only the node's refusal, which the transport marks, counts.
+      // Each request, stream, and top-up rejects here, also the iteration of a stream, so a refusal of
+      // the access key rejects as for `fetch`.
       const refused = (error: unknown): never => {
         const requested =
           error instanceof Error &&
@@ -4204,7 +4196,7 @@ function create(options: {
             cause: error,
             token: failure.token,
           })
-        throw error
+        throw accessKeyRequired(error)
       }
       const manager = tempo.session.manager({
         ...(autoSwap !== undefined ? { autoSwap } : {}),
@@ -4420,23 +4412,16 @@ function settled(chain: Chain): Chain {
 
 /**
  * Returns `Accounts.AccessKeyRequiredError` for the chain's refusal of a charge whose access key it
- * holds revoked, such as after a revocation on Tempo ID's connections page, with the refusal as
- * `cause`. Returns any other error as it is.
+ * holds revoked or expired, or does not hold, as `accounts.pay` does, with the refusal as `cause`:
+ * after a revocation on Tempo ID's connections page, or on a device whose clock is behind the
+ * chain's. Returns any other error as it is.
  */
-function revoked(error: unknown) {
+function accessKeyRequired(error: unknown) {
   // A Viem copy other than this package's, such as mppx's own, builds the refusal, so any error
   // decodes.
   if (!(error instanceof Error)) return error
-  if (ExecutionError.from(error).errorName !== 'KeyAlreadyRevoked') return error
+  if (!Retry.refusesAccessKey(error)) return error
   return new Accounts.AccessKeyRequiredError({ cause: error })
-}
-
-/**
- * Throws the error that {@link revoked} returns for `error`, for the `catch` of a session manager's
- * request, stream, and top-up, so they reject as `fetch` does.
- */
-function rethrow(error: unknown): never {
-  throw revoked(error)
 }
 
 /**
