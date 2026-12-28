@@ -606,6 +606,25 @@ export function bare(error: unknown): keyof typeof kinds | undefined {
 }
 
 /**
+ * Returns whether the node refused a transaction for its access key, since the chain holds the
+ * access key revoked or expired, or does not hold it. An access key that expired on the chain can
+ * still read as live on a device whose clock runs behind. Any error decodes, also one of another
+ * copy of Viem.
+ *
+ * @example
+ * ```ts
+ * if (Retry.refusesAccessKey(error)) throw new Accounts.AccessKeyRequiredError({ cause: error })
+ * ```
+ */
+export function refusesAccessKey(error: Error): boolean {
+  const name = bare(error) ?? ExecutionError.from(error).errorName
+  return (
+    Object.hasOwn(kinds, name) &&
+    kinds[name as keyof typeof kinds] === 'accessKey'
+  )
+}
+
+/**
  * Returns the amount and token of the call that `error` refused for a spent limit, which Viem's
  * `AccessKeySpendingLimitExceededError` holds in the error or its causes. Returns `null` for that
  * error without both, such as a refusal of the fee payment.
@@ -1183,13 +1202,15 @@ export declare namespace headless {
 }
 
 /**
- * Returns whether only passkeys signed a key authorization: the account's one passkey, or each owner
- * that approved for a configurable account.
+ * Returns whether every owner signed with a passkey. A quorum alone reveals nothing about the other owners.
  */
 function passkeySigned(authorization: headless.Signed) {
   const signature = SignatureEnvelope.fromRpc(authorization.signature)
   if (signature.type !== 'configurable') return signature.type === 'webAuthn'
-  return signature.signatures.every((entry) => entry.type === 'webAuthn')
+  return (
+    signature.signatures.length === signature.config.owners.length &&
+    signature.signatures.every((entry) => entry.type === 'webAuthn')
+  )
 }
 
 /**

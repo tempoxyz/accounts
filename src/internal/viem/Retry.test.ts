@@ -5,7 +5,7 @@
  * @module
  */
 import { SignatureEnvelope } from 'ox/tempo'
-import { custom, http, type Transport } from 'viem'
+import { custom, http, RpcRequestError, type Transport } from 'viem'
 import { Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import { AccessKeyRequiredError, RequestError } from '../../Accounts.js'
@@ -544,6 +544,29 @@ describe('refused', () => {
         parameters: { data, to },
       }),
     ).toMatchInlineSnapshot(`null`)
+  })
+})
+
+describe('refusesAccessKey', () => {
+  test.each([
+    [
+      'KeyExpired',
+      'keychain validation failed: AccountKeychainError(KeyExpired(KeyExpired))',
+      true,
+    ],
+    ['the bare KeyExpired of the transaction pool', 'KeyExpired', true],
+    ['the bare SpendingLimitExceeded', 'SpendingLimitExceeded', false],
+    ['another failure', 'nonce too low', false],
+  ])('reads %s', (_, message, expected) => {
+    const error = new RpcRequestError({
+      body: {},
+      error: { code: -32003, message },
+      url: 'http://127.0.0.1:9',
+    })
+
+    expect(Retry.refusesAccessKey(error) === expected).toMatchInlineSnapshot(
+      `true`,
+    )
   })
 })
 
@@ -1115,7 +1138,7 @@ describe('headless', () => {
     signature: { r: 1n, s: 1n },
     type: 'webAuthn',
   } as const
-  /** The fields of a configurable account's signature, whose two owners both approve. */
+  /** The fields of a configurable account's signature with two owners. */
   const configurable = {
     account: holder,
     config: {
@@ -1138,6 +1161,15 @@ describe('headless', () => {
       false,
     ],
     ['another owner', secp256k1, true],
+    [
+      'one of two owners with a passkey',
+      {
+        ...configurable,
+        config: { ...configurable.config, threshold: 1 },
+        signatures: [webAuthn],
+      },
+      true,
+    ],
     [
       'a passkey and another owner',
       { ...configurable, signatures: [secp256k1, webAuthn] },
