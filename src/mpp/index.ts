@@ -1695,7 +1695,7 @@ export function mpp(options: mpp.Options = {}) {
               })
                 .fetch(input, init)
                 .catch((error: unknown) => {
-                  throw revoked(error)
+                  throw accessKeyRequired(error)
                 })
             // mppx pays each 402 response of one request in turn, so a payment can fail after an
             // earlier one of the same request settled. The request sends again only before its
@@ -1725,7 +1725,7 @@ export function mpp(options: mpp.Options = {}) {
                 throw error
               }
             }
-            // The retry reads the chain's refusal of a revoked access key, so only a refusal that it
+            // The retry reads the chain's refusal of the access key, so only a refusal that it
             // leaves becomes the instance's error.
             return retried(send, {
               // A named account holds no access key, so only a deposit resolves its failure.
@@ -1736,7 +1736,7 @@ export function mpp(options: mpp.Options = {}) {
               replayable: () => !sent && resendable(input, init),
               signal: SessionManager.signalOf(input, init),
             }).catch((error: unknown) => {
-              throw revoked(error)
+              throw accessKeyRequired(error)
             })
           },
           // Each call resolves the payer, as `fetch` does, so a call after a load, a renewal, or a
@@ -1749,7 +1749,7 @@ export function mpp(options: mpp.Options = {}) {
                 .mcp(client)
                 .callTool(params, resultSchema, options)
                 .catch((error: unknown) => {
-                  throw revoked(error)
+                  throw accessKeyRequired(error)
                 })
             },
           }),
@@ -1828,25 +1828,25 @@ export function mpp(options: mpp.Options = {}) {
           fetch: {
             value: async (...args: Parameters<mpp.SessionManager['fetch']>) => {
               check()
-              return manager.fetch(...args).catch(rethrow)
+              return manager.fetch(...args)
             },
           },
           sse: {
             value: async (...args: Parameters<mpp.SessionManager['sse']>) => {
               check()
-              return manager.sse(...args).catch(rethrow)
+              return manager.sse(...args)
             },
           },
           topUp: {
             value: async (...args: Parameters<mpp.SessionManager['topUp']>) => {
               check()
-              return manager.topUp(...args).catch(rethrow)
+              return manager.topUp(...args)
             },
           },
           ws: {
             value: async (...args: Parameters<mpp.SessionManager['ws']>) => {
               check()
-              return manager.ws(...args).catch(rethrow)
+              return manager.ws(...args)
             },
           },
         }) as mpp.SessionManager
@@ -1994,14 +1994,14 @@ export function mpp(options: mpp.Options = {}) {
               funded(() => manager.fetch(...args), {
                 replayable: () => resendable(...args),
                 signal: SessionManager.signalOf(...args),
-              }).catch(rethrow),
+              }),
           },
           sse: {
             value: (...args: Parameters<mpp.SessionManager['sse']>) =>
               funded(() => manager.sse(...args), {
                 replayable: () => resendable(...args),
                 signal: SessionManager.signalOf(...args),
-              }).catch(rethrow),
+              }),
           },
           topUp: {
             value: (...args: Parameters<mpp.SessionManager['topUp']>) => {
@@ -2014,14 +2014,14 @@ export function mpp(options: mpp.Options = {}) {
                     "Invalid top-up: the session's channel changed while the top-up waited. Call `topUp` again, which tops up the current channel.",
                   )
                 return manager.topUp(...args)
-              }).catch(rethrow)
+              })
             },
           },
           ws: {
             value: (...args: Parameters<mpp.SessionManager['ws']>) =>
               funded(() => manager.ws(...args), {
                 signal: args[1]?.signal,
-              }).catch(rethrow),
+              }),
           },
         }) as mpp.SessionManager
       }
@@ -2378,10 +2378,11 @@ export declare namespace mpp {
      * @throws {Accounts.AccessKeyRequiredError} For a session without an access key. For the
      *   instance's session whose access key on the chain expired while another of its access keys
      *   holds, before any request, or before the access key signs a charge if it expires while the
-     *   request waits for its 402 challenge. For a charge that the chain refuses, since it holds the access key revoked, with the chain's refusal as
+     *   request waits for its 402 challenge. For a charge that the chain refuses, since it
+     *   holds the access key revoked or expired, or does not hold it, with the chain's refusal as
      *   `cause`, after a retry of the `accessKey` kind, if one runs. If no such retry, payment page,
-     *   or dialog pays it, a later charge of the same access key throws it at its challenge, before
-     *   the access key signs or any read of the chain. In a browser,
+     *   or dialog pays a charge of a revoked access key, a later charge of the same access key throws
+     *   it at its challenge, before the access key signs or any read of the chain. In a browser,
      *   Tempo ID's payment page pays a charge of such an instance's session, if one transfer in
      *   `push` mode pays the charge. The error is then thrown only once a challenge needs an access
      *   key.
@@ -2516,8 +2517,8 @@ export declare namespace mpp {
      * a plain `Error` for a replacement challenge on another chain.
      *
      * @throws {Accounts.AccessKeyRequiredError} For a request, stream, or top-up that the chain
-     *   refuses, since it holds the access key revoked, with the chain's refusal as `cause`, as
-     *   for `fetch`.
+     *   refuses, since it holds the access key revoked or expired, or does not hold it, with the
+     *   chain's refusal as `cause`, as for `fetch`.
      * @throws {BalanceError} For a request, stream, or top-up whose deposit the node refuses for
      *   the balance, with the refusal as `cause`, as for `fetch`. A stream of `sse` throws it
      *   from its iterator for an automatic top-up. For an automatic top-up of `ws`, mppx closes
@@ -4139,6 +4140,8 @@ function create(options: {
       // mppx exposes chain-policy failures as plain errors; preserve all other failures. The node's
       // refusal of a channel's deposit for the balance names what the account lacks, since the
       // deposit is one transfer. Only the node's refusal, which the transport marks, counts.
+      // Each request, stream, and top-up rejects here, also the iteration of a stream, so a refusal of
+      // the access key rejects as for `fetch`.
       const refused = (error: unknown): never => {
         const requested =
           error instanceof Error &&
@@ -4156,7 +4159,7 @@ function create(options: {
             cause: error,
             token: failure.token,
           })
-        throw error
+        throw accessKeyRequired(error)
       }
       const manager = tempo.session.manager({
         ...(autoSwap !== undefined ? { autoSwap } : {}),
@@ -4368,23 +4371,16 @@ function settled(chain: Chain): Chain {
 
 /**
  * Returns `Accounts.AccessKeyRequiredError` for the chain's refusal of a charge whose access key it
- * holds revoked, such as after a revocation on Tempo ID's connections page, with the refusal as
- * `cause`. Returns any other error as it is.
+ * holds revoked or expired, or does not hold, as `accounts.pay` does, with the refusal as `cause`:
+ * after a revocation on Tempo ID's connections page, or on a device whose clock is behind the
+ * chain's. Returns any other error as it is.
  */
-function revoked(error: unknown) {
+function accessKeyRequired(error: unknown) {
   // A Viem copy other than this package's, such as mppx's own, builds the refusal, so any error
   // decodes.
   if (!(error instanceof Error)) return error
-  if (ExecutionError.from(error).errorName !== 'KeyAlreadyRevoked') return error
+  if (!Retry.refusesAccessKey(error)) return error
   return new Accounts.AccessKeyRequiredError({ cause: error })
-}
-
-/**
- * Throws the error that {@link revoked} returns for `error`, for the `catch` of a session manager's
- * request, stream, and top-up, so they reject as `fetch` does.
- */
-function rethrow(error: unknown): never {
-  throw revoked(error)
 }
 
 /**
