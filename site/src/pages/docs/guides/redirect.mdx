@@ -58,6 +58,8 @@ The page's origin is the client ID, and its root is the default redirect URI.
 
 <SourceLink name="signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink> leaves the page. On the return, the first render of <SourceLink name="useSession" path="src/react/index.ts">`accounts.useSession`</SourceLink> redeems the code, saves the [session](/docs/guides/user-session), and removes the callback's parameters from the address bar. Read the session before any routing that reads the URL.
 
+In a browser without a connection, <SourceLink name="signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink> keeps the page, and throws <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> with `server_error` and status 0.
+
 If the app did not request the code, the plugin removes it from the redirect URI without a token exchange. It does not add missing query parameters from the redirect URI. A page at another path keeps its own `code`, such as the callback of another provider, unless its `iss` names Tempo ID.
 
 If Tempo ID refuses the return, such as at the user's denial, <SourceLink name="useSession" path="src/react/index.ts">`accounts.useSession`</SourceLink> throws the <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> to the nearest error boundary. Without one, React removes the page. The boundary shows the refusal and the sign-in again.
@@ -411,7 +413,7 @@ export const accounts = Accounts.create({
 
 ### Push each request
 
-<SourceLink name="redirect.par" path="src/plugins/redirect.ts">`par: true`</SourceLink> sends each request to Tempo ID first, so the URL holds only a reference to it, as [Pushed authorization requests](https://github.com/tempoxyz/id/blob/main/docs/pushed-authorization-requests.md) describes. A pushed request names at most one resource.
+<SourceLink name="redirect.par" path="src/plugins/redirect.ts">`par: true`</SourceLink> sends each request to Tempo ID first, so the URL holds only a reference to it, as [Pushed authorization requests](https://github.com/tempoxyz/id/blob/main/docs/pushed-authorization-requests.md) describes. A pushed request names at most one resource. If Tempo ID does not answer it within 25 seconds, the sign-in throws `server_error` with status 0, and the page stays.
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
