@@ -22,6 +22,7 @@ import { getTransaction, getTransactionReceipt } from 'viem/actions'
 import {
   type Account,
   Actions,
+  Addresses,
   createClient,
   type KeyAuthorizationManager,
   withRelay,
@@ -581,8 +582,18 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               }
               if (args.phase === 'afterFillParameters') {
                 // Viem checks the chain and applies the caller's overrides before the final hook.
-                const prepared = (await fn(request, args)) ?? request
-                const error = retry.limit(prepared)
+                const prepared = ((await fn(request, args)) ??
+                  request) as Prepare.Request
+                const { account } = prepared
+                const error = await retry.limit(prepared, {
+                  // A failed read refuses nothing, and the transaction sends.
+                  payer: (tokens) =>
+                    payer({
+                      account: account?.address as `0x${string}`,
+                      client: args.client,
+                      tokens,
+                    }).catch(() => undefined),
+                })
                 if (error) throw error
                 return prepared
               }
@@ -2009,6 +2020,36 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             return await account.signTransaction(...args)
           },
         } as LocalAccount
+      }
+
+      /**
+       * Returns the token that pays the network fees of `options.account` for a transaction that
+       * names no fee token and transfers only `options.tokens`: the account's fee token of the fee
+       * manager, if it sets one, else the one transferred token if its currency is `USD`, else
+       * pathUSD. Returns `undefined` without a set fee token if `options.tokens` is empty. Both reads
+       * run through `options.client` in one round.
+       */
+      async function payer(options: {
+        account: `0x${string}`
+        client: Client
+        tokens: readonly `0x${string}`[]
+      }) {
+        const { account, tokens } = options
+        // A client with an account sends each read as a transaction of that account, so the reads run
+        // through one without it.
+        const client = createClient({
+          chain: chainOf(options.client.chain!.id),
+          transport: custom(options.client, { retryCount: 0 }),
+        })
+        const [token, ...others] = tokens
+        const single = others.length === 0 ? token : undefined
+        const [preferred, metadata] = await Promise.all([
+          Actions.fee.getUserToken(client, { account }),
+          single && Actions.token.getMetadata(client, { token: single }),
+        ])
+        if (preferred) return preferred.address
+        if (!token) return undefined
+        return metadata?.currency === 'USD' ? single : Addresses.pathUsd
       }
 
       /**
@@ -3518,7 +3559,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /** Returns a new client with `overrides`. */
-      function create(overrides: viem.Overrides = {}): viem.Client {
+      function create(
+        overrides: viem.Overrides = {},
+        options: { payer?: Transport } = {},
+      ): viem.Client {
         const {
           chainId = config.chainId,
           retry: retryOverride,
@@ -3553,7 +3597,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const reads = (() => {
           // A fixed session's client sends no token of the instance's session to the relay route.
           const value = watch(
-            transport ?? own.transport(chainId, { token: !session }),
+            transport ??
+              options.payer ??
+              own.transport(chainId, { token: !session }),
             chainId,
           )
           // The clock shows an expired access key, so its transaction never reaches the node, which
@@ -3879,11 +3925,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         return client
       }
 
-      // The clients that send a payment of `pay` with the session's access key, one for each chain.
-      // On a page, a low balance shows the deposit page, and the access key sends again. The payment
-      // page takes each other refusal, so no other screen of a retry shows. Outside a page, no
-      // payment page exists, so with the `device` plugin a spent limit retries through its grant.
-      const payers = new Map<number, viem.Client>()
+      // A ranked fallback starts a poller at each construction. Share the underlying transport per
+      // chain, but keep each payment's retry bookkeeping on its own client.
+      const payers = new Map<number, ReturnType<Transport>>()
+      // The retry of a payment of `pay` with the session's access key. On a page, a low balance shows
+      // the deposit page, and the access key sends again. The payment page takes each other refusal,
+      // so no other screen of a retry shows. Outside a page, no payment page exists, so with the
+      // `device` plugin a spent limit retries through its grant.
       const payerRetry = page
         ? { accessKey: false, limit: false }
         : { balance: false }
@@ -3934,21 +3982,27 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (signal?.aborted) throw Signal.aborted(signal)
         // The session that the transfer starts with, whose user and account send it.
         const started = context.session.get()
-        // A fixed session's client signs for one request, and a signal ends the deposit page of one
-        // payment, so no cache keeps either client. A transfer that sends again after a retry
-        // retries no more, so a refusal holds no grant of its own.
+        // A client retries a refusal only while the node took no transaction of the client since the
+        // send. So each payment sends through a client of its own, and the transaction of a
+        // concurrent payment stops no retry. A transfer that sends again after a retry retries no
+        // more, so a refusal holds no grant of its own.
         const client = (() => {
           if (session) return create({ chainId, session })
-          if (again) return create({ chainId, retry: false })
-          if (signal && payerRetry)
-            return create({ chainId, retry: { ...payerRetry, signal } })
-          let cached = payers.get(chainId)
-          if (!cached)
-            payers.set(
+          const payer: Transport = (parameters) => {
+            const cached = payers.get(chainId)
+            if (cached) return cached
+            const instance = own.transport(chainId)(parameters)
+            payers.set(chainId, instance)
+            return instance
+          }
+          if (again) return create({ chainId, retry: false }, { payer })
+          return create(
+            {
               chainId,
-              (cached = create({ chainId, retry: payerRetry })),
-            )
-          return cached
+              retry: signal ? { ...payerRetry, signal } : payerRetry,
+            },
+            { payer },
+          )
         })()
 
         try {
@@ -4311,7 +4365,7 @@ export declare namespace viem {
      * refusal of a call also rejects with its error if the node took a transaction of another
      * call of the same client since the call started. A refusal first waits for each transaction
      * that the client sent, and that has no answer yet. A transaction of another client changes
-     * nothing, such as one of another chain, or an `mpp` payment.
+     * nothing, such as one of another chain, a payment of `accounts.pay`, or an `mpp` payment.
      *
      * A retry covers only the actions that send a transaction from the client's account. Actions
      * that send nothing reject as they are, such as `estimateGas`, `fillTransaction`,
@@ -4448,7 +4502,7 @@ export declare namespace viem {
          * `limit_exceeds_maximum`. A call's own amount above the whole limit, such as that of a
          * mint, can be no spend of the limit, so the call rejects with its error, without a screen.
          *
-         * If the first transfer spends the whole limit of the token that pays its fee, the client
+         * If the first transaction transfers the whole limit of the token that pays its fee, the client
          * rejects it with `SpendingLimitExceeded` before the send. Otherwise the chain would take
          * the fee, revert the transfer, and keep the fee.
          *
@@ -5119,6 +5173,8 @@ declare namespace Prepare {
 
   /** The arguments of the preparation hook of a chain. */
   type Args = {
+    /** The client that prepares the transaction. */
+    client: Client
     /** The error of the fill, in the phase `afterFillTransactionError`. */
     error?: unknown
     /** The phase of the preparation. */

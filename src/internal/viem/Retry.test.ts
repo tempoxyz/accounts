@@ -1089,8 +1089,12 @@ describe('exhausts', () => {
   const other = { limit: 1_000_000n, token: otherToken } as const
   const filled = { gas: 21_000n, maxFeePerGas: 1n } as const
 
+  const account = { accessKeyAddress: accessKey, source: 'accessKey' } as const
+
   const rows: readonly {
     name: string
+    /** The token that a read reports as the payer of the fee. */
+    payer?: `0x${string}` | undefined
     request: object
     reverts: boolean
     transaction: object | undefined
@@ -1099,7 +1103,7 @@ describe('exhausts', () => {
       name: 'a transfer of the whole limit',
       request: {
         calls: [transfer(1_000_000n)],
-        keyAuthorization: { limits: [limit] },
+        keyAuthorization: { address: accessKey, limits: [limit] },
       },
       reverts: true,
       transaction: filled,
@@ -1108,7 +1112,7 @@ describe('exhausts', () => {
       name: 'a batch that sums to the whole limit',
       request: {
         calls: [transfer(400_000n), transfer(600_000n)],
-        keyAuthorization: { limits: [limit] },
+        keyAuthorization: { address: accessKey, limits: [limit] },
       },
       reverts: true,
       transaction: filled,
@@ -1117,7 +1121,7 @@ describe('exhausts', () => {
       name: 'a transfer below the limit',
       request: {
         calls: [transfer(999_999n)],
-        keyAuthorization: { limits: [limit] },
+        keyAuthorization: { address: accessKey, limits: [limit] },
       },
       reverts: false,
       transaction: filled,
@@ -1130,7 +1134,10 @@ describe('exhausts', () => {
     },
     {
       name: 'an access key without limits',
-      request: { calls: [transfer(1_000_000n)], keyAuthorization: {} },
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey },
+      },
       reverts: false,
       transaction: filled,
     },
@@ -1139,7 +1146,7 @@ describe('exhausts', () => {
       request: {
         calls: [transfer(1_000_000n)],
         feePayer: true,
-        keyAuthorization: { limits: [limit] },
+        keyAuthorization: { address: accessKey, limits: [limit] },
       },
       reverts: false,
       transaction: filled,
@@ -1149,7 +1156,7 @@ describe('exhausts', () => {
       request: {
         calls: [transfer(1_000_000n)],
         feePayerSignature: { r: '0x1', s: '0x1' },
-        keyAuthorization: { limits: [limit] },
+        keyAuthorization: { address: accessKey, limits: [limit] },
       },
       reverts: false,
       transaction: filled,
@@ -1158,7 +1165,7 @@ describe('exhausts', () => {
       name: 'a fill that a fee payer signed',
       request: {
         calls: [transfer(1_000_000n)],
-        keyAuthorization: { limits: [limit] },
+        keyAuthorization: { address: accessKey, limits: [limit] },
       },
       reverts: false,
       transaction: { ...filled, feePayerSignature: { r: '0x1', s: '0x1' } },
@@ -1167,7 +1174,7 @@ describe('exhausts', () => {
       name: 'a fee that another token pays',
       request: {
         calls: [transfer(1_000_000n)],
-        keyAuthorization: { limits: [limit, other] },
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
       },
       reverts: false,
       transaction: { ...filled, feeToken: otherToken },
@@ -1177,16 +1184,89 @@ describe('exhausts', () => {
       request: {
         calls: [transfer(1_000_000n)],
         feeToken: pathUsd,
-        keyAuthorization: { limits: [limit, other] },
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
       },
       reverts: true,
       transaction: filled,
     },
     {
-      name: 'several limits and no fee token, which another limit can pay',
+      name: 'several limits and no fee token, where the transferred token pays',
+      payer: pathUsd,
       request: {
         calls: [transfer(1_000_000n)],
-        keyAuthorization: { limits: [limit, other] },
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
+      },
+      reverts: true,
+      transaction: filled,
+    },
+    {
+      name: 'several limits and no fee token, where another limit pays',
+      payer: otherToken,
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'several limits and no known payer',
+
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a batch that also transfers another token',
+      payer: pathUsd,
+      request: {
+        calls: [transfer(1_000_000n), transfer(1n, otherToken)],
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
+      },
+      reverts: true,
+      transaction: filled,
+    },
+    {
+      name: 'a batch whose exhausted limit is not that of the payer',
+      payer: pathUsd,
+      request: {
+        calls: [transfer(1n), transfer(1_000_000n, otherToken)],
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a batch with a call that is no transfer',
+
+      request: {
+        calls: [transfer(1_000_000n), { data: '0x', to: pathUsd }],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      reverts: true,
+      transaction: filled,
+    },
+    {
+      name: 'an access key that the account of another signer registers',
+
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+        account: { source: 'root' },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'an access key that another access key registers',
+
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+        account: { accessKeyAddress: otherToken, source: 'accessKey' },
       },
       reverts: false,
       transaction: filled,
@@ -1195,7 +1275,7 @@ describe('exhausts', () => {
       name: 'a chain that charges no fee',
       request: {
         calls: [transfer(1_000_000n)],
-        keyAuthorization: { limits: [limit] },
+        keyAuthorization: { address: accessKey, limits: [limit] },
       },
       reverts: false,
       transaction: { ...filled, maxFeePerGas: 0n },
@@ -1204,7 +1284,7 @@ describe('exhausts', () => {
       name: 'a call that is no transfer',
       request: {
         calls: [{ data: '0x', to: pathUsd }],
-        keyAuthorization: { limits: [limit] },
+        keyAuthorization: { address: accessKey, limits: [limit] },
       },
       reverts: false,
       transaction: filled,
@@ -1213,28 +1293,35 @@ describe('exhausts', () => {
       name: 'a response without a transaction',
       request: {
         calls: [transfer(1_000_000n)],
-        keyAuthorization: { limits: [limit] },
+        keyAuthorization: { address: accessKey, limits: [limit] },
       },
       reverts: false,
       transaction: undefined,
     },
   ]
 
-  test.each(rows)('returns $reverts for $name', (row) => {
-    const { request, reverts, transaction } = row
+  test.each(rows)('returns $reverts for $name', async (row) => {
+    const { payer, request, reverts, transaction } = row
 
     const retry = Retry.create()
-    const error = retry.limit({ ...transaction, ...request })
+    const error = await retry.limit(
+      { account, ...transaction, ...request },
+      { payer: () => Promise.resolve(payer) },
+    )
     expect(Boolean(error) === reverts).toMatchInlineSnapshot(`true`)
   })
 
-  test('keeps the fee-paying transfer on a local refusal when the relay did not sign', () => {
+  test('keeps the fee-paying transfer on a local refusal when the relay did not sign', async () => {
     const retry = Retry.create()
-    const error = retry.limit({
-      ...filled,
-      calls: [transfer(1_000_000n)],
-      keyAuthorization: { limits: [limit] },
-    })
+    const error = await retry.limit(
+      {
+        account,
+        ...filled,
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      { payer: () => Promise.resolve(undefined) },
+    )
     expect(retry.classify(new Error('transfer', { cause: error })))
       .toMatchInlineSnapshot(`
       {

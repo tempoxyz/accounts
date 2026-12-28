@@ -1609,6 +1609,164 @@ describe('viem', () => {
     )
   })
 
+  test('pay shares one transport across concurrent and later payments on the same chain', async () => {
+    const transport = http('http://127.0.0.1:9', { retryCount: 0 })
+    let starts = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        dialog({ privateKey: Secp256k1.randomPrivateKey() }),
+        viem({
+          transport(options) {
+            starts++
+            return transport(options)
+          },
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.dialog.signIn()
+    const pay = () =>
+      accounts
+        .pay({
+          amount: '1',
+          to: '0x0000000000000000000000000000000000000001',
+          token: 'ousd',
+        })
+        .catch(() => undefined)
+
+    const before = starts
+    await Promise.all([pay(), pay()])
+    await pay()
+
+    expect(starts - before).toMatchInlineSnapshot(`1`)
+  })
+
+  test('pay starts the device grant of a spent limit outside a page while another payment of the instance lands', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const requests: string[] = []
+    // The server refuses the code request, so its error shows that the grant started.
+    const tempoId = Http.createServer((request, response) => {
+      requests.push(request.url!)
+      response.writeHead(404)
+      response.end()
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 4217])}`,
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 4217,
+              limits: [{ limit: 5_000_000n, token }],
+              owner: Secp256k1.randomPrivateKey(),
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const sent: string[] = []
+    const node = payTransport({ sent, sponsored: true })({})
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          transport: custom(
+            {
+              // The limit holds one payment, so the node refuses each transaction after the first
+              // send.
+              async request(args) {
+                if (
+                  sent.includes('eth_sendRawTransactionSync') &&
+                  [
+                    'eth_estimateGas',
+                    'eth_fillTransaction',
+                    'eth_sendRawTransactionSync',
+                  ].includes(args.method)
+                )
+                  throw Object.assign(
+                    new Error(
+                      'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                    ),
+                    { code: 3, data: '0x8a9e71ea' },
+                  )
+                // The fill of the second payment can find the access key registered, and Viem then
+                // reads the nonce and the fees.
+                if (args.method === 'eth_getTransactionCount') return '0x8'
+                if (args.method === 'eth_maxPriorityFeePerGas') return '0x1'
+                if (args.method === 'eth_getBlockByNumber')
+                  return {
+                    baseFeePerGas: '0x1',
+                    number: '0x1',
+                    timestamp: '0x1',
+                  }
+                const result = await node.request(args)
+                if (args.method !== 'eth_fillTransaction') return result
+                // The concurrent payment names a nonce of its own, which the fill keeps.
+                const [request] = args.params as [
+                  { nonce?: string; nonceKey?: string },
+                ]
+                const { nonce = '0x7', nonceKey = '0x0' } = request
+                return { ...result, tx: { ...result.tx, nonce, nonceKey } }
+              },
+            },
+            { retryCount: 0 },
+          ),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const pay = () =>
+      accounts
+        .pay({
+          amount: '3',
+          to: '0x0000000000000000000000000000000000000001',
+          token,
+        })
+        .then(
+          () => 'paid',
+          (error: Error) => error.name,
+        )
+    const results = await Promise.all([pay(), pay()])
+
+    expect({
+      requests,
+      results: results.toSorted(),
+      sends: sent.filter((method) => method === 'eth_sendRawTransactionSync')
+        .length,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/device/code",
+        ],
+        "results": [
+          "Accounts.RequestError",
+          "paid",
+        ],
+        "sends": 1,
+      }
+    `)
+  })
+
   test('requests a new access key at a retry for the old lifetime or expiry, and for at least the time that the approval and the deposit can take', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const
     const requested: (number | undefined)[] = []
@@ -3524,22 +3682,28 @@ describe('viem', () => {
      */
     async function send(options: {
       amount: bigint
+      /** Whether the fill, not the request, holds the key authorization. */
+      attached?: boolean
       chain?: typeof tempo
       feeToken?: `0x${string}` | undefined
       filledChain?: `0x${string}`
+      /** The fee token of the fee manager, for a fill that names none and an access key of two limits. */
+      preferred?: `0x${string}`
       registered?: boolean | undefined
       requested?: `0x${string}`
       sponsored?: boolean | undefined
       zero?: boolean
     }) {
       const { amount, feeToken, registered, sponsored = false } = options
-      const token = '0x20c0000000000000000000000000000000000000'
+      const other = '0x20c0000000000000000000000000000000000001' as const
+      const token = '0x20c0000000000000000000000000000000000000' as const
       const session = Session.from({
         accessKey: createAccessKey({
           chainId: 4217,
           limits: [
             { limit: 1_000_000n, token },
             ...(feeToken ? [{ limit: 1_000_000n, token: feeToken }] : []),
+            ...(options.preferred ? [{ limit: 1_000_000n, token: other }] : []),
           ],
           owner: Secp256k1.randomPrivateKey(),
         }),
@@ -3556,8 +3720,12 @@ describe('viem', () => {
           viem({
             chain: options.chain,
             transport: payTransport({
+              authorization: options.attached
+                ? session.accessKey!.keyAuthorization
+                : undefined,
               feeToken,
               filledChain: options.filledChain,
+              preferred: options.preferred,
               sent,
               sponsored,
             }),
@@ -3606,6 +3774,33 @@ describe('viem', () => {
         {
           "outcome": "AccessKeySpendingLimitExceededError",
           "sends": 0,
+        }
+      `)
+    })
+
+    test('checks the key authorization that the fill attaches', async () => {
+      const result = await send({
+        amount: 1_000_000n,
+        attached: true,
+        registered: true,
+      })
+      expect(result.sends).toMatchInlineSnapshot(`0`)
+    })
+
+    test('reads the fee token of the account if several limits can pay the fee and no request names one', async () => {
+      const sends: Record<string, number> = {}
+      for (const [name, preferred] of [
+        ['other', '0x20c0000000000000000000000000000000000001'],
+        ['transferred', '0x20c0000000000000000000000000000000000000'],
+        ['unset', '0x0000000000000000000000000000000000000000'],
+      ] as const)
+        sends[name] = (await send({ amount: 1_000_000n, preferred })).sends
+
+      expect(sends).toMatchInlineSnapshot(`
+        {
+          "other": 1,
+          "transferred": 0,
+          "unset": 0,
         }
       `)
     })
@@ -6365,10 +6560,14 @@ function payTransport(options: {
   accepted?: boolean | undefined
   /** Receives the calldata of each call that the node receives. */
   data?: string[] | undefined
+  /** The key authorization that the fill attaches. */
+  authorization?: object | undefined
   /** The fee token that the fill names. */
   feeToken?: string | undefined
   /** The chain ID of the fill. Defaults to mainnet. */
   filledChain?: `0x${string}` | undefined
+  /** The fee token of the fee manager. Absent, the node answers no read of it or of a token. */
+  preferred?: `0x${string}` | undefined
   sent: string[]
   sponsored: boolean
 }) {
@@ -6384,6 +6583,24 @@ function payTransport(options: {
       if (first !== `0x${'11'.repeat(32)}`) return null
       return receipt(undefined)
     }
+    if (args.method === 'eth_call' && options.preferred) {
+      if ((first as { to?: string }).to)
+        return `0x${options.preferred.slice(2).padStart(64, '0')}`
+      // The deployless multicall of a token's metadata. A string result also decodes as each
+      // numeric field.
+      return encodeFunctionResult({
+        abi: multicall3Abi,
+        functionName: 'aggregate3',
+        result: Array.from({ length: 6 }, () => ({
+          returnData: encodeFunctionResult({
+            abi: Abis.tip20,
+            functionName: 'currency',
+            result: 'USD',
+          }),
+          success: true,
+        })),
+      })
+    }
     if (args.method === 'eth_fillTransaction') {
       const request = first as Record<string, unknown>
       return {
@@ -6392,6 +6609,9 @@ function payTransport(options: {
           ...request,
           chainId: options.filledChain ?? '0x1079',
           ...(feeToken ? { feeToken } : {}),
+          ...(options.authorization
+            ? { keyAuthorization: options.authorization }
+            : {}),
           ...(sponsored
             ? {
                 feePayerSignature: {

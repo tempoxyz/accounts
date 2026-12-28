@@ -395,8 +395,8 @@ export function create(): create.ReturnType {
   return {
     classify,
     errorName: (error) => refusal(error)?.errorName,
-    limit(request) {
-      const spend = exhausts(request)
+    async limit(request, options) {
+      const spend = await exhausts(request, options)
       if (!spend) return undefined
       const error = new RpcRequestError({
         body: { method: 'eth_fillTransaction' },
@@ -432,8 +432,14 @@ export declare namespace create {
      * taken its transaction.
      */
     errorName: (error: unknown) => string | undefined
-    /** Returns a marked refusal if a prepared transfer spends the limit that also pays its fee. */
-    limit: (request: unknown) => RpcRequestError | undefined
+    /**
+     * Resolves a marked refusal if the transfers of a prepared transaction spend the whole limit that
+     * also pays its fee. Runs `options.payer` only if several limits can pay the fee.
+     */
+    limit: (
+      request: unknown,
+      options: exhausts.Options,
+    ) => Promise<RpcRequestError | undefined>
     /**
      * Returns `transport`, whose refusals of a send carry a mark that `classify` reads. A refusal is
      * an error response of the node, with a JSON-RPC `code`. A failure to reach the node carries no
@@ -714,35 +720,85 @@ export declare namespace refused {
 }
 
 /**
- * Returns the transfer that exhausts a new limit before its fee. Viem resolves the fee token,
- * fee cap and sponsorship before this check. Without a named token, another limit may pay.
+ * Returns the spend of a token that exhausts a new limit before its fee: the sum of the transaction's
+ * transfers of the token. Viem resolves the fee token, fee cap and sponsorship before this check.
  */
-function exhausts(request: unknown): Spend | undefined {
+async function exhausts(
+  request: unknown,
+  options: exhausts.Options,
+): Promise<Spend | undefined> {
   if (!request || typeof request !== 'object') return undefined
-  const { feePayer, feePayerSignature, gas, keyAuthorization, maxFeePerGas } =
-    request as {
-      feePayer?: unknown
-      feePayerSignature?: unknown
-      gas?: bigint
-      keyAuthorization?:
-        | {
-            limits?: readonly { limit: bigint; token: Hex }[] | null | undefined
-          }
-        | undefined
-      maxFeePerGas?: bigint
-    }
+  const {
+    account,
+    feePayer,
+    feePayerSignature,
+    gas,
+    keyAuthorization,
+    maxFeePerGas,
+  } = request as {
+    account?: { accessKeyAddress?: Hex; source?: string } | null | undefined
+    feePayer?: unknown
+    feePayerSignature?: unknown
+    gas?: bigint
+    keyAuthorization?:
+      | {
+          address: Hex
+          limits?: readonly { limit: bigint; token: Hex }[] | null | undefined
+        }
+      | null
+      | undefined
+    maxFeePerGas?: bigint
+  }
   const limits = keyAuthorization?.limits
   if (!limits || feePayer || feePayerSignature || !gas || !maxFeePerGas)
     return undefined
-
-  const spend = transferred(request)
-  const entry =
-    spend && limits.find((limit) => Address.isEqual(limit.token, spend.token))
-  if (!entry || spend.amount < entry.limit) return undefined
-  const payer = feeToken(request)
-  if (payer ? !Address.isEqual(payer, entry.token) : limits.length !== 1)
+  // A transaction can register an access key that does not sign it, whose limits then hold no spend.
+  if (
+    account?.source !== 'accessKey' ||
+    !account.accessKeyAddress ||
+    !Address.isEqual(account.accessKeyAddress, keyAuthorization.address)
+  )
     return undefined
-  return spend
+
+  const { calls = [request] } = request as { calls?: readonly Call[] }
+  const spends = calls.map((call) => transferred_call(call))
+  const sums = new Map<string, Spend>()
+  for (const spend of spends) {
+    if (!spend) continue
+    const key = spend.token.toLowerCase()
+    const amount = (sums.get(key)?.amount ?? 0n) + spend.amount
+    sums.set(key, { amount, token: spend.token })
+  }
+  const exhausted = [...sums.values()].filter((spend) =>
+    limits.some(
+      (entry) =>
+        Address.isEqual(entry.token, spend.token) &&
+        spend.amount >= entry.limit,
+    ),
+  )
+  const [first] = exhausted
+  if (!first) return undefined
+
+  const named = feeToken(request)
+  if (!named && limits.length === 1) return first
+  const payer =
+    named ??
+    (await options.payer(
+      spends.every((spend) => spend !== undefined)
+        ? [...sums.values()].map((spend) => spend.token)
+        : [],
+    ))
+  return payer && exhausted.find((spend) => Address.isEqual(spend.token, payer))
+}
+
+declare namespace exhausts {
+  type Options = {
+    /**
+     * Reads the token that pays the fee of a transaction that names none. `tokens` are those that the
+     * transaction transfers, empty if it has another call. Resolves `undefined` if unknown.
+     */
+    payer: (tokens: readonly Hex[]) => Promise<Hex | undefined>
+  }
 }
 
 /**
