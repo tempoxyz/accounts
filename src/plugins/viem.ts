@@ -482,6 +482,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The payment in progress whose transaction carries the authorization of each registration,
       // which `turn` returns: when its turn expires, and the promise that settles at its end.
       const carrying = new Map<string, Turn>()
+      // The payment of each fill and the hold of its first charge. Another challenge of that
+      // request can share the hold, but another request, even with the same signal, cannot.
+      const payments = new WeakMap<object, object>()
+      const paymentHolds = new WeakMap<object, machines.hold.Context>()
       // The hold of each registration whose fill carries its authorization, until the chain registers
       // it. Of two transactions that carry one authorization at once, the node keeps one, so the
       // next fill waits, and then fills without it.
@@ -944,7 +948,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * registered the access key. The hold lasts while its transaction can still register the access key, as
        * `machines.hold` describes, and at most {@link turnLimit}.
        */
-      async function hold(name: string, signal?: AbortSignal) {
+      async function hold(
+        name: string,
+        options: {
+          payment?: object | undefined
+          signal?: AbortSignal | undefined
+        },
+      ) {
+        const { payment, signal } = options
         if (signal?.aborted) throw Signal.aborted(signal)
         // Two instances on one store, such as two runs of a CLI on `Store.file`, replicas on
         // `Store.redis`, or the instances of a server's requests on one `Store.memory`, hold no
@@ -982,6 +993,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // carries no authorization, and takes no hold.
         if (registeredHere.has(name)) return undefined
         actor.send({ type: 'fill.start' })
+        // `take` assigns a fresh context for each hold, including after a lock expires.
+        if (payment) paymentHolds.set(payment, actor.getSnapshot().context)
         // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
         const { holds } = actor.getSnapshot().context
         // Only an unsigned payment gives up its hold on abort. Once signed, its transaction can land.
@@ -1308,14 +1321,29 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   chainId,
                 })
               })()
-              // The fill waits for an earlier transaction that carries the same authorization. Once
-              // that one lands, Viem fills it again without the authorization.
-              let held = carried ? await hold(carried, signal) : undefined
+              // The endpoint can still broadcast the earlier credential. Keep its lock through
+              // the next fill, even if that fill fails or the request aborts.
+              const payment = carried
+                ? payments.get(signed as object)
+                : undefined
+              const current =
+                carried && payment
+                  ? filling.get(carried)?.getSnapshot()
+                  : undefined
+              const shares =
+                current?.matches('sending') &&
+                paymentHolds.get(payment!) === current.context
+              // Other fills wait for the earlier transaction. Once it lands, Viem fills them again
+              // without the authorization.
+              const acquire = shares ? undefined : carried
+              let held = acquire
+                ? await hold(acquire, { payment, signal })
+                : undefined
               // `hold` returns no hold for a registration it saw marked, but the mark can go before
               // the fill resumes. The fill then waits for the hold again, so no fill sends the
               // authorization without a hold, and none refuses it once the mark went.
-              while (carried && !held && !registeredHere.has(carried))
-                held = await hold(carried, signal)
+              while (acquire && !held && !registeredHere.has(acquire))
+                held = await hold(acquire, { payment, signal })
               // A transaction of this instance registered the access key while this fill waited for
               // its hold, so the node would refuse the authorization. The fill refuses it as the node
               // does, without the request, and Viem's recovery fills it again without it.
@@ -1484,6 +1512,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               .finally(() => reads_mark.delete(name))
             reads_mark.set(name, wait(read))
           },
+          payments,
           track: (account: Account.AccessKeyAccount) =>
             track(account) as Account.AccessKeyAccount,
           turn,
@@ -4624,6 +4653,8 @@ export declare namespace viem {
      * without a call of `confirm`.
      */
     landed: (signed: string, confirm: () => Promise<boolean>) => void
+    /** The payment of each signer and RPC fill, shared only by charges of the same request. */
+    payments: WeakMap<object, object>
     /**
      * Returns `account`, whose key authorization stays unattached once the chain registered its
      * access key.

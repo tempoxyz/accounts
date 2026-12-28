@@ -375,6 +375,8 @@ const wrapper = Symbol.for('mppx.fetch.wrapper')
 type Challenged = {
   /** The credential of the challenge's charge, once the access key creates one. */
   credential?: Promise<string> | undefined
+  /** The identity of the request across its challenges. */
+  payment: object
   /** The signal of the request. Absent for a request without one. */
   signal: AbortSignal | undefined
 }
@@ -787,7 +789,7 @@ export function mpp(options: mpp.Options = {}) {
         // The retry reads the mark of each refused send, so it retries only a payment that the node
         // did not take.
         const client = createClient({
-          chain: settled(chain),
+          chain: settled(chain, registrations.payments),
           transport: retry.transport(
             registrations.watch(transport(chainId, { token }), chainId, signal),
           ),
@@ -1261,6 +1263,7 @@ export function mpp(options: mpp.Options = {}) {
           maxDeposit: overrides.maxDeposit ?? options.maxDeposit,
           mode: overrides.mode ?? options.mode,
           orderChallenges: overrides.orderChallenges ?? options.orderChallenges,
+          payments: registrations.payments,
           resolveAccount: overrides.resolveAccount ?? options.resolveAccount,
         }
         // A named Tempo Account without a session, such as a backend session's, holds no access
@@ -3068,6 +3071,8 @@ function create(options: {
         transfer: Charge.Transfer,
       ) => Promise<{ account: Address.Address; hash: Hex.Hex }>)
     | undefined
+  /** The HTTP request of each charge's signer and fill. */
+  payments: viem.Registrations['payments']
   resolveAccount: mpp.ResolveAccount | undefined
   /** Signs a subscription's access key for the Tempo Account. Absent, the payer pays no subscription. */
   subscribe:
@@ -3105,6 +3110,7 @@ function create(options: {
     mode,
     orderChallenges,
     pay,
+    payments,
     resolveAccount,
     subscribe,
     turn,
@@ -3254,6 +3260,7 @@ function create(options: {
     account: Account.AccessKeyAccount | Account.RootAccount,
     options: {
       challenge: Challenge.Challenge
+      payment?: object | undefined
       signal?: AbortSignal | undefined
     },
   ) {
@@ -3264,6 +3271,7 @@ function create(options: {
         if (challenge.expires) Expires.assert(challenge.expires, challenge.id)
       },
     })
+    if (options.payment) payments.set(signing, options.payment)
     if (signal) signals.set(signing, signal)
     return signing
   }
@@ -3395,7 +3403,11 @@ function create(options: {
       // does, and an abort refuses the reuse too.
       if (request.signal?.aborted) throw Signal.aborted(request.signal)
       request.credential ??= createCredential({
-        account: signer(account, { challenge, signal: request.signal }),
+        account: signer(account, {
+          challenge,
+          payment: request.payment,
+          signal: request.signal,
+        }),
       })
       return request.credential
     },
@@ -3433,7 +3445,7 @@ function create(options: {
       // The endpoint chooses the challenge's ID, so only an identical challenge reuses an entry.
       const key = Challenge.serialize(payload.challenge)
       const challenges = (call.challenges ??= new Map())
-      const request = challenges.get(key) ?? { signal }
+      const request = challenges.get(key) ?? { payment: challenges, signal }
       challenges.set(key, request)
       requests.set(payload.createCredential, request)
     }
@@ -4351,7 +4363,10 @@ function shortfall(error: unknown): Retry.Failure | undefined {
  * access key that it holds revoked. A revoked access key never registers again, so Viem's own
  * preparation would read the nonce and the fees, then the node would refuse its estimate too.
  */
-function settled(chain: Chain): Chain {
+function settled(
+  chain: Chain,
+  payments: viem.Registrations['payments'],
+): Chain {
   const prepare = (chain as { prepareTransactionRequest?: unknown })
     .prepareTransactionRequest
   if (!Array.isArray(prepare)) return chain
@@ -4360,8 +4375,25 @@ function settled(chain: Chain): Chain {
     (request: unknown, args: { error?: unknown; phase: string }) => unknown,
     unknown,
   ]
+  const formatter = chain.formatters?.transactionRequest
   return {
     ...chain,
+    // Only the formatter sees both the request's signer and the RPC object. Keep the payment
+    // identity off the wire and out of the transaction that the access key signs.
+    ...(formatter && {
+      formatters: {
+        ...chain.formatters,
+        transactionRequest: {
+          ...formatter,
+          format(request: { account?: object }, action?: string) {
+            const rpc = formatter.format(request, action)
+            const payment = request.account && payments.get(request.account)
+            if (payment) payments.set(rpc, payment)
+            return rpc
+          },
+        },
+      },
+    }),
     prepareTransactionRequest: [
       (request: unknown, args: { error?: unknown; phase: string }) => {
         if (
