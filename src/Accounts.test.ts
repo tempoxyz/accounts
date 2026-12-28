@@ -12391,6 +12391,161 @@ describe('session.get', () => {
     `)
   })
 
+  test('empties a saved session whose access key expired once for overlapping calls, under one hold of the store lock', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const memory = Store.memory()
+    const calls: string[] = []
+    // A store that other processes share, such as `Store.redis`, whose lock takes round trips.
+    const store = Store.from({
+      async getItem(key) {
+        calls.push(`getItem ${key.slice(name.length) || 'session'}`)
+        return memory.getItem(key)
+      },
+      lock(key, fn) {
+        calls.push(`lock ${key.slice(name.length)}`)
+        return memory.lock!(key, fn)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem(key, value) {
+        calls.push(`setItem ${key.slice(name.length) || 'session'}`)
+        return memory.setItem(key, value)
+      },
+    })
+    // The access key expired a minute ago, as when a server restarts after its expiry. The session
+    // holds no refresh token, so no revocation runs beside the reads.
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const sessions = await Promise.all(
+      Array.from({ length: 4 }, () => accounts.session.get()),
+    )
+
+    expect(sessions).toMatchInlineSnapshot(`
+      [
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ]
+    `)
+    expect(calls).toMatchInlineSnapshot(`
+      [
+        "getItem :chain",
+        "getItem session",
+        "lock :store",
+        "getItem session",
+        "setItem session",
+      ]
+    `)
+  })
+
+  test('empties a saved session whose access key expired for the other overlapping calls after the read of the first one fails', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const memory = Store.memory()
+    let holds = 0
+    // The first read under the lock fails, such as on a lost connection.
+    const store = Store.from({
+      async getItem(key) {
+        if (key === name && holds === 1) throw new Error('Connection lost.')
+        return memory.getItem(key)
+      },
+      lock(key, fn) {
+        holds++
+        return memory.lock!(key, fn)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    // The access key expired a minute ago, as when a server restarts after its expiry. The session
+    // holds no refresh token, so no revocation runs beside the reads.
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 3 }, () => accounts.session.get()),
+    )
+
+    expect({ holds, results }).toMatchInlineSnapshot(`
+      {
+        "holds": 2,
+        "results": [
+          {
+            "reason": [Error: Connection lost.],
+            "status": "rejected",
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
   test('reads the store for the kept expired session once before the request of a function `reauthorize` that calls `authorize`, as with `true`', async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',

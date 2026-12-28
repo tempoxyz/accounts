@@ -615,6 +615,9 @@ export function create(options: create.Options): create.ReturnType {
   // The read of `replaceLapsed` in progress, and the version it started at, which a load at the same
   // version shares.
   let lapsed: { run: Promise<void>; version: number } | undefined
+  // The run of `load` in progress that empties an expired session under the lock, and that session,
+  // which an overlapping load of the same session shares.
+  let emptying: { run: Promise<unknown>; session: Session.Any } | undefined
   // Deferred `onSignIn` hooks collected per active `exclusive` hold, run once the lock releases.
   const deferred = new WeakMap<Hold, Array<() => Promise<void>>>()
   // The read of `signedOut` in progress for a marked instance, which overlapping calls share.
@@ -2422,7 +2425,9 @@ export function create(options: create.Options): create.ReturnType {
     })
   }
 
-  async function load(options: Parameters<create.ReturnType['load']>[0] = {}) {
+  async function load(
+    options: Parameters<create.ReturnType['load']>[0] = {},
+  ): Promise<Session.Any | undefined> {
     if (!actor) return undefined
     // A failed read rejects, so the status stays `pending`. A device's secure store fails while
     // the device is locked, and a returning user never shows as signed out.
@@ -2444,6 +2449,14 @@ export function create(options: create.Options): create.ReturnType {
     if (options.expired === 'show') actor.send({ type: 'lapsed.loaded' })
     if (options.expired === 'keep' || options.expired === 'show')
       return undefined
+    // Overlapping loads share one run, so they take the store's lock once, not one after another. A
+    // failed run, or a later sign-in whose access key expired, leaves an expired session. The next
+    // load empties it.
+    if (!options.locked && emptying?.session === session) {
+      await emptying.run.catch(() => undefined)
+      const current = context().session
+      return current && Session.expired(current) ? load(options) : current
+    }
     // The read and the empty write run under the lock, so a refresh in another tab never saves a
     // successor between them, which the write would erase.
     const empty = async () => {
@@ -2460,7 +2473,11 @@ export function create(options: create.Options): create.ReturnType {
       await writes?.flush()
       return { expired: latest }
     }
-    const result = await (options.locked ? empty() : exclusive(empty))
+    const run = options.locked ? empty() : exclusive(empty)
+    if (!options.locked) emptying = { run, session }
+    const result = await run.finally(() => {
+      if (emptying?.run === run) emptying = undefined
+    })
     if (!result.expired) return result.latest
     // The store no longer holds the refresh token, so no sign-out revokes it. The revocation runs
     // beside a renewal, so the renewal waits for no round trip, and it rejects nothing.
