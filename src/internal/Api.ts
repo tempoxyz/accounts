@@ -111,8 +111,9 @@ export async function json<value = unknown>(
   // A request to the issuer sets `redirect: 'manual'`, so a redirect ends it here. React
   // Native's `fetch` ignores the option and follows the redirect, so this check never runs there.
   if (redirect(response)) {
-    // A body that errors before the cancel changes nothing, so the refusal always throws.
-    await response.body?.cancel().catch(() => undefined)
+    // The refusal needs only the headers, so it waits for no cancel, which can last as long as the
+    // body of a copied response. A cancel that fails changes nothing.
+    void response.body?.cancel().catch(() => undefined)
     throw new RequestError({
       code: 'redirect_refused',
       message:
@@ -304,14 +305,31 @@ export function answered(
         // whose error describes it.
         message = missingBody
         // A fetch without streams, such as React Native's, already holds the whole body.
-        const reader = response.clone().body?.getReader()
-        if (!reader) return response
+        if (!response.body) return response
+        // A custom fetch can return a body that is no web stream, such as Node's. Its clone stops at
+        // the buffer of the unread branch, so the body moves to a new response.
+        if (typeof response.body.getReader !== 'function') {
+          const text = await Signal.abortable(response.text(), {
+            signal,
+          }).catch(() => undefined)
+          if (text !== undefined)
+            return new Response(text || null, {
+              headers: [...response.headers],
+              status: response.status,
+            })
+          // The read used the body, so the caller's read fails at once.
+          if (!response.ok) throw new Error('The response body did not arrive.')
+          return response
+        }
+        const reader = response.clone().body!.getReader()
         const cancel = () => {
           // Each branch waits for the other. Neither cancel may delay the deadline.
           void reader.cancel().catch(() => undefined)
           void response.body?.cancel().catch(() => undefined)
         }
-        signal.addEventListener('abort', cancel, { once: true })
+        // A fetch can resolve as the signal aborts, after which no listener runs.
+        if (signal.aborted) cancel()
+        else signal.addEventListener('abort', cancel, { once: true })
         try {
           while (!signal.aborted) {
             const chunk = await reader.read().catch(() => undefined)
