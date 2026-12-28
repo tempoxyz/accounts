@@ -2378,7 +2378,9 @@ export declare namespace mpp {
      * @throws {Accounts.AccessKeyRequiredError} For a session without an access key. For the
      *   instance's session whose access key on the chain expired while another of its access keys
      *   holds, before any request, or before the access key signs a charge if it expires while the
-     *   request waits for its 402 challenge. For a charge that the chain refuses, since it
+     *   request waits for its 402 challenge. For a proof that the endpoint refuses with status 402,
+     *   once a read of the chain finds the access key revoked, without a `cause`.
+     *   For a charge that the chain refuses, since it
      *   holds the access key revoked or expired, or does not hold it, with the chain's refusal as
      *   `cause`, after a retry of the `accessKey` kind, if one runs. If no such retry, payment page,
      *   or dialog pays a charge of a revoked access key, a later charge of the same access key throws
@@ -3643,6 +3645,36 @@ function create(options: {
   }
 
   /**
+   * Returns `Accounts.AccessKeyRequiredError` for a refused credential of a proof whose access key
+   * the chain holds revoked. A proof sends no transaction, so no node refuses the access key, and
+   * the endpoint's refusal does not name the cause. Only a refused proof reads the access key.
+   * Returns `undefined` for another credential or access key, a failed read, and an abort of
+   * `options.signal`, so the endpoint's own answer stays.
+   */
+  async function unproven(
+    serialized: string | undefined,
+    options: { signal: AbortSignal | undefined },
+  ) {
+    if (!keyed || !serialized) return undefined
+    try {
+      const { payload } = Credential.deserialize<{ type?: unknown }>(serialized)
+      if (payload.type !== 'proof') return undefined
+    } catch {
+      // A challenge can make the credential larger than the decoder accepts.
+      return undefined
+    }
+    const metadata = await Signal.abortable(
+      Actions.accessKey.getMetadata(getClient({ chainId }), {
+        accessKey: keyed.accessKeyAddress,
+        account: keyed.address,
+      }),
+      { signal: options.signal },
+    ).catch(() => undefined)
+    if (!metadata?.isRevoked) return undefined
+    return new Accounts.AccessKeyRequiredError()
+  }
+
+  /**
    * Returns the amount, token, and transfers of a charge that the payer pays from its currency.
    * Returns `undefined` for another challenge, and for a charge that can swap, which spends another
    * token whose limit or balance the chain refuses, so the chain's error stands.
@@ -3894,6 +3926,16 @@ function create(options: {
       if (response.ok || !call.sent) {
         call.end?.()
         return response
+      }
+      if (response.status === 402) {
+        const revoked = await unproven(call.credential, {
+          signal: SessionManager.signalOf(input, init),
+        })
+        if (revoked) {
+          // The refusal is not the app's, so its body buffers nothing.
+          void response.body?.cancel().catch(() => undefined)
+          throw revoked
+        }
       }
       const receipt = call.credential ? receiptOf(call.credential) : undefined
       // Another instance on the store can register the access key while this charge carries its

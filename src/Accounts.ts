@@ -80,6 +80,8 @@ import type * as TempoAccount from './internal/TempoAccount.js'
  * - A charge of `accounts.fetch`, or a payment of a payer of `accounts.mpp`, that the chain refuses,
  *   since it holds the access key revoked or expired, or does not hold it, with the chain's refusal
  *   as `cause`.
+ * - A proof of `accounts.fetch` or a payer's `fetch` that the endpoint refuses, since the
+ *   chain holds the access key revoked, without a `cause`.
  * - A charge of `accounts.fetch` or of a payer of `accounts.mpp` for the instance's session whose access
  *   key on the chain expired, while another of its access keys holds.
  */
