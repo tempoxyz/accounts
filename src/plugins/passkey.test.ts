@@ -2505,6 +2505,10 @@ describe('passkey', () => {
     const calls = {
       available: start('/v1/realms').passkey.available(),
       'available, body': start('/v1/realms body').passkey.available(),
+      // The handle then requests the options, and the server's verification holds no result.
+      'prepare, realms': start('/v1/realms')
+        .passkey.prepare({ accessKey: false })
+        .signIn(),
       'register, options': start(
         '/v1/account/passkey/options',
       ).passkey.register(),
@@ -2546,6 +2550,11 @@ describe('passkey', () => {
       {
         "available": false,
         "available, body": false,
+        "prepare, realms": [
+          "server_error",
+          200,
+          "Invalid response: the sign-in response holds no result or no user. Check the instance's \`url\`, then sign in again.",
+        ],
         "register, options": [
           "server_error",
           0,
