@@ -338,7 +338,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
     {
       accessToken: () => Promise<string>
       fetch: (
-        parameters: Actions_accounts.fetch.Parameters,
+        parameters: Actions_accounts.fetch.Parameters &
+          Pick<Actions_accounts.fetch.Options, 'onSend'>,
       ) => Promise<Response>
     }
   >()
@@ -1550,13 +1551,24 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const session = sessions.get(config)
         if (!session) return send()
         // `session.fetch` reads the access token once. A failure of that read, such as a sign-out or
-        // a failed refresh, sends the request without a token. Only the request's own failure, a
-        // `TypeError` of `fetch` or an abort, rejects.
-        return session.fetch({ init, url }).catch((error: unknown) => {
-          if (error instanceof TypeError) throw error
-          if (error instanceof Error && error.name === 'AbortError') throw error
-          return send()
-        })
+        // a failed refresh, sends the request without a token. A failure of the request itself
+        // rejects. Its error has no common class: Expo's `fetch` rejects offline with an `Error`,
+        // and a browser's with a `TypeError`.
+        let sent = false
+        return session
+          .fetch({
+            init,
+            onSend: () => {
+              sent = true
+            },
+            url,
+          })
+          .catch((error: unknown) => {
+            if (sent || error instanceof TypeError) throw error
+            if (error instanceof Error && error.name === 'AbortError')
+              throw error
+            return send()
+          })
       }
 
       /**
