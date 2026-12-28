@@ -78,6 +78,7 @@ export async function signIn<
   })
   const assertion = await (async () => {
     if (!link) return undefined
+    proceed()
     const requested = await Api.json<{
       options: Types.CredentialRequestOptions<true>
     }>(
@@ -393,7 +394,9 @@ export declare namespace signIn {
     /**
      * Returns whether a later change, such as a sign-out, superseded the sign-in. If it returns
      * `true`, the call throws `Accounts.SupersededError` before its next prompt or request. A code
-     * that no request sent stays valid. Absent, nothing supersedes the sign-in.
+     * that no request sent stays valid. Once Tempo ID stored a new user's passkey, the call returns
+     * the authorization with `challengeError`, as `Actions.passkey.register` does. Absent, nothing
+     * supersedes the sign-in.
      */
     superseded?: Headless.complete.Options['superseded']
   }

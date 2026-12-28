@@ -334,6 +334,7 @@ export async function register<
   // A sign-in's registration options save the options request while their challenge lasts. Their
   // proof signs no access key, so a registration with `accessKey` requests its own, unless the
   // sign-in's options already sign that access key, as a new user's passkey account's do.
+  if (superseded?.()) throw new SupersededError()
   const prepared =
     options.registration &&
     RegistrationOptions.usable(options.registration) &&
@@ -351,11 +352,12 @@ export async function register<
   const passkey = await Registration.create(
     // ox reads `createFn` beside creation options at runtime, which its types admit only beside flat options.
     createFn ? ({ ...deserialized, createFn } as never) : deserialized,
-  ).catch((error: unknown) =>
-    excluded(error, {
+  ).catch((error: unknown) => {
+    if (superseded?.()) throw new SupersededError()
+    return excluded(error, {
       excludes: (deserialized.publicKey?.excludeCredentials?.length ?? 0) > 0,
-    }),
-  )
+    })
+  })
   const credential = Credential.serialize(passkey)
 
   const created = {
@@ -374,6 +376,8 @@ export async function register<
   // leaves the passkey unstored, so the authenticator drops it.
   const { assertion, headers } = await (async () => {
     try {
+      // A change during the creation prompt leaves the passkey unstored.
+      if (superseded?.()) throw new SupersededError()
       const proof = await (async () => {
         if (prepared.proof)
           return Authentication.deserializeOptions({
@@ -603,6 +607,7 @@ async function challenge(auth: Config, options: challenge.Options) {
             "Account mismatch: Tempo ID signed the challenge as another account or user than the new passkey's. The passkey is registered, so sign in with it and the challenge.",
           status: 200,
         })
+      if (options.superseded?.()) throw new SupersededError()
       return signed
     } finally {
       // The registration's tokens hold the session, so this grant's refresh token goes.

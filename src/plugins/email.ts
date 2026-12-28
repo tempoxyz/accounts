@@ -464,7 +464,8 @@ export function email(options: email.Options = {}) {
               backend ||
               !account ||
               'account' in result ||
-              'accessKey' in result
+              'accessKey' in result ||
+              change.overtaken()
             )
               return undefined
             return await SignIn.account(config, { getFn, userId }).catch(
