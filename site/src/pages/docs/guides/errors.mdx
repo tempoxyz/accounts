@@ -127,7 +127,7 @@ Each use case reads one property of <SourceLink name="RequestError" path="src/Ac
 
 Tempo ID's OAuth endpoints return no <SourceLink name="RequestError.reason" path="src/Accounts.ts">`reason`</SourceLink>, so the app branches on the <SourceLink name="RequestError.code" path="src/Accounts.ts">`code`</SourceLink>. A refresh with a revoked or expired refresh token fails with `invalid_grant`.
 
-If the sign-in response holds a malformed ID token, <SourceLink name="signIn" path="src/plugins/email.ts">`email.signIn`</SourceLink> throws `server_error` with status 200. Start a new sign-in.
+If the sign-in response holds a malformed ID token, <SourceLink name="signIn" path="src/plugins/email.ts">`email.signIn`</SourceLink> throws `server_error` with status 200. Start a new sign-in. A response that holds no sign-in, such as the JSON of a proxy, throws the same error. The session stays, unless the error has <SourceLink name="RequestError.signedIn" path="src/Accounts.ts">`signedIn`</SourceLink>.
 
 <SourceLink name="userInfo" path="src/plugins/tokens.ts">`tokens.userInfo`</SourceLink> sets the reason `invalid_token` itself, for each access token that Tempo ID refuses.
 
