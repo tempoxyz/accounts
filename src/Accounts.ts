@@ -44,10 +44,10 @@ import * as Refresh from './internal/Refresh.js'
 import * as DefaultStore from './internal/DefaultStore.js'
 // The request of `session.fetch` is small, so its first call loads no chunk.
 import * as Fetch from './internal/Fetch.js'
-import * as Hint from './internal/Hint.js'
 import * as Login from './internal/Login.js'
 import * as InstanceChain from './internal/InstanceChain.js'
 import * as InternalSession from './internal/Session.js'
+import * as SessionHint from './internal/SessionHint.js'
 import type * as KeySet from './internal/KeySet.js'
 import type * as Payment from './internal/Payment.js'
 import * as PaymentFields from './internal/PaymentFields.js'
@@ -77,8 +77,11 @@ import type * as TempoAccount from './internal/TempoAccount.js'
  *   unless every access key of the session expired, which throws `Accounts.SignedOutError`.
  * - A payment of `accounts.pay` outside a page that the chain refuses, since it holds the access key
  *   revoked or expired, or does not hold it, with the chain's refusal as `cause`.
- * - A charge of `accounts.fetch` or of a payer of `accounts.mpp` that the chain refuses, since it holds
- *   the access key revoked, with the chain's refusal as `cause`.
+ * - A charge of `accounts.fetch`, or a payment of a payer of `accounts.mpp`, that the chain refuses,
+ *   since it holds the access key revoked or expired, or does not hold it, with the chain's refusal
+ *   as `cause`.
+ * - A proof of `accounts.fetch` or a payer's `fetch` that the endpoint refuses, since the
+ *   chain holds the access key revoked, without a `cause`.
  * - A charge of `accounts.fetch` or of a payer of `accounts.mpp` for the instance's session whose access
  *   key on the chain expired, while another of its access keys holds.
  */
@@ -278,9 +281,9 @@ export class RequestError extends Error {
    */
   readonly claim: Claim.Pending | undefined
   /**
-   * The OAuth error code, such as `invalid_authorization_details`, or `server_error` for a refusal
-   * without a JSON body, or for a success response without one. A redirect in place of a response
-   * has `redirect_refused`, and a retry meets the same redirect.
+   * The OAuth error code, such as `invalid_authorization_details`. A refusal without one, such as a
+   * gateway's error, has `server_error`, and so does a success response without a JSON body. A
+   * redirect in place of a response has `redirect_refused`, and a retry meets the same redirect.
    */
   readonly code: string
   /** The request field at fault, as a dotted path, such as `key_authorization.limits.0.limit`. */
@@ -811,6 +814,8 @@ export type Accounts<
        * so it keeps working. The passkey signs once. The session's account then becomes the
        * upgraded account.
        *
+       * @throws {RequestError} With `server_error` and status 0, when the upgrade receives no
+       *   response, such as offline. `cause` holds the platform's error. Upgrade the account again.
        * @throws {RequestError} When Tempo ID refuses the upgrade, with one of these `reason`
        *   values, which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md)
        *   describes:
@@ -943,8 +948,12 @@ export type Accounts<
      * @throws {RequestError} With `invalid_field`, `rate_limited`, `upstream_unavailable`, or
      *   `unexpected`, when a field is missing or malformed, or a retry later may succeed.
      * @throws {RequestError} With `server_error` and status 0, when the check of the browser's
-     *   Tempo ID session or the authorization receives no response, such as offline, or the check
-     *   receives none within 10 seconds. The session stays as it was. Authorize again.
+     *   Tempo ID session or the authorization receives no response, such as offline. The check waits
+     *   10 seconds, and each authorization request 25 seconds. The session stays as it was.
+     *   Authorize again.
+     * @throws {Error} Named `AbortError`, when a call with `passkey: true` meets another passkey
+     *   prompt of the page that is pending, such as at a second click. That prompt continues, and
+     *   the session does not change.
      *
      * @example
      * ```ts
@@ -1416,10 +1425,10 @@ export type Accounts<
        * as the renewal of an expired access key while the status is `reauthorizing`, waits for its
        * session.
        *
-       * A call from a function `reauthorize` or a plugin's `restore` hook waits for no
-       * authorization, since that authorization waits for it. The instance cannot tell such a call
-       * from another one. While the callback runs, every call waits only for the authorizations
-       * that the callback starts, such as `authorize`, and throws {@link SignedOutError} otherwise.
+       * A function `reauthorize` or a plugin's `restore` hook can await a call that started
+       * before it ran. The call therefore waits for no authorization that awaits the callback.
+       * If the callback starts `authorize` synchronously, the call waits for that authorization.
+       * Otherwise, without a session, it throws {@link SignedOutError}.
        *
        * @throws {SignedOutError} Without a session, when the access token expires within 5 seconds
        *   and the session holds no refresh token, such as after a sign-in without `offline_access`,
@@ -2504,30 +2513,35 @@ export function create<
   if (enabled && typeof document !== 'undefined')
     void session.preload({ retry: true })
 
-  const cookie = hint?.cookie === true ? undefined : hint?.cookie
-  /** Sets the session hint. Does nothing without `hint`, and outside a page. */
-  const mark = () => {
-    if (hint && typeof document !== 'undefined')
-      document.cookie = Hint.serialize({ cookie })
-  }
-
   // A page reads the hint at startup, before the instance reads IndexedDB, which has no synchronous
   // read. A restore without a session, such as after an expired access key, removes it. An access
   // key that expires in an open page leaves its session in the instance and the store, so the hint
-  // stays for a next load that renews it, such as with `reauthorize`.
-  if (hint && typeof document !== 'undefined') {
+  // stays for a next load that renews it, such as with `reauthorize`. An instance that keeps no session
+  // has no hint.
+  const sessionHint =
+    hint && enabled && typeof document !== 'undefined'
+      ? SessionHint.create({
+          cookie: hint.cookie === true ? undefined : hint.cookie,
+          page: {
+            document,
+            load: String(performance.timeOrigin),
+            storage: () => sessionStorage,
+          },
+        })
+      : undefined
+  if (sessionHint) {
     session.status.subscribe((status) => {
-      if (status.status === 'signedIn') mark()
+      if (status.status === 'signedIn') sessionHint.set()
       // A restore that finds the access key expired removes it too, as a read that empties the
       // session does, though the store keeps the session for a renewal.
       if (status.status === 'signedOut' && (!session.get() || session.lapsed()))
-        document.cookie = Hint.expire({ cookie })
+        sessionHint.remove()
     })
     // A sign-out or a read after that expiry empties the held session, and the status stays
     // `signedOut`, so no status change reports it.
     session.subscribe((current) => {
       if (!current && session.status.get().status === 'signedOut')
-        document.cookie = Hint.expire({ cookie })
+        sessionHint.remove()
     })
   }
 
@@ -2572,7 +2586,7 @@ export function create<
       ended: session.ended,
       exclusive: session.exclusive,
       get: session.get,
-      hint: mark,
+      hint: sessionHint?.leave,
       // The stored chain loads beside the stored session, so a restored session reads its chain.
       load: async (options) => {
         const [loaded] = await Promise.all([
@@ -4034,7 +4048,8 @@ export function create<
         // another user's or another resource's token.
         const subject = Session.subject(initial.session)
         // A relative URL resolves against the page once, so the request, its resend and the key of
-        // its API name one URL, also when the page changes its path during the call.
+        // its API name one URL, also when the page changes its path during the call. The copy keeps
+        // `onSend`, which the `viem` plugin passes.
         const request = { ...parameters, url: pinned(parameters.url) }
         const key = apiOf(request.url)
         /**
@@ -4919,8 +4934,11 @@ export declare namespace create {
        * instance only for a returning visitor. `Hint.has` of `accounts/hint` reads it. A session in
        * IndexedDB has no synchronous read. In a browser, the instance sets the cookie for 30 days at
        * each sign-in or restore, and removes it at each sign-out, and when it reads no saved session.
-       * `redirect.signIn` without `open`, and `redirect.login` on a page, set it as they leave. The
-       * page that Tempo ID returns to then loads the instance, which completes the sign-in.
+       * `redirect.signIn` without `open`, and `redirect.login` on a page, set a second cookie as they
+       * leave, whose name ends with `_pending`, and which `Hint.has` reads too. The page that Tempo ID
+       * returns to then loads the instance, and its `session.get` completes `redirect.signIn`. A return
+       * from `redirect.login` holds no code, so only `session.get({ reauthorize: true })` completes it.
+       * The return removes that cookie, and it lasts an hour at most.
        * An access key that expires in an open page keeps it, since the store keeps the session for a
        * next load that renews it, such as `session.get` with `reauthorize` or `useSession`. A next
        * load without a renewal empties the session and removes the cookie. The cookie holds only `1`, on the path `/`, and no token.

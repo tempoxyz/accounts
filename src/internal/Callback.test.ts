@@ -9,6 +9,19 @@ import { describe, expect, test } from 'vite-plus/test'
 import { RequestError } from '../Accounts.js'
 import * as Callback from './Callback.js'
 
+describe('Callback.samePage', () => {
+  test('compares a single-slash HTTPS redirect URI without a base URL', () => {
+    const options = { redirectUri: 'https:/app.example/callback' }
+
+    expect(
+      Callback.samePage('https://app.example/callback', options),
+    ).toMatchInlineSnapshot(`true`)
+    expect(
+      Callback.samePage('https://other.example/app.example/callback', options),
+    ).toMatchInlineSnapshot(`false`)
+  })
+})
+
 describe('Callback.checkRedirectUri', () => {
   // Each callback is text, as `open` resolves with it, so no runtime's `URL` parses it.
   test.for([
