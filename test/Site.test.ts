@@ -1,7 +1,6 @@
 /**
- * Tests the snippets of the documentation site as an app that copies them, in Node, from each page's
- * own source: the React Native component of the "Getting started" page renders, and the Expo
- * instance of the "Bind DPoP keys" page loads.
+ * Tests the snippets of the documentation site as an app that copies them: the React
+ * Native component of the "Getting started" page renders in Node, from the page's own source.
  * @module
  */
 import * as Esbuild from 'esbuild'
