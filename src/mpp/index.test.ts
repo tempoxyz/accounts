@@ -292,9 +292,23 @@ describe('mpp', () => {
     `)
   })
 
-  test.each(['charge', 'session'] as const)(
-    'sends two fills for a %s of a fixed session whose registered access key the chain holds revoked, without a store, and no fallback reads of the nonce, the fees, or the gas',
-    async (intent) => {
+  test.each([
+    [
+      'charge',
+      'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+    ],
+    [
+      'session',
+      'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+    ],
+    ['charge', 'KeyAlreadyRevoked'],
+    [
+      'session',
+      'keychain precompile error: Account keychain error: KeyAlreadyRevoked()',
+    ],
+  ] as const)(
+    'sends two fills for a %s of a fixed session without a store and skips fallback reads after %s',
+    async (intent, refusal) => {
       const sent: string[] = []
       // The node refuses the key authorization of a registered access key first, then the revoked
       // access key.
@@ -314,7 +328,7 @@ describe('mpp', () => {
                 new Error(
                   request.params?.[0]?.keyAuthorization
                     ? 'keychain precompile error: Account keychain error: KeyAlreadyExists(KeyAlreadyExists)'
-                    : 'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+                    : refusal,
                 ),
                 { code: -32003 },
               ),

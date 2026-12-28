@@ -9,7 +9,14 @@
  */
 import { Address, Value } from 'ox'
 import { TokenId } from 'ox/tempo'
-import { decodeFunctionData, formatUnits, type Hex, type Transport } from 'viem'
+import {
+  BaseError,
+  decodeFunctionData,
+  ExecutionRevertedError,
+  formatUnits,
+  type Hex,
+  type Transport,
+} from 'viem'
 import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
 import { RequestError } from '../../Accounts.js'
@@ -249,6 +256,26 @@ export function create(): create.ReturnType {
             typeof (error as { code?: unknown } | null)?.code === 'number' &&
             !(args.method === 'eth_sendRawTransactionSync' && timeout(error))
           if (refusal) refused.add(error as object)
+          // Viem skips the error hook when it fills again without the authorization. A revert
+          // ends that fill before the fallback estimate. Keep the marked refusal in its own cause
+          // chain, not on the account that concurrent payments share.
+          if (
+            refusal &&
+            args.method === 'eth_fillTransaction' &&
+            Array.isArray(args.params) &&
+            error instanceof BaseError
+          ) {
+            const transaction = args.params[0] as
+              | { keyAuthorization?: unknown; keyId?: unknown }
+              | undefined
+            if (
+              typeof transaction?.keyId === 'string' &&
+              !transaction.keyAuthorization &&
+              (bare(error) ?? ExecutionError.from(error).errorName) ===
+                'KeyAlreadyRevoked'
+            )
+              throw new ExecutionRevertedError({ cause: error })
+          }
           // A transaction whose request fails without a refusal, such as one whose answer did not
           // arrive, can be one that the node took.
           if (!refusal && takes.has(args.method)) taken++
@@ -601,6 +628,13 @@ export function bare(error: unknown): keyof typeof kinds | undefined {
     if (typeof details !== 'string') continue
     const name = details.trim()
     if (Object.hasOwn(kinds, name)) return name as keyof typeof kinds
+    // Some nodes print the zero-argument refusal without the repeated name that Viem decodes.
+    if (
+      /^(?:keychain precompile error: Account keychain error: )?KeyAlreadyRevoked(?:\(\))?$/.test(
+        name,
+      )
+    )
+      return 'KeyAlreadyRevoked'
   }
   return undefined
 }
