@@ -228,6 +228,7 @@ export function redirect(options: redirect.Options = {}) {
     // sets its flag, so a sign-out that runs at the call keeps `ended` pending. The sign-in
     // opens without waiting for its revocation and logout, and asks for `prompt=login`.
     const ended = context.session.ended()
+    const hooks = context.session.beforeSignOut?.()
     const landed = written.get(context.config)
     // Overlapping calls can share a pending login hint. A peer can sign out between calls,
     // so each independent request reads the flag and its answer from the store.
@@ -257,7 +258,7 @@ export function redirect(options: redirect.Options = {}) {
       // no flag of its own. The system browser keeps its Tempo ID session after it too.
       context.session.signedOut(),
     ])
-    return { ended, landed, store, values }
+    return { ended, hooks, landed, store, values }
   }
 
   return Plugin.from({
@@ -832,7 +833,7 @@ export function redirect(options: redirect.Options = {}) {
           }
         }
 
-        const { ended, landed, store, values } =
+        const { ended, hooks, landed, store, values } =
           pendingCall?.reads ??
           browserReads(context, parameters, pendingCall?.batch)
         const [[loginHint, flag, answeredFlag, marked], failure] =
@@ -869,12 +870,6 @@ export function redirect(options: redirect.Options = {}) {
         // `ended` resolves at once without a sign-out, so it settles before the reads, and the
         // race returns its value. A pending `ended` loses the race to `true`.
         const ending = await Promise.race([ended, Promise.resolve(true)])
-        // The count and the flag are read after the reads, so a sign-out whose hook ran during them
-        // is the one that this sign-in answers. The change starts before the reads, so a sign-out
-        // that starts during them overtakes this sign-in. Each sign-out writes a flag of its own,
-        // so a sign-in removes only the flag that it read, not a newer one that another instance on
-        // the same store wrote since.
-        const started = signOuts.get(context.config) ?? 0
         const own = signingOut.get(context.config)
         // The store held the instance's flag before the read, so a read that succeeds shows it, or
         // shows that another instance's sign-in since removed it. A failed read shows neither. A
@@ -888,7 +883,11 @@ export function redirect(options: redirect.Options = {}) {
           !!store.update
         const unread = read && own === landed ? undefined : own
         // A custom store may return `null` for a missing item.
-        const flagged = ending || unread !== undefined || stored != null
+        const flagged =
+          version === undefined ||
+          ending ||
+          unread !== undefined ||
+          stored != null
         // A sign-out of an instance without this plugin leaves only the session's mark, and no flag
         // for the sign-in to remove.
         const signedOut = flagged || marked
@@ -931,6 +930,11 @@ export function redirect(options: redirect.Options = {}) {
           redirectUri: pending.redirectUri,
         }).finally(pendingCall?.release)
         if (!callback) return undefined
+        // A fast callback can beat the local clear and the flag write behind another plugin's hook.
+        // Wait for both before redemption, but not for the revocation of the previous refresh token.
+        await Promise.all([context.session.emptied(), hooks])
+        const started = signOuts.get(context.config) ?? 0
+        const followed = signingOut.get(context.config)
         // A sign-out that completed while `open` was pending ended the session, so the sign-in
         // redeems no code. A redemption only issues tokens that the commit then revokes. The browser
         // can hold a new Tempo ID session, so after a sign-out with `everywhere`, the check logs out again.
@@ -972,7 +976,7 @@ export function redirect(options: redirect.Options = {}) {
           // a cluster.
           const answered = (current: unknown) =>
             current != null &&
-            (current === stored || current === own) &&
+            (current === stored || current === followed) &&
             (signOuts.get(context.config) ?? 0) === started
           // A store whose `update` is one conditional write, such as `Store.postgres`.
           if (store?.update) {

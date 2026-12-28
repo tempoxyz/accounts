@@ -240,6 +240,8 @@ export type Context = {
         lock?: boolean | undefined
       },
     ) => Promise<value>
+    /** Waits for the current sign-outs' before hooks, without their revocations. Never rejects. */
+    beforeSignOut?: (() => Promise<void>) | undefined
     /**
      * Begins a change to the session. The only way to change it: the change holds the race guard
      * and saves the session.

@@ -3189,10 +3189,24 @@ describe('redirect', () => {
       sub: 'user_2',
     }
     const requests: string[] = []
+    const revocations: string[] = []
     const server = Http.createServer((request, response) => {
       const { pathname } = new URL(request.url!, 'http://127.0.0.1')
       requests.push(pathname)
       response.setHeader('content-type', 'application/json')
+      if (pathname === '/oauth2/revoke') {
+        let body = ''
+        request.setEncoding('utf8')
+        request.on('data', (chunk: string) => {
+          body += chunk
+        })
+        request.on('end', () => {
+          const token = new URLSearchParams(body).get('token')
+          revocations.push(token === 'refresh-token' ? 'previous' : 'other')
+          response.end('{}')
+        })
+        return
+      }
       if (pathname !== '/oauth2/token') return void response.end('{}')
       const address = server.address() as AddressInfo
       const idToken = `e30.${Base64.fromString(
@@ -3223,32 +3237,46 @@ describe('redirect', () => {
       twice: { options: {}, twice: true },
     })) {
       requests.length = 0
-      const store = Store.memory()
-      await store.setItem(
-        `tempo-id:session:["${url}","example-mobile",42431]`,
-        {
-          state: {
-            session: Session.from({
-              accessToken: 'access-token',
-              expiresAt: Date.now() + 60 * 60 * 1000,
-              refreshToken: 'refresh-token',
-              user: { email: 'user@example.com', id: 'user_1' },
-            }),
-          },
-          version: 0,
+      revocations.length = 0
+      const memory = Store.memory()
+      const opened = Promise.withResolvers<void>()
+      const read = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const key = `tempo-id:session:["${url}","example-mobile",42431]`
+      let reading = false
+      const store = Store.from({
+        ...memory,
+        async getItem(item) {
+          if (reading && item === key) {
+            read.resolve()
+            await resume.promise
+          }
+          return memory.getItem(item)
         },
-      )
+      })
+      await store.setItem(key, {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
       const accounts = Accounts.create({
         chain: 42431,
         clientId: 'example-mobile',
         plugins: [
+          Plugin.from({
+            hooks: { beforeSignOut: () => opened.promise },
+            id: 'preset',
+          }),
           redirect({
-            // The user approves the sign-in once the sign-out emptied the session, as in a system
-            // browser, which takes longer than the reads of the store.
             async open(sent) {
-              await expect
-                .poll(() => accounts.session.status.get().status)
-                .toBe('signedOut')
+              await read.promise
+              opened.resolve()
               const state = new URL(sent).searchParams.get('state')
               return `com.example.app:/callback?code=code&state=${state}`
             },
@@ -3260,18 +3288,24 @@ describe('redirect', () => {
       })
       await accounts.session.get()
 
+      reading = true
       const signedOut = accounts.signOut(options)
       const signedIn = accounts.redirect.signIn({ accessKey: false }).then(
         (session) => session?.user?.email,
         (error: Error) => error.name,
       )
-      await Promise.all([signedOut, twice ? accounts.signOut() : undefined])
+      const second = twice ? accounts.signOut() : undefined
+      await opened.promise
+      resume.resolve()
+      const [result] = await Promise.all([signedIn, signedOut, second])
 
       results[name] = {
+        flagged: !!(await store.getItem(
+          `tempo-id:signed-out:["${url}","example-mobile"]`,
+        )),
         redeemed: requests.includes('/oauth2/token'),
-        result: await signedIn,
-        revocations: requests.filter((path) => path === '/oauth2/revoke')
-          .length,
+        result,
+        revocations: [...revocations],
         session: (await accounts.session.get())?.user?.email,
       }
     }
@@ -3279,21 +3313,30 @@ describe('redirect', () => {
     expect(results).toMatchInlineSnapshot(`
       {
         "everywhere": {
+          "flagged": true,
           "redeemed": false,
           "result": "Accounts.SupersededError",
-          "revocations": 1,
+          "revocations": [
+            "previous",
+          ],
           "session": undefined,
         },
         "local": {
+          "flagged": false,
           "redeemed": true,
           "result": "next@example.com",
-          "revocations": 1,
+          "revocations": [
+            "previous",
+          ],
           "session": "next@example.com",
         },
         "twice": {
+          "flagged": true,
           "redeemed": false,
           "result": "Accounts.SupersededError",
-          "revocations": 1,
+          "revocations": [
+            "previous",
+          ],
           "session": undefined,
         },
       }

@@ -2536,6 +2536,7 @@ export function create<
   let exchanging: Promise<Session.Any | undefined> | undefined
 
   const signOuts = SignOut.create()
+  const beforeSignOut = new Set<Promise<void>>()
 
   const context: Plugin.Context = {
     accessKey,
@@ -2560,6 +2561,7 @@ export function create<
     config,
     session: {
       authorize: session.authorize,
+      beforeSignOut: () => Promise.all(beforeSignOut).then(() => undefined),
       change: session.change,
       delegating: session.delegating,
       discard: session.discard,
@@ -4765,7 +4767,9 @@ export function create<
         for (const plugin of plugins)
           await plugin.hooks?.beforeSignOut?.(context)
       })()
-      before.catch(() => undefined)
+      const settled = before.catch(() => undefined)
+      beforeSignOut.add(settled)
+      void settled.then(() => beforeSignOut.delete(settled))
       // The hooks settle before `signOut` settles, also when the session's sign-out rejects. A call
       // that joins a sign-out in progress receives the sign-in page of its logout.
       // The function catches a synchronous throw too, so the hooks settle before it rejects.
