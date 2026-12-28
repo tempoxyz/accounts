@@ -8,7 +8,7 @@ import { PGlite } from '@electric-sql/pglite'
 import Esbuild from 'esbuild'
 import { Challenge, Credential } from 'mppx'
 import { Mppx, Store as MppxStore, tempo } from 'mppx/server'
-import { Methods, Session as Tip1034 } from 'mppx/tempo'
+import { Methods, Proof, Session as Tip1034 } from 'mppx/tempo'
 import * as ChildProcess from 'node:child_process'
 import * as Crypto from 'node:crypto'
 import * as Fs from 'node:fs/promises'
@@ -293,6 +293,69 @@ describe('mpp', () => {
   })
 
   test.each(['fixed', 'instance'] as const)(
+    'rejects a proof of the %s session with Accounts.AccessKeyRequiredError once the endpoint refuses it and the chain holds the access key revoked',
+    async (kind) => {
+      const { fetch, methods, transport } = keychain({ revoked: true })
+      const store = Store.memory()
+      if (kind === 'instance')
+        await store.setItem(name, {
+          state: { session: session({ expiry: 3600 }) },
+          version: 0,
+        })
+      const accounts = instance({ fetch, store, transport })
+      const payer =
+        kind === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) })
+          : accounts
+
+      const error = await payer.fetch('https://mpp.test/proof').then(
+        (response) => response.status,
+        (error: unknown) => error,
+      )
+
+      expect(error).toMatchInlineSnapshot(
+        `[Accounts.AccessKeyRequiredError: The call needs an access key, but the client's account holds no live access key on the chain. Sign in with an access key on the chain.]`,
+      )
+      expect(methods).toMatchInlineSnapshot(`
+        [
+          "eth_call",
+        ]
+      `)
+    },
+  )
+
+  test('preserves the endpoint refusal when the proof exceeds the credential decoder limit', async () => {
+    const endpoint = server({ description: 'x'.repeat(50_000) })
+    const payer = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    })
+
+    const response = await payer.fetch('https://mpp.test/proof')
+
+    const credential = endpoint.requests[1]?.headers.get('authorization')
+    expect((credential?.length ?? 0) > 65_536).toMatchInlineSnapshot(`true`)
+    expect(response.status).toMatchInlineSnapshot(`402`)
+    expect(response.bodyUsed).toMatchInlineSnapshot(`false`)
+  })
+
+  test('returns the refusal of a proof whose access key the chain does not hold revoked', async () => {
+    const { fetch, methods, transport } = keychain({ revoked: false })
+    const accounts = instance({ fetch, transport })
+
+    const response = await accounts
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('https://mpp.test/proof')
+
+    expect(response.status).toMatchInlineSnapshot(`402`)
+    expect(await response.text()).toMatchInlineSnapshot(`"refused"`)
+    expect(methods).toMatchInlineSnapshot(`
+      [
+        "eth_call",
+      ]
+    `)
+  })
+
+  test.each(['fixed', 'instance'] as const)(
     'refuses a request of a session manager of the %s session with Accounts.AccessKeyRequiredError once the chain holds its access key revoked',
     async (kind) => {
       // The node refuses each call of the access key, as it refuses a revoked one.
@@ -367,6 +430,114 @@ describe('mpp', () => {
       expect((error as Error).cause instanceof Error).toMatchInlineSnapshot(
         `true`,
       )
+    },
+  )
+
+  test.each(['fetch', 'mcp', 'session'] as const)(
+    'refuses a payment of `%s` with Accounts.AccessKeyRequiredError outside a page for an access key that the chain holds expired or does not hold, as for a revoked one',
+    async (kind) => {
+      const errors: Record<string, unknown> = {}
+
+      for (const name of [
+        'ExpiryInPast',
+        'KeyAlreadyRevoked',
+        'KeyExpired',
+        'KeyNotFound',
+      ]) {
+        const request = {
+          amount: '0.01',
+          chainId: 42431,
+          currency: '0x20c0000000000000000000000000000000000000',
+          decimals: 6,
+          recipient: '0x00000000000000000000000000000000000000aa',
+        } as const
+        const challenge =
+          kind === 'session'
+            ? Challenge.fromMethod(Methods.session, {
+                id: 'refused',
+                realm: 'mpp.test',
+                request: {
+                  ...request,
+                  sessionProtocol: 'v2',
+                  suggestedDeposit: '0.05',
+                  unitType: 'request',
+                },
+              })
+            : Challenge.fromMethod(Methods.charge, {
+                id: 'refused',
+                realm: 'mpp.test',
+                request,
+              })
+        const payer = instance({
+          fetch: () =>
+            Promise.resolve(
+              new Response(null, {
+                headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+                status: 402,
+              }),
+            ),
+          // The server's clock reads the access key as live, while the node refuses it.
+          transport: custom(
+            {
+              request: () =>
+                Promise.reject(
+                  Object.assign(
+                    new Error(
+                      `keychain validation failed: AccountKeychainError(${name}(${name}))`,
+                    ),
+                    { code: -32003 },
+                  ),
+                ),
+            },
+            { retryCount: 0 },
+          ),
+        }).mpp({ session: session({ expiry: 3600 }) })
+
+        const error = await (async () => {
+          if (kind === 'fetch') return payer.fetch('https://mpp.test/paid')
+          if (kind === 'session')
+            return payer.session().fetch('https://mpp.test/paid')
+          return payer
+            .mcp({
+              callTool: () =>
+                Promise.reject(
+                  Object.assign(new Error('Payment Required'), {
+                    code: -32042,
+                    data: { challenges: [challenge], httpStatus: 402 },
+                  }),
+                ),
+            })
+            .callTool({ name: 'fortune' })
+        })().then(
+          () => undefined,
+          (error: Error) => error,
+        )
+        errors[name] = {
+          cause: error?.cause instanceof Error,
+          name: error?.name,
+        }
+      }
+
+      expect(errors).toMatchInlineSnapshot(`
+        {
+          "ExpiryInPast": {
+            "cause": true,
+            "name": "Accounts.AccessKeyRequiredError",
+          },
+          "KeyAlreadyRevoked": {
+            "cause": true,
+            "name": "Accounts.AccessKeyRequiredError",
+          },
+          "KeyExpired": {
+            "cause": true,
+            "name": "Accounts.AccessKeyRequiredError",
+          },
+          "KeyNotFound": {
+            "cause": true,
+            "name": "Accounts.AccessKeyRequiredError",
+          },
+        }
+      `)
     },
   )
 
@@ -1184,6 +1355,101 @@ describe('mpp', () => {
         ],
       }
     `)
+  })
+
+  test('rejects the iteration of a stream with Accounts.AccessKeyRequiredError for an automatic top-up that the node refuses for an expired access key', async () => {
+    const held = session({ expiry: 3600 })
+    const chainId = 42431
+    const escrow = Tip1034.Precompile.Protocol.tip20ChannelEscrow
+    const token = '0x20c0000000000000000000000000000000000000'
+    const descriptor = {
+      authorizedSigner: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: held.accessKey!.privateKey! }),
+      ),
+      expiringNonceHash: Bytes.toHex(Bytes.random(32)),
+      operator: '0x0000000000000000000000000000000000000000',
+      payee: '0x00000000000000000000000000000000000000aa',
+      payer: held.accessKey!.account,
+      salt: Bytes.toHex(Bytes.random(32)),
+      token,
+    } as const
+    const channelId = Tip1034.Precompile.Channel.computeId({
+      ...descriptor,
+      chainId,
+      escrow,
+    })
+    const channelStore = Tip1034.Client.createChannelStore()
+    await channelStore.set({
+      chainId,
+      channelId,
+      cumulativeAmount: 0n,
+      deposit: 10_000_000n,
+      descriptor,
+      escrow,
+      opened: true,
+      origin: 'https://mpp.test',
+    })
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'stream',
+      realm: 'mpp.test',
+      request: {
+        amount: '1',
+        chainId,
+        currency: token,
+        decimals: 6,
+        recipient: descriptor.payee,
+        sessionProtocol: 'v2',
+        unitType: 'chunk',
+      },
+    })
+    // The endpoint asks for a voucher above the channel's deposit, so the manager tops it up.
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!new Request(input, init).headers.has('authorization'))
+        return new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+          status: 402,
+        })
+      return new Response(
+        Tip1034.Precompile.Protocol.formatNeedVoucherEvent({
+          acceptedCumulative: '0',
+          channelId,
+          deposit: '10000000',
+          requiredCumulative: '20000000',
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      )
+    }) as typeof globalThis.fetch
+    // The node refuses each call of the access key, since it expired on the chain.
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: -32003,
+              message:
+                'keychain validation failed: AccountKeychainError(KeyExpired(KeyExpired))',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const manager = instance({ fetch, transport })
+      .mpp({ session: held })
+      .session({ channelStore })
+
+    const stream = await manager.sse('https://mpp.test/stream')
+    const error = await stream[Symbol.asyncIterator]()
+      .next()
+      .catch((error: unknown) => error)
+
+    expect((error as Error).name).toMatchInlineSnapshot(
+      `"Accounts.AccessKeyRequiredError"`,
+    )
   })
 
   test("reads only the fixed session's active registration mark from the store of `backend({ store })` without the `viem` plugin", async () => {
@@ -2187,6 +2453,153 @@ describe('mpp', () => {
       }
     `)
   })
+
+  test('signs the first proof with the replacement access key without another unpaid request', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const store = Store.file(Path.join(directory, 'session.json'))
+    const owner = Secp256k1.randomPrivateKey()
+    const first = session({ expiry: 3600, owner })
+    const second = Session.from({
+      ...session({ expiry: 3600, owner }),
+      expiresAt: first.expiresAt! + 1_000,
+    })
+    const endpoint = server()
+    const accounts = instance({ fetch: endpoint.fetch, store })
+    await store.setItem(name, { state: { session: first }, version: 0 })
+    await accounts.session.get()
+    await store.setItem(name, { state: { session: second }, version: 0 })
+
+    await accounts.fetch('http://mpp.test/proof')
+
+    const { challenge, payload } = Credential.deserialize<{
+      signature: Hex.Hex
+    }>(endpoint.requests[1]!.headers.get('authorization')!)
+    const account = AccessKey.toAccount(AccessKey.from(second.accessKey!))
+    const signature = await account.signTypedData(
+      Proof.typedData({
+        account: account.address,
+        chainId: 42431,
+        challengeId: challenge.id,
+        realm: challenge.realm,
+      }),
+    )
+    expect(payload.signature === signature).toMatchInlineSnapshot(`true`)
+    // The server cannot verify the proof without a node. Each retry of mppx carries a credential.
+    expect(
+      endpoint.credentials.filter((sent) => !sent).length,
+    ).toMatchInlineSnapshot(`1`)
+  })
+
+  test.each([
+    { client: 'fetch', refused: 'before' },
+    { client: 'fetch', refused: 'never' },
+    { client: 'mcp', refused: 'before' },
+    { client: 'mcp', refused: 'never' },
+  ] as const)(
+    'pays a charge of $client with the access key that another instance on the store signs in for without replay (previous refusal: $refused)',
+    async ({ client, refused }) => {
+      // Processes share the store, as they share `Store.redis`, without messages between them.
+      const store = Store.memory()
+      const owner = Secp256k1.randomPrivateKey()
+      const first = session({ expiry: 3600, owner })
+      // A later sign-in receives later tokens, which the read of the store adopts.
+      const second = Session.from({
+        ...session({ expiry: 3600, owner }),
+        expiresAt: first.expiresAt! + 1_000,
+      })
+      const keyId = first.accessKey!.keyAuthorization.keyId.toLowerCase()
+      // The access key of each fill. The node refuses the first one as revoked, and answers no other
+      // call, so the charge fails after the fill that shows which access key pays.
+      const fills: ('first' | 'second')[] = []
+      const node = Http.createServer((request, response) => {
+        let body = ''
+        request.on('data', (chunk: Buffer) => (body += chunk))
+        request.on('end', () => {
+          const { id, method } = JSON.parse(body) as {
+            id: number
+            method: string
+          }
+          const revoked = body.toLowerCase().includes(keyId)
+          if (method === 'eth_fillTransaction')
+            fills.push(revoked ? 'first' : 'second')
+          response.setHeader('content-type', 'application/json')
+          response.end(
+            JSON.stringify({
+              error: {
+                code: -32003,
+                message: revoked
+                  ? 'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))'
+                  : 'the node answers no call',
+              },
+              id,
+              jsonrpc: '2.0',
+            }),
+          )
+        })
+      })
+      await new Promise<void>((resolve) => node.listen(0, '127.0.0.1', resolve))
+      onTestFinished(
+        () => new Promise<void>((resolve) => node.close(() => resolve())),
+      )
+      const address = node.address()
+      if (!address || typeof address === 'string') throw new Error('No port.')
+      const endpoint = server({ amount: '0.01' })
+      const accounts = instance({
+        fetch: endpoint.fetch,
+        store: Store.from({
+          getItem: (key) => store.getItem(key),
+          removeItem: (key) => store.removeItem(key),
+          setItem: (key, value, options) => store.setItem(key, value, options),
+        }),
+        transport: http(`http://127.0.0.1:${address.port}`, { retryCount: 0 }),
+      })
+      let calls = 0
+      async function charge() {
+        if (client === 'fetch') return accounts.fetch('http://mpp.test/paid')
+        return accounts
+          .mpp()
+          .mcp({
+            callTool: () => {
+              calls++
+              return Promise.reject(
+                Object.assign(new Error('Payment Required'), {
+                  code: -32042,
+                  data: { challenges: [offer(42431)], httpStatus: 402 },
+                }),
+              )
+            },
+          })
+          .callTool({ arguments: {}, name: 'fortune' })
+      }
+      await store.setItem(name, { state: { session: first }, version: 0 })
+      await accounts.session.get()
+      if (refused === 'before')
+        expect(
+          await charge().catch((error: unknown) => (error as Error).name),
+        ).toMatchInlineSnapshot(`"Accounts.AccessKeyRequiredError"`)
+
+      // Another process signs the user in again, which writes its session to the store.
+      await store.setItem(name, { state: { session: second }, version: 0 })
+      const previous = calls + endpoint.requests.length
+      fills.length = 0
+      const error = await charge().catch((error: unknown) => error)
+
+      expect({
+        calls: calls + endpoint.requests.length - previous,
+        fills: [...new Set(fills)],
+        refused: error instanceof Accounts.AccessKeyRequiredError,
+      }).toMatchInlineSnapshot(`
+        {
+          "calls": 1,
+          "fills": [
+            "second",
+          ],
+          "refused": false,
+        }
+      `)
+    },
+  )
 
   test('pays a charge when a read of the store fails', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
@@ -6754,83 +7167,111 @@ describe('mpp', () => {
     `)
   })
 
-  test('sends a POST with an empty body to an origin of `identity.scope` with the `Request` of React Native, whose clone reads the body of an empty one', async () => {
-    // The child process runs with the `Headers` and `Request` of whatwg-fetch, as React Native does.
-    const output = await Esbuild.build({
-      bundle: true,
-      format: 'esm',
-      logLevel: 'silent',
-      platform: 'node',
-      stdin: {
-        contents: [
-          "import { Address, Secp256k1 } from 'ox'",
-          "import { KeyAuthorization } from 'ox/tempo'",
-          "import { http } from 'viem'",
-          "import * as Polyfill from 'whatwg-fetch'",
-          "import * as Accounts from '../Accounts.ts'",
-          "import * as Dpop from '../internal/Dpop.ts'",
-          "import { viem } from '../plugins/viem.ts'",
-          "import * as Session from '../Session.ts'",
-          "import * as Store from '../Store.ts'",
-          "import { mpp } from './index.ts'",
-          'globalThis.Headers = Polyfill.Headers',
-          'globalThis.Request = Polyfill.Request',
-          'const dpop = await Dpop.create()',
-          "const encode = (part) => Buffer.from(JSON.stringify(part)).toString('base64url')",
-          "const accessToken = [encode({ alg: 'RS256', typ: 'at+jwt' }), encode({ cnf: { jkt: Dpop.thumbprint(dpop) }, exp: Math.floor(Date.now() / 1000) + 3600, sub: 'user_1' }), 'signature'].join('.')",
-          'const owner = Secp256k1.randomPrivateKey()',
-          'const privateKey = Secp256k1.randomPrivateKey()',
-          "const authorization = KeyAuthorization.from({ address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })), chainId: 42431n, expiry: Math.floor(Date.now() / 1000) + 3600, type: 'secp256k1' })",
-          'const store = Store.memory()',
-          'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]\', {',
-          "  state: { session: Session.from({ accessKey: { account: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey: owner })), chainId: 42431, keyAuthorization: KeyAuthorization.toRpc(KeyAuthorization.from(authorization, { signature: Secp256k1.sign({ payload: KeyAuthorization.getSignPayload(authorization), privateKey: owner }) })), privateKey }, accessToken, expiresAt: Date.now() + 3600000, user: { email: 'user@example.com', id: 'user_1' } }) },",
-          '  version: 0,',
-          '})',
-          'const requests = []',
-          'const accounts = Accounts.create({',
-          '  chain: 42431,',
-          "  clientId: 'https://app.example.com',",
-          '  dpop,',
-          '  plugins: [',
-          "    viem({ transport: http('http://127.0.0.1:9') }),",
-          '    mpp({',
-          "      // React Native's fetch reads the request again, as whatwg-fetch does, and refuses a read one.",
-          '      fetch: (input, init) => {',
-          '        const request = new Polyfill.Request(input, init)',
-          "        requests.push(request.method + ' ' + request.headers.get('authorization')?.split(' ')[0])",
-          '        return Promise.resolve(Response.json({ ok: true }))',
-          '      },',
-          "      identity: { scope: ['https://api.example.com'] },",
-          '    }),',
-          '  ],',
-          '  store,',
-          "  url: 'http://127.0.0.1:9',",
-          '})',
-          "const response = await accounts.mpp().fetch('https://api.example.com/notes', { body: '', method: 'POST' }).then((response) => response.status, (error) => String(error))",
-          'process.stdout.write(JSON.stringify({ requests, response }))',
-          'process.exit(0)',
-        ].join('\n'),
-        loader: 'ts',
-        resolveDir: import.meta.dirname,
-      },
-      write: false,
-    })
-    const result = ChildProcess.spawnSync(
-      process.execPath,
-      ['--input-type=module'],
-      { encoding: 'utf8', input: output.outputFiles[0]!.text },
-    )
-    if (result.status !== 0) throw new Error(result.stderr)
+  test.each(['paid', 'unpaid'] as const)(
+    'sends a POST with an empty body to an origin of `identity.scope` with the `Request` of React Native, whose clone reads the body of an empty one, once more after a DPoP nonce refusal: %s',
+    async (kind) => {
+      const { headers } = await server({ requiresAuth: true }).fetch(
+        'https://mpp.test/notes',
+      )
+      const challenge = headers.get('www-authenticate')
+      // The child process runs with the `Headers` and `Request` of whatwg-fetch, as React Native does.
+      const output = await Esbuild.build({
+        bundle: true,
+        format: 'esm',
+        logLevel: 'silent',
+        platform: 'node',
+        stdin: {
+          contents: [
+            "import { Address, Secp256k1 } from 'ox'",
+            "import { KeyAuthorization } from 'ox/tempo'",
+            "import { http } from 'viem'",
+            "import * as Polyfill from 'whatwg-fetch'",
+            "import * as Accounts from '../Accounts.ts'",
+            "import * as Dpop from '../internal/Dpop.ts'",
+            "import { viem } from '../plugins/viem.ts'",
+            "import * as Session from '../Session.ts'",
+            "import * as Store from '../Store.ts'",
+            "import { mpp } from './index.ts'",
+            'globalThis.Headers = Polyfill.Headers',
+            'globalThis.Request = Polyfill.Request',
+            'const dpop = await Dpop.create()',
+            "const encode = (part) => Buffer.from(JSON.stringify(part)).toString('base64url')",
+            "const accessToken = [encode({ alg: 'RS256', typ: 'at+jwt' }), encode({ cnf: { jkt: Dpop.thumbprint(dpop) }, exp: Math.floor(Date.now() / 1000) + 3600, sub: 'user_1' }), 'signature'].join('.')",
+            'const owner = Secp256k1.randomPrivateKey()',
+            'const privateKey = Secp256k1.randomPrivateKey()',
+            "const authorization = KeyAuthorization.from({ address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })), chainId: 42431n, expiry: Math.floor(Date.now() / 1000) + 3600, type: 'secp256k1' })",
+            'const store = Store.memory()',
+            'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]\', {',
+            "  state: { session: Session.from({ accessKey: { account: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey: owner })), chainId: 42431, keyAuthorization: KeyAuthorization.toRpc(KeyAuthorization.from(authorization, { signature: Secp256k1.sign({ payload: KeyAuthorization.getSignPayload(authorization), privateKey: owner }) })), privateKey }, accessToken, expiresAt: Date.now() + 3600000, user: { email: 'user@example.com', id: 'user_1' } }) },",
+            '  version: 0,',
+            '})',
+            'let refused = false',
+            'const requests = []',
+            'const accounts = Accounts.create({',
+            '  chain: 42431,',
+            "  clientId: 'https://app.example.com',",
+            '  dpop,',
+            '  plugins: [',
+            "    viem({ transport: http('http://127.0.0.1:9') }),",
+            '    mpp({',
+            "      // React Native's fetch reads the request again, as whatwg-fetch does, and refuses a read one.",
+            '      fetch: (input, init) => {',
+            '        const request = new Polyfill.Request(input, init)',
+            "        const paid = request.headers.has('payment-authorization')",
+            "        requests.push(request.method + ' ' + request.headers.get('authorization')?.split(' ')[0] + (paid ? ' paid' : ''))",
+            `        if (${kind === 'paid'} && !paid) return Promise.resolve(new Response(null, { headers: { 'www-authenticate': ${JSON.stringify(challenge)} }, status: 402 }))`,
+            '        if (!refused) {',
+            '          refused = true',
+            "          return Promise.resolve(new Response(null, { headers: { 'dpop-nonce': 'nonce-1', 'www-authenticate': 'DPoP error=\"use_dpop_nonce\"' }, status: 401 }))",
+            '        }',
+            '        return Promise.resolve(Response.json({ ok: true }))',
+            '      },',
+            "      identity: { scope: ['https://mpp.test'] },",
+            '    }),',
+            '  ],',
+            '  store,',
+            "  url: 'http://127.0.0.1:9',",
+            '})',
+            "const response = await accounts.mpp().fetch('https://mpp.test/notes', { body: '', method: 'POST' }).then((response) => response.status, (error) => String(error))",
+            'process.stdout.write(JSON.stringify({ requests, response }))',
+            'process.exit(0)',
+          ].join('\n'),
+          loader: 'ts',
+          resolveDir: import.meta.dirname,
+        },
+        write: false,
+      })
+      const result = ChildProcess.spawnSync(
+        process.execPath,
+        ['--input-type=module'],
+        { encoding: 'utf8', input: output.outputFiles[0]!.text },
+      )
+      if (result.status !== 0) throw new Error(result.stderr)
 
-    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
-      {
-        "requests": [
-          "POST DPoP",
-        ],
-        "response": 200,
-      }
-    `)
-  })
+      const answer = JSON.parse(result.stdout) as unknown
+      if (kind === 'paid')
+        expect(answer).toMatchInlineSnapshot(`
+          {
+            "requests": [
+              "POST DPoP",
+              "POST DPoP paid",
+              "POST DPoP paid",
+            ],
+            "response": 200,
+          }
+        `)
+      else
+        expect(answer).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST DPoP",
+            "POST DPoP",
+          ],
+          "response": 200,
+        }
+      `)
+    },
+  )
 
   test('cancels the body of a `use_dpop_nonce` refusal of an origin of `identity.scope` when the session signed out during the request', async () => {
     const { dpop, store } = await dpopSession()
@@ -6923,15 +7364,31 @@ describe('mpp', () => {
       }
     }
 
-    const [challenge, content, mcp, refusal] = await Promise.all([
+    const headers = { accept: 'application/json, text/event-stream' }
+    const [challenge, content, mcp, refusal, streams] = await Promise.all([
       run('challenge'),
       run('content'),
       run('content', {
-        headers: { accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ id: 1, jsonrpc: '2.0', method: 'tools/list' }),
+        headers,
+        method: 'POST',
       }),
       run('refusal'),
+      run('content', { headers }),
     ])
 
+    expect(streams).toMatchInlineSnapshot(`
+      {
+        "credentials": 1,
+        "requests": [
+          "unpaid undefined refused",
+          "unpaid nonce-1 accepted",
+          "paid nonce-1 refused",
+          "paid nonce-2 accepted",
+        ],
+        "status": 200,
+      }
+    `)
     expect({ challenge, content, mcp, refusal }).toMatchInlineSnapshot(`
       {
         "challenge": {
@@ -6975,6 +7432,43 @@ describe('mpp', () => {
         },
       }
     `)
+  })
+
+  test('cancels the body of the refusal of a paid request when its resend fails', async () => {
+    const { dpop, store } = await dpopSession()
+    const endpoint = server({ requiresAuth: true })
+    let cancelled = false
+    let paid = 0
+    const accounts = instance({
+      dpop,
+      fetch: async (input, init) => {
+        const request = new Request(input, init)
+        if (!request.headers.has('payment-authorization'))
+          return await endpoint.fetch(request)
+        if (++paid === 2) throw new TypeError('fetch failed')
+        const body = new ReadableStream({
+          cancel() {
+            cancelled = true
+          },
+        })
+        return new Response(body, {
+          headers: {
+            'dpop-nonce': 'nonce-1',
+            'www-authenticate': 'DPoP error="use_dpop_nonce"',
+          },
+          status: 401,
+        })
+      },
+      identity: { scope: ['https://mpp.test'] },
+      store,
+    })
+
+    const error = await accounts
+      .fetch('https://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
+    expect(cancelled).toMatchInlineSnapshot(`true`)
   })
 
   test('sends a request with an x402 payment header to an origin of `identity.scope` once, at a `use_dpop_nonce` refusal, as mppx sends a paid request', async () => {
@@ -7842,6 +8336,8 @@ function server(
   options: {
     /** The amount of the charge, in the units of its token. Defaults to `'0'`, a proof. */
     amount?: string | undefined
+    /** The challenge text that the credential echoes. */
+    description?: string | undefined
     hold?: Promise<void> | undefined
     /** Whether the endpoint takes credentials in `Payment-Authorization`, beside an access token. */
     requiresAuth?: boolean | undefined
@@ -7874,6 +8370,7 @@ function server(
     await options.hold
     const result = await payment.tempo.charge({
       amount: options.amount ?? '0',
+      ...(options.description ? { description: options.description } : {}),
     })(request)
     if (result.status === 402) return result.challenge
     return result.withReceipt(new Response('paid'))
@@ -8108,6 +8605,59 @@ function fill() {
     },
     { retryCount: 0 },
   )
+}
+
+/**
+ * Returns an endpoint that challenges each request for a proof and refuses each credential, and the
+ * transport of a node whose keychain holds each access key, revoked or not. `methods` records each
+ * request to the node.
+ */
+function keychain(options: {
+  /** Whether the keychain holds each access key revoked. */
+  revoked: boolean
+}) {
+  const methods: string[] = []
+  const challenge = Challenge.fromMethod(Methods.charge, {
+    id: 'proof',
+    realm: 'mpp.test',
+    request: {
+      amount: '0',
+      chainId: 42431,
+      currency: '0x20c0000000000000000000000000000000000000',
+      decimals: 6,
+      recipient: '0x00000000000000000000000000000000000000aa',
+    },
+  })
+  const transport = custom({
+    request(args: { method: string; params: readonly { data: Hex.Hex }[] }) {
+      methods.push(args.method)
+      const { args: parameters } = decodeFunctionData({
+        abi: Abis.accountKeychain,
+        data: args.params[0]!.data,
+      }) as { args: readonly Address.Address[] }
+      return Promise.resolve(
+        encodeFunctionResult({
+          abi: Abis.accountKeychain,
+          functionName: 'getKey',
+          result: {
+            enforceLimits: false,
+            expiry: options.revoked ? 0n : 4_000_000_000n,
+            isRevoked: options.revoked,
+            keyId: options.revoked ? zeroAddress : parameters[1]!,
+            signatureType: 0,
+          },
+        }),
+      )
+    },
+  })
+  const fetch: typeof globalThis.fetch = () =>
+    Promise.resolve(
+      new Response('refused', {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      }),
+    )
+  return { fetch, methods, transport }
 }
 
 /**
