@@ -15,10 +15,11 @@ import type { Permissions } from '../Permissions.js'
 export function refusal(
   accessKey: Pick<Permissions, 'expiry' | 'limits' | 'scopes'>,
 ): RequestError | undefined {
+  // Untyped code can pass `null` limits, which the request leaves out as absent ones.
   // Absent scopes fill from the limits, so only `'any'`, or absent limits, leaves the scopes out.
   const missing = [
-    ...(accessKey.limits === undefined ? (['limits'] as const) : []),
-    ...(accessKey.limits === undefined || accessKey.scopes === 'any'
+    ...(accessKey.limits == null ? (['limits'] as const) : []),
+    ...(accessKey.limits == null || accessKey.scopes === 'any'
       ? (['scopes'] as const)
       : []),
   ]

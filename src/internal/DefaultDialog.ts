@@ -935,7 +935,7 @@ function validLimits(limits: dialog.updateAccessKey.Parameters['limits'] = []) {
 function validPermissions(accessKey: Permissions) {
   // The loaded chunk throws the refusal of `Bounds.refusal`, whose messages stay out of the initial
   // bundle.
-  if (accessKey.limits === undefined || accessKey.scopes === 'any') return false
+  if (accessKey.limits == null || accessKey.scopes === 'any') return false
   if (accessKey.expiry === false || accessKey.expiry === 0) return false
   if (accessKey.expiry !== undefined) {
     const resolved = (() => {
