@@ -4149,10 +4149,13 @@ function create(options: {
           },
         )
       }
+      // The manager uses one access key, so only its latest registration needs confirmation.
+      let attached: string | undefined
       // mppx exposes chain-policy failures as plain errors; preserve all other failures. The node's
       // refusal of a channel's deposit for the balance names what the account lacks, since the
       // deposit is one transfer. Only the node's refusal, which the transport marks, counts.
       const refused = (error: unknown): never => {
+        attached = undefined
         const requested =
           error instanceof Error &&
           /^Chain ID not allowed: (\d+)\.$/.exec(error.message)?.[1]
@@ -4171,15 +4174,12 @@ function create(options: {
           })
         throw error
       }
-      // The signed transactions of the manager that attach a key authorization, until the endpoint
-      // answers. The manager reports no transaction of a channel, so its account collects them.
-      const attached = new Set<string>()
       const signing: typeof account = {
         ...account,
         async signTransaction(transaction, options) {
           const signed = await account.signTransaction(transaction, options)
           if ('keyAuthorization' in transaction && transaction.keyAuthorization)
-            attached.add(signed)
+            attached = signed
           return signed
         },
       }
@@ -4189,9 +4189,10 @@ function create(options: {
        * of a transaction that nothing else reports. A WebSocket sends its transaction in a later
        * frame, so `ws` records nothing.
        */
-      const settle = () => {
-        for (const signed of attached) landed(signed, confirm)
-        attached.clear()
+      const settle = (accepted: boolean) => {
+        const signed = attached
+        attached = undefined
+        if (accepted && signed) landed(signed, confirm)
       }
       const manager = tempo.session.manager({
         ...(autoSwap !== undefined ? { autoSwap } : {}),
@@ -4212,7 +4213,7 @@ function create(options: {
           value: (input: RequestInfo | URL, init?: RequestInit) => {
             const options = orderedInit(init)
             return manager.fetch(input, options).then((response) => {
-              if (response.ok) settle()
+              settle(response.ok)
               return response
             }, refused)
           },
@@ -4224,7 +4225,7 @@ function create(options: {
           ) => {
             const options = orderedInit(init)
             return manager.sse(input, options).then((stream) => {
-              settle()
+              settle(true)
               return (async function* () {
                 try {
                   yield* stream
@@ -4238,13 +4239,16 @@ function create(options: {
         topUp: {
           value: (amount: string | bigint) =>
             manager.topUp(amount).then((receipt) => {
-              settle()
+              settle(true)
               return receipt
             }, refused),
         },
         ws: {
           value: (...args: Parameters<mpp.SessionManager['ws']>) =>
-            manager.ws(...args).catch(refused),
+            manager.ws(...args).then((socket) => {
+              settle(false)
+              return socket
+            }, refused),
         },
       }) as mpp.SessionManager
     },
