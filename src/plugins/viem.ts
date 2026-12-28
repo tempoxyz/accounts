@@ -458,7 +458,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           | undefined) ?? DefaultStore.get(config.store)
       // The signed transactions that attach a key authorization, by their serialized form, with the
       // registration that each makes once it lands.
-      const attaching = new Map<string, Registration>()
+      const attaching = new Map<
+        string,
+        Registration & { accessKey: Address.Address }
+      >()
       // The signed transactions whose authorization a mark kept off, by their serialized form, with
       // the name of that mark, so a refused send drops a stale mark.
       const omitting = new Map<string, string>()
@@ -802,9 +805,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             },
             () => undefined,
           )
-          .finally(() => reads_mark.delete(name))
+          .finally(() => {
+            if (reads_mark.get(name) === waiting) reads_mark.delete(name)
+          })
         // One deadline for each read, so every fill after it waits for no stalled store.
-        reads_mark.set(name, wait(read))
+        const waiting = wait(read)
+        reads_mark.set(name, waiting)
       }
 
       /**
@@ -1135,6 +1141,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               if (attaching.size >= registeredLimit)
                 attaching.delete(attaching.keys().next().value!)
               attaching.set(signed, {
+                accessKey: keyAuthorization.address,
                 expiresAt: Number(keyAuthorization.expiry ?? 0) * 1000,
                 hold,
                 name,
@@ -1458,23 +1465,29 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         chains,
         registrations: {
           hydrate,
-          landed(signed: string, confirm: () => Promise<boolean>) {
+          landed(
+            signed: string,
+            confirm: (accessKey: Address.Address) => Promise<boolean>,
+          ) {
             const registration = attaching.get(signed)
             if (!registration) return
             attaching.delete(signed)
-            const { name } = registration
+            const { accessKey, name } = registration
             // Another sender's report proves nothing, so the chain confirms the registration first.
             // Nothing awaits the read, and the access key's next fill waits for it, up to
-            // §markReadLimit§, as for a store read.
-            const read = confirm()
+            // §markReadLimit§, as for a store read. It also waits for an earlier read in progress,
+            // which can find a registration that this one does not.
+            const earlier = reads_mark.get(name)
+            const read = confirm(accessKey)
               .then(
-                (held) => {
-                  if (held) mark(registration)
-                },
-                () => undefined,
+                (held) => (held ? mark(registration) : earlier),
+                () => earlier,
               )
-              .finally(() => reads_mark.delete(name))
-            reads_mark.set(name, wait(read))
+              .finally(() => {
+                if (reads_mark.get(name) === waiting) reads_mark.delete(name)
+              })
+            const waiting = wait(read)
+            reads_mark.set(name, waiting)
           },
           track: (account: Account.AccessKeyAccount) =>
             track(account) as Account.AccessKeyAccount,
@@ -4653,11 +4666,14 @@ export declare namespace viem {
     hydrate: (session: Pick<Session.Any, 'accessKey' | 'accessKeys'>) => void
     /**
      * Records the registration that `signed` attached, after another sender, such as an MPP endpoint
-     * that broadcasts a charge, reports that the transaction landed. `confirm` reads the chain, and
-     * only a result of `true` records it. Ignores a transaction that attached no key authorization,
-     * without a call of `confirm`.
+     * that broadcasts a charge, reports that the transaction landed. `confirm` reads the access key
+     * of that registration on the chain, and only a result of `true` records it. Ignores a
+     * transaction that attached no key authorization, without a call of `confirm`.
      */
-    landed: (signed: string, confirm: () => Promise<boolean>) => void
+    landed: (
+      signed: string,
+      confirm: (accessKey: Address.Address) => Promise<boolean>,
+    ) => void
     /**
      * Returns `account`, whose key authorization stays unattached once the chain registered its
      * access key.

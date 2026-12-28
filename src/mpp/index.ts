@@ -368,6 +368,9 @@ const registrationBlocks = 900n
  */
 const resent = Symbol('resent')
 
+/** The property of an mppx fetch wrapper that holds its identity provers. */
+const provers = Symbol.for('mppx.fetch.identity')
+
 /** The symbol of mppx's fetch wrapper, which names the fetch it wraps. */
 const wrapper = Symbol.for('mppx.fetch.wrapper')
 
@@ -2723,6 +2726,26 @@ function proves(headers: Headers) {
   )
 }
 
+/**
+ * Returns the signed transaction of the session credential in `headers`, which opens or tops up a
+ * channel. Returns `undefined` for any other credential, and for a malformed one.
+ */
+function deposited(headers: Headers) {
+  for (const [, value] of headers) {
+    const serialized = Credential.extractPaymentScheme(value)
+    if (serialized === null) continue
+    try {
+      const { payload } = Credential.deserialize<{
+        transaction?: string | undefined
+      }>(serialized)
+      return payload.transaction
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
 /** Returns the fetch that an mppx fetch wrapper wraps, as `Mppx.create` unwraps it. */
 function unwrap(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
   let current = fetch as typeof fetch & { [wrapper]?: typeof fetch }
@@ -3083,7 +3106,10 @@ function create(options: {
    * Records the registration that a signed transaction attached, once the chain confirms it, after
    * the endpoint reports that the transaction landed.
    */
-  landed: (signed: string, confirm: () => Promise<boolean>) => void
+  landed: (
+    signed: string,
+    confirm: (accessKey: Address.Address) => Promise<boolean>,
+  ) => void
   /**
    * The token limits of the access key, in the node's RPC format. Absent, the access key spends any
    * token, and a payer without an access key pays no charge.
@@ -3387,8 +3413,28 @@ function create(options: {
   // The challenge's entry is removed with `createCredential` once the request settles.
   const requests = new WeakMap<object, Challenged>()
   const http = MppxTransport.http()
+  /**
+   * Sends a request, and records the registration that the transaction of its session credential
+   * attached, once the endpoint accepts it and the chain confirms it. So the next transaction waits
+   * for one read, not for the turn of a transaction that nothing else reports. A WebSocket sends its
+   * transaction in a frame, so `ws` records nothing.
+   */
+  const fetch_observed: typeof globalThis.fetch = async (input, init) => {
+    const response = await unwrap(fetch ?? globalThis.fetch)(input, init)
+    if (!response.ok || !keyed) return response
+    const headers = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined),
+    )
+    const signed = deposited(headers)
+    if (signed) landed(signed, confirmation(keyed))
+    return response
+  }
+  // A session manager inherits the identity provers of an mppx `fetch` of the app.
+  if (fetch && provers in fetch)
+    Object.assign(fetch_observed, { [provers]: fetch[provers] })
   const mppx = Mppx.create({
-    ...(fetch ? { fetch } : {}),
+    // Only a session manager with the identity sends its credentials through this fetch.
+    ...(identity ? { fetch: fetch_observed } : fetch ? { fetch } : {}),
     ...(identity ? { identity: [identity] } : {}),
     // mppx flattens the nested arrays. Each type holds its method without the method too, so the
     // type of `orderChallenges` admits both offers.
@@ -3590,18 +3636,17 @@ function create(options: {
     landed(credential.payload.signature, confirmation(keyed))
   }
 
-  /** Check the access key that signed, even if a later call selects another one. */
+  /**
+   * Returns the check of the access key that a transaction of the account of `keyed` registered,
+   * which reads the chain.
+   */
   function confirmation(keyed: Account.AccessKeyAccount) {
-    const { accessKeyAddress, address } = keyed
-    return async () => {
+    return async (accessKey: Address.Address) => {
       const metadata = await Actions.accessKey.getMetadata(
         getClient({ chainId }),
-        { accessKey: accessKeyAddress, account: address },
+        { accessKey, account: keyed.address },
       )
-      return (
-        !metadata.isRevoked &&
-        Address.isEqual(metadata.address, accessKeyAddress)
-      )
+      return !metadata.isRevoked && Address.isEqual(metadata.address, accessKey)
     }
   }
 
@@ -4267,15 +4312,12 @@ function create(options: {
           },
         )
       }
-      // The manager uses one access key, so only its latest registration needs confirmation.
-      let attached: string | undefined
       // mppx exposes chain-policy failures as plain errors; preserve all other failures. The node's
       // refusal of a channel's deposit for the balance names what the account lacks, since the
       // deposit is one transfer. Only the node's refusal, which the transport marks, counts.
       // Each request, stream, and top-up rejects here, also the iteration of a stream, so a refusal of
       // the access key rejects as for `fetch`.
       const refused = (error: unknown): never => {
-        attached = undefined
         const requested =
           error instanceof Error &&
           /^Chain ID not allowed: (\d+)\.$/.exec(error.message)?.[1]
@@ -4294,35 +4336,16 @@ function create(options: {
           })
         throw accessKeyRequired(error)
       }
-      const signing: typeof account = {
-        ...account,
-        async signTransaction(transaction, options) {
-          const signed = await account.signTransaction(transaction, options)
-          if ('keyAuthorization' in transaction && transaction.keyAuthorization)
-            attached = signed
-          return signed
-        },
-      }
-      /**
-       * Records the registration that a transaction of the manager attached, once the endpoint took
-       * it and the chain confirms it. So the next transaction waits for one read, not for the turn
-       * of a transaction that nothing else reports. A WebSocket sends its transaction in a later
-       * frame, so `ws` records nothing.
-       */
-      const settle = (accepted: boolean) => {
-        const signed = attached
-        attached = undefined
-        if (accepted && signed && keyed) landed(signed, confirmation(keyed))
-      }
       const manager = tempo.session.manager({
         ...(autoSwap !== undefined ? { autoSwap } : {}),
-        // The manager inherits the identity provers of the payer's mppx fetch.
-        ...(identity ? { fetch: mppx.fetch } : fetch ? { fetch } : {}),
+        // The manager inherits the identity provers of the payer's mppx fetch, whose requests
+        // `fetch_observed` sends too.
+        fetch: identity ? mppx.fetch : fetch_observed,
         ...parameters,
         // An absent `maxDeposit` of the call keeps the payer's, so the manager holds the value
         // that a guest session's check read.
         ...(deposit !== undefined ? { maxDeposit: deposit } : {}),
-        account: signing,
+        account,
         allowedChainIds: [chainId],
         getClient,
         // The wrapped hook replaces the raw hook of `parameters`, so no hook selects another signer.
@@ -4332,10 +4355,7 @@ function create(options: {
         fetch: {
           value: (input: RequestInfo | URL, init?: RequestInit) => {
             const options = orderedInit(init)
-            return manager.fetch(input, options).then((response) => {
-              settle(response.ok)
-              return response
-            }, refused)
+            return manager.fetch(input, options).catch(refused)
           },
         },
         sse: {
@@ -4344,31 +4364,27 @@ function create(options: {
             init?: Parameters<mpp.SessionManager['sse']>[1],
           ) => {
             const options = orderedInit(init)
-            return manager.sse(input, options).then((stream) => {
-              settle(true)
-              return (async function* () {
-                try {
-                  yield* stream
-                } catch (error) {
-                  refused(error)
-                }
-              })()
-            }, refused)
+            return manager
+              .sse(input, options)
+              .then((stream) =>
+                (async function* () {
+                  try {
+                    yield* stream
+                  } catch (error) {
+                    refused(error)
+                  }
+                })(),
+              )
+              .catch(refused)
           },
         },
         topUp: {
           value: (amount: string | bigint) =>
-            manager.topUp(amount).then((receipt) => {
-              settle(true)
-              return receipt
-            }, refused),
+            manager.topUp(amount).catch(refused),
         },
         ws: {
           value: (...args: Parameters<mpp.SessionManager['ws']>) =>
-            manager.ws(...args).then((socket) => {
-              settle(false)
-              return socket
-            }, refused),
+            manager.ws(...args).catch(refused),
         },
       }) as mpp.SessionManager
     },

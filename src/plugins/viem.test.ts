@@ -247,6 +247,79 @@ describe('viem', () => {
       `)
   })
 
+  test('records a registration that one of two overlapping reads of the chain confirms, and reads the access key that the transaction registers', async () => {
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [viem({ transport: http('http://127.0.0.1:9') })],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const { registrations } = accounts.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+    const owner = TempoViem.Account.fromSecp256k1(Secp256k1.randomPrivateKey())
+    const accessKey = TempoViem.Account.fromSecp256k1(
+      Secp256k1.randomPrivateKey(),
+      {
+        access: owner,
+        keyAuthorizationManager: {
+          get: () => Promise.resolve(undefined),
+          remove: () => Promise.resolve(),
+          set: () => Promise.resolve(),
+        },
+      },
+    )
+    const keyAuthorization = await owner.signKeyAuthorization(accessKey, {
+      chainId: 42431n,
+    })
+    const account = registrations.track(accessKey)
+    const sign = (nonce: number) =>
+      account.signTransaction({
+        calls: [{ to: owner.address }],
+        chainId: 42431,
+        keyAuthorization,
+        nonce,
+        type: 'tempo',
+      } as never)
+    const [first, second] = await Promise.all([sign(1), sign(2)])
+    const reads: string[] = []
+    let confirm = (_held: boolean) => {}
+
+    registrations.landed(first, (key) => {
+      reads.push(key)
+      return new Promise((resolve) => {
+        confirm = resolve
+      })
+    })
+    // The second read ends first, and finds no registration.
+    registrations.landed(second, (key) => {
+      reads.push(key)
+      return Promise.resolve(false)
+    })
+    // The callbacks of the second read run before the next payment starts.
+    for (let index = 0; index < 10; index++) await Promise.resolve()
+    const turn = registrations.turn({
+      accessKey: accessKey.accessKeyAddress,
+      address: owner.address,
+      chainId: 42431,
+    })
+    for (let index = 0; index < 10; index++) await Promise.resolve()
+    confirm(true)
+
+    expect(await turn).toMatchInlineSnapshot(`undefined`)
+    expect(
+      reads.map((key) =>
+        Address.isEqual(key as never, accessKey.accessKeyAddress),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        true,
+        true,
+      ]
+    `)
+  })
+
   test('holds the first fill of an access key, which carries its authorization, across two instances on one shared store, such as two runs of a CLI on `Store.file`, until its transaction lands', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     onTestFinished(() =>

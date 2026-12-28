@@ -2454,7 +2454,7 @@ describe('mpp', () => {
     `)
   })
 
-  test.each(['accepted', 'refused'] as const)(
+  test.each(['accepted', 'overlapped', 'refused', 'stream'] as const)(
     'checks access key registration once for an accepted session open and never for a refusal (%s)',
     async (outcome) => {
       const held = session({ expiry: 3600 })
@@ -2463,7 +2463,8 @@ describe('mpp', () => {
       // registers the access key, before it answers.
       let registered = false
       let unpaid = false
-      // oxlint-disable-next-line typescript/require-await
+      // Starts another request while the endpoint holds the paid one.
+      let overlap: (() => Promise<unknown>) | undefined
       const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         if (unpaid) return new Response(null)
@@ -2474,6 +2475,12 @@ describe('mpp', () => {
           })
         const { payload } = Credential.fromRequest<{ action: string }>(request)
         if (outcome === 'refused') return new Response(null, { status: 403 })
+        if (outcome === 'stream')
+          return new Response('data: refused\n\n', {
+            headers: { 'content-type': 'text/event-stream' },
+            status: 403,
+          })
+        await overlap?.()
         registered ||= payload.action === 'open'
         return new Response(null)
       }) as typeof globalThis.fetch
@@ -2535,7 +2542,24 @@ describe('mpp', () => {
       await accounts.session.get()
       const manager = accounts.mpp.session({ maxDeposit: '10' })
 
+      let refusal: unknown
+      if (outcome === 'overlapped')
+        overlap = () =>
+          manager.fetch('https://mpp.test/content').catch((error: unknown) => {
+            refusal = error
+          })
+      if (outcome === 'stream') {
+        await manager.sse('https://mpp.test/content')
+        expect(calls).toMatchInlineSnapshot(`
+          [
+            "fill with authorization",
+          ]
+        `)
+        return
+      }
+
       const { status } = await manager.fetch('https://mpp.test/content')
+      expect(refusal instanceof Error).toBe(outcome === 'overlapped')
       if (outcome === 'refused') {
         unpaid = true
         await manager.fetch('https://mpp.test/content')
