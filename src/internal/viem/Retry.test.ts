@@ -4,7 +4,7 @@
  * kind of failure.
  * @module
  */
-import { custom, http, type Transport } from 'viem'
+import { custom, http, RpcRequestError, type Transport } from 'viem'
 import { Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import { AccessKeyRequiredError, RequestError } from '../../Accounts.js'
@@ -559,6 +559,29 @@ describe('refused', () => {
         parameters: { data, to },
       }),
     ).toMatchInlineSnapshot(`null`)
+  })
+})
+
+describe('refusesAccessKey', () => {
+  test.each([
+    [
+      'KeyExpired',
+      'keychain validation failed: AccountKeychainError(KeyExpired(KeyExpired))',
+      true,
+    ],
+    ['the bare KeyExpired of the transaction pool', 'KeyExpired', true],
+    ['the bare SpendingLimitExceeded', 'SpendingLimitExceeded', false],
+    ['another failure', 'nonce too low', false],
+  ])('reads %s', (_, message, expected) => {
+    const error = new RpcRequestError({
+      body: {},
+      error: { code: -32003, message },
+      url: 'http://127.0.0.1:9',
+    })
+
+    expect(Retry.refusesAccessKey(error) === expected).toMatchInlineSnapshot(
+      `true`,
+    )
   })
 })
 
