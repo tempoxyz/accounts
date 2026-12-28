@@ -404,10 +404,10 @@ export function device(options: device.Options = {}) {
          * only signs the user in. Tempo ID creates a Tempo Account for a user without one, unless the
          * app's first account is `none`.
          *
-         * If a poll fails with a network error, a rate limit, or a server error, the wait doubles
-         * until a poll is answered, and the poll continues until the code expires. The code expires
-         * after 10 minutes, including the time in `onCode`. The first poll follows the code response
-         * by the grant's interval, so the time in `onCode` counts toward the interval.
+         * If a poll fails with a network error, a rate limit, or a server error, the wait doubles,
+         * up to 8 intervals, until a poll is answered. The poll continues until the code expires. The
+         * code expires after 10 minutes, including the time in `onCode`. The first poll follows the code
+         * response by the grant's interval, so the time in `onCode` counts toward the interval.
          *
          * If the instance signs out first, the sign-in sends no further poll. A poll in flight
          * finishes, and the sign-out revokes the tokens of an approval that it carries.
