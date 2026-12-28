@@ -2338,6 +2338,10 @@ declare namespace approve {
  * stays its only owner. Call it when a sign-in or `Actions.authorize` returns
  * `upgradeAvailable: true`. An account that is configurable already throws `owner_exists`.
  *
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when a request of the upgrade
+ *   receives no response, such as offline. `cause` holds the platform's error. Upgrade the account
+ *   again.
+ *
  * @example
  * ```ts
  * const authorization = await Actions.passkey.signIn(auth)
@@ -2363,6 +2367,11 @@ export async function upgrade(
     ...(accessKey ? { key_authorization: accessKey.keyAuthorization } : {}),
     target: { account, type: 'account' },
   }
+  // A request without a response, such as offline, throws `server_error` with status 0.
+  const offline = Api.answered(auth, {
+    message:
+      'The upgrade received no response. Check the connection, and upgrade the account again.',
+  })
   const first = await Api.json<
     | { account: Api.TempoAccountResponse }
     | {
@@ -2371,7 +2380,7 @@ export async function upgrade(
           options: Types.CredentialRequestOptions<true>
         }
       }
-  >(await Api.post(auth, '/v1/account/upgrade', { json }))
+  >(await Api.post(offline, '/v1/account/upgrade', { json }))
   // An upgrade that the chain holds already returns the account without a step.
   if ('account' in first)
     return ApiAccount.tempoAccount(first.account, { getFn })
@@ -2391,7 +2400,7 @@ export async function upgrade(
       ? await signer.sign({ hash: next.accessKey.digest, raw: true })
       : undefined
   const upgraded = await Api.json<{ account: Api.TempoAccountResponse }>(
-    await Api.post(auth, '/v1/account/upgrade', {
+    await Api.post(offline, '/v1/account/upgrade', {
       json: {
         ...json,
         ...(signature ? { accessKey: { signature } } : {}),
