@@ -348,10 +348,11 @@ describe('register', () => {
       `)
     })
 
-    test("uses a sign-in's registration options on testnet, and requests its own on a chain that Tempo ID can refuse", async () => {
+    test("uses a sign-in's registration options on testnet, and requests its own on a chain that Tempo ID can refuse, unless it refuses the chain", async () => {
       expect({
         local: await run({ withRegistration: true }),
         testnet: await run({ chainId: 42431, withRegistration: true }),
+        unlisted: await run({ unlisted: [1337], withRegistration: true }),
       }).toMatchInlineSnapshot(`
         {
           "local": {
@@ -367,6 +368,14 @@ describe('register', () => {
               "create",
               "get",
               "verify 42431",
+            ],
+          },
+          "unlisted": {
+            "calls": [
+              "options 1337",
+              "create",
+              "get",
+              "verify none",
             ],
           },
         }

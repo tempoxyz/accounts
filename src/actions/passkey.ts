@@ -370,6 +370,9 @@ export async function register<
         !SignIn.unlisted(error, { field: 'chain' })
       )
         throw error
+      // The sign-in requested its options without a chain, so they serve this registration.
+      if (registration && RegistrationOptions.usable(registration))
+        return { chain: undefined, prepared: registration }
       return requested(undefined)
     })
   })()
