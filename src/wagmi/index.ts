@@ -1755,13 +1755,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         ? store?.state?.connections?.get?.(current)?.connector?.id
         : undefined
       if (holder && holder !== 'tempoId') return
-      // A sign-out or another sign-in can complete during the read, so only the session that the
-      // instance still holds connects.
+      // A sign-out, another sign-in, or an access key expiry can occur during the storage read.
+      // The instance keeps an expired session for renewal, but wagmi must not reconnect it.
       const session = context?.session.get()
+      if (!session || Session.expired(session)) return
       const held = addressOf(session)
       if (!held || !Address.isEqual(held, addresses[0]!)) return
       // `isAuthorized` refuses such a session, so a late read connects it neither.
-      if (foreign(session!)) return
+      if (foreign(session)) return
       disconnects.send({ type: 'connection.start' })
       const setup = disconnects.getSnapshot().context.connect
       const handler = emitConnection(config.emitter, {

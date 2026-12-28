@@ -2310,6 +2310,53 @@ describe('tempoId', () => {
     },
   )
 
+  test('does not resume a session whose access key expired during disconnect', async () => {
+    const release = Promise.withResolvers<void>()
+    const reading = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const hold = new AbortController()
+    const config = tabs({
+      beforeRead: () => {
+        if (!hold.signal.aborted) return
+        reading.resolve()
+        return resume.promise
+      },
+      plugins: [
+        Plugin.from({
+          hooks: { beforeSignOut: () => release.promise },
+          id: 'hold',
+        }),
+      ],
+    })()
+    const connector = config.connectors[0]!
+    await connect(config, { connector, signIn })
+    const instance = await connector.getInstance()
+    const disconnecting = disconnect(config)
+    await expect.poll(() => connector.getAccounts()).toEqual([])
+    const accounts = instance as unknown as {
+      dialog: {
+        signIn: (options: { accessKey: { expiry: number } }) => Promise<unknown>
+      }
+    }
+    await accounts.dialog.signIn({
+      accessKey: { expiry: Math.floor(Date.now() / 1000) + 2 },
+    })
+    hold.abort()
+    release.resolve()
+    await reading.promise
+    const events: string[] = []
+    connector.emitter.on('connect', () => events.push('connect'))
+    await expect
+      .poll(() => instance.session.status.get().status, { timeout: 5_000 })
+      .toBe('signedOut')
+    resume.resolve()
+    await disconnecting
+    await new Promise<void>((resolve) => setImmediate(resolve))
+
+    expect(events).toMatchInlineSnapshot(`[]`)
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  }, 10_000)
+
   test("keeps another wallet's connection after a sign-in during the sign-out of `disconnect`", async () => {
     const release = Promise.withResolvers<void>()
     const config = tabs({
@@ -6441,7 +6488,12 @@ describe('machines.disconnect', () => {
  * `Store.memory()` and one wagmi storage, as the tabs of a page share IndexedDB and `localStorage`.
  * `plugins` follow the `dialog` plugin of each instance.
  */
-function tabs(options: { plugins?: readonly Plugin.Option[] } = {}) {
+function tabs(
+  options: {
+    beforeRead?: () => Promise<void> | undefined
+    plugins?: readonly Plugin.Option[]
+  } = {},
+) {
   const { plugins = [] } = options
   const store = Store.memory()
   const local = new Map<string, string>()
@@ -6459,7 +6511,12 @@ function tabs(options: { plugins?: readonly Plugin.Option[] } = {}) {
       ],
       storage: createStorage({
         storage: {
-          getItem: (name) => local.get(name) ?? null,
+          getItem: (name) => {
+            const pending = options.beforeRead?.()
+            return pending
+              ? pending.then(() => local.get(name) ?? null)
+              : (local.get(name) ?? null)
+          },
           removeItem: (name) => void local.delete(name),
           setItem: (name, value) => void local.set(name, value),
         },
