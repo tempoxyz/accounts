@@ -3433,8 +3433,57 @@ describe('create', () => {
 })
 
 describe('pay', () => {
-  test.each(['expired', 'revoked', 'signedOut'] as const)(
-    'pays with the access key that another instance on the store signs in for, after this instance read a session with the state %s',
+  test('aborts while a headless payment waits for a second read of an empty store', async () => {
+    const memory = Store.memory()
+    const entered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const controller = new AbortController()
+    let phase: 'load' | 'pay' = 'load'
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      store: Store.from({
+        getItem: async (key) => {
+          if (phase === 'pay' && key.startsWith('tempo-id:session:')) {
+            entered.resolve()
+            await gate.promise
+          }
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    phase = 'pay'
+    const result = accounts
+      .pay({
+        amount: '1',
+        signal: controller.signal,
+        to: '0x0000000000000000000000000000000000000001',
+        token: 'pathusd',
+      })
+      .catch((error: unknown) => error)
+    try {
+      await entered.promise
+      controller.abort('cancelled')
+      expect(await result).toMatchInlineSnapshot(`"cancelled"`)
+    } finally {
+      gate.resolve()
+    }
+  })
+
+  test.each([
+    'expired',
+    'hook',
+    'pending',
+    'revoked',
+    'signedOut',
+    'switched',
+  ] as const)(
+    'checks payment after another instance on the store signs in for the same account: %s',
     async (state) => {
       const chainId = 1337
       const owner = Secp256k1.randomPrivateKey()
@@ -3498,9 +3547,10 @@ describe('pay', () => {
             JSON.stringify({
               error: {
                 code: -32003,
-                message: revoked
-                  ? 'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))'
-                  : 'the node answers no call',
+                message:
+                  revoked || state === 'switched'
+                    ? 'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))'
+                    : 'the node answers no call',
               },
               id,
               jsonrpc: '2.0',
@@ -3516,16 +3566,41 @@ describe('pay', () => {
       // Processes share the store, as they share `Store.redis`, without messages between them.
       const store = Store.memory()
       const name = `tempo-id:session:["http://127.0.0.1:9","client_1",${chainId}]`
+      const submissions: string[] = []
+      const app = Plugin.from({
+        hooks: {
+          pay: async (context) => {
+            if (state === 'switched') {
+              submissions.push('declined')
+              await context.session.change().commit(second)
+              return undefined
+            }
+            submissions.push('submitted')
+            throw new Accounts.AccessKeyRequiredError()
+          },
+        },
+        id: 'app',
+      })
+      const gate = Promise.withResolvers<void>()
+      const entered = Promise.withResolvers<void>()
+      let reads = 0
       const accounts = Accounts.create({
         chain: chainId,
         clientId: 'client_1',
         plugins: [
+          ...(state === 'hook' || state === 'switched' ? [app] : []),
           viem({
             transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
           }),
         ],
         store: Store.from({
-          getItem: (key) => store.getItem(key),
+          getItem: async (key) => {
+            if (state === 'pending' && key === name && ++reads === 2) {
+              entered.resolve()
+              await gate.promise
+            }
+            return store.getItem(key)
+          },
           removeItem: (key) => store.removeItem(key),
           setItem: (key, value, options) => store.setItem(key, value, options),
         }),
@@ -3541,6 +3616,8 @@ describe('pay', () => {
 
       // Another process signs the user in, which writes its session to the store.
       await store.setItem(name, { state: { session: second }, version: 0 })
+      const ending = state === 'pending' ? accounts.signOut() : undefined
+      if (ending) await entered.promise
       const error = await accounts
         .pay({
           amount: '1',
@@ -3549,6 +3626,37 @@ describe('pay', () => {
         })
         .catch((error: unknown) => error)
 
+      if (ending) {
+        gate.resolve()
+        await ending
+        expect(fills).toMatchInlineSnapshot(`
+          [
+            "first",
+          ]
+        `)
+        return
+      }
+      if (state === 'hook') {
+        expect(submissions).toMatchInlineSnapshot(`
+          [
+            "submitted",
+          ]
+        `)
+        return
+      }
+      if (state === 'switched') {
+        expect(submissions).toMatchInlineSnapshot(`
+          [
+            "declined",
+          ]
+        `)
+        expect(fills).toMatchInlineSnapshot(`
+          [
+            "second",
+          ]
+        `)
+        return
+      }
       expect({
         paidBy: fills.at(-1),
         refused:

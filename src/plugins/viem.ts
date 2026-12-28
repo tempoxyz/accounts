@@ -4228,7 +4228,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
     id: 'viem',
   })
   // The options stay on the plugin, so the wagmi connector rebuilds it over the config's chains.
-  return Object.assign(plugin, { [ViemSettings.pluginOptions]: options })
+  return Object.assign(plugin, {
+    [ViemSettings.pay]: plugin.hooks?.pay,
+    [ViemSettings.pluginOptions]: options,
+  })
 }
 
 export declare namespace viem {
