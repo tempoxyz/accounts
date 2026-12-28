@@ -1164,6 +1164,26 @@ describe('machines.session', () => {
   })
 
   describe('ending', () => {
+    test('keeps the ended refresh token when an unknown rotation names no successor', () => {
+      const stored = Session.from({
+        ...renewed,
+        expiresAt: 1,
+        refreshToken: undefined,
+      })
+
+      const result = machines.ending({
+        before: renewed,
+        current: other,
+        failed: false,
+        local: renewed,
+        stored,
+        successor: () => undefined,
+      })
+
+      expect(result.session?.refreshToken).toMatchInlineSnapshot(`"renewed"`)
+      expect(result.empty).toMatchInlineSnapshot(`false`)
+    })
+
     test("ends the later tokens that another context's refresh saved after the sign-out, and empties the store", () => {
       const later = Session.from({
         ...renewed,

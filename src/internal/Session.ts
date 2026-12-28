@@ -6078,6 +6078,7 @@ export namespace machines {
       stored.refreshToken !== ended.refreshToken &&
       (order(stored) >= order(ended) ||
         (!!ended.refreshToken &&
+          !!stored.refreshToken &&
           successor?.(ended.refreshToken) === stored.refreshToken))
     // A stored copy of the ended session's own tokens, such as one that another context saved again.
     const stale =
