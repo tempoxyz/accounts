@@ -214,7 +214,8 @@ export type ErrorBody = {
  * in front of Tempo ID can answer with an object in `error`, such as `{ code, message }`. That is no
  * OAuth error code, so the refusal has `server_error`, and its message names the status.
  *
- * Only the token endpoint infers an organization refusal from the description. Passkey
+ * Only a refusal of the token endpoint, also one that Tempo ID's page posts to the dialog, infers an
+ * organization refusal from the description. Passkey
  * registration relies on the absence of a reason to keep a credential after an uncertain failure.
  */
 export function error(

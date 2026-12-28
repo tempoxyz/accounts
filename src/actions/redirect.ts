@@ -549,7 +549,10 @@ export function handleResult<
   // here, as the page's own redemption would. The user signed in on Tempo ID's pages either way.
   if (typeof authorization.error === 'string')
     throw signedIn(
-      Api.error(authorization as Partial<Api.ErrorBody>, { status: 400 }),
+      Api.error(authorization as Partial<Api.ErrorBody>, {
+        status: 400,
+        tokenEndpoint: true,
+      }),
     )
   if (
     typeof authorization.access_token !== 'string' ||
