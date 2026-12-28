@@ -1508,9 +1508,11 @@ export type Accounts<
        * refresh, until the API accepts the token.
        *
        * A readable challenge still applies if the response body fails to decode.
+       *
        * New tokens send the request again if its body reads twice. Examples include a string,
        * a `Blob`, and an `ArrayBuffer`. Both a `Blob` and an `ArrayBuffer` can come from an iframe.
        * A `File` of `expo-file-system` reads as a `Blob`.
+       *
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *

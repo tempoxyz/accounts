@@ -6760,8 +6760,19 @@ describe('session.fetch', () => {
     })
     await accounts.session.get()
 
+    // The `File` of `expo-file-system` implements `Blob`, and extends the native module's class.
+    const blob = new Blob(['photo'], { type: 'image/jpeg' })
+    const file = {
+      arrayBuffer: () => blob.arrayBuffer(),
+      bytes: () => blob.bytes(),
+      size: blob.size,
+      slice: (start, end, contentType) => blob.slice(start, end, contentType),
+      stream: () => blob.stream(),
+      text: () => blob.text(),
+      type: blob.type,
+    } satisfies Blob
     const upload = await accounts.session.fetch({
-      init: { body: new DeviceFile('photo'), method: 'POST' },
+      init: { body: file, method: 'POST' },
       url: 'https://api.example.com/photos',
     })
 
@@ -20767,38 +20778,3 @@ describe('Plugin.Context.session.reload', () => {
     `)
   })
 })
-
-/**
- * A file of the device with the members of `File` from `expo-file-system`, which implements `Blob`
- * and extends the native module's class, not `Blob`.
- */
-class DeviceFile implements Blob {
-  readonly #blob: Blob
-  readonly size: number
-  readonly type = 'image/jpeg'
-
-  constructor(text: string) {
-    this.#blob = new Blob([text])
-    this.size = this.#blob.size
-  }
-
-  arrayBuffer() {
-    return this.#blob.arrayBuffer()
-  }
-
-  bytes() {
-    return this.#blob.bytes()
-  }
-
-  slice(start?: number, end?: number, contentType?: string) {
-    return this.#blob.slice(start, end, contentType)
-  }
-
-  stream() {
-    return this.#blob.stream()
-  }
-
-  text() {
-    return this.#blob.text()
-  }
-}
