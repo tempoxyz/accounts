@@ -747,6 +747,9 @@ export function create(options: create.Options): create.ReturnType {
     | Promise<Awaited<ReturnType<typeof readRecord>>>
     | 'read'
     | undefined
+  // Whether the record of the latest read of `hydrating` holds an expired session, which settles
+  // before the load of the module that rebuilds the session's account.
+  let lapsing: Promise<boolean> | undefined
   // The failed read of a `preload` that no `hydrate` took, such as after a restore hook threw. The
   // next `preload` reads again in its place.
   let unclaimed: Promise<Awaited<ReturnType<typeof readRecord>>> | undefined
@@ -803,8 +806,10 @@ export function create(options: create.Options): create.ReturnType {
       // The stored chain selection loads beside the session, so the session selects the access
       // key of the instance's chain. After a failed read of the selection, the chain can still
       // change, so the session stays as the store holds it.
+      const reading = writes.storage.read(name)
+      lapsing = reading.then(lapsedRecord).catch(() => false)
       const [read, loaded] = await Promise.all([
-        writes.storage.read(name).then(
+        reading.then(
           (value) => ({ value }),
           (error: unknown) => {
             // An entry without valid JSON, such as after a partial write, fails at each read, and
@@ -3465,6 +3470,14 @@ export function create(options: create.Options): create.ReturnType {
       return true
     },
     exclusive,
+    async expiring() {
+      if (!actor || !writes) return false
+      // The next `load` takes a failed read, and reports it.
+      startHydrate(actor, writes).catch(() => undefined)
+      if (hydrating !== 'read') return (await lapsing) ?? false
+      const { session } = context()
+      return !!session && Session.expired(session)
+    },
     get: () => actor?.getSnapshot().context.session,
     hydrate() {
       if (!actor) return
@@ -4417,6 +4430,12 @@ export declare namespace create {
      */
     exclusive: <value>(fn: (hold: Hold) => Promise<value>) => Promise<value>
     /**
+     * Returns whether the saved session expired, as soon as the store returns its record. It waits for
+     * no module that rebuilds the session's account, so a caller loads its own module beside that one.
+     * Starts the read that `load` shares. Resolves `false` after a failed read, and never rejects.
+     */
+    expiring: () => Promise<boolean>
+    /**
      * Starts the one read of the saved session that `load` shares, such as beside a restore's own
      * reads. The next `load` takes its result, a failure too, and a later `load` reads again. Never
      * rejects.
@@ -4745,6 +4764,16 @@ async function toSaved(
   if (!account) return rest
   const TempoAccount = await import('./TempoAccount.js')
   return { ...rest, account: TempoAccount.serialize(account) }
+}
+
+/**
+ * Returns whether `record` holds an expired session. It rebuilds no account, so it loads no module.
+ */
+function lapsedRecord(record: Saved | null | undefined) {
+  const saved = record?.state?.session
+  if (!saved) return false
+  const { account: _, ...session } = saved
+  return Session.expired(session as Session.Any)
 }
 
 /** Returns the session from the form that the store keeps. */
