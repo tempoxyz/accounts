@@ -7449,24 +7449,6 @@ export namespace machines {
   }
 
   /**
-<<<<<<< b040e09845b835ab5586eb9e2fdbb53f6097ac8d
-   * Returns whether the last change kept `grant`, the grant before it, such as a token refresh, also
-   * one that another tab saved. A sign-in, a sign-out, and the restore of an earlier grant return
-   * `false`. So does a session that another context saved without a grant identifier, since it can
-   * be a sign-in of the same account.
-   */
-  export function updated(
-    snapshot: session.Snapshot,
-    grant: session.Context['grant'] | undefined,
-  ) {
-    const { adopted, grant: held, session } = snapshot.context
-    if (!session || held !== grant) return false
-    return !adopted || held.id !== undefined
-  }
-
-  /**
-=======
->>>>>>> cc53289b82695e183d744830c6666dfddfab4393
    * Returns the number of sign-ins that set the instance's session. A count that grew during a
    * sign-in shows that the sign-in set its session, also after a sign-out ended it.
    */

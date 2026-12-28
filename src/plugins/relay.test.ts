@@ -285,6 +285,93 @@ describe('relay', () => {
     await expect.poll(() => closed).toBe(true)
   })
 
+  test('keeps the status of a 4xx of the Tempo API without JSON, and the wait of a 429', async () => {
+    const statuses = [429, 403]
+    const accounts = await forwarding((_, response) =>
+      response
+        .writeHead(statuses.shift()!, {
+          'content-type': 'text/plain',
+          'retry-after': '30',
+        })
+        .end('Refused'),
+    )
+
+    const limited = await accounts.relay.fetch(request())
+    const refused = await accounts.relay.fetch(request())
+
+    expect(limited.headers.get('retry-after')).toMatchInlineSnapshot(`"30"`)
+    expect(refused.headers.get('retry-after')).toMatchInlineSnapshot(`null`)
+    expect(await summary(limited)).toMatchInlineSnapshot(`
+      {
+        "message": "Too many requests: the API at \`apiUrl\` answered 429 with no JSON. Retry later.",
+        "reason": "rate_limited",
+        "status": 429,
+      }
+    `)
+    expect(await summary(refused)).toMatchInlineSnapshot(`
+      {
+        "message": "Sponsor refused the request: the API at \`apiUrl\` answered 403 with no JSON. Set \`apiUrl\` to the URL that serves the API itself, or allow the request at the gateway in front of it.",
+        "reason": "unexpected",
+        "status": 403,
+      }
+    `)
+  })
+
+  test('returns 503 for an error page of a gateway that names the content type of JSON', async () => {
+    const accounts = await forwarding((_, response) =>
+      response
+        .writeHead(502, { 'content-type': 'application/json' })
+        .end('<html></html>'),
+    )
+
+    const response = await accounts.relay.fetch(request())
+
+    expect((await summary(response)).reason).toMatchInlineSnapshot(
+      `"temporarily_unavailable"`,
+    )
+    expect(response.status).toMatchInlineSnapshot(`503`)
+  })
+
+  test('forwards a JSON response of the Tempo API above 1 MiB without a content type', async () => {
+    const result = `0x${'0'.repeat(1_024 * 1_024)}`
+    const accounts = await forwarding((_, response) =>
+      response
+        .writeHead(200)
+        .end(`\n${JSON.stringify({ id: 1, jsonrpc: '2.0', result })}`),
+    )
+
+    const response = await accounts.relay.fetch(request())
+    const body = (await response.json()) as { result: string }
+
+    expect(response.status).toMatchInlineSnapshot(`200`)
+    expect(body.result === result).toMatchInlineSnapshot(`true`)
+  })
+
+  test.each(['', '<html>'])(
+    'ends the request to a Tempo API that stops sending after %j, once the caller leaves',
+    async (start) => {
+      const sent = Promise.withResolvers<void>()
+      let closed = false
+      const accounts = await forwarding((_, response) => {
+        response.on('close', () => (closed = true))
+        response.writeHead(502, { 'content-type': 'text/html' })
+        response.flushHeaders()
+        if (start) response.write(start)
+        sent.resolve()
+      })
+      const controller = new AbortController()
+
+      const pending = accounts.relay.fetch(
+        new Request(request(), { signal: controller.signal }),
+      )
+      await sent.promise
+      controller.abort()
+
+      expect((await pending).status).toMatchInlineSnapshot(`503`)
+      await expect.poll(() => closed).toBe(true)
+    },
+  )
+
   test('forwards a JSON response of the Tempo API without a content type, and a 204', async () => {
     const bodies = ['{"id":1,"jsonrpc":"2.0","result":"0x1"}', undefined]
     const accounts = await forwarding((_, response) => {

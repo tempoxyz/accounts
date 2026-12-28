@@ -1295,22 +1295,10 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         config.emitter.emit('change', { chainId })
         emitter.emit('chainChanged', Hex.fromNumber(chainId))
       })
-      // The grant at the last change of the session, which tells a refresh from a sign-in.
-      let grant = instance.session.actor?.getSnapshot().context.grant
       instance.session.subscribe((session, previous) => {
-<<<<<<< b040e09845b835ab5586eb9e2fdbb53f6097ac8d
-        const latest = instance!.session.actor!.getSnapshot()
-        const refreshed = InternalSession.machines.updated(latest, grant)
-        grant = latest.context.grant
-        // A switch moves the session to its chain with the same tokens, and a refresh keeps its
-        // grant, so only another session, such as a sign-in or a sign-out, ends the switch of a
-        // `connect`.
-        if (session?.accessToken !== previous?.accessToken && !refreshed)
-=======
         // A switch moves the session to its chain with the same tokens, so only another session,
         // such as a sign-in or a sign-out, ends the switch of a `connect`.
         if (session?.accessToken !== previous?.accessToken)
->>>>>>> cc53289b82695e183d744830c6666dfddfab4393
           connects.send({ type: 'session.change' })
         // An authorization empties a saved session whose access key expired, and renews it. wagmi
         // stays connected, or reconnecting, until the authorization returns.
