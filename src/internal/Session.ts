@@ -417,6 +417,11 @@ export function create(options: create.Options): create.ReturnType {
     typeof BroadcastChannel !== 'undefined'
       ? new BroadcastChannel(`${name}:session`)
       : undefined
+  // Another context's sign-out that arrived while a sign-out here ran, after a sign-in here
+  // committed `session`. The last run here adopts it at its end.
+  let skipped:
+    | { options: Parameters<typeof adopt>[0]; session: Session.Any }
+    | undefined
   // The other tabs' logouts that counted, by ID: whether their refusal counted, and the count of
   // other tabs' logouts once each started.
   const remotes = new Map<string, { refused: boolean; remote: number }>()
@@ -471,6 +476,11 @@ export function create(options: create.Options): create.ReturnType {
       })
     )
       actor.send({ type: 'signOut.interrupt' })
+    if (options.signOut && actor) {
+      const { session, signingOut } = context()
+      if (session && signingOut && !signingOut.pending)
+        skipped = { options, session }
+    }
     // Another tab's logout revokes the tokens of this tab's restore, as this tab's own does. Its end
     // or its refusal follows in a later message.
     if (options.logout) actor?.send({ type: 'logout.remote_end' })
@@ -633,6 +643,8 @@ export function create(options: create.Options): create.ReturnType {
   let emptying: { run: Promise<unknown>; session: Session.Any } | undefined
   // Deferred `onSignIn` hooks collected per active `exclusive` hold, run once the lock releases.
   const deferred = new WeakMap<Hold, Array<() => Promise<void>>>()
+  // The write of the signed-out mark in progress, which the next one waits for.
+  let markWrite: Promise<void> | undefined
   // The read of `signedOut` in progress for a marked instance, which overlapping calls share.
   let marking: Promise<void> | undefined
   // The last mark of a run without the store's lock that a hold read, and when this instance first
@@ -2196,17 +2208,22 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Writes the signed-out mark to the store, or deletes it with the mark of any logout in progress,
    * such as at a sign-in. The caller sets the instance's own copy at once, before the write. A
-   * failed write fails nothing.
+   * failed write fails nothing. A store can apply two pending writes in either order, so each write
+   * waits for the one before it.
    */
   async function mark(value: boolean) {
     const key = `${name}:signed-out`
-    await Promise.all([
-      (async () =>
-        value ? store?.setItem(key, true) : store?.removeItem(key))().catch(
-        () => undefined,
-      ),
-      value ? undefined : unmark(),
-    ])
+    const previous = markWrite
+    const write = (async () => {
+      if (previous) await previous
+      await (value ? store?.setItem(key, true) : store?.removeItem(key))
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        if (markWrite === write) markWrite = undefined
+      })
+    markWrite = write
+    await Promise.all([write, value ? undefined : unmark()])
   }
 
   /**
@@ -3662,6 +3679,14 @@ export function create(options: create.Options): create.ReturnType {
         // Each run follows the one before it, so the runs finish in the order that they started.
         actor?.send({ everywhere, type: 'signOut.finish' })
         if (latest === run) latest = undefined
+        if (!skipped || context().signingOut) return
+        const { options, session } = skipped
+        skipped = undefined
+        // A session that replaced it since committed after the message.
+        if (context().session !== session) return
+        void exclusive(() => adopt(options), { local: true })
+          .then((hooks) => hooks?.())
+          .catch(() => undefined)
       })
       latest = run
       latestReturnTo = options.returnTo

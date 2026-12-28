@@ -423,13 +423,23 @@ describe('email', () => {
     `)
   })
 
-  test('signIn that starts while a signOut without `everywhere` runs follows it, so a switch of accounts in one handler keeps the new session', async () => {
+  // Signs `user_1` in on an instance whose server verifies each code as `user_2`, and answers a
+  // revocation once `revoke` resolves.
+  async function switching(
+    options: {
+      revoke?: Promise<void>
+      store?: ReturnType<typeof Store.memory>
+    } = {},
+  ) {
+    const { revoke, store = Store.memory() } = options
     const requests: string[] = []
     const claims = { email: 'second@example.com', sub: 'user_2' }
     const server = Http.createServer((request, response) => {
       requests.push(request.url!)
       request.resume()
       response.setHeader('content-type', 'application/json')
+      if (request.url === '/oauth2/revoke')
+        return void Promise.resolve(revoke).then(() => response.end('{}'))
       if (request.url !== '/v1/auth/code/verify') return response.end('{}')
       const payload = {
         ...claims,
@@ -457,21 +467,18 @@ describe('email', () => {
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-    const store = Store.memory()
-    await store.setItem(
-      `tempo-id:session:${JSON.stringify([url, 'tempo-example-web', 42431])}`,
-      {
-        state: {
-          session: Session.from({
-            accessToken: 'access-token-1',
-            expiresAt: Date.now() + 60 * 60 * 1000,
-            refreshToken: 'refresh-token-1',
-            user: { email: 'first@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
+    const key = `tempo-id:session:${JSON.stringify([url, 'tempo-example-web', 42431])}`
+    await store.setItem(key, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-1',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token-1',
+          user: { email: 'first@example.com', id: 'user_1' },
+        }),
       },
-    )
+      version: 0,
+    })
     const accounts = Accounts.create({
       account: false,
       chain: 42431,
@@ -480,17 +487,30 @@ describe('email', () => {
       store,
       url,
     })
-    try {
-      await accounts.session.get()
-
-      // The code verifies either way, so a rejection here would spend it.
-      const signingOut = accounts.signOut()
-      const signedIn = await accounts.email
-        .signIn({ code: '123456', email: claims.email })
-        .then(
+    await accounts.session.get()
+    return {
+      accounts,
+      close: async () => {
+        server.closeAllConnections()
+        await new Promise((resolve) => server.close(resolve))
+      },
+      key,
+      requests,
+      signIn: () =>
+        accounts.email.signIn({ code: '123456', email: claims.email }).then(
           (session) => session.user.id,
           (error: Error) => error.name,
-        )
+        ),
+      url,
+    }
+  }
+
+  test('signIn that starts while a signOut without `everywhere` runs follows it, so a switch of accounts in one handler keeps the new session', async () => {
+    const { accounts, close, requests, signIn } = await switching()
+    try {
+      // The code verifies either way, so a rejection here would spend it.
+      const signingOut = accounts.signOut()
+      const signedIn = await signIn()
       await signingOut
 
       expect({
@@ -508,8 +528,157 @@ describe('email', () => {
         }
       `)
     } finally {
-      server.closeAllConnections()
-      await new Promise((resolve) => server.close(resolve))
+      await close()
+    }
+  })
+
+  test('a signOut of another instance on the store ends the session of a signIn that followed a signOut still in progress', async () => {
+    const store = Store.memory()
+    const { accounts, close, key, signIn, url } = await switching({ store })
+    // A refresh in another context, for example, holds the session's lock.
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    try {
+      await new Promise<void>((resolve) => {
+        void navigator.locks.request(`${key}:exclusive`, () => {
+          resolve()
+          return held
+        })
+      })
+      const first = accounts.signOut()
+      const signedIn = await signIn()
+      const peer = Accounts.create({
+        account: false,
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        plugins: [email()],
+        store,
+        url,
+      })
+      await peer.session.get()
+
+      const second = peer.signOut()
+      // The peer empties the store before it waits for the lock.
+      await expect
+        .poll(async () => {
+          const entry = (await store.getItem(key)) as
+            | { state: { session?: unknown } }
+            | undefined
+          return entry?.state.session
+        })
+        .toBe(undefined)
+      release()
+      await Promise.all([first, second])
+
+      expect(signedIn).toMatchInlineSnapshot(`"user_2"`)
+      await expect
+        .poll(() => accounts.session.status.get().status)
+        .toBe('signedOut')
+    } finally {
+      release()
+      await close()
+    }
+  })
+
+  test('signIn that starts while a signOut with `everywhere` runs sends no code', async () => {
+    const { accounts, close, requests, signIn } = await switching()
+    try {
+      const signingOut = accounts
+        .signOut({ everywhere: true })
+        .catch(() => undefined)
+      const signedIn = await signIn()
+      await signingOut
+
+      expect({
+        signedIn,
+        verified: requests.includes('/v1/auth/code/verify'),
+      }).toMatchInlineSnapshot(`
+        {
+          "signedIn": "Accounts.SupersededError",
+          "verified": false,
+        }
+      `)
+    } finally {
+      await close()
+    }
+  })
+
+  test('signIn that starts while a signOut waits for an earlier one sends the code once the later one empties the session', async () => {
+    let release = () => {}
+    const revoke = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const { accounts, close, requests, signIn, url } = await switching({
+      revoke,
+    })
+    try {
+      const first = accounts.signOut()
+      await signIn()
+      const second = accounts.signOut()
+      const signingIn = signIn()
+      // Each round trip leaves the sign-in the time to send its own request.
+      for (let index = 0; index < 5; index++) await fetch(`${url}/ping`)
+      const verified = requests.filter((path) =>
+        path.endsWith('/verify'),
+      ).length
+      release()
+      const signedIn = await signingIn
+      await Promise.all([first, second])
+
+      expect({
+        session: (await accounts.session.get())?.user.id,
+        signedIn,
+        verified,
+      }).toMatchInlineSnapshot(`
+        {
+          "session": "user_2",
+          "signedIn": "user_2",
+          "verified": 1,
+        }
+      `)
+    } finally {
+      release()
+      await close()
+    }
+  })
+
+  test('signIn that follows a signOut clears its signed-out mark in a store that applies the mark late', async () => {
+    const memory = Store.memory()
+    let release = () => {}
+    const applied = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const store = Store.from({
+      ...memory,
+      async setItem(key, value, options) {
+        if (key.endsWith(':signed-out')) await applied
+        await memory.setItem(key, value, options)
+      },
+    })
+    const { accounts, close, key, signIn } = await switching({ store })
+    const unsubscribe = accounts.session.subscribe((session) => {
+      if (session?.user.id === 'user_2') release()
+    })
+    try {
+      const signingOut = accounts.signOut()
+      const signedIn = await signIn()
+      await signingOut
+
+      expect({
+        mark: await memory.getItem(`${key}:signed-out`),
+        signedIn,
+      }).toMatchInlineSnapshot(`
+        {
+          "mark": undefined,
+          "signedIn": "user_2",
+        }
+      `)
+    } finally {
+      unsubscribe()
+      release()
+      await close()
     }
   })
 

@@ -345,7 +345,8 @@ export function email(options: email.Options = {}) {
          *   otherwise. The code stays valid.
          * @throws {Accounts.SupersededError} When another sign-in, or a sign-out that started
          *   after this sign-in, completed while this sign-in was pending. A sign-in that starts
-         *   during a sign-out without `everywhere` of the instance follows it.
+         *   during a sign-out without `everywhere` of the instance follows it. One that starts before a
+         *   sign-out with `everywhere` empties the session sends no request, so the code stays valid.
          * @throws {Error} Without client authentication, with the store's error, when the store's
          *   read fails. The call throws before any request, since the session's save would fail
          *   too, so the code stays valid. A stored chain selection that throws
@@ -382,9 +383,15 @@ export function email(options: email.Options = {}) {
             followsSignOut: true,
             loading,
           })
+          // A sign-out that runs already can empty the session after the code verifies, so the sign-in
+          // waits until it does, beside the reads. The wait skips the revocation and the logout.
           // The stored refusals load beside the chain's first read. Where `rereads` holds, each
           // sign-in reads them, else only the first one does.
-          const [read] = await Promise.all([reading, loadUnlisted()])
+          const [read, , emptied] = await Promise.all([
+            reading,
+            loadUnlisted(),
+            context.session.emptied(),
+          ])
           // The sign-in sent nothing, so the error ends no session, whatever it is.
           if (
             !backend &&
@@ -394,6 +401,11 @@ export function email(options: email.Options = {}) {
             change.release()
             if (change.overtaken()) throw new Accounts.SupersededError()
             throw read.error
+          }
+          // The sign-in sent nothing, so the code stays valid.
+          if (emptied && change.overtaken()) {
+            change.release()
+            throw new Accounts.SupersededError()
           }
           const { challenge, code, link, userIp } = parameters
           const accessKey = SignIn.accessKey(context, parameters.accessKey, {
