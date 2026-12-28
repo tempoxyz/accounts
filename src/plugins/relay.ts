@@ -296,8 +296,8 @@ export declare namespace relay {
       (Viem.Account | Viem.Plugins) & {
         apiKey?: undefined
         /**
-         * The chain of a request that names none, such as Viem's fill. Defaults to the instance's
-         * `chainId`.
+         * The route's chain. Viem rejects a transaction that names another chain.
+         * Defaults to the instance's `chainId`.
          */
         chainId?: number | undefined
       }
@@ -364,7 +364,7 @@ export declare namespace relay {
      * `temporarily_unavailable`, as does a redirect of the Tempo API, which receives no request
      * and no API key. The DPoP proof of a DPoP token verifies against `url`, or `request.url`
      * without it.
-     * @throws {Error} When `chainId` is not a chain of the `viem` plugin, in the Viem relay mode.
+     * @throws {Error} When a `POST` reaches the Viem relay and the `viem` plugin lacks a definition for `chainId`.
      *   Return the chain's definition as the `viem` plugin's `chain`.
      */
     relay: Handler.Handler

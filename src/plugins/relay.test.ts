@@ -12,6 +12,7 @@ import { Base64, Bytes, Hash, Secp256k1 } from 'ox'
 import { KeyAuthorization, SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
 import { createClient, custom, http } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
+import { tempo } from 'viem/chains'
 import { Account, Relay } from 'viem/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as AccessToken from '../AccessToken.js'
@@ -353,6 +354,35 @@ describe('relay fee payer', () => {
 
     expect(response.status).toMatchInlineSnapshot(`200`)
     expect(fees.signed.length).toMatchInlineSnapshot(`1`)
+  })
+
+  test('answers a preflight without a chain definition or an access token', async () => {
+    const accounts = sponsor(await issuer(), { chainId: 999999, plugins: [] })
+
+    const response = await accounts.relay.fetch(
+      new Request(url, { method: 'OPTIONS' }),
+    )
+
+    expect(response.status).toMatchInlineSnapshot(`405`)
+    expect(response.headers.get('allow')).toMatchInlineSnapshot(`"POST"`)
+  })
+
+  test('refuses a raw transaction on another supported chain before the fee payer signs', async () => {
+    const keys = await issuer()
+    const fees = feePayer()
+    const accounts = sponsor(keys, { account: fees.account })
+
+    const response = await accounts.relay.fetch(
+      rpc(await keys.sign(), 'eth_signRawTransaction', raw(tempo.id)),
+    )
+
+    expect(await failure(response)).toMatchInlineSnapshot(`
+      {
+        "code": -32602,
+        "message": "Conflicting chain ids.",
+      }
+    `)
+    expect(fees.signed.length).toMatchInlineSnapshot(`0`)
   })
 
   test('rejects with the fix for a `chainId` that the `viem` plugin does not define, and signs nothing', async () => {
