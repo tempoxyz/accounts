@@ -449,7 +449,14 @@ export function email(options: email.Options = {}) {
               registration: parameters.registration,
             }
             const EmailActions = await import('../actions/email.js')
-            const result = await EmailActions.signIn(config, request)
+            const result = await EmailActions.signIn(config, request).catch(
+              async (error: unknown) => {
+                // The rejection waits for the write, so a retry in another instance on the store
+                // reads the refusal.
+                await saved
+                throw error
+              },
+            )
             return { result, saved }
           })().catch(change.fail)
 

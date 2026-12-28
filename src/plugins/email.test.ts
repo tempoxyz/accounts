@@ -1177,6 +1177,67 @@ describe('email', () => {
     }
   })
 
+  test('signIn with a wrong code rejects after the store holds the refusal of the unlisted chain', async () => {
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        if (request.url === '/ping') return response.end('{}')
+        const { account } = JSON.parse(body) as { account?: { chain: number } }
+        response.statusCode = account ? 400 : 401
+        response.end(
+          JSON.stringify(
+            account
+              ? {
+                  error: 'invalid_request',
+                  field: 'account.chain',
+                  reason: 'invalid_field',
+                }
+              : { error: 'invalid_grant', reason: 'invalid_code' },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const order: string[] = []
+    const memory = Store.memory()
+    const accounts = Accounts.create({
+      accessKey: false,
+      chain: 1337,
+      clientId: 'tempo-example-web',
+      plugins: [email()],
+      // A store whose write takes longer than the request without the chain.
+      store: Store.from({
+        getItem: (key) => memory.getItem(key),
+        removeItem: (key) => memory.removeItem(key),
+        async setItem(key, value, options) {
+          for (let index = 0; index < 10; index++) await fetch(`${url}/ping`)
+          await memory.setItem(key, value, options)
+          order.push('saved')
+        },
+      }),
+      url,
+    })
+
+    try {
+      await accounts.email
+        .signIn({ code: '123456', email: 'user@example.com' })
+        .catch((error: Accounts.RequestError) => order.push(error.reason!))
+
+      expect(order).toMatchInlineSnapshot(`
+        [
+          "saved",
+          "invalid_code",
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('signIn in a tab that sent a code before another tab met the refusal of the chain sends no chain, on a store without connect', async () => {
     // The two instances stand for two tabs on the default store, which has no `connect`. A browser
     // worker has `WorkerGlobalScope` and the `location` of its script, so the instances run as on a
