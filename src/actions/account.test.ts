@@ -380,6 +380,58 @@ describe('Actions.account.updateAccessKey', () => {
   })
 })
 
+describe('Actions.account.upgrade', () => {
+  test('throws `server_error` with status 0 for an upgrade without a response, before and after the passkey signs', async () => {
+    // Tempo ID answers the first `answers` requests with the passkey's step.
+    const upgrade = async (answers: number) => {
+      let requests = 0
+      const auth = Accounts.from({
+        clientId: 'client_test',
+        fetch: () =>
+          requests++ < answers
+            ? Promise.resolve(
+                Response.json({
+                  next: {
+                    options: {
+                      publicKey: {
+                        challenge: `0x${'11'.repeat(32)}`,
+                        rpId: 'example.com',
+                      },
+                    },
+                  },
+                }),
+              )
+            : Promise.reject(new TypeError('Failed to fetch')),
+        url: 'http://127.0.0.1:9',
+      })
+
+      const error = (await AccountActions.upgrade(auth, {
+        account: '0x7a3f9c2b1e5d8a4f6c0b3e7d9a2f5c8b1e4d7a0f',
+        getFn: () => Promise.resolve(credential()),
+      }).catch((error: unknown) => error)) as Accounts.RequestError
+
+      return { code: error.code, error, requests, status: error.status }
+    }
+
+    expect(await upgrade(0)).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "error": [Accounts.RequestError: The upgrade received no response. Check the connection, and upgrade the account again.],
+        "requests": 1,
+        "status": 0,
+      }
+    `)
+    expect(await upgrade(1)).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "error": [Accounts.RequestError: The upgrade received no response. Check the connection, and upgrade the account again.],
+        "requests": 2,
+        "status": 0,
+      }
+    `)
+  })
+})
+
 /**
  * Returns an instance whose `fetch` records each request's path and redirect mode, then sends it to
  * an address where nothing listens, so each call rejects with no response.
@@ -978,4 +1030,21 @@ function recording() {
     url: 'http://127.0.0.1:9',
   })
   return { auth, requests }
+}
+
+/** Returns the assertion of a passkey, whose signature nothing checks. */
+function credential() {
+  return {
+    getClientExtensionResults: () => ({}),
+    id: 'AQID',
+    rawId: new Uint8Array([1, 2, 3]).buffer,
+    response: {
+      authenticatorData: new Uint8Array(37).buffer,
+      clientDataJSON: new Uint8Array(2).buffer,
+      // The smallest DER signature, of `r` and `s` 1.
+      signature: new Uint8Array([48, 6, 2, 1, 1, 2, 1, 1]).buffer,
+      userHandle: null,
+    },
+    type: 'public-key',
+  } as unknown as PublicKeyCredential
 }
