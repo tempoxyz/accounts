@@ -2,6 +2,7 @@
  * Tests which transaction requests name the deposit of a channel.
  * @module
  */
+import { http } from 'viem'
 import { Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Deposit from './Deposit.js'
@@ -30,6 +31,28 @@ const topUp = Actions.channel.topUp.call({
     salt: hash,
     token: pathUsd,
   },
+})
+
+describe('create', () => {
+  test('drops the earlier deposit when a fill behind a swap reuses the refusal', async () => {
+    const deposits = Deposit.create()
+    const transport = deposits.transport(http('https://rpc.example.com'))({})
+    // An aborted signal makes Viem reject both requests with the same error.
+    const signal = AbortSignal.abort(new Error('The request ended.'))
+    const fill = (calls: readonly unknown[]) =>
+      transport.request(
+        { method: 'eth_fillTransaction', params: [{ calls }] },
+        { signal },
+      )
+
+    await expect(fill([open])).rejects.toThrow('The request ended.')
+    expect(deposits.of(signal.reason)?.amount).toMatchInlineSnapshot(`50000n`)
+
+    await expect(fill([{ data: '0x', to: pathUsd }, open])).rejects.toThrow(
+      'The request ended.',
+    )
+    expect(deposits.of(signal.reason)).toMatchInlineSnapshot(`undefined`)
+  })
 })
 
 describe('from', () => {
