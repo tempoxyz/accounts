@@ -454,7 +454,8 @@ export function device(options: device.Options = {}) {
          *   - `invalid_field`, `rate_limited`, `upstream_unavailable`, `unexpected`: A field is
          *     missing or malformed, or a retry later may succeed.
          * @throws {Accounts.RequestError} With `server_error` and status 0, when the code request
-         *   receives no response, such as offline. `cause` holds the platform's error.
+         *   receives no response, such as offline, or no response and body within 25 seconds. `cause`
+         *   holds the platform's error.
          * @throws {Accounts.RequestError} With `redirect_refused` and status 0, before `onCode`, when
          *   `url` answers the code request with a redirect. Set `url` to the origin of Tempo ID.
          * @throws {Accounts.RequestError} With `server_error` and the HTTP response status, before `onCode`, when the

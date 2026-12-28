@@ -340,6 +340,13 @@ export const authorizeTimeout = 25_000
  */
 export const exchangeTimeout = 25_000
 
+/**
+ * Milliseconds that the request of a device code waits for its response and body, so a stalled request
+ * settles, and a CLI reports the failure. The deadline is as long as {@link exchangeTimeout}, so a slow
+ * answer still arrives.
+ */
+export const deviceCodeTimeout = 25_000
+
 /** Milliseconds that a sign-out's logout waits for its response, so a stalled request settles. */
 export const logoutTimeout = 10_000
 
