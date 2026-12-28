@@ -3499,6 +3499,16 @@ export function create(options: create.Options): create.ReturnType {
         if (hydrating === attempt) hydrating = undefined
       })
     },
+    preflight() {
+      if (!actor) return () => {}
+      let ended = false
+      actor.send({ type: 'preflight.start' })
+      return () => {
+        if (ended) return
+        ended = true
+        actor.send({ type: 'preflight.end' })
+      }
+    },
     async read(fn) {
       if (!actor) return await fn()
       actor.send({ type: 'read.start' })
@@ -4425,6 +4435,13 @@ export declare namespace create {
       /** Whether a failed read answers no `load`, so the next `load` reads again. Defaults to `false`. */
       retry?: boolean | undefined
     }) => Promise<void>
+    /**
+     * Starts the reads before a callback that can authorize, such as a `restore` hook, and returns
+     * the function that ends them, once. A read of the access token without a session waits for
+     * them, and then for the authorization that the callback started before their end. The status
+     * stays as it is.
+     */
+    preflight: () => () => void
     /**
      * Runs `fn`, a `session.get` or `authorize` call, holding off a status subscription's initial
      * load from synchronous entry until `fn` settles. If `fn` settles without loading the session,

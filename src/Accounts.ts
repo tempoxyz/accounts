@@ -1423,7 +1423,7 @@ export type Accounts<
        * token that expires within 5 seconds waits for the refresh, and throws its errors.
        * Concurrent calls share one refresh. A call without a session during an authorization, such
        * as the renewal of an expired access key while the status is `reauthorizing`, waits for its
-       * session.
+       * session. So does a call during a `session.get` that redeems the code of a redirect.
        *
        * A function `reauthorize` or a plugin's `restore` hook can await a call that started
        * before it ran. The call therefore waits for no authorization that awaits the callback.
@@ -1485,8 +1485,9 @@ export type Accounts<
        * seconds, the tokens refresh beside the request, and only an access token that expires
        * within 5 seconds waits for the refresh, and throws its errors. A call without a session
        * during an authorization, such as the renewal of an expired access key, waits for its
-       * session. An abort of `init.signal` rejects at once, also during that wait, with the
-       * signal's `reason`, or an `AbortError` without one, as with React Native's `AbortSignal`.
+       * session. So does a call during a `session.get` that redeems the code of a redirect. An
+       * abort of `init.signal` rejects at once, also during that wait, with the signal's `reason`,
+       * or an `AbortError` without one, as with React Native's `AbortSignal`.
        * The access token step runs first, so a refresh or {@link SignedOutError} can come before
        * the `TypeError` of a relative `url` outside a page. A browser tab's sign-out that waits for
        * the refresh revokes its new tokens after the request.
@@ -4229,7 +4230,7 @@ export function create<
           reauthorize: Core.getSession.Parameters['reauthorize'],
         ): Promise<Session.Any | undefined> =>
           session.read(async () => {
-            const runRestore = async () => {
+            const runRestore = async (end: () => void) => {
               // A restore, such as a redirect's callback, completes on the selected chain, so the
               // stored selection loads first. A failed read runs no hook, so a later read restores.
               // The stored session reads beside it, so a restore waits for one round trip of the
@@ -4242,17 +4243,36 @@ export function create<
                 session.preload(),
               ])
               if (!loaded) return
-              for (const plugin of plugins)
-                await plugin.hooks?.restore?.(context)
+              for (const plugin of plugins) {
+                const restored = plugin.hooks?.restore?.(context)
+                if (!restored) continue
+                // A hook that restores nothing settles at once. Any other one can await an access
+                // token read, so the reads then wait only for an authorization that it started.
+                const settled = await Promise.race([
+                  restored.then(() => true),
+                  Promise.resolve().then(() => false),
+                ])
+                if (settled) continue
+                end()
+                await restored
+              }
             }
             // A hook that throws, such as for a refused redirect callback, leaves the saved session
             // in the store, so the read still settles the status. The read takes the restore's own
             // read of the store, and a failed read keeps the hook's error.
-            const restore = (run: () => Promise<void> = runRestore) =>
-              run().catch(async (error: unknown) => {
+            const restore = async (run = runRestore) => {
+              // An access token read without a session waits for the reads before the hooks, and
+              // then for the authorization that a hook, or this call after the hooks, runs.
+              const end = session.preflight()
+              try {
+                await run(end)
+              } catch (error) {
                 await context.session.load().catch(() => undefined)
                 throw error
-              })
+              } finally {
+                end()
+              }
+            }
             // A third-party app signs in only on an approval page, so the visitor stays signed out,
             // and the page shows its sign-in. Outside a browser without `redirectUri`, such as a CLI
             // or a server, no page origin can serve as the redirect URI, so Tempo ID would refuse the
@@ -4364,7 +4384,7 @@ export function create<
             // One authorization spans the restore, so the status shows no sign-out between the two.
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {
-              await restore(() => session.delegate(runRestore))
+              await restore((end) => session.delegate(() => runRestore(end)))
               // A page that returns from Tempo ID's sign-in holds the state of its handoff, and only
               // the authorization takes that sign-in's session. So it runs over a saved session and
               // the sign-out mark, or each load of the page would start the sign-in again.
