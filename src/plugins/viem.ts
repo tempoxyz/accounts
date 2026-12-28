@@ -2904,6 +2904,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // which failed.
         const before = options.state
         const current = accessKeyOn(before, { chainId })
+        // A new access key resolves no refusal to sign of a live access key on the chain, so the call
+        // also joins no sign-in that another call started.
+        if (
+          failure.kind === 'accessKey' &&
+          failure.unsigned &&
+          current &&
+          !AccessKey_internal.expired(current)
+        )
+          throw error
         const named = Retry.refused(error, { parameters })
         // Only Viem's error tells a refusal of the fee payment from one of the spend, so a spend
         // that only the transaction request names raises a limit only above its whole limit, or
