@@ -555,6 +555,21 @@ test.describe('pay', () => {
       expect(await balance(key.account)).toBe(before)
       await capture('closed')
     })
+
+    await test.step('rejects the payment with an `AbortError` on Escape, with no click in the frame', async () => {
+      await Playwright.start(page, { name: 'Pay 150 OUSD' })
+      await Playwright.payment(await Playwright.dialog(page))
+      // The sign-in's frame stays loaded in its hidden dialog, and must not receive the press.
+      await page.keyboard.press('Escape')
+
+      expect(await paid(page, 'Pay 150 OUSD')).toMatchObject({
+        state: 'rejected',
+        value: { name: 'AbortError' },
+      })
+      await Playwright.uncovered(page)
+      expect(await balance(key.account)).toBe(before)
+      await capture('closed with Escape')
+    })
   })
 
   test("shows the payment page in the dialog of a page whose plugin sets `par: false`, in a browser without IntersectionObserver v2, since the preloaded frame reports Tempo ID's trust of the app", async ({
