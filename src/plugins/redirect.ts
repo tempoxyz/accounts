@@ -398,7 +398,8 @@ export function redirect(options: redirect.Options = {}) {
         /**
          * Sends the user to Tempo ID's sign-in. Without `open`, the page leaves, and the promise
          * resolves with `undefined`. A call of the same parameters within a second, such as at a
-         * double click, joins the first, so the page sends one request. A call after a failure, a
+         * double click, joins the first, so the page sends one request. Calls that use an
+         * `accessKey` function from the call or the instance never join on the page. A call after a failure, a
          * stopped navigation, a sign-out, or a return to the page joins none. If a sign-out runs,
          * such as at a switch of account, the page leaves only after the sign-out revokes its
          * refresh token. With `open`, it builds the URL, redeems the callback, sets the instance's
@@ -701,15 +702,18 @@ export function redirect(options: redirect.Options = {}) {
         const version = context.session.signOutVersion
           ? context.session.signOutVersion()
           : 0
-        const request = snapshotOf(copy, {
-          chainId,
-          clientId,
-          redirectUri,
-          resource,
-          scope,
-          signOuts: version,
-          url,
-        })
+        const request =
+          copy.accessKey === undefined && context.accessKeyDynamic
+            ? undefined
+            : snapshotOf(copy, {
+                chainId,
+                clientId,
+                redirectUri,
+                resource,
+                scope,
+                signOuts: version,
+                url,
+              })
         const current = leaving.get(context.config)
         if (
           current &&

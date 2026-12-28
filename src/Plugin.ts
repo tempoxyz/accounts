@@ -184,6 +184,8 @@ export type Context = {
    * instance without one, or for a sign-in without an access key.
    */
   accessKey: () => Permissions | undefined
+  /** Whether the instance calls an app function for each sign-in that inherits its access key. */
+  accessKeyDynamic?: boolean | undefined
   /**
    * Returns the access key of a sign-in of an instance without `accessKey` that names none: up to 5
    * OUSD for a day. `undefined` for an instance with `accessKey`, also `false`.

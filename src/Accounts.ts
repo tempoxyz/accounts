@@ -2543,6 +2543,7 @@ export function create<
 
   const context: Plugin.Context = {
     accessKey,
+    accessKeyDynamic: typeof accessKey_option === 'function',
     defaultAccessKey: () =>
       accessKey_option === undefined && merged.account !== false
         ? AccessKey_internal.defaultAccessKey()

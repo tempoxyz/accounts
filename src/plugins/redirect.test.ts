@@ -3322,7 +3322,7 @@ describe('redirect', () => {
     `)
   })
 
-  test('a page redirect joins and sends the nested values from the first call', async () => {
+  test('a page redirect joins static permissions with the original nested values but resolves dynamic permissions per call', async () => {
     const output = await Esbuild.build({
       bundle: true,
       format: 'esm',
@@ -3354,7 +3354,8 @@ describe('redirect', () => {
             },
             href: 'https://app.example/',
           }
-          const accounts = Accounts.create({
+          const create = (accessKey) => Accounts.create({
+            accessKey,
             chain: 42431,
             clientId: 'example-web',
             plugins: [redirect()],
@@ -3367,13 +3368,28 @@ describe('redirect', () => {
             resource: ['https://api.example/'],
           })
 
+          let calls = 0
+          let limit = 48n
+          const accounts = create(() => {
+            calls++
+            return { limits: [{ limit, token: 'ousd' }] }
+          })
           const input = options()
           const first = accounts.redirect.signIn(input)
           input.accessKey.limits[0].limit = 32n
           input.funding.amount = '20'
           input.resource[0] = 'https://other.example/'
           await Promise.all([first, accounts.redirect.signIn(options())])
-          console.log(JSON.stringify(requests))
+
+          const dynamic = accounts.redirect.signIn()
+          const immediate = calls
+          await dynamic
+          limit = 64n
+          await accounts.redirect.signIn()
+
+          const fixed = create({ limits: [{ limit: 80n, token: 'ousd' }] })
+          await Promise.all([fixed.redirect.signIn(), fixed.redirect.signIn()])
+          console.log(JSON.stringify({ calls, immediate, requests }))
           process.exit(0)
         `,
         loader: 'ts',
@@ -3392,15 +3408,34 @@ describe('redirect', () => {
     )
 
     expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
-      [
-        {
-          "amount": "10",
-          "limit": "0x10",
-          "resource": [
-            "https://api.example/",
-          ],
-        },
-      ]
+      {
+        "calls": 2,
+        "immediate": 0,
+        "requests": [
+          {
+            "amount": "10",
+            "limit": "0x10",
+            "resource": [
+              "https://api.example/",
+            ],
+          },
+          {
+            "amount": null,
+            "limit": "0x30",
+            "resource": [],
+          },
+          {
+            "amount": null,
+            "limit": "0x40",
+            "resource": [],
+          },
+          {
+            "amount": null,
+            "limit": "0x50",
+            "resource": [],
+          },
+        ],
+      }
     `)
   })
 
