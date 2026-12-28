@@ -380,12 +380,12 @@ export function create(options: create.Options): create.ReturnType {
     const read = id
       ? await backend.get({ id }).catch((error: unknown) => {
           if (error instanceof RequestError) return error
-          // A stored value that holds no valid JSON fails at each read, so it reaches the host.
-          if (error instanceof StoreValue.InvalidValueError) throw error
-          return 'unavailable' as const
+          if (error instanceof BackendSessions.StoreReadError)
+            return 'unavailable' as const
+          throw error
         })
       : undefined
-    // A failed store or Durable Object call says nothing about the session, so its cookie stays. A
+    // A failed store read says nothing about the session, so its cookie stays. A
     // silent page with `organization` answers 503 too, since a later read of the route could succeed,
     // and return a session of another organization.
     if (read === 'unavailable')

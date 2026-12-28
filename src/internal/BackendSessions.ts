@@ -20,7 +20,19 @@ import * as Api from './Api.js'
 import * as Callback from './Callback.js'
 import * as InternalSession from './Session.js'
 import { authorizeUrl } from './Request.js'
+import * as StoreValue from './StoreValue.js'
 import * as Verifier from './Verifier.js'
+
+/** A failed session read from the store, distinct from a fault in the app's signer. */
+export class StoreReadError extends Error {
+  override readonly name = 'BackendSessions.StoreReadError'
+
+  constructor(cause: unknown) {
+    super('The store could not read the session. Retry the request later.', {
+      cause,
+    })
+  }
+}
 
 /**
  * A session of a backend's user from a Tempo ID sign-in, as `get` returns it. The `backend`
@@ -314,7 +326,16 @@ export function create(
    * Reads the stored session of `id`, of any owner, as {@link parse} returns it.
    */
   async function entry(id: string): Promise<Stored | undefined> {
-    return parse(id, await store.getItem(sessionKey(id)))
+    const value = await (async () => {
+      try {
+        return await store.getItem(sessionKey(id))
+      } catch (error) {
+        // A retry cannot repair invalid JSON. Let the host handle the corrupt entry.
+        if (error instanceof StoreValue.InvalidValueError) throw error
+        throw new StoreReadError(error)
+      }
+    })()
+    return parse(id, value)
   }
 
   /**

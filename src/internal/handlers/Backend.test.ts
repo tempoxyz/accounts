@@ -1643,6 +1643,32 @@ describe('fetch', () => {
     `)
   })
 
+  test('authenticate propagates a failed client assertion on required and silent pages', async () => {
+    const fault = new Error('The client assertion failed.')
+    const accounts = instance({
+      clientAssertion: () => Promise.reject(fault),
+      store: Store.memory(),
+    })
+    const { id } = await accounts.backend.save({
+      session: Session.from({
+        ...session(),
+        expiresAt: 0,
+        refreshToken: 'refresh-token',
+      }),
+    })
+    const request = new Request(`${origin}/notes`, {
+      headers: { cookie: `__Host-tempo-id.sid=${id}` },
+    })
+
+    for (const mode of ['required', 'silent'] as const) {
+      const result = await accounts.handler
+        .authenticate(request, { mode })
+        .catch((error: unknown) => error)
+
+      expect(result === fault).toMatchInlineSnapshot(`true`)
+    }
+  })
+
   test('authenticate answers 503 for a required page, and signed out for a silent one, when the client assertion of a refresh is rate-limited', async () => {
     const store = Store.memory()
     const accounts = instance({
