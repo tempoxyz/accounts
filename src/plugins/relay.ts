@@ -140,6 +140,15 @@ export function relay(options: relay.Options) {
       ] as unknown as viem.Settings
       // The instance's chain is read at each request, so the route follows `switchChain`.
       const chainId = () => options.chainId ?? instance.config.chainId
+      // Every chain of the `viem` plugin relays, also one that only its options define.
+      const defined = (id: number) => {
+        const chain = chainOf(id)
+        if (!chain)
+          throw new Error(
+            `Invalid chain: ${id} is not a chain of the viem plugin. Return its definition as \`chain\`.`,
+          )
+        return chain
+      }
       const guard = {
         authorize: options.authorize,
         url: options.url,
@@ -173,19 +182,14 @@ export function relay(options: relay.Options) {
         return RelayHandler.create({
           ...relayOptions,
           ...guard,
-          chainId,
-          getClient: (clientOptions: { chainId: number }) => {
-            // Every chain of the `viem` plugin relays, also one that only its options define.
-            const chain = chainOf(clientOptions.chainId)
-            if (!chain)
-              throw new Error(
-                `Invalid chain: ${clientOptions.chainId} is not a chain of the viem plugin. Return its definition as \`chain\`.`,
-              )
-            return createClient({
-              chain,
+          // Viem's relay answers an error of `getClient` with `Internal error`, which hides the fix, so
+          // the route checks its own chain before the relay runs.
+          chainId: () => defined(chainId()).id,
+          getClient: (clientOptions: { chainId: number }) =>
+            createClient({
+              chain: defined(clientOptions.chainId),
               transport: rpc(clientOptions.chainId),
-            })
-          },
+            }),
           plugins: account ? [Relay.feePayer({ account })] : plugins,
         })
       })()
@@ -292,8 +296,8 @@ export declare namespace relay {
       (Viem.Account | Viem.Plugins) & {
         apiKey?: undefined
         /**
-         * The chain of a request that names none, such as Viem's fill. Defaults to the instance's
-         * `chainId`.
+         * The route's chain. Viem rejects a transaction that names another chain.
+         * Defaults to the instance's `chainId`.
          */
         chainId?: number | undefined
       }
@@ -361,7 +365,7 @@ export declare namespace relay {
      * and no API key. A response of the Tempo API without JSON, such as the error page of a
      * gateway, returns the same 503 and reason. The DPoP proof of a DPoP token verifies against
      * `url`, or `request.url` without it.
-     * @throws {Error} When `chainId` is not a chain of the `viem` plugin, in the Viem relay mode.
+     * @throws {Error} When a `POST` reaches the Viem relay and the `viem` plugin lacks a definition for `chainId`.
      *   Return the chain's definition as the `viem` plugin's `chain`.
      */
     relay: Handler.Handler
