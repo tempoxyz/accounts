@@ -908,6 +908,51 @@ describe('account.get', () => {
 })
 
 describe('authorize', () => {
+  test('throws SupersededError, and sends no request, after a sign-out during its wait for the authorization of another tab', async () => {
+    const requests: string[] = []
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","tempo-example-web",42431]'
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: (input, init) => {
+        requests.push(new URL(String(input)).pathname)
+        return globalThis.fetch(input, init)
+      },
+      redirectUri: 'https://app.example/',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const released = Promise.withResolvers<void>()
+    // Another context, such as another tab, holds the authorization.
+    await new Promise<void>((resolve) => {
+      void navigator.locks.request(`${name}:authorize`, () => {
+        resolve()
+        return released.promise
+      })
+    })
+    const authorized = accounts.authorize().then(
+      () => undefined,
+      (error: Error) => error.name,
+    )
+    await expect
+      .poll(async () =>
+        ((await navigator.locks.query()).pending ?? []).some(
+          (lock) => lock.name === `${name}:authorize`,
+        ),
+      )
+      .toBe(true)
+
+    await accounts.signOut()
+    released.resolve()
+
+    expect(await authorized).toMatchInlineSnapshot(`"Accounts.SupersededError"`)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+    expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+      `"signedOut"`,
+    )
+  })
+
   test('sends the session check of a visitor without a session beside the load of the authorization, before its first step', async () => {
     const steps: string[] = []
     // Nothing listens at the URL, so the session check rejects with `server_error`.

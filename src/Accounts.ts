@@ -3373,8 +3373,11 @@ export function create<
         // Enter the authorization synchronously before loading `Core`, so `session.settled()` and
         // `session.status` observe it at once.
         session.authorize(
-          async () => {
+          async (run) => {
             const held = await context.session.load()
+            // A sign-out since the call, such as during the wait for another tab's authorization,
+            // precedes the change below, which would not yield to it.
+            if (run.overtaken()) throw new SupersededError()
             const change = context.session.change({ restore: true })
             const checked = checkBeside(parameters ?? {}, held)
             const Core = await loadCore().catch((error: unknown) =>
@@ -4365,7 +4368,7 @@ export function create<
             await context.session.settled()
             // One authorization spans the restore, so the status shows no sign-out between the two.
             // The callbacks run inside the authorization, so a session read in them waits for none.
-            return await context.session.authorize(async () => {
+            return await session.authorize(async (run) => {
               await restore(() => session.delegate(runRestore))
               // A page that returns from Tempo ID's sign-in holds the state of its handoff, and only
               // the authorization takes that sign-in's session. So it runs over a saved session and
@@ -4391,6 +4394,8 @@ export function create<
               }
               // The mark is read after the restore, so a sign-out during a slow hook still applies.
               if (!handoff && (await session.signedOut())) return undefined
+              // A sign-out with `everywhere` leaves no mark once its logout ends.
+              if (run.overtaken()) return undefined
               return await fn()
             })
           })
