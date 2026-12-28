@@ -96,6 +96,12 @@ export type Plugin<
          * such as to complete a redirect's callback through `context.session.change()`.
          */
         restore?: ((context: Context) => Promise<void>) | undefined
+        /**
+         * Runs in the call of `signOut`, before the first `beforeSignOut` hook, so the wait of
+         * another plugin's hook never delays it. It starts work, such as a write to the store, and
+         * returns without a wait. The plugin's `beforeSignOut` waits for that work.
+         */
+        signOutStart?: ((context: Context) => void) | undefined
       }
     | undefined
   /**
@@ -240,8 +246,6 @@ export type Context = {
         lock?: boolean | undefined
       },
     ) => Promise<value>
-    /** Waits for the current sign-outs' before hooks, without their revocations. Never rejects. */
-    beforeSignOut?: (() => Promise<void>) | undefined
     /**
      * Begins a change to the session. The only way to change it: the change holds the race guard
      * and saves the session.

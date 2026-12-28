@@ -3343,6 +3343,103 @@ describe('redirect', () => {
     `)
   })
 
+  test.each(['before', 'after'] as const)(
+    'signIn completes inside a beforeSignOut hook of a plugin %s redirect that waits for it',
+    async (order) => {
+      const url = await tokenServer()
+      const store = await signedInStore(url)
+      const result = Promise.withResolvers<string | undefined>()
+      const switcher = Plugin.from({
+        hooks: {
+          async beforeSignOut(context) {
+            await context.session.emptied()
+            const session = await accounts.redirect.signIn({ accessKey: false })
+            result.resolve(session?.user?.email)
+          },
+        },
+        id: 'switcher',
+      })
+      const plugin = redirect({
+        open: (sent) =>
+          Promise.resolve(
+            `com.example.app:/callback?code=code&state=${new URL(sent).searchParams.get('state')}`,
+          ),
+      })
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: order === 'before' ? [switcher, plugin] : [plugin, switcher],
+        redirectUri: 'com.example.app:/callback',
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      await accounts.signOut()
+
+      expect(await result.promise).toMatchInlineSnapshot(`"next@example.com"`)
+      expect(
+        await store.getItem(`tempo-id:signed-out:["${url}","example-mobile"]`),
+      ).toMatchInlineSnapshot(`undefined`)
+    },
+  )
+
+  test('signIn after a signOut joins no signIn from before it while the hook of an earlier plugin is pending', async () => {
+    const url = await tokenServer()
+    const store = await signedInStore(url)
+    const hook = Promise.withResolvers<void>()
+    const both = Promise.withResolvers<void>()
+    const prompts: (string | null)[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        Plugin.from({
+          hooks: { beforeSignOut: () => hook.promise },
+          id: 'pending',
+        }),
+        redirect({
+          async open(sent) {
+            const { searchParams } = new URL(sent)
+            prompts.push(searchParams.get('prompt'))
+            if (prompts.length === 2) both.resolve()
+            await both.promise
+            return `com.example.app:/callback?code=code&state=${searchParams.get('state')}`
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url,
+    })
+    await accounts.session.get()
+    const settle = (promise: ReturnType<typeof accounts.redirect.signIn>) =>
+      promise.then(
+        (session) => session?.user?.email,
+        (error: Error) => error.name,
+      )
+
+    const first = settle(accounts.redirect.signIn({ accessKey: false }))
+    const signedOut = accounts.signOut()
+    const second = settle(accounts.redirect.signIn({ accessKey: false }))
+    // A joined call opens no second browser, so its result ends the wait of the first one too.
+    void second.then(() => both.resolve())
+    await expect.poll(() => prompts.length).toBe(2)
+    const results = await Promise.all([first, second])
+    hook.resolve()
+    await signedOut
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "Accounts.SupersededError",
+        "next@example.com",
+      ]
+    `)
+    expect((await accounts.session.get())?.user?.email).toMatchInlineSnapshot(
+      `"next@example.com"`,
+    )
+  })
+
   test('redeems no code of a sign-in that a sign-out overtook while open was pending, and logs out again after one with everywhere only for a code', async () => {
     // Port 9 refuses each connection, so the sign-out completes offline, and a redemption fails.
     const url = 'http://127.0.0.1:9'
@@ -4112,4 +4209,53 @@ type Opened = {
   options: unknown
   /** The `redirect_uri` of the URL, or `null` without one. */
   redirectUri: string | null
+}
+
+/** Starts a server that redeems each code for the tokens of `next@example.com`. */
+async function tokenServer() {
+  const server = Http.createServer((request, response) => {
+    request.resume()
+    response.setHeader('content-type', 'application/json')
+    if (request.url !== '/oauth2/token') return void response.end('{}')
+    const { port } = server.address() as AddressInfo
+    const claims = {
+      aud: 'example-mobile',
+      email: 'next@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: `http://127.0.0.1:${port}`,
+      sub: 'user_2',
+    }
+    response.end(
+      JSON.stringify({
+        access_token: 'access-next',
+        expires_in: 3600,
+        id_token: `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`,
+        refresh_token: 'refresh-next',
+        token_type: 'Bearer',
+      }),
+    )
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+
+/** Returns a store that holds the session of `user@example.com` at the deployment of `url`. */
+async function signedInStore(url: string) {
+  const store = Store.memory()
+  await store.setItem(`tempo-id:session:["${url}","example-mobile",42431]`, {
+    state: {
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    },
+    version: 0,
+  })
+  return store
 }
