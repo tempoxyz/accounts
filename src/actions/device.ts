@@ -584,9 +584,11 @@ export declare namespace authorize {
      * of the grant keeps the backoff and each `slow_down`.
      *
      * A poll that fails with a network error, a rate limit, or a server error doubles the wait
-     * until a poll is answered. The poll continues until the code expires. A poll without a response
-     * by the expiry ends then, and the wait throws `expired_token`. If `options.signal` aborts,
-     * it sends no further poll. A poll in flight finishes, and an approval that it carries resolves.
+     * until a poll is answered. The poll continues until the code expires. A poll without its
+     * response and body for 25 seconds, such as on a connection that died, fails with a network
+     * error. A poll without a response by the expiry ends then, and the wait throws
+     * `expired_token`. If `options.signal` aborts, it sends no further poll. A poll in flight
+     * finishes, and an approval that it carries resolves.
      */
     wait: (options?: wait.Options) => Promise<Authorized<chainId, hasAccessKey>>
   }
@@ -855,10 +857,26 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
   const { accessKey: resolved, claim, deviceCode, onSend, signal } = options
   // The pending claim of a `claim_pending` refusal, which only a poll with `claim` returns.
   let pending: Claim.Pending | undefined
-  const body = await Api.token(answered(auth, { onSend, signal }), {
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
+  // at the fetch, and covers the response's body too.
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const config = answered(auth, {
+    controller,
+    onSend() {
+      onSend?.()
+      timer = setTimeout(() => controller.abort(), Api.pollTimeout)
+    },
+    signal,
+  })
+  const response = Api.token(config, {
     device_code: deviceCode,
     grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-  }).catch((error: unknown) => {
+  }).finally(() => clearTimeout(timer))
+  const body = await response.catch((error: unknown) => {
+    // An aborted body reads as empty, so a refusal would keep the status of its headers. The poll has
+    // no answer, so the code stays valid, as after a poll without a response.
+    if (controller.signal.aborted) throw unanswered(error)
     if (!(error instanceof RequestError) || transient(error)) throw error
     if (error.code === 'authorization_pending' || error.code === 'slow_down')
       return error.code
@@ -1024,32 +1042,25 @@ function bounded<value>(
  * Returns `auth` with a `fetch` that throws `RequestError` with status 0 for a poll without a response,
  * such as offline. Only a fetch that rejects is a poll without a response. `options.signal` aborts
  * the wait for the response. Once the response arrives, the poll is answered, so the read of its body
- * continues, and an approval that it carries reaches the caller.
+ * continues until `options.controller` aborts, and an approval that it carries reaches the caller.
  */
-function answered(auth: Config, options: answered.Options = {}): Config {
-  const { onSend, signal } = options
+function answered(auth: Config, options: answered.Options): Config {
+  const { controller, onSend, signal } = options
   return {
     ...auth,
     fetch: ((input, init) => {
-      const controller = signal ? new AbortController() : undefined
       onSend?.()
       // A fetch that throws at once, such as at a fault in its own setup, keeps its error.
-      const response = (auth.fetch ?? fetch)(
-        input,
-        controller ? { ...init, signal: controller.signal } : init,
-      )
-      const abort = () => controller?.abort()
+      const response = (auth.fetch ?? fetch)(input, {
+        ...init,
+        signal: controller.signal,
+      })
+      const abort = () => controller.abort()
       if (signal?.aborted) abort()
       signal?.addEventListener('abort', abort, { once: true })
       return response
         .catch((error: unknown) => {
-          throw new RequestError({
-            cause: error,
-            code: 'server_error',
-            message:
-              'The poll received no response. Check the connection, and poll again.',
-            status: 0,
-          })
+          throw unanswered(error)
         })
         .finally(() => signal?.removeEventListener('abort', abort))
     }) satisfies typeof fetch,
@@ -1058,11 +1069,28 @@ function answered(auth: Config, options: answered.Options = {}): Config {
 
 declare namespace answered {
   type Options = {
+    /** Aborts each request of the poll, and the read of its response's body. */
+    controller: AbortController
     /** Runs as each request leaves. */
     onSend?: (() => void) | undefined
     /** Aborts the wait for each response of the poll. Absent, a request ends only with its response. */
     signal?: AbortSignal | undefined
   }
+}
+
+/**
+ * Returns the error of a poll without a response or its body, whose `cause` is the platform's error.
+ * An error that already has status 0 stays.
+ */
+function unanswered(error: unknown): RequestError {
+  if (error instanceof RequestError && error.status === 0) return error
+  return new RequestError({
+    cause: error,
+    code: 'server_error',
+    message:
+      'The poll received no response. Check the connection, and poll again.',
+    status: 0,
+  })
 }
 
 /**
