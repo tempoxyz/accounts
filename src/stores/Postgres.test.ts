@@ -10,6 +10,7 @@ import { Bytes, Hash, WebCryptoP256 } from 'ox'
 import postgres from 'postgres'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as Api from '../internal/Api.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -1702,8 +1703,8 @@ describe('Store.postgres', () => {
     )
 
     // Tempo ID replays the tokens for 30 seconds, of which the refresh needs some to send the token.
-    // A refresh in flight waits up to 25 seconds, and no other replica takes its lock until then.
-    expect({ replayed: waited < 28_500, waited: waited > 25_000 })
+    // No other replica takes the lock during the refresh request's deadline.
+    expect({ replayed: waited < 28_500, waited: waited > Api.refreshTimeout })
       .toMatchInlineSnapshot(`
       {
         "replayed": true,

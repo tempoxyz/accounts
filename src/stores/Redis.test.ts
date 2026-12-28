@@ -14,6 +14,7 @@ import { describe, expect, test } from 'vite-plus/test'
 import { createActor, initialTransition, transition, waitFor } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
+import * as Api from '../internal/Api.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Session from '../Session.js'
 import * as Redis from './Redis.js'
@@ -1533,8 +1534,10 @@ describe('Store.redis', () => {
 
     // A hold whose `fn` stays pending past the lease of its lock in Redis.
     const first = store.lock!('key', async () => {
+      const started = performance.now()
       await end.promise
       calls.push('first ended')
+      return performance.now() - started
     })
     const second = await (async () => {
       try {
@@ -1551,12 +1554,14 @@ describe('Store.redis', () => {
       }
     })()
 
-    expect({ calls, second }).toMatchInlineSnapshot(`
+    expect({ calls, protected: (await first) > Api.refreshTimeout, second })
+      .toMatchInlineSnapshot(`
       {
         "calls": [
           "second",
           "first ended",
         ],
+        "protected": true,
         "second": 1,
       }
     `)
