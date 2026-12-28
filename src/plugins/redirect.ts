@@ -686,6 +686,16 @@ export function redirect(options: redirect.Options = {}) {
         // A silent sign-in keeps a mark of its own in the tab, and outside a page, a sign-in refuses.
         if (copy.prompt === 'none' || typeof document === 'undefined')
           return signIn_(copy)
+
+        // The request reads these values after the store settles. Keep access key callbacks lazy.
+        if (copy.accessKey && typeof copy.accessKey !== 'function')
+          copy.accessKey = copyPermissions(copy.accessKey)
+        if (copy.funding) {
+          const { amount, currency, token } = copy.funding
+          copy.funding = { amount, currency, token }
+        }
+        if (Array.isArray(copy.resource)) copy.resource = [...copy.resource]
+
         const { chainId, clientId, redirectUri, resource, scope, url } =
           context.config
         const version = context.session.signOutVersion

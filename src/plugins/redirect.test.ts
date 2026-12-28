@@ -3322,6 +3322,88 @@ describe('redirect', () => {
     `)
   })
 
+  test('a page redirect joins and sends the nested values from the first call', async () => {
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: `
+          import * as Fs from 'node:fs'
+          import * as Os from 'node:os'
+          import * as Path from 'node:path'
+          import * as Accounts from '../Accounts.ts'
+          import * as Store from '../Store.ts'
+          import { redirect } from './index.ts'
+
+          const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-redirect-'))
+          process.on('exit', () => Fs.rmSync(directory, { force: true, recursive: true }))
+          const requests = []
+          globalThis.document = { cookie: '' }
+          globalThis.window = globalThis
+          globalThis.location = {
+            assign(target) {
+              const params = new URL(target).searchParams
+              const authorization = JSON.parse(Buffer.from(params.get('key_authorization'), 'base64url').toString())
+              requests.push({
+                amount: params.get('funding_hint'),
+                limit: authorization.limits[0].limit,
+                resource: params.getAll('resource'),
+              })
+            },
+            href: 'https://app.example/',
+          }
+          const accounts = Accounts.create({
+            chain: 42431,
+            clientId: 'example-web',
+            plugins: [redirect()],
+            redirectUri: 'https://app.example/callback',
+            store: Store.file(Path.join(directory, 'session.json')),
+          })
+          const options = () => ({
+            accessKey: { limits: [{ limit: 16n, token: 'ousd' }] },
+            funding: { amount: '10' },
+            resource: ['https://api.example/'],
+          })
+
+          const input = options()
+          const first = accounts.redirect.signIn(input)
+          input.accessKey.limits[0].limit = 32n
+          input.funding.amount = '20'
+          input.resource[0] = 'https://other.example/'
+          await Promise.all([first, accounts.redirect.signIn(options())])
+          console.log(JSON.stringify(requests))
+          process.exit(0)
+        `,
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      {
+        encoding: 'utf8',
+        input: output.outputFiles[0]!.text,
+      },
+    )
+
+    expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      [
+        {
+          "amount": "10",
+          "limit": "0x10",
+          "resource": [
+            "https://api.example/",
+          ],
+        },
+      ]
+    `)
+  })
+
   test('silent signIn shortens the throttle to a minute only when the pushed request fails, and keeps the hour mark when the store write fails after a pushed request succeeds', async () => {
     const directory = Fs.mkdtempSync(
       Path.join(Os.tmpdir(), 'accounts-redirect-'),
