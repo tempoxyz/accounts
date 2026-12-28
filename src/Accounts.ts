@@ -1262,7 +1262,8 @@ export type Accounts<
      * payment page loads in a hidden dialog while the access key's transfer runs, so a transfer that
      * lands shows no dialog. On a page, a transfer that the chain refuses for a low balance opens the
      * deposit page, unless the plugin's `retry` turns off `balance`, and the access key sends again
-     * once the deposit arrives. A close of the deposit page rejects with
+     * once the deposit arrives. A payment of the whole limit through a relay opens the payment page in
+     * its place, which offers the deposit too. A close of the deposit page rejects with
      * `Plugins.viem.RetryClosedError`. Outside a page, with the `device` plugin, a payment above the
      * access key's limit starts a device grant for an access key whose limit adds the amount, and the
      * access key sends again after the approval. So does a payment that the chain reverts since its fee

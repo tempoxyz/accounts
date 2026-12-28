@@ -4912,6 +4912,53 @@ describe('viem', () => {
     `)
   })
 
+  test("throws PageRequiredError for a payment of a local session's whole limit whose fee the `relay` route refuses to pay, beside a `device` plugin, and sends no transaction", async () => {
+    const store = Store.memory()
+    const { accessKey } = limitedSession({ limit: 1_000_000n })
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]',
+      {
+        state: {
+          session: {
+            accessKey,
+            address: accessKey!.account,
+            kind: 'local',
+            revision: 1,
+          },
+        },
+        version: 0,
+      },
+    )
+    const { accounts, sent } = relayedPayment({
+      plugins: [device({ onCode: () => {} })],
+      sponsored: false,
+      store,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        to: '0x0000000000000000000000000000000000000001',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      )
+
+    // Tempo ID grants a local session no access key, so no retry raises its limit.
+    expect({
+      error: error?.name,
+      sends: sent.filter((method) => method.startsWith('eth_sendRaw')),
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "Actions.account.PageRequiredError",
+        "sends": [],
+      }
+    `)
+  })
+
   test("sends a payment below a fixed session's whole limit from the account once the `relay` route refuses to pay its fee", async () => {
     const { accounts, sent } = relayedPayment({ sponsored: false })
 
@@ -6237,8 +6284,14 @@ function limitedSession(options: { limit: bigint }) {
  * node records each in `sent`. With `sponsored`, the route's fee payer signs each fill. Otherwise the
  * route refuses each caller with 403, as an `authorize` does.
  */
-function relayedPayment(options: { sponsored: boolean }) {
-  const { sponsored } = options
+function relayedPayment(options: {
+  /** The plugins beside `viem`. Defaults to none. */
+  plugins?: readonly ReturnType<typeof device>[] | undefined
+  sponsored: boolean
+  /** The instance's store. Defaults to an empty one. */
+  store?: Store.Store | undefined
+}) {
+  const { plugins = [], sponsored, store = Store.memory() } = options
   const relayed: string[] = []
   const sent: string[] = []
   const node = payTransport({ sent, sponsored })({})
@@ -6275,6 +6328,7 @@ function relayedPayment(options: { sponsored: boolean }) {
       })
     }) as typeof globalThis.fetch,
     plugins: [
+      ...plugins,
       viem({
         relay: 'https://app.example.com/relay',
         transport: custom({
@@ -6283,7 +6337,7 @@ function relayedPayment(options: { sponsored: boolean }) {
         }),
       }),
     ],
-    store: Store.memory(),
+    store,
     url: 'http://127.0.0.1:9',
   })
   return { accounts, relayed, sent }

@@ -3975,47 +3975,40 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   suffix.length % 2 ? `0x0${suffix.slice(2)}` : suffix,
                 ])
               : call.data
-            const prepared = await client
-              .prepareTransactionRequest({
-                calls: [{ ...call, data }],
-              } as never)
-              .catch((error: unknown) => {
-                // On a page, only a send opens the deposit page for a low balance.
-                if (page && retry.classify(error)?.kind === 'balance')
-                  return undefined
-                throw error
+            // On a page, the payment page takes a payment that the preparation refuses for a low
+            // balance. A deposit and a second send would need another check of the fee payer.
+            const prepared = await client.prepareTransactionRequest({
+              calls: [{ ...call, data }],
+            } as never)
+            // A fill whose fee another token pays spends none of the transfer's limit on the fee.
+            const { feeToken } = prepared as { feeToken?: unknown }
+            const separate =
+              typeof feeToken === 'string' &&
+              Address.validate(feeToken) &&
+              !Address.isEqual(feeToken, transfer.token)
+            if (
+              !separate &&
+              !Retry.sponsored(prepared, {
+                account: client.account.address,
+                relayed: false,
               })
-            if (prepared) {
-              // A fill whose fee another token pays spends none of the transfer's limit on the fee.
-              const { feeToken } = prepared as { feeToken?: unknown }
-              const separate =
-                typeof feeToken === 'string' &&
-                Address.validate(feeToken) &&
-                !Address.isEqual(feeToken, transfer.token)
-              if (
-                !separate &&
-                !Retry.sponsored(prepared, {
-                  account: client.account.address,
-                  relayed: false,
-                })
-              ) {
-                // On a page, the payment page takes a payment that no fee payer signs.
-                if (page) return undefined
-                const AccountActions = await import('../actions/account.js')
-                throw new AccountActions.PageRequiredError({ payment: true })
-              }
-              // The preparation holds the nonce, the gas, the fees, and any fee payer's signature. Viem
-              // fills again unless the chain's ID and the nonce are numbers, and the fill holds the nonce
-              // as a `bigint`.
-              const { nonce } = prepared as { nonce: bigint | number }
-              const receipt = await client.sendTransactionSync({
-                ...(prepared as object),
-                chainId: client.chain.id,
-                nonce: Number(nonce),
-                throwOnReceiptRevert: true,
-              } as never)
-              return { transaction: receipt.transactionHash }
+            ) {
+              // On a page, the payment page takes a payment that no fee payer signs.
+              if (page) return undefined
+              const AccountActions = await import('../actions/account.js')
+              throw new AccountActions.PageRequiredError({ payment: true })
             }
+            // The preparation holds the nonce, the gas, the fees, and any fee payer's signature. Viem
+            // fills again unless the chain's ID and the nonce are numbers, and the fill holds the nonce
+            // as a `bigint`.
+            const { nonce } = prepared as { nonce: bigint | number }
+            const receipt = await client.sendTransactionSync({
+              ...(prepared as object),
+              chainId: client.chain.id,
+              nonce: Number(nonce),
+              throwOnReceiptRevert: true,
+            } as never)
+            return { transaction: receipt.transactionHash }
           }
           const { receipt } = await Actions.token.transferSync(client, {
             ...transfer,
@@ -4208,11 +4201,19 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (!chainOf(payment.chainId)) return undefined
         // The relay route can refuse to pay the fee, such as above the limit of its `authorize`, and
         // the sender then pays it. An amount that leaves the limit no fee thus sends only after a fill
-        // that a fee payer signs. With `raises`, the retry of the reverted transfer raises the limit.
+        // that a fee payer signs. With `raises`, the retry of the reverted transfer raises the limit,
+        // which it does only for a session of Tempo ID.
+        const held = context.session.get()
+        const raised = options.raises && !!held && Session.tempoId(held)
         const sponsored =
           relayed &&
-          !options.raises &&
-          !Token.payable(session, { ...options, fee: 'any', relayed: false })
+          !raised &&
+          !Token.payable(session, {
+            ...options,
+            fee: 'any',
+            raises: false,
+            relayed: false,
+          })
         if (transfer)
           return send(payment, {
             raises: options.raises,
