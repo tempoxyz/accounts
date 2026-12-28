@@ -170,8 +170,7 @@ export function passkey(options: passkey.Options = {}) {
         }
         if (mediation === 'conditional')
           return await autofill(request, { show, signal })
-        if (mediation === 'silent') return await show(request)
-        endAutofill()
+        if (mediation !== 'silent') endAutofill()
         const running = {
           expiresAt: Date.now() + (publicKey?.timeout ?? promptLifetime),
           signal,

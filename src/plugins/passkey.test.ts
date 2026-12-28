@@ -3452,9 +3452,9 @@ describe('passkey', () => {
       `)
     })
 
-    test('keeps autofill during a silent sign-in', async () => {
+    test('keeps autofill but blocks another sign-in during a silent sign-in', async () => {
       const signals: (AbortSignal | undefined)[] = []
-      const { ends, signIn } = start({
+      const { ends, requests, signIn } = start({
         mediation: ['conditional', 'silent'],
         onPrompt: (request) => signals.push(request.signal),
       })
@@ -3462,9 +3462,14 @@ describe('passkey', () => {
       await expect.poll(() => ends.length).toBe(1)
       const silent = signIn({ mediation: 'silent' })
       await expect.poll(() => ends.length).toBe(2)
+      const during = await signIn()
       ends[1]!()
       await silent
 
+      expect(during).toMatchInlineSnapshot(
+        `"AbortError: Another passkey prompt is pending on the page. Complete or close it, then try again."`,
+      )
+      expect(requests.length).toMatchInlineSnapshot(`2`)
       expect(signals[0]?.aborted).toMatchInlineSnapshot(`false`)
       ends[0]!()
       await autofill
