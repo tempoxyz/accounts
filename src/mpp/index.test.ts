@@ -324,6 +324,20 @@ describe('mpp', () => {
     },
   )
 
+  test('preserves the endpoint refusal when the proof exceeds the credential decoder limit', async () => {
+    const endpoint = server({ description: 'x'.repeat(50_000) })
+    const payer = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    })
+
+    const response = await payer.fetch('https://mpp.test/proof')
+
+    const credential = endpoint.requests[1]?.headers.get('authorization')
+    expect((credential?.length ?? 0) > 65_536).toMatchInlineSnapshot(`true`)
+    expect(response.status).toMatchInlineSnapshot(`402`)
+    expect(response.bodyUsed).toMatchInlineSnapshot(`false`)
+  })
+
   test('returns the refusal of a proof whose access key the chain does not hold revoked', async () => {
     const { fetch, methods, transport } = keychain({ revoked: false })
     const accounts = instance({ fetch, transport })
@@ -7783,6 +7797,8 @@ function server(
   options: {
     /** The amount of the charge, in the units of its token. Defaults to `'0'`, a proof. */
     amount?: string | undefined
+    /** The challenge text that the credential echoes. */
+    description?: string | undefined
     hold?: Promise<void> | undefined
     /** Whether the endpoint takes credentials in `Payment-Authorization`, beside an access token. */
     requiresAuth?: boolean | undefined
@@ -7815,6 +7831,7 @@ function server(
     await options.hold
     const result = await payment.tempo.charge({
       amount: options.amount ?? '0',
+      ...(options.description ? { description: options.description } : {}),
     })(request)
     if (result.status === 402) return result.challenge
     return result.withReceipt(new Response('paid'))

@@ -3666,8 +3666,13 @@ function create(options: {
     options: { signal: AbortSignal | undefined },
   ) {
     if (!keyed || !serialized) return undefined
-    const { payload } = Credential.deserialize<{ type?: unknown }>(serialized)
-    if (payload.type !== 'proof') return undefined
+    try {
+      const { payload } = Credential.deserialize<{ type?: unknown }>(serialized)
+      if (payload.type !== 'proof') return undefined
+    } catch {
+      // A challenge can make the credential larger than the decoder accepts.
+      return undefined
+    }
     const metadata = await Signal.abortable(
       Actions.accessKey.getMetadata(getClient({ chainId }), {
         accessKey: keyed.accessKeyAddress,
