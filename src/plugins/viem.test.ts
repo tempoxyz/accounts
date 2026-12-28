@@ -1607,6 +1607,68 @@ describe('viem', () => {
     `)
   })
 
+  test('pay preserves the transaction error when a transport failure resembles a concurrent abort', async () => {
+    const native = new NativeAbortController()
+    const text = new AbortController()
+    const errors: unknown[] = []
+    for (const controller of [native, text]) {
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example.com',
+        plugins: [
+          viem({
+            transport: custom(
+              {
+                request(args) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0x1079')
+                  if (controller === native) {
+                    native.abort()
+                    return Promise.reject(
+                      new DOMException('Transport cancelled', 'AbortError'),
+                    )
+                  }
+                  text.abort('cancelled')
+                  return Promise.reject('cancelled')
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store: Store.memory(),
+      })
+      const session = Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+
+      await accounts
+        .pay({
+          amount: '5',
+          session,
+          signal: controller.signal as AbortSignal,
+          to: '0x0000000000000000000000000000000000000001',
+          token: '0x20c0000000000000000000000000000000000000',
+        })
+        .catch((error: unknown) =>
+          errors.push(error instanceof Error ? error.name : error),
+        )
+    }
+
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        "ContractFunctionExecutionError",
+        "ContractFunctionExecutionError",
+      ]
+    `)
+  })
+
   test('pay rejects with the reason of its signal, or of the signal of `retry`, that aborts during the device grant of a spent limit', async () => {
     const token = '0x20c0000000000000000000000000000000000000'
     const tempoId = Http.createServer((request, response) => {

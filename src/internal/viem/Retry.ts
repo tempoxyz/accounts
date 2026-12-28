@@ -335,6 +335,7 @@ export function create(): create.ReturnType {
             sent
               ?.asyncSince(startedAsync)
               .filter((hash) => returned(result, hash)),
+          reason: options.reason,
           signal,
           surface,
         },
@@ -458,6 +459,8 @@ export declare namespace wrap {
       parameters: unknown,
       state: unknown,
     ) => Promise<Held | undefined | void>
+    /** Returns the rejection when the signal ends the wait for a fix. */
+    reason?: typeof Signal.aborted | undefined
     /** Rejects a call that waits for a fix with the signal's reason, before it sends again. */
     signal: AbortSignal | undefined
     /** The members of the target that are its settings, not its actions. */
@@ -492,7 +495,15 @@ export function attempt<value>(
   send: (account?: unknown) => value,
   options: attempt.Options,
 ): value {
-  const { classify, enabled, fix, pending, signal, surface } = options
+  const {
+    classify,
+    enabled,
+    fix,
+    pending,
+    reason = Signal.aborted,
+    signal,
+    surface,
+  } = options
 
   function endOf(held: Held | undefined | void): Release | undefined {
     return typeof held === 'function' ? held : held?.release
@@ -531,18 +542,19 @@ export function attempt<value>(
         // wait, and stops its own send. A fix that resolves after the abort holds a send that never
         // follows, so its hold ends.
         const fixing = fix(failure, error)
-        const nextHeld = await Signal.abortable(fixing, { signal }).catch(
-          (reason: unknown) => {
-            void fixing.then(
-              (late) => endOf(late)?.(),
-              () => undefined,
-            )
-            throw reason
-          },
-        )
+        const nextHeld = await Signal.abortable(fixing, {
+          reason,
+          signal,
+        }).catch((reason: unknown) => {
+          void fixing.then(
+            (late) => endOf(late)?.(),
+            () => undefined,
+          )
+          throw reason
+        })
         if (signal?.aborted) {
           endOf(nextHeld)?.()
-          throw Signal.aborted(signal)
+          throw reason(signal)
         }
         return call(new Set([...tried, failure.kind]), nextHeld)
       })
@@ -567,6 +579,8 @@ export declare namespace attempt {
      * with, as `result`, if any.
      */
     pending?: ((result: unknown) => readonly Hex[] | undefined) | undefined
+    /** Returns the rejection when the signal ends the wait for a fix. */
+    reason?: typeof Signal.aborted | undefined
     /** Rejects a call that waits for a fix with the signal's reason, before it sends again. */
     signal: AbortSignal | undefined
     /**

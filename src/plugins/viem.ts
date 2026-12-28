@@ -124,6 +124,11 @@ export class OwnerRequiredError extends Error {
   }
 }
 
+/** Marks only the abort of a payment retry, never a transport failure with the same reason. */
+class PaymentAbortError extends Error {
+  override readonly name = 'Plugins.viem.PaymentAbortError'
+}
+
 /**
  * The sign-in for a new access key returned another user or Tempo Account, so the transaction did
  * not send. A transaction whose retry signed in for a new access key throws it. A retry also throws
@@ -3480,7 +3485,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /** Returns a new client with `overrides`. */
-      function create(overrides: viem.Overrides = {}): viem.Client {
+      function create(
+        overrides: viem.Overrides = {},
+        options: { reason?: typeof Signal.aborted } = {},
+      ): viem.Client {
         const {
           chainId = config.chainId,
           retry: retryOverride,
@@ -3822,6 +3830,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               state: state as Session.Any | undefined,
               transport: reads,
             }),
+          reason: options.reason,
           signal: retries.signal,
           skip: internal,
           snapshot: () => context.session.get(),
@@ -3849,6 +3858,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const payerRetry = page
         ? { accessKey: false, limit: false }
         : { balance: false }
+
+      function paymentAbort(signal: AbortSignal) {
+        return new PaymentAbortError('The payment retry stopped.', {
+          cause: Signal.aborted(signal),
+        })
+      }
 
       /**
        * Sends the `transfer` of `options`, the transfer of `payment` that `Token.payable` returned, with the access
@@ -3903,12 +3918,18 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           if (session) return create({ chainId, session })
           if (again) return create({ chainId, retry: false })
           if (signal && payerRetry)
-            return create({ chainId, retry: { ...payerRetry, signal } })
+            return create(
+              { chainId, retry: { ...payerRetry, signal } },
+              { reason: paymentAbort },
+            )
           let cached = payers.get(chainId)
           if (!cached)
             payers.set(
               chainId,
-              (cached = create({ chainId, retry: payerRetry })),
+              (cached = create(
+                { chainId, retry: payerRetry },
+                { reason: paymentAbort },
+              )),
             )
           return cached
         })()
@@ -3980,12 +4001,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const live =
             started && holds(now, started, { chainId }) ? now : undefined
           const after = session ?? live ?? started
-          // The signal that ends the client's retry: the payment's, else that of the plugin's `retry`.
-          const ending = (() => {
-            if (signal) return signal
-            const { retry } = resolve(chainId)
-            return typeof retry === 'object' ? retry.signal : undefined
-          })()
           // The retry's own error ends the payment, such as a close of the deposit page, a refusal or a
           // failure of its device grant, or the reason of an abort. Viem's error holds it among its
           // causes, and its own cause can be the node's refusal, which would otherwise show the
@@ -3993,22 +4008,23 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // node may have taken rejects with its own error.
           const ended = (() => {
             const seen = new Set<unknown>()
-            let current: unknown = error
-            while (current !== undefined && !seen.has(current)) {
+            let current = error
+            while (current instanceof Error && !seen.has(current)) {
               if (
+                current instanceof PaymentAbortError ||
                 current instanceof RequestError ||
                 current instanceof RetryAccountError ||
                 current instanceof RetryClosedError ||
-                current instanceof SupersededError ||
-                (ending && Signal.caused(ending, { error: current }))
+                current instanceof SupersededError
               )
-                return { error: current }
+                return current
               seen.add(current)
-              current = current instanceof Error ? current.cause : undefined
+              current = current.cause
             }
             return undefined
           })()
-          if (ended) throw ended.error
+          if (ended instanceof PaymentAbortError) throw ended.cause
+          if (ended) throw ended
           const resolvable =
             retry.classify(error) !== undefined ||
             retry.errorName(error) === 'CallNotAllowed'
