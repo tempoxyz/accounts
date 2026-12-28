@@ -21,10 +21,21 @@ import * as Callback from './Callback.js'
 import * as Claim from './Claim.js'
 import * as ClientId from './ClientId.js'
 import * as Dpop from './Dpop.js'
+import * as Signal from './Signal.js'
 import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
 import type { User } from './User.js'
 import * as User_ from './User.js'
+
+const missingBody =
+  'The response ended before its body arrived. Check the connection, then retry the request.'
+
+function redirect(response: Response) {
+  return (
+    response.type === 'opaqueredirect' ||
+    Math.trunc(response.status / 100) === 3
+  )
+}
 
 /**
  * Returns the account's signature of the request's challenge from Tempo ID's response, as
@@ -99,10 +110,7 @@ export async function json<value = unknown>(
 ): Promise<value> {
   // A request to the issuer sets `redirect: 'manual'`, so a redirect ends it here. React
   // Native's `fetch` ignores the option and follows the redirect, so this check never runs there.
-  if (
-    response.type === 'opaqueredirect' ||
-    Math.trunc(response.status / 100) === 3
-  ) {
+  if (redirect(response)) {
     // A body that errors before the cancel changes nothing, so the refusal always throws.
     await response.body?.cancel().catch(() => undefined)
     throw new RequestError({
@@ -121,8 +129,7 @@ export async function json<value = unknown>(
   if (text === undefined && response.ok)
     throw new RequestError({
       code: 'server_error',
-      message:
-        'The response ended before its body arrived. Check the connection, then retry the request.',
+      message: missingBody,
       status: 0,
     })
 
@@ -271,24 +278,36 @@ export function answered(
       const controller =
         timeout === undefined ? undefined : new AbortController()
       const timer = controller && setTimeout(() => controller.abort(), timeout)
+      let message = options.message
       try {
-        const response = await (auth.fetch ?? globalThis.fetch)(
+        const request = (auth.fetch ?? globalThis.fetch)(
           input,
           controller ? { ...init, signal: controller.signal } : init,
         )
+        if (!controller) return await request
+
+        // A custom fetch may not forward the signal. Bound both waits independently of it.
+        const { signal } = controller
+        const response = await Signal.abortable(request, { signal })
+        // Only json cancels a redirect body. A clone would keep the stream open.
+        if (redirect(response)) return response
+
         // The timer covers the body too. A body that fails here fails again at the caller's read,
         // whose error describes it.
-        if (controller)
-          await response
+        message = missingBody
+        await Signal.abortable(
+          response
             .clone()
             .arrayBuffer()
-            .catch(() => undefined)
+            .catch(() => undefined),
+          { signal },
+        )
         return response
       } catch (error) {
         throw new RequestError({
           cause: error,
           code: 'server_error',
-          message: options.message,
+          message,
           status: 0,
         })
       } finally {

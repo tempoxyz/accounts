@@ -276,6 +276,55 @@ describe('challengeSignature', () => {
   })
 })
 
+describe('answered', () => {
+  test('refuses a redirect without waiting for its body and bounds requests even when fetch drops the signal', async () => {
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/stall') return
+      if (request.url === '/redirect')
+        response.writeHead(302, { location: '/stall' })
+      response.write('{')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const auth = Accounts.from({
+      clientId: 'client_1',
+      fetch: (input, init) => fetch(input, { ...init, signal: null }),
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    })
+    const timed = Api.answered(auth, { message: 'No response.', timeout: 1000 })
+
+    try {
+      const errors = await Promise.all(
+        ['/redirect', '/stall', '/body'].map((path) =>
+          Api.post(timed, path, { json: {} })
+            .then(Api.json)
+            .catch((error: RequestError) => [error.code, error.status]),
+        ),
+      )
+
+      expect(errors).toMatchInlineSnapshot(`
+        [
+          [
+            "redirect_refused",
+            0,
+          ],
+          [
+            "server_error",
+            0,
+          ],
+          [
+            "server_error",
+            0,
+          ],
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+})
+
 describe('json', () => {
   test('throws server_error for a success response without JSON, and quotes none of the body', async () => {
     const response = new Response('<!doctype html><title>Gateway</title>', {
