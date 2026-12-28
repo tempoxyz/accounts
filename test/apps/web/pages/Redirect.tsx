@@ -9,8 +9,9 @@
  * `tempo-id-test:redirect-query` extends the redirect URI, such as `?error=app_notice`. "Switch to
  * the second chain" selects the chain of the second node, which a `lossy` store loses at the return.
  * With `lossy` under `tempo-id-test:second`, a second instance of the app on that chain completes
- * each page load first. With `redis`, the instance keeps its state in `Store.redis`, whose client
- * runs each command in the origin's `localStorage` under one lock of all its tabs, so a `GETDEL` of
+ * each page load first. With `shared` there, a second instance of the app on the default store reads
+ * the session at once with the page's own. With `redis`, the instance keeps its state in
+ * `Store.redis`, whose client runs each command in the origin's `localStorage` under one lock of all its tabs, so a `GETDEL` of
  * one tab is atomic. With `1` under `tempo-id-test:par` in the tab's `sessionStorage`, the
  * redirect plugin pushes each authorization request through `/oauth2/par`. "Sign in silently, then
  * move Tempo ID" starts at a closed port and moves the instance's `url` back to Tempo ID while the
@@ -44,6 +45,8 @@ export async function start() {
     redirectUri: `${window.location.origin}/redirect/${sessionStorage.getItem('tempo-id-test:redirect-query') ?? ''}`,
     ...store(sessionStorage.getItem('tempo-id-test:store')),
   })
+  if (sessionStorage.getItem('tempo-id-test:second') === 'shared')
+    await share(accounts)
 
   App.mount(accounts, {
     actions: {
@@ -101,6 +104,26 @@ async function second(mode: string | null) {
       error instanceof Accounts.RequestError ? error.code : 'error',
   )
   sessionStorage.setItem('tempo-id-test:second-outcome', outcome)
+}
+
+/**
+ * Reads the session at once in `accounts` and in a second instance of the app on the default store, as
+ * two components of one page do. Writes the email that each read returns under
+ * `tempo-id-test:second-outcome` in the tab's `sessionStorage`, with `null` for no session.
+ */
+async function share(accounts: App.Instance) {
+  const { accessKey: _, ...options } = await App.options()
+  const other = Accounts.create({
+    ...options,
+    plugins: [redirect()],
+    redirectUri: `${window.location.origin}/redirect/`,
+  })
+  const emails = await Promise.all(
+    [accounts, other].map(
+      async ({ session }) => (await session.get())?.user.email ?? null,
+    ),
+  )
+  sessionStorage.setItem('tempo-id-test:second-outcome', JSON.stringify(emails))
 }
 
 /**
