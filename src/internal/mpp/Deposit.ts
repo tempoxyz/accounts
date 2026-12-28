@@ -1,12 +1,12 @@
 /**
- * The deposit of an MPP session's channel, which a transaction sends to the TIP-1034 channel reserve
- * as the channel opens or tops up. The node's refusal for a spent limit names no amount, so the
+ * The deposit of an MPP session's channel, which a transaction sends to the TIP-1034 channel
+ * reserve, or to the escrow of the session, as the channel opens or tops up. The node's refusal for a spent limit names no amount, so the
  * deposit comes from the refused transaction.
  * @module
  */
-import { Address, type Hex } from 'ox'
+import type { Address, Hex } from 'ox'
 import { decodeFunctionData, type Transport } from 'viem'
-import { Abis, Addresses } from 'viem/tempo'
+import { Abis } from 'viem/tempo'
 
 /** The deposit of a channel. */
 export type Deposit = {
@@ -16,8 +16,11 @@ export type Deposit = {
   token: Address.Address
 }
 
+/** The methods that prepare a transaction. Viem estimates one that the node cannot fill. */
+const prepares = new Set(['eth_estimateGas', 'eth_fillTransaction'])
+
 /**
- * Creates the record of the deposits whose transaction the node refused to fill.
+ * Creates the record of the deposits whose transaction the node refused to fill or to estimate.
  *
  * @example
  * ```ts
@@ -28,7 +31,7 @@ export type Deposit = {
  * ```
  */
 export function create(): create.ReturnType {
-  // The deposit of each refused fill, by the error of its request.
+  // The deposit of each refused fill or estimate, by the error of its request.
   const refused = new WeakMap<Error, Deposit>()
 
   return {
@@ -51,10 +54,7 @@ export function create(): create.ReturnType {
           try {
             return await instance.request(args, options)
           } catch (error) {
-            if (
-              args.method === 'eth_fillTransaction' &&
-              error instanceof Error
-            ) {
+            if (prepares.has(args.method) && error instanceof Error) {
               const [request] = (args.params ?? []) as readonly unknown[]
               const deposit = from(request)
               // A transport can throw one error for several requests, so the latest one decides.
@@ -76,7 +76,7 @@ export declare namespace create {
      * refuses. Returns `undefined` for any other error.
      */
     of: (error: unknown) => Deposit | undefined
-    /** Returns `value`, which records the deposit of each transaction that the node refuses to fill. */
+    /** Returns `value`, which records the deposit of each transaction that the node refuses to fill or estimate. */
     transport: (value: Transport) => Transport
   }
 }
@@ -84,7 +84,8 @@ export declare namespace create {
 /**
  * Returns the deposit of the transaction request `request`, whose one call opens or tops up a
  * channel. Returns `undefined` for any other request, such as one that first swaps another token
- * into the deposit's, whose limit can be the spent one.
+ * into the deposit's, whose limit can be the spent one. The call can name any escrow, since a session
+ * can use a custom one.
  *
  * @example
  * ```ts
@@ -94,12 +95,8 @@ export declare namespace create {
 export function from(request: unknown): Deposit | undefined {
   const { calls } = (request ?? {}) as { calls?: unknown }
   if (!Array.isArray(calls) || calls.length !== 1) return undefined
-  const [call] = calls as readonly {
-    data?: Hex.Hex | undefined
-    to?: Address.Address | undefined
-  }[]
-  if (!call?.data || !call.to) return undefined
-  if (!Address.isEqual(call.to, Addresses.tip20ChannelReserve)) return undefined
+  const [call] = calls as readonly { data?: Hex.Hex | undefined }[]
+  if (!call?.data) return undefined
 
   try {
     const { args, functionName } = decodeFunctionData({

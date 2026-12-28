@@ -1251,6 +1251,13 @@ describe('mpp', () => {
     // Whether the app aborts during the limit read, which the node then never answers.
     let leaving = false
     let registered = false
+    // Whether the node fills no transaction, so Viem estimates it in place of the fill.
+    let estimates = false
+    // Whether the read of the access key fails.
+    let unread = false
+    // Registers the access key between the read of its limit and the read of the access key.
+    let register: (() => void) | undefined
+    let registering = Promise.resolve()
     const remaining = 20_000n
     const transport = custom(
       {
@@ -1267,7 +1274,9 @@ describe('mpp', () => {
               abi: Abis.accountKeychain,
               data: call.data,
             })
-            if (functionName === 'getKey')
+            if (functionName === 'getKey') {
+              if (unread) throw new Error('The node answers no read.')
+              await registering
               return encodeFunctionResult({
                 abi: Abis.accountKeychain,
                 functionName,
@@ -1279,13 +1288,24 @@ describe('mpp', () => {
                   signatureType: 0,
                 },
               })
+            }
+            const left = registered ? remaining : 0n
+            register?.()
             return encodeFunctionResult({
               abi: Abis.accountKeychain,
               functionName: 'getRemainingLimitWithPeriod',
-              result: [registered ? remaining : 0n, 0n],
+              result: [left, 0n],
             })
           }
-          if (request.method !== 'eth_fillTransaction')
+          if (estimates) {
+            if (request.method === 'eth_fillTransaction')
+              throw Object.assign(new Error('Method not found'), {
+                code: -32601,
+              })
+            if (request.method === 'eth_getBlockByNumber')
+              return { baseFeePerGas: '0x1', number: '0x1', timestamp: '0x1' }
+            if (request.method !== 'eth_estimateGas') return '0x1'
+          } else if (request.method !== 'eth_fillTransaction')
             throw new Error(`The node does not answer ${request.method}.`)
           // The node refuses the key authorization of an access key that it holds, so Viem fills
           // the transaction again without it.
@@ -1363,6 +1383,24 @@ describe('mpp', () => {
     // The endpoint suggests a deposit of 0.05. The chain holds no access key yet, so its whole signed
     // limit is left.
     const unheld = await refusal(token, 40_000n)
+    // Without the read of the access key, a limit of 0 can be the one of an unheld access key.
+    unread = true
+    const unknown = await refusal(token, 40_000n)
+    unread = false
+    // Viem estimates the transaction that the node cannot fill, so the estimate refuses the deposit.
+    estimates = true
+    const estimated = await refusal(token, 40_000n)
+    estimates = false
+    // Another transaction registers the access key between the two reads.
+    registering = new Promise((resolve) => {
+      register = () => {
+        register = undefined
+        registered = true
+        resolve()
+      }
+    })
+    const raced = await refusal(token, 40_000n)
+    registered = false
     // The chain holds no limit of a token that the access key's limits do not name.
     const unnamed = await refusal('0x20c000000000000000000000f37de3740adec032')
     // An earlier run registered the access key, and spent its limit down to 0.02.
@@ -1372,6 +1410,22 @@ describe('mpp', () => {
     const aborted = await refusal(token, undefined, controller.signal)
 
     expect(aborted.message).toMatchInlineSnapshot(`"The user left the page."`)
+    expect(unknown.name).toMatchInlineSnapshot(`"TransactionExecutionError"`)
+    expect({
+      estimated: [estimated.name, estimated.limit],
+      raced: [raced.name, raced.limit],
+    }).toMatchInlineSnapshot(`
+      {
+        "estimated": [
+          "mpp.LimitError",
+          "0.04",
+        ],
+        "raced": [
+          "mpp.LimitError",
+          "0.02",
+        ],
+      }
+    `)
     expect({ spent, unheld, unnamed }).toMatchInlineSnapshot(`
       {
         "spent": {

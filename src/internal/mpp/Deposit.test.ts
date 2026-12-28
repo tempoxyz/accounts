@@ -72,18 +72,35 @@ describe('from', () => {
       `)
   })
 
-  test('returns undefined for a deposit behind a swap, another contract, malformed data, and a request without calls', () => {
+  test('returns the deposit into a custom escrow, also with a malformed address', () => {
+    expect(
+      [account, '0x1234'].map((to) =>
+        Deposit.from({ calls: [{ ...open, to }] }),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "amount": 50000n,
+          "token": "0x20C0000000000000000000000000000000000000",
+        },
+        {
+          "amount": 50000n,
+          "token": "0x20C0000000000000000000000000000000000000",
+        },
+      ]
+    `)
+  })
+
+  test('returns undefined for a deposit behind a swap, malformed data, and a request without calls', () => {
     expect(
       [
         { calls: [{ data: '0x', to: pathUsd }, open] },
-        { calls: [{ ...open, to: pathUsd }] },
         { calls: [{ ...open, data: '0x12345678' }] },
         {},
         undefined,
       ].map(Deposit.from),
     ).toMatchInlineSnapshot(`
       [
-        undefined,
         undefined,
         undefined,
         undefined,

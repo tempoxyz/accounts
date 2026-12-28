@@ -3910,11 +3910,24 @@ function create(options: {
     )
     // The chain reads 0 for an access key that it does not hold, which registers with its signed
     // limits. A charge above a signed limit rejects before its fill, so only a deposit reads this.
-    const unheld =
-      options.intent === 'session' &&
-      metadata &&
-      !Address.isEqual(metadata.address, keyed.accessKeyAddress)
-    const remaining = unheld ? BigInt(signed?.limit ?? 0) : read.remaining
+    const remaining = await (async () => {
+      if (options.intent !== 'session' || read.remaining > 0n)
+        return read.remaining
+      // Without the access key, a limit of 0 can be a spent one or the one of an unheld access key.
+      if (!metadata) return undefined
+      if (!Address.isEqual(metadata.address, keyed.accessKeyAddress))
+        return BigInt(signed?.limit ?? 0)
+      // The access key can register between the two reads. The chain holds it by now, so another read
+      // returns what is left of its limit.
+      if (!signed) return 0n
+      return await Actions.accessKey
+        .getRemainingLimit(client, { ...parameters, token: charge.token })
+        .then(
+          (value) => value.remaining,
+          () => undefined,
+        )
+    })()
+    if (remaining === undefined) return undefined
     // A limit that covers the charge refused another spend, such as network fees in the token.
     if (remaining >= charge.amount) return undefined
     const limited = new LimitError({
@@ -3931,7 +3944,7 @@ function create(options: {
       signed &&
       metadata &&
       Address.isEqual(metadata.address, keyed.accessKeyAddress) &&
-      read.remaining < BigInt(signed.limit)
+      remaining < BigInt(signed.limit)
     )
       Object.defineProperty(limited, limitSpent, {
         value: keyed.accessKeyAddress,
