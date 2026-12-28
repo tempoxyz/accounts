@@ -1,9 +1,11 @@
 /**
  * Runs the `email` plugin without Tempo ID: what `email.sendCode` and `email.signIn` throw for a
  * request without a response, in a browser and on a backend, and for a success response that ends
- * before its body.
+ * before its body, or whose body holds no result.
  * @module
  */
+import * as Esbuild from 'esbuild'
+import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -31,8 +33,12 @@ describe('email', () => {
   }
 
   // An instance with a session, whose Tempo ID accepts the code, then closes the connection before
-  // the body it announced. Other requests receive an empty JSON object.
-  async function dropped(headers: Record<string, string>) {
+  // the body it announced. With `body`, it answers with that JSON text instead. Other requests receive
+  // an empty JSON object.
+  async function dropped(
+    headers: Record<string, string>,
+    options: { body?: string | undefined } = {},
+  ) {
     const requests: string[] = []
     const server = Http.createServer((request, response) => {
       requests.push(`${request.method} ${request.url}`)
@@ -41,6 +47,13 @@ describe('email', () => {
         if (request.url !== '/v1/auth/code/verify') {
           response.writeHead(200, { 'content-type': 'application/json' })
           return response.end('{}')
+        }
+        if (options.body !== undefined) {
+          response.writeHead(200, {
+            ...headers,
+            'content-type': 'application/json',
+          })
+          return response.end(options.body)
         }
         response.writeHead(200, {
           ...headers,
@@ -218,6 +231,109 @@ describe('email', () => {
           },
           "signedIn": false,
           "status": 0,
+        }
+      `)
+    } finally {
+      await close()
+    }
+  })
+
+  test('signIn throws RequestError with the status of the response, without signedIn, and keeps the session, when the success response without Tempo-Id-Signed-In holds no result', async () => {
+    for (const body of [
+      '{}',
+      'null',
+      '{"next":{"type":"page"}}',
+      '{"result":{"type":"authorization"}}',
+    ]) {
+      const { accounts, close, requests } = await dropped({}, { body })
+
+      try {
+        const error = await accounts.email
+          .signIn({ code: '123456', email: 'user@example.com' })
+          .catch((error: unknown) => error)
+
+        expect(error).toMatchInlineSnapshot(
+          `[Accounts.RequestError: Invalid response: the sign-in response holds no result or no user. Check the instance's \`url\`, then sign in again.]`,
+        )
+        expect({
+          requests,
+          session: (await accounts.session.get())?.user,
+          signedIn: (error as Accounts.RequestError).signedIn,
+          status: (error as Accounts.RequestError).status,
+        }).toMatchInlineSnapshot(`
+          {
+            "requests": [
+              "POST /v1/auth/code/verify",
+            ],
+            "session": {
+              "email": "user@example.com",
+              "id": "user_1",
+            },
+            "signedIn": false,
+            "status": 200,
+          }
+        `)
+      } finally {
+        await close()
+      }
+    }
+  })
+
+  test('signIn revokes the refresh token of a success response that holds tokens without their user', async () => {
+    const { accounts, close, requests } = await dropped(
+      {},
+      {
+        body: JSON.stringify({
+          result: {
+            authorization: {
+              tokens: { access_token: 'access', refresh_token: 'refresh' },
+              type: 'tokens',
+            },
+            type: 'authorization',
+          },
+        }),
+      },
+    )
+
+    try {
+      const error = await accounts.email
+        .signIn({ code: '123456', email: 'user@example.com' })
+        .catch((error: unknown) => error)
+
+      expect((error as Error).name).toMatchInlineSnapshot(
+        `"Accounts.RequestError"`,
+      )
+      expect(requests.slice(0, 2)).toMatchInlineSnapshot(`
+        [
+          "POST /v1/auth/code/verify",
+          "POST /oauth2/revoke",
+        ]
+      `)
+    } finally {
+      await close()
+    }
+  })
+
+  test('signIn marks the error signedIn, and ends the session, when the success response with Tempo-Id-Signed-In holds no result', async () => {
+    const { accounts, close } = await dropped(
+      { 'tempo-id-signed-in': 'true' },
+      { body: '{}' },
+    )
+
+    try {
+      const error = await accounts.email
+        .signIn({ code: '123456', email: 'user@example.com' })
+        .catch((error: unknown) => error)
+
+      expect({
+        session: await accounts.session.get(),
+        signedIn: (error as Accounts.RequestError).signedIn,
+        status: (error as Accounts.RequestError).status,
+      }).toMatchInlineSnapshot(`
+        {
+          "session": undefined,
+          "signedIn": true,
+          "status": 200,
         }
       `)
     } finally {
@@ -1060,6 +1176,68 @@ describe('email', () => {
       await new Promise((resolve) => server.close(resolve))
     }
   })
+
+  test('signIn in a tab that sent a code before another tab met the refusal of the chain sends no chain, on a store without connect', async () => {
+    // The two instances stand for two tabs on the default store, which has no `connect`. A browser
+    // worker has `WorkerGlobalScope` and the `location` of its script, so the instances run as on a
+    // page.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import { email } from './plugins/email.ts'",
+          "import * as Store from './Store.ts'",
+          'globalThis.WorkerGlobalScope = class {}',
+          "globalThis.location = new URL('https://app.example/worker.js')",
+          'const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url")',
+          "const user = { email: 'user@example.com', sub: 'user_1' }",
+          'const verifies = []',
+          '// Tempo ID refuses the chain as unlisted, and signs in without it.',
+          'const fetch = async (input, init) => {',
+          '  const request = new Request(input, init)',
+          "  if (new URL(request.url).pathname !== '/v1/auth/code/verify') return Response.json({})",
+          '  const { account } = await request.json()',
+          "  verifies.push(account ? 'chain' : 'no chain')",
+          "  if (account) return Response.json({ error: 'invalid_request', field: 'account.chain', reason: 'invalid_field' }, { status: 400 })",
+          "  const claims = { ...user, aud: 'tempo-example-web', exp: Math.floor(Date.now() / 1000) + 600, iss: 'http://127.0.0.1:9' }",
+          "  const id_token = ['e30', encode(claims), 'c2ln'].join('.')",
+          '  const tokens = { access_token: crypto.randomUUID(), expires_in: 3600, id_token, refresh_token: crypto.randomUUID() }',
+          "  return Response.json({ result: { authorization: { tokens, type: 'tokens' }, type: 'authorization' }, user: { id: user.sub } })",
+          '}',
+          'const { getItem, removeItem, setItem } = Store.memory()',
+          'const store = Store.from({ getItem, removeItem, setItem })',
+          "const create = () => Accounts.create({ accessKey: false, chain: 1337, clientId: 'tempo-example-web', fetch, plugins: [email()], store, url: 'http://127.0.0.1:9' })",
+          'const [first, second] = [create(), create()]',
+          'await Promise.all([first, second].map((accounts) => accounts.email.sendCode({ email: user.email })))',
+          "await first.email.signIn({ code: '123456', email: user.email })",
+          "await second.email.signIn({ code: '123456', email: user.email })",
+          'console.log(JSON.stringify(verifies))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: Path.resolve(import.meta.dirname, '..'),
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      [
+        "chain",
+        "no chain",
+        "no chain",
+      ]
+    `)
+  }, 20_000)
 
   test('sendCode sends its request from the chunks that a page loads with the plugin, so the code request waits for no chunk of the sign-in', async () => {
     // A page's bundler splits each dynamic import into chunks, which the browser fetches at the
