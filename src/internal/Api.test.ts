@@ -492,12 +492,15 @@ describe('json', () => {
     ]
 
     const errors = await Promise.all(
-      bodies.map(
-        (body) =>
-          Api.json(Response.json(body, { status: 400 })).catch(
-            (error: unknown) => error,
-          ) as Promise<RequestError>,
-      ),
+      bodies.map((body) => {
+        const auth = Accounts.from({
+          clientId: 'client_1',
+          fetch: () => Promise.resolve(Response.json(body, { status: 400 })),
+        })
+        return Api.refresh(auth, { refreshToken: 'refresh-token' }).catch(
+          (error: unknown) => error,
+        ) as Promise<RequestError>
+      }),
     )
 
     expect(

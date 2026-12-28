@@ -96,6 +96,7 @@ export type Headless = {
  */
 export async function json<value = unknown>(
   response: Response,
+  options: { tokenEndpoint?: boolean | undefined } = {},
 ): Promise<value> {
   // A request to the issuer sets `redirect: 'manual'`, so a redirect ends it here. React
   // Native's `fetch` ignores the option and follows the redirect, so this check never runs there.
@@ -135,7 +136,8 @@ export async function json<value = unknown>(
       return undefined
     }
   })()
-  if (!response.ok) throw error(body ?? {}, { status: response.status })
+  if (!response.ok)
+    throw error(body ?? {}, { ...options, status: response.status })
   if (body === undefined)
     throw new RequestError({
       code: 'server_error',
@@ -212,17 +214,22 @@ export type ErrorBody = {
  * in front of Tempo ID can answer with an object in `error`, such as `{ code, message }`. That is no
  * OAuth error code, so the refusal has `server_error`, and its message names the status.
  *
- * For an organization refusal with `invalid_grant` and no `reason`, the error takes the `reason`
- * from the description.
+ * Only the token endpoint infers an organization refusal from the description. Passkey
+ * registration relies on the absence of a reason to keep a credential after an uncertain failure.
  */
-export function error(body: Partial<ErrorBody>, options: { status: number }) {
+export function error(
+  body: Partial<ErrorBody>,
+  options: { status: number; tokenEndpoint?: boolean | undefined },
+) {
   const code = typeof body.error === 'string' ? body.error : undefined
   const description =
     typeof body.error_description === 'string'
       ? body.error_description
       : undefined
   const refusal =
-    code === 'invalid_grant' && body.reason === undefined
+    options.tokenEndpoint &&
+    code === 'invalid_grant' &&
+    body.reason === undefined
       ? Callback.organizationRefusal(description)
       : undefined
 
@@ -1473,6 +1480,7 @@ export async function token(
       // another origin.
       redirect: 'manual',
     }),
+    { tokenEndpoint: true },
   )
   // A success response that is no object holds no tokens. Its read would throw a `TypeError`, which
   // a caller reports as a fault before the request. The refusal quotes none of the response.
@@ -1588,6 +1596,7 @@ export async function refresh(
           status: 0,
         })
       }),
+      { tokenEndpoint: true },
     )
     return tokens(response, { sentAt: dispatchedAt })
   } finally {
