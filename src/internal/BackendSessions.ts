@@ -165,8 +165,8 @@ export function operations() {
  * replicas that share `store` need session affinity, so each session reaches one process, since
  * `end` orders itself only against the refreshes of its own instance. If `store` has `lock`, as
  * `Store.file`, `Store.memory`, and `Store.redis` do, the instances on `store` refresh a session one
- * at a time, so they send one refresh. With `shared`, a waiting instance returns the refreshed
- * session without the lock. Writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
+ * at a time, so they send one refresh. With `shared`, a waiting instance on a non-private store
+ * returns the refreshed session without the lock. Writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
  * lands only over the index it read, so no session drops out either. A refresh then writes its
  * tokens only over the session it read, so an `end` of another process keeps the session ended.
  * Without either, instances that share `store` can lose a `link` that runs at the same time as another write to the same index, so
@@ -383,7 +383,8 @@ export function create(
           }),
         },
       }),
-      { clock: Clock.unref, input: { shared } },
+      // Private stores such as Store.file can decode the entire file for each read. Wait for the lock instead.
+      { clock: Clock.unref, input: { shared: shared && !store.private } },
     ).start()
     try {
       // The call returns once the store's wait settles. An attempt in flight at the abort can still
@@ -630,7 +631,8 @@ export function create(
       if (!sent) await Api.revoke(auth, { refreshToken }).catch(() => undefined)
       return undefined
     }
-    if (fresh(stored) && stored.accessToken !== refused) return stored
+    const rejected = stored.accessToken === refused && !stored.renewed
+    if (fresh(stored) && !rejected) return stored
     const { refreshToken } = stored
     // Without a refresh token, the session lasts until its access token expires.
     if (!refreshToken && stored.expiresAt > Date.now()) return stored
@@ -728,7 +730,7 @@ export function create(
       ...rest,
       owner,
       user: Api.refreshed(base.user, tokens),
-      ...(refused === undefined ? {} : { renewed: true }),
+      ...(rejected ? { renewed: true } : {}),
     })
     unknown.delete(refreshToken)
     return next
@@ -767,12 +769,12 @@ export function create(
 
     // The map entry is set before the refresh's first await, so every later read shares it, and a
     // save or a callback that starts later waits for it.
+    // The first read can lag the replica that holds the refused token. Check each later read too.
     const refreshing =
       refreshes.get(id) ??
-      (renewable(stored)
-        ? exclusive(id, refused ? options.refused : undefined)
-        : expire(id)
-      ).finally(() => refreshes.delete(id))
+      (renewable(stored) ? exclusive(id, options.refused) : expire(id)).finally(
+        () => refreshes.delete(id),
+      )
     refreshes.set(id, refreshing)
     const next = await refreshing
     return next && view(next, id)
@@ -1446,8 +1448,8 @@ export declare namespace create {
     /**
      * Returns the session, after a refresh if its access token expires within 30 seconds. A SIWE
      * session returns until its expiry, without a refresh. Instances on a store with `lock` refresh
-     * one at a time through it, so they send one refresh. With `shared`, a call that waits for the
-     * lock returns the session once another instance refreshed it, without a hold of its own. With
+     * one at a time through it, so they send one refresh. With `shared` on a non-private store, a
+     * waiter returns the session once another instance refreshed it, without a hold of its own. With
      * `shared`, a refresh that Tempo ID refuses with `invalid_grant` goes once more after one second,
      * since another process can refresh the same token at once. A session whose access key
      * expired ends without a refresh, and returns `undefined`. If `clientAssertion`

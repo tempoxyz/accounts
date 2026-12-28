@@ -5,8 +5,11 @@
  */
 import { PGlite } from '@electric-sql/pglite'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
+import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Os from 'node:os'
+import * as Path from 'node:path'
 import * as Consumers from 'node:stream/consumers'
 import { Base64 } from 'ox'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
@@ -1339,6 +1342,90 @@ describe('BackendSessions.create', () => {
       }
     `)
   }, 30_000)
+
+  test('reads the session file only once before the refresh lock opens', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const store = Store.file(Path.join(directory, 'sessions.json'))
+    const { id } = await expired(replica(store))
+    let reads = 0
+    const waiting = Promise.withResolvers<void>()
+    const waiter = replica({
+      ...store,
+      getItem(key) {
+        reads++
+        return store.getItem(key)
+      },
+      lock(name, fn, options) {
+        waiting.resolve()
+        return store.lock!(name, fn, options)
+      },
+    })
+    const key = `tempo-id:session:${id}`
+    let reading: Promise<unknown> | undefined
+
+    await store.lock!(`tempo-id:refresh:${id}`, async () => {
+      reading = waiter.get({ id })
+      await waiting.promise
+      const stored = (await store.getItem(key)) as Record<string, unknown>
+      await store.setItem(key, { ...stored, expiresAt: Date.now() + 3_600_000 })
+      // A waiter that polls the file would finish before the release.
+      await expect
+        .poll(() => reads, { timeout: 300 })
+        .toBeGreaterThan(1)
+        .catch(() => undefined)
+      expect(reads).toMatchInlineSnapshot(`1`)
+    })
+    await reading
+    expect(reads).toMatchInlineSnapshot(`2`)
+  })
+
+  test('rejects a refused token that replaces a stale first read during the lock wait', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    const store = Store.memory()
+    const sessions = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store,
+    })
+    const { id } = await expired(sessions)
+    const key = `tempo-id:session:${id}`
+    const waiter = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store: {
+        ...store,
+        async lock(name, fn, options) {
+          const stored = (await store.getItem(key)) as Record<string, unknown>
+          await store.setItem(key, {
+            ...stored,
+            accessToken: 'refused',
+            expiresAt: Date.now() + 3_600_000,
+          })
+          return store.lock!(name, fn, options)
+        },
+      },
+    })
+    let reading: Promise<unknown> | undefined
+    const events: string[] = []
+
+    await store.lock!(`tempo-id:refresh:${id}`, async () => {
+      reading = waiter.get({ id, refused: 'refused' }).then((session) => {
+        if (session?.method === 'tempo-id') events.push(session.accessToken)
+      })
+      await expect
+        .poll(() => events.length, { timeout: 300 })
+        .toBeGreaterThan(0)
+        .catch(() => undefined)
+      events.push('release')
+    })
+    await reading
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "release",
+        "access-token-2",
+      ]
+    `)
+  })
 
   test('waits for the lock while the store holds the access token that an API refused', async () => {
     const issuer = await rotating({ unanswered: [] })
