@@ -4730,15 +4730,9 @@ function fromSaved(
   }
   const accessKey = rest.accessKey ?? earlierAccessKey
   const accessKeys = rest.accessKeys ?? earlierAccessKeys
-  const deserialized = (() => {
-    if (!account) return undefined
-    // A store that shares records by reference can add an account after the module check.
-    if (!options.module)
-      throw new Error(
-        'The saved session changed during restore. Read the session again.',
-      )
-    return options.module.deserialize(account, { getFn: options.getFn })
-  })()
+  const deserialized = account
+    ? options.module?.deserialize(account, { getFn: options.getFn })
+    : undefined
   return Session.from({
     ...(rest as Omit<Session.Any, 'account'>),
     ...(accessKey ? { accessKey } : {}),
@@ -4951,7 +4945,7 @@ function queue(store: Store, options: queue.Options = {}) {
     },
     /** Reads the stored session. A custom store may return `null` for a missing item. */
     async getItem(name: string) {
-      const value = (await store.getItem(name)) as Saved | null | undefined
+      const value = await storage.read(name)
       return storage.decode(value, await storage.load(value))
     },
     /**
@@ -4965,9 +4959,18 @@ function queue(store: Store, options: queue.Options = {}) {
         () => import('./TempoAccount.js'),
       )
     },
-    /** Reads the saved value, without a decode. */
+    /**
+     * Snapshot the grant and session fields before the module check. A store can share the record
+     * by reference, so a later change must not alter the account or tokens that `decode` reads.
+     */
     async read(name: string) {
-      return (await store.getItem(name)) as Saved | null | undefined
+      const value = (await store.getItem(name)) as Saved | null | undefined
+      if (value == null) return value
+      const { grantId, session } = value.state ?? {}
+      return {
+        state: { grantId, session: session && { ...session } },
+        version: value.version,
+      }
     },
   }
 
