@@ -910,6 +910,10 @@ export function load(options: load.Options): load.ReturnType {
   let report:
     | { phase: 'awaited'; timer: ReturnType<typeof setTimeout> }
     | { phase: 'none' | 'reported' } = { phase: 'none' }
+  // The focus of the frame's current document: `due` until its page takes input. `showModal` focuses
+  // the frame before Tempo ID's page loads, and Chromium does not move that focus to the page. Keys
+  // then reach another frame of Tempo ID, such as the hidden sign-in's.
+  let focus: 'due' | 'settled' = 'settled'
   // The cover of `covered` or `deferred`. The page reports that it listens for the lift with
   // `tempo-id:embed.covered`: `held` before that report, `listening` after it, and `free` once
   // `uncover` lifts the cover. The lift goes to the page only once the page listens.
@@ -971,7 +975,10 @@ export function load(options: load.Options): load.ReturnType {
         report = { phase: 'none' }
       } else report = { phase: 'reported' }
       // A covered page draws its own skeleton once it renders, and reports it with `covered`.
-      if (data.covered !== true) skeleton.remove()
+      if (data.covered !== true) {
+        skeleton.remove()
+        focus = 'due'
+      }
     } else if (data?.type === 'tempo-id:embed.covered') {
       skeleton.remove()
       if (cover === 'free') uncover()
@@ -982,6 +989,13 @@ export function load(options: load.Options): load.ReturnType {
     ) {
       element.style.height = `${Math.max(0, Math.ceil(data.height))}px`
       limit(element, { origin })
+      // The first height of a document shows that the page takes input. The frame is still the active
+      // element, so only a blur before the focus moves the focus to the page.
+      if (focus === 'due' && document.activeElement === element) {
+        element.blur()
+        element.focus()
+      }
+      focus = 'settled'
     } else if (
       data?.type === 'tempo-id:embed.callback' &&
       typeof data.url === 'string'

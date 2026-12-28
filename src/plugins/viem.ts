@@ -338,7 +338,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
     {
       accessToken: () => Promise<string>
       fetch: (
-        parameters: Actions_accounts.fetch.Parameters,
+        parameters: Actions_accounts.fetch.Parameters &
+          Pick<Actions_accounts.fetch.Options, 'onSend'>,
       ) => Promise<Response>
     }
   >()
@@ -1550,13 +1551,24 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const session = sessions.get(config)
         if (!session) return send()
         // `session.fetch` reads the access token once. A failure of that read, such as a sign-out or
-        // a failed refresh, sends the request without a token. Only the request's own failure, a
-        // `TypeError` of `fetch` or an abort, rejects.
-        return session.fetch({ init, url }).catch((error: unknown) => {
-          if (error instanceof TypeError) throw error
-          if (error instanceof Error && error.name === 'AbortError') throw error
-          return send()
-        })
+        // a failed refresh, sends the request without a token. A failure of the request itself
+        // rejects. Its error has no common class: Expo's `fetch` rejects offline with an `Error`,
+        // and a browser's with a `TypeError`.
+        let sent = false
+        return session
+          .fetch({
+            init,
+            onSend: () => {
+              sent = true
+            },
+            url,
+          })
+          .catch((error: unknown) => {
+            if (sent || error instanceof TypeError) throw error
+            if (error instanceof Error && error.name === 'AbortError')
+              throw error
+            return send()
+          })
       }
 
       /**
@@ -3191,6 +3203,18 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           )
             throw error
           if (replaced()) return await again()
+          // Another process on the store, such as a second run of a CLI, signs in and signs out without
+          // a message to this one, so the store can hold a new access key whose limit holds the
+          // spend. The read precedes the screen, so the user approves no second access key. A failed
+          // read keeps the instance's session.
+          if (!DefaultStore.messaged(config.store)) {
+            await Signal.abortable(
+              context.session.reload({ hooks: true }).catch(() => undefined),
+              { signal },
+            )
+            if (!context.session.get()) throw new SignedOutError()
+            if (replaced()) return await again()
+          }
         }
         // Outside a page, a deposit signs in, so it sends only from the user and account that
         // failed, as a limit does. Its funding hint is the balance that the transaction needs, so a
@@ -3480,7 +3504,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /** Returns a new client with `overrides`. */
-      function create(overrides: viem.Overrides = {}): viem.Client {
+      function create(
+        overrides: viem.Overrides = {},
+        options: { payer?: Transport } = {},
+      ): viem.Client {
         const {
           chainId = config.chainId,
           retry: retryOverride,
@@ -3515,7 +3542,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const reads = (() => {
           // A fixed session's client sends no token of the instance's session to the relay route.
           const value = watch(
-            transport ?? own.transport(chainId, { token: !session }),
+            transport ??
+              options.payer ??
+              own.transport(chainId, { token: !session }),
             chainId,
           )
           // The clock shows an expired access key, so its transaction never reaches the node, which
@@ -3841,11 +3870,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         return client
       }
 
-      // The clients that send a payment of `pay` with the session's access key, one for each chain.
-      // On a page, a low balance shows the deposit page, and the access key sends again. The payment
-      // page takes each other refusal, so no other screen of a retry shows. Outside a page, no
-      // payment page exists, so with the `device` plugin a spent limit retries through its grant.
-      const payers = new Map<number, viem.Client>()
+      // A ranked fallback starts a poller at each construction. Share the underlying transport per
+      // chain, but keep each payment's retry bookkeeping on its own client.
+      const payers = new Map<number, ReturnType<Transport>>()
+      // The retry of a payment of `pay` with the session's access key. On a page, a low balance shows
+      // the deposit page, and the access key sends again. The payment page takes each other refusal,
+      // so no other screen of a retry shows. Outside a page, no payment page exists, so with the
+      // `device` plugin a spent limit retries through its grant.
       const payerRetry = page
         ? { accessKey: false, limit: false }
         : { balance: false }
@@ -3896,21 +3927,27 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (signal?.aborted) throw Signal.aborted(signal)
         // The session that the transfer starts with, whose user and account send it.
         const started = context.session.get()
-        // A fixed session's client signs for one request, and a signal ends the deposit page of one
-        // payment, so no cache keeps either client. A transfer that sends again after a retry
-        // retries no more, so a refusal holds no grant of its own.
+        // A client retries a refusal only while the node took no transaction of the client since the
+        // send. So each payment sends through a client of its own, and the transaction of a
+        // concurrent payment stops no retry. A transfer that sends again after a retry retries no
+        // more, so a refusal holds no grant of its own.
         const client = (() => {
           if (session) return create({ chainId, session })
-          if (again) return create({ chainId, retry: false })
-          if (signal && payerRetry)
-            return create({ chainId, retry: { ...payerRetry, signal } })
-          let cached = payers.get(chainId)
-          if (!cached)
-            payers.set(
+          const payer: Transport = (parameters) => {
+            const cached = payers.get(chainId)
+            if (cached) return cached
+            const instance = own.transport(chainId)(parameters)
+            payers.set(chainId, instance)
+            return instance
+          }
+          if (again) return create({ chainId, retry: false }, { payer })
+          return create(
+            {
               chainId,
-              (cached = create({ chainId, retry: payerRetry })),
-            )
-          return cached
+              retry: signal ? { ...payerRetry, signal } : payerRetry,
+            },
+            { payer },
+          )
         })()
 
         try {
@@ -4272,7 +4309,7 @@ export declare namespace viem {
      * refusal of a call also rejects with its error if the node took a transaction of another
      * call of the same client since the call started. A refusal first waits for each transaction
      * that the client sent, and that has no answer yet. A transaction of another client changes
-     * nothing, such as one of another chain, or an `mpp` payment.
+     * nothing, such as one of another chain, a payment of `accounts.pay`, or an `mpp` payment.
      *
      * A retry covers only the actions that send a transaction from the client's account. Actions
      * that send nothing reject as they are, such as `estimateGas`, `fillTransaction`,
@@ -4408,6 +4445,12 @@ export declare namespace viem {
          * again from the new access key. Tempo ID can refuse that limit, such as with
          * `limit_exceeds_maximum`. A call's own amount above the whole limit, such as that of a
          * mint, can be no spend of the limit, so the call rejects with its error, without a screen.
+         *
+         * Another process on the store, such as a second run of a CLI on `Store.file`, sends no
+         * message of its sign-in. The retry thus reads the store before the screen. If the store
+         * holds a new access key of the same user and account whose limit holds the amount, the
+         * transaction sends again with no screen. If the store holds no session, the transaction
+         * rejects with `Accounts.SignedOutError`.
          *
          * For a refusal of the fee payment, or without an amount and token, the retry reads the
          * chain in one round. A transaction that the access key spent none of its limits for then

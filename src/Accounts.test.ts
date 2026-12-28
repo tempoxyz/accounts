@@ -11838,6 +11838,12 @@ describe('session.get', () => {
     }
     const authorized: string[] = []
 
+    // The end of a logout whose start came before the instances existed ends no later logout.
+    const post = store.connect!(
+      `tempo-id:session:["${url}","client_test",42431]`,
+      () => {},
+    )
+    post({ at: 1, id: 'earlier', logout: true, signOut: false })
     const signedOut = instances.own.signOut({ everywhere: true })
     await requested
     // A signed-out screen that mounts now reads the session again, as `useSession` does.
@@ -12524,6 +12530,161 @@ describe('session.get', () => {
         "changes": [],
         "session": undefined,
         "status": "signedOut",
+      }
+    `)
+  })
+
+  test('empties a saved session whose access key expired once for overlapping calls, under one hold of the store lock', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const memory = Store.memory()
+    const calls: string[] = []
+    // A store that other processes share, such as `Store.redis`, whose lock takes round trips.
+    const store = Store.from({
+      async getItem(key) {
+        calls.push(`getItem ${key.slice(name.length) || 'session'}`)
+        return memory.getItem(key)
+      },
+      lock(key, fn) {
+        calls.push(`lock ${key.slice(name.length)}`)
+        return memory.lock!(key, fn)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem(key, value) {
+        calls.push(`setItem ${key.slice(name.length) || 'session'}`)
+        return memory.setItem(key, value)
+      },
+    })
+    // The access key expired a minute ago, as when a server restarts after its expiry. The session
+    // holds no refresh token, so no revocation runs beside the reads.
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const sessions = await Promise.all(
+      Array.from({ length: 4 }, () => accounts.session.get()),
+    )
+
+    expect(sessions).toMatchInlineSnapshot(`
+      [
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ]
+    `)
+    expect(calls).toMatchInlineSnapshot(`
+      [
+        "getItem :chain",
+        "getItem session",
+        "lock :store",
+        "getItem session",
+        "setItem session",
+      ]
+    `)
+  })
+
+  test('empties a saved session whose access key expired for the other overlapping calls after the read of the first one fails', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const memory = Store.memory()
+    let holds = 0
+    // The first read under the lock fails, such as on a lost connection.
+    const store = Store.from({
+      async getItem(key) {
+        if (key === name && holds === 1) throw new Error('Connection lost.')
+        return memory.getItem(key)
+      },
+      lock(key, fn) {
+        holds++
+        return memory.lock!(key, fn)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    // The access key expired a minute ago, as when a server restarts after its expiry. The session
+    // holds no refresh token, so no revocation runs beside the reads.
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 3 }, () => accounts.session.get()),
+    )
+
+    expect({ holds, results }).toMatchInlineSnapshot(`
+      {
+        "holds": 2,
+        "results": [
+          {
+            "reason": [Error: Connection lost.],
+            "status": "rejected",
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
       }
     `)
   })
@@ -13646,6 +13807,77 @@ describe('session.refresh', () => {
         }
       `)
   }, 40_000)
+
+  test('reads the session and the rotations once, in one round, before the request of a new instance', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const memory = Store.memory()
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // Each read settles in a later task, as in a database, so the reads that start together share a
+    // round.
+    const rounds: string[][] = []
+    let open = 0
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch() {
+        rounds.push(['POST /oauth2/token'])
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      },
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          if (open === 0) rounds.push([])
+          rounds.at(-1)!.push(key.replace(name, 'session'))
+          open += 1
+          await new Promise((resolve) => setImmediate(resolve))
+          open -= 1
+          return await memory.getItem(key)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const session = await accounts.session.refresh()
+
+    expect({
+      refreshToken: session?.refreshToken,
+      rounds: rounds
+        .slice(0, rounds.findIndex(([call]) => call?.startsWith('POST')) + 1)
+        .map((calls) => calls.toSorted()),
+    }).toMatchInlineSnapshot(`
+      {
+        "refreshToken": "refresh-token-1",
+        "rounds": [
+          [
+            "session",
+            "session:chain",
+            "session:rotated",
+          ],
+          [
+            "POST /oauth2/token",
+          ],
+        ],
+      }
+    `)
+  })
 
   test('sends no retry whose slow client assertion ends past the replay window of the first fetch', async () => {
     const store = Store.memory()
