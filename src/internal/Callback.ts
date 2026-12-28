@@ -408,6 +408,18 @@ export declare namespace parameter {
   }
 }
 
+/** Compares the entire page URL with the absolute redirect URI, including its query and fragment. */
+export function samePage(href: string, options: samePage.Options) {
+  return new URL(options.redirectUri).href === href
+}
+
+export declare namespace samePage {
+  type Options = {
+    /** The registered redirect URI, independent of the departing page. */
+    redirectUri: string
+  }
+}
+
 /**
  * Returns the callback URL `value` as a `URL`. Throws a `RequestError` for a value that is not a valid
  * absolute URL, such as a request's path, and quotes none of it, since its `code` redeems the sign-in.
