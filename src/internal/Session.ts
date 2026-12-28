@@ -4772,19 +4772,16 @@ async function toSaved(
 function lapsedRecord(record: Saved | null | undefined) {
   const saved = record?.state?.session
   if (!saved) return false
-  const { account: _, ...session } = saved
+  const { account: _, ...session } = renamed(saved)
   return Session.expired(session as Session.Any)
 }
 
-/** Returns the session from the form that the store keeps. */
-async function fromSaved(
-  saved: Saved['state']['session'],
-  options: TempoAccount.deserialize.Options = {},
-): Promise<Session.Any | undefined> {
-  if (!saved) return undefined
-  // A session that an earlier release saved names `accessKey` as `key`, and `accessKeys` as `keys`.
+/**
+ * Returns `saved` with the names of this release. A session that an earlier release saved names
+ * `accessKey` as `key`, and `accessKeys` as `keys`.
+ */
+function renamed(saved: NonNullable<Saved['state']['session']>) {
   const {
-    account,
     key: earlierAccessKey,
     keys: earlierAccessKeys,
     ...rest
@@ -4794,6 +4791,20 @@ async function fromSaved(
   }
   const accessKey = rest.accessKey ?? earlierAccessKey
   const accessKeys = rest.accessKeys ?? earlierAccessKeys
+  return {
+    ...rest,
+    ...(accessKey ? { accessKey } : {}),
+    ...(accessKeys ? { accessKeys } : {}),
+  }
+}
+
+/** Returns the session from the form that the store keeps. */
+async function fromSaved(
+  saved: Saved['state']['session'],
+  options: TempoAccount.deserialize.Options = {},
+): Promise<Session.Any | undefined> {
+  if (!saved) return undefined
+  const { account, ...rest } = renamed(saved)
   const deserialized = account
     ? (await import('./TempoAccount.js')).deserialize(account, {
         getFn: options.getFn,
@@ -4801,8 +4812,6 @@ async function fromSaved(
     : undefined
   return Session.from({
     ...(rest as Omit<Session.Any, 'account'>),
-    ...(accessKey ? { accessKey } : {}),
-    ...(accessKeys ? { accessKeys } : {}),
     ...(deserialized ? { account: deserialized } : {}),
   } as Session.Any)
 }
