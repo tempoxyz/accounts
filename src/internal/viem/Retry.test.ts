@@ -1085,15 +1085,15 @@ describe('exhausts', () => {
     return { data, to: contract }
   }
 
-  const limit = { limit: '0xf4240', token: pathUsd } as const
-  const other = { limit: '0xf4240', token: otherToken } as const
-  const filled = { feeToken: null, gas: '0x5208', maxFeePerGas: '0x1' } as const
+  const limit = { limit: 1_000_000n, token: pathUsd } as const
+  const other = { limit: 1_000_000n, token: otherToken } as const
+  const filled = { gas: 21_000n, maxFeePerGas: 1n } as const
 
   const rows: readonly {
     name: string
-    request: unknown
+    request: object
     reverts: boolean
-    transaction: Retry.exhausts.Options['transaction']
+    transaction: object | undefined
   }[] = [
     {
       name: 'a transfer of the whole limit',
@@ -1145,6 +1145,16 @@ describe('exhausts', () => {
       transaction: filled,
     },
     {
+      name: 'a request that already carries a fee payer signature',
+      request: {
+        calls: [transfer(1_000_000n)],
+        feePayerSignature: { r: '0x1', s: '0x1' },
+        keyAuthorization: { limits: [limit] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
       name: 'a fill that a fee payer signed',
       request: {
         calls: [transfer(1_000_000n)],
@@ -1188,7 +1198,7 @@ describe('exhausts', () => {
         keyAuthorization: { limits: [limit] },
       },
       reverts: false,
-      transaction: { ...filled, maxFeePerGas: '0x0' },
+      transaction: { ...filled, maxFeePerGas: 0n },
     },
     {
       name: 'a call that is no transfer',
@@ -1213,7 +1223,28 @@ describe('exhausts', () => {
   test.each(rows)('returns $reverts for $name', (row) => {
     const { request, reverts, transaction } = row
 
-    expect(Retry.exhausts(request, { transaction })).toBe(reverts)
+    const retry = Retry.create()
+    const error = retry.limit({ ...transaction, ...request })
+    expect(Boolean(error) === reverts).toMatchInlineSnapshot(`true`)
+  })
+
+  test('keeps the fee-paying transfer on a local refusal when the relay did not sign', () => {
+    const retry = Retry.create()
+    const error = retry.limit({
+      ...filled,
+      calls: [transfer(1_000_000n)],
+      keyAuthorization: { limits: [limit] },
+    })
+    expect(retry.classify(new Error('transfer', { cause: error })))
+      .toMatchInlineSnapshot(`
+      {
+        "kind": "limit",
+        "preflight": {
+          "amount": 1000000n,
+          "token": "0x20c0000000000000000000000000000000000000",
+        },
+      }
+    `)
   })
 })
 

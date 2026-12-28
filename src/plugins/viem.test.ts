@@ -3524,9 +3524,13 @@ describe('viem', () => {
      */
     async function send(options: {
       amount: bigint
+      chain?: typeof tempo
       feeToken?: `0x${string}` | undefined
+      filledChain?: `0x${string}`
       registered?: boolean | undefined
+      requested?: `0x${string}`
       sponsored?: boolean | undefined
+      zero?: boolean
     }) {
       const { amount, feeToken, registered, sponsored = false } = options
       const token = '0x20c0000000000000000000000000000000000000'
@@ -3549,7 +3553,15 @@ describe('viem', () => {
         clientId: 'https://app.example.com',
         plugins: [
           backend({ store: Store.memory() }),
-          viem({ transport: payTransport({ feeToken, sent, sponsored }) }),
+          viem({
+            chain: options.chain,
+            transport: payTransport({
+              feeToken,
+              filledChain: options.filledChain,
+              sent,
+              sponsored,
+            }),
+          }),
         ],
         url: 'http://127.0.0.1:9',
       })
@@ -3568,6 +3580,8 @@ describe('viem', () => {
       const outcome = await Actions.token
         .transferSync(client, {
           amount,
+          ...(options.requested && { feeToken: options.requested }),
+          ...(options.zero && { maxFeePerGas: 0n, maxPriorityFeePerGas: 0n }),
           to: '0x0000000000000000000000000000000000000001',
           token,
         })
@@ -3576,7 +3590,7 @@ describe('viem', () => {
           (error: BaseError) =>
             (
               error.walk((cause) =>
-                /Exceeded|Reverted/.test((cause as Error).name),
+                /ChainMismatch|Exceeded|Reverted/.test((cause as Error).name),
               ) ?? error
             ).name,
         )
@@ -3594,6 +3608,49 @@ describe('viem', () => {
           "sends": 0,
         }
       `)
+    })
+
+    test('uses the requested fee token instead of the unsigned fill token', async () => {
+      const result = await send({
+        amount: 1_000_000n,
+        feeToken: '0x20c0000000000000000000000000000000000001',
+        requested: '0x20c0000000000000000000000000000000000000',
+      })
+      expect(result.sends).toMatchInlineSnapshot(`0`)
+    })
+
+    test('keeps a zero fee cap despite positive fill defaults', async () => {
+      const result = await send({ amount: 1_000_000n, zero: true })
+      expect(result.sends).toMatchInlineSnapshot(`1`)
+    })
+
+    test('reports a chain mismatch before the spending limit', async () => {
+      const result = await send({ amount: 1_000_000n, filledChain: '0xa5bf' })
+      expect(result.outcome).toMatchInlineSnapshot(`"ChainMismatchError"`)
+      expect(result.sends).toMatchInlineSnapshot(`0`)
+    })
+
+    test('uses the fee token of the final chain hook', async () => {
+      const [prepare, phases] = tempo.prepareTransactionRequest
+      const result = await send({
+        amount: 1_000_000n,
+        chain: {
+          ...tempo,
+          prepareTransactionRequest: [
+            async (request, args) => {
+              const prepared = await prepare(request, args)
+              if (!prepared || args.phase !== 'afterFillParameters')
+                return prepared
+              return {
+                ...prepared,
+                feeToken: '0x20c0000000000000000000000000000000000001',
+              }
+            },
+            phases,
+          ],
+        },
+      })
+      expect(result.sends).toMatchInlineSnapshot(`1`)
     })
 
     test('sends an amount below the limit, whose fee the limit can hold', async () => {
@@ -6310,6 +6367,8 @@ function payTransport(options: {
   data?: string[] | undefined
   /** The fee token that the fill names. */
   feeToken?: string | undefined
+  /** The chain ID of the fill. Defaults to mainnet. */
+  filledChain?: `0x${string}` | undefined
   sent: string[]
   sponsored: boolean
 }) {
@@ -6331,7 +6390,7 @@ function payTransport(options: {
         raw: '0x',
         tx: {
           ...request,
-          chainId: '0x1079',
+          chainId: options.filledChain ?? '0x1079',
           ...(feeToken ? { feeToken } : {}),
           ...(sponsored
             ? {

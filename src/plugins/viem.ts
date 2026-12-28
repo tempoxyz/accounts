@@ -11,7 +11,6 @@ import {
   concat,
   custom,
   defineChain,
-  encodeErrorResult,
   formatUnits,
   http,
   type LocalAccount,
@@ -21,7 +20,6 @@ import {
 } from 'viem'
 import { getTransaction, getTransactionReceipt } from 'viem/actions'
 import {
-  Abis,
   type Account,
   Actions,
   createClient,
@@ -580,6 +578,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 )
                   throw args.error
                 return (await fn(request, args)) ?? reattach(request, args)
+              }
+              if (args.phase === 'afterFillParameters') {
+                // Viem checks the chain and applies the caller's overrides before the final hook.
+                const prepared = (await fn(request, args)) ?? request
+                const error = retry.limit(prepared)
+                if (error) throw error
+                return prepared
               }
               const { nonce, nonceKey, parameters } = request
               // The client's own account signs a transaction only with an access key on the chain.
@@ -1225,43 +1230,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // here could adopt a newer session that then sends. The call's rejection starts it.
                 throw refusal()
               return await instance.request(args, options)
-            },
-          } as ReturnType<Transport>
-        }
-      }
-
-      /**
-       * Returns `value`, whose fill refuses a transaction that would spend the whole limit of a new
-       * access key and its fee, as the node refuses a transfer above the limit. The node fills it,
-       * and the chain would revert it and keep the fee. The retry of `limit` then requests a higher
-       * limit before any send. The fill shows whether a fee payer signs, so the check sends nothing.
-       */
-      function limit(value: Transport): Transport {
-        return (parameters) => {
-          const instance = value(parameters)
-          return {
-            ...instance,
-            async request(args, options) {
-              const result = await instance.request(args, options)
-              if (args.method !== 'eth_fillTransaction') return result
-              const { tx: transaction } = (result ?? {}) as {
-                tx?: Retry.exhausts.Options['transaction']
-              }
-              const [request] = (args.params ?? []) as readonly unknown[]
-              if (!Retry.exhausts(request, { transaction })) return result
-              throw new RpcRequestError({
-                body: { method: args.method, params: args.params },
-                error: {
-                  code: 3,
-                  data: encodeErrorResult({
-                    abi: Abis.accountKeychain,
-                    errorName: 'SpendingLimitExceeded',
-                  }),
-                  message:
-                    'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
-                },
-                url: '',
-              })
             },
           } as ReturnType<Transport>
         }
@@ -2943,7 +2911,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // which failed.
         const before = options.state
         const current = accessKeyOn(before, { chainId })
-        const named = Retry.refused(error, { parameters })
+        // The final transaction pays this fee even if a relay declined sponsorship.
+        const preflight =
+          failure.kind === 'limit' ? failure.preflight : undefined
+        const named = preflight ?? Retry.refused(error, { parameters })
         // Only Viem's error tells a refusal of the fee payment from one of the spend, so a spend
         // that only the transaction request names raises a limit only above its whole limit, or
         // within a fee allowance of it when that token pays fees.
@@ -2951,13 +2922,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           named !== undefined && Retry.refused(error) === undefined
         // The amount that the new access key's limit of its token adds to the old limit.
         let raise: Retry.Spend | undefined
-        const feeToken = Retry.feeToken(parameters, {
-          fallback: options.feeToken,
-        })
-        const sponsored = Retry.sponsored(parameters, {
-          account: address,
-          relayed: options.relayed,
-        })
+        const feeToken =
+          preflight?.token ??
+          Retry.feeToken(parameters, {
+            fallback: options.feeToken,
+          })
+        const sponsored =
+          !preflight &&
+          Retry.sponsored(parameters, {
+            account: address,
+            relayed: options.relayed,
+          })
         // Whether `limits` hold a named spend within a fee allowance of its whole limit, which the
         // fee takes. The limit of a token that pays the transaction's fee pays the fee too: the
         // call's `feeToken`, its `chain.feeToken`, or the client's, else the account's fee token of
@@ -3578,7 +3553,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const reads = (() => {
           // A fixed session's client sends no token of the instance's session to the relay route.
           const value = watch(
-            limit(transport ?? own.transport(chainId, { token: !session })),
+            transport ?? own.transport(chainId, { token: !session }),
             chainId,
           )
           // The clock shows an expired access key, so its transaction never reaches the node, which
