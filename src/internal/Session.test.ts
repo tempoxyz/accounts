@@ -425,6 +425,41 @@ describe('machines.session', () => {
       expect(actor.getSnapshot().context.renewing).toBeUndefined()
     })
 
+    test('shows signedOut at a sign-out during authorizations, until an authorization starts after it', () => {
+      const actor = createActor(machines.session).start()
+      const seen: string[] = []
+      const read = () => seen.push(machines.status(actor.getSnapshot()).status)
+
+      actor.send({ type: 'load' })
+      actor.send({ renewing: expired, session: undefined, type: 'set' })
+      actor.send({ type: 'authorize.start' })
+      actor.send({ type: 'authorize.start' })
+      read()
+      actor.send({ type: 'signOut' })
+      read()
+      actor.send({ type: 'authorize.start' })
+      read()
+      actor.send({ overtaken: true, type: 'authorize.end' })
+      read()
+      actor.send({ type: 'authorize.end' })
+      read()
+      actor.send({ marked: true, type: 'signOut.remote' })
+      actor.send({ overtaken: true, type: 'authorize.end' })
+      read()
+
+      expect(seen).toMatchInlineSnapshot(`
+        [
+          "reauthorizing",
+          "signedOut",
+          "pending",
+          "pending",
+          "signedOut",
+          "signedOut",
+        ]
+      `)
+      expect(actor.getSnapshot().context.overtaken).toMatchInlineSnapshot(`0`)
+    })
+
     test('ends the renewal at a refusal outside an authorization, since the refused sign-in can be another user', () => {
       const actor = createActor(machines.session).start()
 
@@ -541,16 +576,16 @@ describe('machines.session', () => {
       `)
     })
 
-    test('holds pending after a sign-out during a renewal, then signedOut when the authorization ends', () => {
+    test('shows signedOut at a sign-out during a renewal, and keeps it when the authorization ends', () => {
       const actor = createActor(machines.session).start()
       actor.send({ type: 'authorize.start' })
       actor.send({ renewing: expired, session: undefined, type: 'set' })
 
       actor.send({ type: 'signOut' })
       const during = actor.getSnapshot().value
-      actor.send({ type: 'authorize.end' })
+      actor.send({ overtaken: true, type: 'authorize.end' })
 
-      expect(during).toBe('pending')
+      expect(during).toBe('signedOut')
       expect(actor.getSnapshot().value).toBe('signedOut')
       expect(actor.getSnapshot().context.renewing).toBeUndefined()
     })
@@ -3980,8 +4015,18 @@ describe('machines.session', () => {
       { session: undefined, signIn: false, type: 'adopt' },
       { renewing: expired, session: undefined, signIn: false, type: 'adopt' },
     ],
-    'authorize.end': (snapshot) =>
-      snapshot.context.authorizations > 0 ? [{ type: 'authorize.end' }] : [],
+    // An authorization that a sign-out overtook ends as such.
+    'authorize.end': (snapshot) => {
+      const { authorizations, overtaken } = snapshot.context
+      return [
+        ...(authorizations > overtaken
+          ? [{ type: 'authorize.end' } as const]
+          : []),
+        ...(overtaken > 0
+          ? [{ overtaken: true, type: 'authorize.end' } as const]
+          : []),
+      ]
+    },
     'authorize.start': (snapshot) =>
       snapshot.context.authorizations < 2 ? [{ type: 'authorize.start' }] : [],
     'change.commit': () => [{ type: 'change.commit' }],
@@ -4137,10 +4182,19 @@ describe('machines.session', () => {
   const traversal = {
     events: (
       snapshot: machines.session.Snapshot,
-    ): readonly machines.session.Event[] =>
+    ): readonly machines.session.Event[] => {
+      // While an authorization that a sign-out overtook runs, the traversal explores only the
+      // events that end it or change the status, so the graph stays small.
+      if (snapshot.context.overtaken > 0)
+        return [
+          ...events['authorize.end'](snapshot),
+          ...events['authorize.start'](snapshot),
+          ...events.set(snapshot),
+          ...events['signOut.remote'](snapshot),
+        ]
       // During an authorization's `before`, which changes no value of `select`, the traversal
       // explores only its end and its authorization's start, so the graph stays finite and small.
-      snapshot.context.preflights > 0
+      return snapshot.context.preflights > 0
         ? [
             ...events['authorize.start'](snapshot),
             ...events['preflight.end'](snapshot),
@@ -4185,7 +4239,8 @@ describe('machines.session', () => {
             ...events['signOut.remote'](snapshot),
             ...events['signOut.start'](snapshot),
             ...(snapshot.matches('signedIn') ? [expiry] : []),
-          ],
+          ]
+    },
     serializeState: (snapshot: machines.session.Snapshot) => {
       const {
         authorizations,
@@ -4197,6 +4252,7 @@ describe('machines.session', () => {
         loaded,
         logouts,
         marked,
+        overtaken,
         preflights,
         reads,
         refusing,
@@ -4220,6 +4276,7 @@ describe('machines.session', () => {
         loaded,
         logouts.running,
         marked,
+        overtaken,
         preflights,
         !loaded ? reads : 0,
         refusing.length > 0,

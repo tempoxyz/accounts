@@ -147,7 +147,8 @@ export type TempoIdSession = Tokens & {
  * The status of an instance's session, with the session to show, which `accounts.session.status`
  * and `accounts.useSession()` return. It is the state of `accounts.session.actor`. An authorization
  * of the browser's Tempo ID session, such as `accounts.authorize`, holds it at `pending`, or at
- * `reauthorizing` while it renews a saved session whose access key expired.
+ * `reauthorizing` while it renews a saved session whose access key expired. A sign-out during it sets
+ * `signedOut` at once.
  */
 export type Status<session extends Any = Session> =
   | {

@@ -47,6 +47,8 @@ const noReason = Symbol('noReason')
  *   signedOut --> signedIn: sign-in
  *   signedOut --> reauthorizing: authorization of an expired session
  *   signedIn --> signedOut: signOut, or the access key expires
+ *   pending --> signedOut: signOut
+ *   reauthorizing --> signedOut: signOut
  * ```
  *
  * @example

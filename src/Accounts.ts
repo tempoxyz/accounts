@@ -1465,6 +1465,8 @@ export type Accounts<
        *   signedOut --> reauthorizing: authorization starts, held access key expired
        *   signedOut --> signedIn: sign-in
        *   signedIn --> signedOut: signOut, or the access key expires
+       *   pending --> signedOut: signOut
+       *   reauthorizing --> signedOut: signOut
        * ```
        *
        * @example
