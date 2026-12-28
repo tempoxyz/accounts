@@ -3203,6 +3203,18 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           )
             throw error
           if (replaced()) return await again()
+          // Another process on the store, such as a second run of a CLI, signs in and signs out without
+          // a message to this one, so the store can hold a new access key whose limit holds the
+          // spend. The read precedes the screen, so the user approves no second access key. A failed
+          // read keeps the instance's session.
+          if (!DefaultStore.messaged(config.store)) {
+            await Signal.abortable(
+              context.session.reload({ hooks: true }).catch(() => undefined),
+              { signal },
+            )
+            if (!context.session.get()) throw new SignedOutError()
+            if (replaced()) return await again()
+          }
         }
         // Outside a page, a deposit signs in, so it sends only from the user and account that
         // failed, as a limit does. Its funding hint is the balance that the transaction needs, so a
@@ -4420,6 +4432,12 @@ export declare namespace viem {
          * again from the new access key. Tempo ID can refuse that limit, such as with
          * `limit_exceeds_maximum`. A call's own amount above the whole limit, such as that of a
          * mint, can be no spend of the limit, so the call rejects with its error, without a screen.
+         *
+         * Another process on the store, such as a second run of a CLI on `Store.file`, sends no
+         * message of its sign-in. The retry thus reads the store before the screen. If the store
+         * holds a new access key of the same user and account whose limit holds the amount, the
+         * transaction sends again with no screen. If the store holds no session, the transaction
+         * rejects with `Accounts.SignedOutError`.
          *
          * For a refusal of the fee payment, or without an amount and token, the retry reads the
          * chain in one round. A transaction that the access key spent none of its limits for then
