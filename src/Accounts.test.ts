@@ -15934,6 +15934,7 @@ describe('signOut', () => {
     async function run(options: {
       everywhere: boolean
       held: string
+      overlap?: 'refusal' | 'signOut'
       status: number
     }) {
       const requests: string[] = []
@@ -16002,8 +16003,26 @@ describe('signOut', () => {
           .poll(() => other.session.status.get().status)
           .toBe('signedOut')
         await other.test.signIn('user_2')
+        const post = store.connect!(
+          `tempo-id:session:["http://127.0.0.1:${port}","tempo-example-web",1337]`,
+          () => {},
+        )
+        if (options.overlap === 'refusal')
+          post({ at: Date.now(), everywhere: true, id: 'peer', signOut: true })
+        const second =
+          options.overlap === 'signOut' ? accounts.signOut() : undefined
         answer.resolve()
-        await signedOut
+        await Promise.all([signedOut, second])
+        if (options.overlap === 'refusal') {
+          await accounts.test.idle()
+          expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+            `"signedOut"`,
+          )
+          post({ at: Date.now(), id: 'peer', refused: true, signOut: false })
+          await expect
+            .poll(() => accounts.session.status.get().status)
+            .toBe('signedIn')
+        }
         await accounts.test.idle()
 
         return {
@@ -16016,6 +16035,34 @@ describe('signOut', () => {
         await new Promise((resolve) => server.close(resolve))
       }
     }
+
+    test('adopts the sign-in after a peer reports a late refusal', async () => {
+      const result = await run({
+        everywhere: false,
+        held: '/oauth2/revoke',
+        overlap: 'refusal',
+        status: 200,
+      })
+
+      expect(result.session).toMatchInlineSnapshot(`"user_2"`)
+    })
+
+    test('revokes the new session when a second sign-out follows the peer sign-in', async () => {
+      const result = await run({
+        everywhere: false,
+        held: '/oauth2/revoke',
+        overlap: 'signOut',
+        status: 200,
+      })
+
+      expect(result.session).toMatchInlineSnapshot(`undefined`)
+      expect(result.requests).toMatchInlineSnapshot(`
+        [
+          "POST /oauth2/revoke",
+          "POST /oauth2/revoke",
+        ]
+      `)
+    })
 
     test('sets the session once the revocation of the sign-out settles', async () => {
       const result = await run({

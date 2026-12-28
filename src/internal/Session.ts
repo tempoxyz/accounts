@@ -407,6 +407,33 @@ export function create(options: create.Options): create.ReturnType {
   // The other tabs' logouts that counted, by ID: whether their refusal counted, and the count of
   // other tabs' logouts once each started.
   const remotes = new Map<string, { refused: boolean; remote: number }>()
+  // Each adoption reads the latest store value, so only the last sign-in needs a read.
+  type Adoption = {
+    options: Parameters<typeof adopt>[0]
+    started: machines.session.Context
+  }
+  let adoption: Adoption | undefined
+  function resumeAdoption() {
+    if (!adoption || context().signingOut) return
+    const { options, started } = adoption
+    const current = context()
+    const starts = [...remotes.values()]
+    // A peer can still report a refusal. Keep the message until its outcome arrives.
+    if (
+      machines.covered({
+        current: current.logouts,
+        obtained: started.logouts,
+        starts,
+      })
+    )
+      return
+    adoption = undefined
+    if (machines.restored({ current, started, starts })) return
+    // As for an immediate adoption, a store failure leaves the session unchanged.
+    void exclusive(() => adopt(options), { local: true })
+      .then((hooks) => hooks?.())
+      .catch(() => undefined)
+  }
   // The IDs of the messages that the store's `connect` delivered on a page, whose copies the page's
   // channel delivers in a later task. Each copy drops its ID.
   const heard = new Set<string>()
@@ -434,6 +461,7 @@ export function create(options: create.Options): create.ReturnType {
     // A refusal changes no session, so it needs no read of the store.
     if (message?.refused) {
       if (tally(true)) actor?.send({ type: 'logout.remote_refuse' })
+      resumeAdoption()
       return
     }
     const options = {
@@ -462,8 +490,10 @@ export function create(options: create.Options): create.ReturnType {
       actor?.send({ type: 'signOut.interrupt' })
     // Another tab's logout revokes the tokens of this tab's restore, as this tab's own does. Its end
     // or its refusal follows in a later message.
-    if (options.logout) actor?.send({ type: 'logout.remote_end' })
-    else if (options.everywhere && tally(false))
+    if (options.logout) {
+      adoption = undefined
+      actor?.send({ type: 'logout.remote_end' })
+    } else if (options.everywhere && tally(false))
       actor?.send({ type: 'logout.remote' })
     // The plugins' hooks run after the lock releases, since a hook that takes the lock, such as
     // through `exclusive`, would otherwise wait for itself.
@@ -474,14 +504,10 @@ export function create(options: create.Options): create.ReturnType {
       const signIn =
         !options.signOut && !options.logout && message?.update !== true
       if (actor && signIn && received?.signingOut) {
-        await waitFor(actor, (snapshot) => !snapshot.context.signingOut)
-        const revoked = machines.restored({
-          current: context(),
-          started: received,
-          starts: [...remotes.values()],
-        })
-        if (revoked) return
+        adoption = { options, started: received }
+        return
       }
+      if (signIn) adoption = undefined
       // An adoption sends no request, and the message came from a context that the Web Lock spans,
       // so it waits for no lock of other processes, such as the lock of `Store.postgres`.
       const hooks = await ((options.signOut || options.logout) &&
@@ -3576,7 +3602,11 @@ export function create(options: create.Options): create.ReturnType {
         for (const replacement of replacements)
           if (replacement.tokens.has(options.revoked))
             replacement.disconnected = true
-      if (actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })) {
+      // A peer saved another session since the earlier run read the store.
+      if (
+        !adoption &&
+        actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })
+      ) {
         actor.send({ everywhere, type: 'signOut.join' })
         // A call during `signOut.start`, such as from a listener, finds no run yet, so it gets no page.
         if (!latest) return Promise.resolve(undefined)
@@ -3585,6 +3615,7 @@ export function create(options: create.Options): create.ReturnType {
         return latest.then(() => undefined)
       }
       const previous = latest
+      adoption = undefined
       latest = undefined
       latestReturnTo = undefined
       // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
@@ -3638,6 +3669,7 @@ export function create(options: create.Options): create.ReturnType {
       })().finally(() => {
         // Each run follows the one before it, so the runs finish in the order that they started.
         actor?.send({ everywhere, type: 'signOut.finish' })
+        resumeAdoption()
         if (latest === run) latest = undefined
       })
       latest = run
