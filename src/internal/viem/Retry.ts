@@ -10,7 +10,7 @@
 import { Address, Value } from 'ox'
 import { TokenId } from 'ox/tempo'
 import {
-  BaseError,
+  type BaseError,
   decodeFunctionData,
   ExecutionRevertedError,
   formatUnits,
@@ -262,8 +262,7 @@ export function create(): create.ReturnType {
           if (
             refusal &&
             args.method === 'eth_fillTransaction' &&
-            Array.isArray(args.params) &&
-            error instanceof BaseError
+            Array.isArray(args.params)
           ) {
             const transaction = args.params[0] as
               | { keyAuthorization?: unknown; keyId?: unknown }
@@ -271,10 +270,11 @@ export function create(): create.ReturnType {
             if (
               typeof transaction?.keyId === 'string' &&
               !transaction.keyAuthorization &&
-              (bare(error) ?? ExecutionError.from(error).errorName) ===
+              (bare(error) ?? ExecutionError.from(error as Error).errorName) ===
                 'KeyAlreadyRevoked'
             )
-              throw new ExecutionRevertedError({ cause: error })
+              // The transport can come from another copy of Viem, whose errors extend its own class.
+              throw new ExecutionRevertedError({ cause: error as BaseError })
           }
           // A transaction whose request fails without a refusal, such as one whose answer did not
           // arrive, can be one that the node took.

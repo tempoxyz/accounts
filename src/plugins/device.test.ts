@@ -11,8 +11,10 @@ import * as Http from 'node:http'
 import * as Net from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Esbuild from 'esbuild'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { P256, PublicKey } from 'ox'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -133,6 +135,87 @@ describe('device', () => {
       await new Promise((resolve) => server.close(resolve))
     }
   })
+
+  test('signIn names the access key `Unknown device` in a Cloudflare Worker, whose `node:os` returns `localhost` as each hostname', async () => {
+    // The server records the `device` parameter of each code request, and refuses the request.
+    const devices: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        devices.push(new URLSearchParams(body).get('device'))
+        response.statusCode = 400
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          JSON.stringify({ error: 'invalid_request', reason: 'rejected' }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(async () => {
+      await new Promise((resolve) => server.close(resolve))
+    })
+    const { port } = server.address() as Net.AddressInfo
+    const output = await Esbuild.build({
+      bundle: true,
+      conditions: ['workerd', 'worker', 'browser'],
+      format: 'esm',
+      logLevel: 'silent',
+      mainFields: ['browser', 'module', 'main'],
+      platform: 'neutral',
+      stdin: {
+        contents: [
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { device } from './device.ts'",
+          'export default {',
+          '  async fetch() {',
+          '    const accounts = Accounts.create({',
+          "      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },",
+          '      chain: 42431,',
+          "      clientId: 'cli:acme-example',",
+          '      plugins: [device({ onCode: () => {} })],',
+          '      store: Store.memory(),',
+          `      url: 'http://127.0.0.1:${port}',`,
+          '    })',
+          "    await accounts.device.signIn({ device: 'Build server' }).catch(() => {})",
+          '    await accounts.device.signIn().catch(() => {})',
+          '    return new Response()',
+          '  },',
+          '}',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    // `no_global_navigator` removes `navigator`, so the check holds without it.
+    for (const flags of [
+      ['nodejs_compat'],
+      ['nodejs_compat', 'no_global_navigator'],
+    ]) {
+      const miniflare = new Miniflare(
+        convertV4MiniflareOptions({
+          compatibilityDate: '2026-10-01',
+          compatibilityFlags: flags,
+          modules: true,
+          script: output.outputFiles[0]!.text,
+        }),
+      )
+      onTestFinished(() => miniflare.dispose())
+      const response = await miniflare.dispatchFetch('http://localhost/')
+      await response.body?.cancel()
+    }
+
+    expect(devices).toMatchInlineSnapshot(`
+      [
+        "Build server",
+        "Unknown device",
+        "Build server",
+        "Unknown device",
+      ]
+    `)
+  }, 20_000)
 
   test('request removes its listener of `signal` once it settles, so a shared signal keeps no listener of each call', async () => {
     const accounts = create()
