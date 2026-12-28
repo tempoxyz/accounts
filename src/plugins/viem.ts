@@ -1391,10 +1391,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
               if (held) {
                 if (signal?.aborted) throw Signal.aborted(signal)
-                const key = nonceName(
-                  carried!,
-                  (result as { tx?: Nonced } | undefined)?.tx ?? {},
-                )
+                const key = machines.fillName(carried!, {
+                  request: signed as Nonced,
+                  transaction:
+                    (result as { tx?: Nonced } | undefined)?.tx ?? {},
+                })
                 if (key !== undefined) {
                   handOff(carried!, key, held.hold)
                 }
@@ -5558,6 +5559,26 @@ export namespace machines {
         controller.abort()
       }
     })
+  }
+
+  /**
+   * Returns the hold's transaction name. Viem keeps a requested nonce on an unsigned fill,
+   * but rejects a nonce mismatch if a fee payer signed the fill.
+   */
+  export function fillName(name: string, options: fillName.Options) {
+    const { request, transaction } = options
+    if (transaction.feePayerSignature || request.nonce === undefined)
+      return nonceName(name, transaction)
+    return nonceName(name, { ...transaction, nonce: request.nonce })
+  }
+
+  export declare namespace fillName {
+    type Options = {
+      /** The transaction before the node fills it. */
+      request: Nonced
+      /** The transaction that the node returned. */
+      transaction: Nonced & { feePayerSignature?: unknown }
+    }
   }
 
   /** Returns whether no transaction holds the registration, so a fill that carries it starts. */

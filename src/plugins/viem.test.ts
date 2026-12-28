@@ -5330,6 +5330,24 @@ describe('members', () => {
 })
 
 describe('machines.hold', () => {
+  test('uses the requested nonce for the hold of an unsigned fill that rewrites it', () => {
+    const request = { nonce: '0x2a', nonceKey: '0xff' }
+    const transaction = { nonce: '0x7', nonceKey: '0xff' }
+
+    expect(
+      machines.fillName('registration', { request, transaction }),
+    ).toMatchInlineSnapshot(`"registration:255:42::0x"`)
+    expect(
+      machines.fillName('registration', { request: {}, transaction }),
+    ).toMatchInlineSnapshot(`"registration:255:7::0x"`)
+    expect(
+      machines.fillName('registration', {
+        request,
+        transaction: { ...transaction, feePayerSignature: {} },
+      }),
+    ).toMatchInlineSnapshot(`"registration:255:7::0x"`)
+  })
+
   test('holds the registration from a fill through its signature until a registration, a failure, or an expiry', () => {
     const [initial] = initialTransition(machines.hold)
 
