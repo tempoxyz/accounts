@@ -173,9 +173,9 @@ export class StoreRequiredError extends Error {
  * expired. It calls `accounts.authorize` with no sign-in, for the same account and limits. If
  * several tabs on the store reconnect at once, one tab renews, and the others connect its session.
  *
- * If the renewal fails, such as without a Tempo ID session in the browser, wagmi stays
- * disconnected. A local session, a guest session, or a session without an access key never
- * renews. A page without a stored session sends no request.
+ * If the renewal fails, such as without a Tempo ID session in the browser or without a response
+ * within 25 seconds, wagmi stays disconnected. A local session, a guest session, or a session
+ * without an access key never renews. A page without a stored session sends no request.
  *
  * wagmi's actions use the instance's Viem client, so they sign as the `viem` plugin does. The
  * access key signs transactions, messages, and typed data. The account's owner signs messages and
@@ -1295,16 +1295,16 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         config.emitter.emit('change', { chainId })
         emitter.emit('chainChanged', Hex.fromNumber(chainId))
       })
+      // The grant at the last change of the session, which tells a refresh from a sign-in.
+      let grant = instance.session.actor?.getSnapshot().context.grant
       instance.session.subscribe((session, previous) => {
+        const latest = instance!.session.actor!.getSnapshot()
+        const refreshed = InternalSession.machines.updated(latest, grant)
+        grant = latest.context.grant
         // A switch moves the session to its chain with the same tokens, and a refresh keeps its
         // grant, so only another session, such as a sign-in or a sign-out, ends the switch of a
         // `connect`.
-        if (
-          session?.accessToken !== previous?.accessToken &&
-          !InternalSession.machines.updated(
-            instance!.session.actor!.getSnapshot(),
-          )
-        )
+        if (session?.accessToken !== previous?.accessToken && !refreshed)
           connects.send({ type: 'session.change' })
         // An authorization empties a saved session whose access key expired, and renews it. wagmi
         // stays connected, or reconnecting, until the authorization returns.

@@ -352,6 +352,10 @@ export declare namespace prepare {
  * `Tempo-Id-Signed-In` header came after the session started, so it is marked `signedIn`. A
  * `rejected` refusal before it names `options.redirectUri` in its message, since the app never
  * passed that redirect URI.
+ *
+ * A success response that is no sign-in, such as the JSON of a proxy, throws `server_error` with the
+ * status of the response. Without the header, the user may not be signed in, so that error keeps the
+ * session.
  */
 export async function read<value>(
   response: Response,
@@ -359,7 +363,15 @@ export async function read<value>(
 ): Promise<value> {
   const { redirectUri } = options
   try {
-    return await Api.json<value>(response)
+    const body = await Api.json<value>(response)
+    if (!answers(body))
+      throw new RequestError({
+        code: 'server_error',
+        message:
+          "Invalid response: the sign-in response holds no result or no user. Check the instance's `url`, then sign in again.",
+        status: response.status,
+      })
+    return body
   } catch (error) {
     if (response.headers.get('Tempo-Id-Signed-In') === 'true')
       return Api.signedIn(error)
@@ -393,6 +405,29 @@ export declare namespace read {
 }
 
 /**
+ * Returns whether `body` is the response of a sign-in: the `result` with its `user`, or the email step
+ * of a passkey without a user. A body that holds tokens is one too, so the caller reads it, and
+ * revokes the tokens of a malformed one.
+ */
+function answers(body: unknown) {
+  if (typeof body !== 'object' || body === null) return false
+  const { next, result, user } = body as {
+    next?: { link?: unknown; type?: unknown } | null | undefined
+    result?:
+      | {
+          authorization?: { tokens?: unknown } | null | undefined
+          type?: unknown
+        }
+      | null
+      | undefined
+    user?: { id?: unknown } | null | undefined
+  }
+  if (result?.authorization?.tokens) return true
+  if (next?.type === 'email' && typeof next.link === 'string') return true
+  return typeof result?.type === 'string' && typeof user?.id === 'string'
+}
+
+/**
  * Sends `POST /v1/authorize` with `json`. For a request with an access key, on a page that runs passkey
  * ceremonies, it requests the passkey step, signs it with {@link sign}, and returns the repeated
  * request's response. Otherwise it returns the response of the one request. `sentAt` is the start
@@ -408,7 +443,7 @@ export async function post(
   const headers = { ...(await redemption(auth)), ...Login.header(auth.url) }
   // A change during the proof of the redemption also sends no request.
   if (superseded?.()) throw new SupersededError()
-  const response = await Api.post(auth, '/v1/authorize', {
+  const response = await send(auth, {
     headers,
     json: {
       ...json,
@@ -453,6 +488,51 @@ export declare namespace post {
 }
 
 /**
+ * Sends one `POST /v1/authorize`, and returns its response once the body arrived. A request without a
+ * response after `Api.authorizeTimeout` throws `server_error` with status 0. The deadline covers one
+ * request, so a passkey prompt between two requests never counts.
+ */
+async function send(auth: Config, options: send.Options) {
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), Api.authorizeTimeout)
+  try {
+    const response = await Api.post(auth, '/v1/authorize', {
+      ...options,
+      signal: controller.signal,
+    })
+    // The timer covers the body too. A body that fails here fails again for the caller's read, whose
+    // error names it.
+    await response
+      .clone()
+      .arrayBuffer()
+      .catch(() => undefined)
+    return response
+  } catch (error) {
+    // The abort is the deadline's, not the user's, so no `AbortError` leaves the call.
+    if (!controller.signal.aborted || error instanceof RequestError) throw error
+    throw new RequestError({
+      cause: error,
+      code: 'server_error',
+      message:
+        'The authorization received no response. Check the connection, then authorize again.',
+      status: 0,
+    })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+declare namespace send {
+  type Options = {
+    /** The request's headers, such as the DPoP proof of the redemption. */
+    headers: Record<string, string>
+    /** The authorization request, with the passkey step's assertion on its repeat. */
+    json: object
+  }
+}
+
+/**
  * Throws an `AbortError` for a ceremony that the user closed, as for a closed dialog, or that the
  * browser refused while another ceremony of the page is pending, else the ceremony's error. The
  * browser rejects a closed or timed-out prompt with a `NotAllowedError`, which ox wraps. The
@@ -476,6 +556,20 @@ function closedError(error: unknown) {
       cause: error,
       name: 'AbortError',
     })
+  return pendingError(error)
+}
+
+/**
+ * Returns the `AbortError` of a ceremony that the browser refused while another ceremony of the page
+ * is pending, or `undefined` for any other error. It holds `error` as its `cause`.
+ */
+function pendingError(error: unknown) {
+  const cause = (
+    error as
+      | { cause?: { message?: unknown; name?: unknown } | undefined }
+      | undefined
+  )?.cause
+  const name = cause?.name
   // The browser runs one ceremony at a time. Chromium refuses another with an `OperationError`, and
   // earlier releases with an `InvalidStateError`, whose message names the pending request. The
   // pending prompt continues, so the app ignores the refusal as it ignores a closed prompt.
@@ -490,6 +584,16 @@ function closedError(error: unknown) {
       ),
       { cause: error, name: 'AbortError' },
     )
+}
+
+/**
+ * Returns the `AbortError` of a step whose ceremony the browser refused while another prompt of the
+ * page is pending, else `error`. A failure of the step's request keeps its own error.
+ */
+export function pendingStep(error: unknown) {
+  if (!(error instanceof RequestError) || error.reason !== 'webauthn_required')
+    return error
+  return pendingError(error.cause) ?? error
 }
 
 /**
@@ -565,7 +669,7 @@ export async function sign(
   if (superseded?.()) throw new SupersededError()
   // The step's expiry keeps the digest that the passkey signed, in place of a new default. A step
   // without one signs an access key that never expires, which an expiry of 0 requests.
-  const response = await Api.post(auth, '/v1/authorize', {
+  const response = await send(auth, {
     headers,
     json: {
       ...json,
