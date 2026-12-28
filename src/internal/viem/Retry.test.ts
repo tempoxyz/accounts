@@ -259,6 +259,22 @@ describe('attempt', () => {
 })
 
 describe('create', () => {
+  test('requests a replacement for a revoked access key even with a local signer', () => {
+    const retry = Retry.create()
+
+    expect(retry.classify(Retry.revoked())).toMatchInlineSnapshot(`
+      {
+        "kind": "accessKey",
+      }
+    `)
+    expect(retry.classify(new AccessKeyRequiredError())).toMatchInlineSnapshot(`
+      {
+        "kind": "accessKey",
+        "unsigned": true,
+      }
+    `)
+  })
+
   test('names no error of a failure that its transport did not mark, since the node may have taken the transaction', () => {
     const retry = Retry.create()
 

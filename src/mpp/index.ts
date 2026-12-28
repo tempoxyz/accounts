@@ -3001,7 +3001,7 @@ async function assertLimit(options: {
   const [metadata, { remaining }] = read
 
   // The chain clears the address of an access key that it holds revoked.
-  if (metadata.isRevoked) throw new Accounts.AccessKeyRequiredError()
+  if (metadata.isRevoked) throw Retry.revoked()
   const held = Address.isEqual(metadata.address, account.accessKeyAddress)
   // No scope calls the token of a limit that pays only fees, so what is left of the signed limit
   // sends nothing. More than the signed limit is a limit that the chain raised.

@@ -12,11 +12,20 @@ import { TokenId } from 'ox/tempo'
 import { decodeFunctionData, formatUnits, type Hex, type Transport } from 'viem'
 import { Abis, ExecutionError } from 'viem/tempo'
 import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
-import { RequestError } from '../../Accounts.js'
+import { AccessKeyRequiredError, RequestError } from '../../Accounts.js'
 import type * as Session from '../../Session.js'
 import * as FeeAllowance from '../FeeAllowance.js'
 import * as Signal from '../Signal.js'
 import type { TempoAccount } from '../TempoAccount.js'
+
+const revocation = Symbol('revocation')
+
+/** Returns a failure for an access key that a preflight read found revoked on the chain. */
+export function revoked() {
+  return Object.defineProperty(new AccessKeyRequiredError(), revocation, {
+    value: true,
+  })
+}
 
 /** What a failure needs before its transaction can send again. */
 export type Failure =
@@ -185,6 +194,9 @@ export function create(): create.ReturnType {
   }
 
   function classify(error: unknown): Failure | undefined {
+    // A local signer can remain live after the chain revokes its access key.
+    if (error instanceof AccessKeyRequiredError && revocation in error)
+      return { kind: 'accessKey' }
     // The client's account refuses to sign a transaction without an access key on the chain, so
     // no transaction left the page.
     if (unsigned(error)) return { kind: 'accessKey', unsigned: true }
