@@ -580,6 +580,8 @@ With the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> 
 
 A payment of <SourceLink name="pay" path="src/Accounts.ts">`accounts.pay`</SourceLink> above the limit retries in the same way, as does a payment of the whole limit, whose fee the limit lacks. A payment above the balance rejects with the node's error.
 
+For a spent limit, the CLI first reads its session file again. If another run of the CLI signed in for an access key whose limit holds the amount, the transfer sends with it and starts no device grant.
+
 | Refusal     | The grant requests                                                                         |
 | ----------- | ------------------------------------------------------------------------------------------ |
 | Spent limit | A new access key with a higher limit of the token                                          |
