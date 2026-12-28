@@ -132,6 +132,14 @@ export function passkey(options: passkey.Options = {}) {
         }
       }
 
+      // Loads the actions of a sign-in. A load that fails in an offline browser throws as a request
+      // without a response does.
+      function load() {
+        return import('../actions/passkey.js').catch((error: unknown) =>
+          Api.unloaded(error),
+        )
+      }
+
       // Returns the read of `GET /v1/realms` that returned `true`, the read that runs, or starts one.
       function read(): Promise<boolean> {
         // The request reads the `url` and `clientId` of the call, so a change during the import
@@ -148,8 +156,10 @@ export function passkey(options: passkey.Options = {}) {
           return pending.promise
 
         const entry = {
-          promise: import('../actions/passkey.js').then((PasskeyActions) =>
-            PasskeyActions.available({ ...config, clientId, url }),
+          promise: import('../actions/passkey.js').then(
+            (PasskeyActions) =>
+              PasskeyActions.available({ ...config, clientId, url }),
+            () => false,
           ),
           startedAt,
         }
@@ -514,8 +524,12 @@ export function passkey(options: passkey.Options = {}) {
             if (change.overtaken()) throw new Accounts.SupersededError()
             throw error
           }
+          const loadRegistration = () =>
+            import('../actions/passkey.js').catch((error: unknown) =>
+              Api.unloaded(error, { noun: 'registration' }),
+            )
           if (input.accessKey === undefined) {
-            const PasskeyActions = await import('../actions/passkey.js')
+            const PasskeyActions = await loadRegistration()
             return (await PasskeyActions.register(config, {
               ...input,
               ...ceremonies,
@@ -525,7 +539,7 @@ export function passkey(options: passkey.Options = {}) {
 
           const { accessKey: requested, ...rest } = input
           const accessKey = SignIn.accessKey(context, requested)
-          const PasskeyActions = await import('../actions/passkey.js')
+          const PasskeyActions = await loadRegistration()
           // A function that returns no access key registers without one, as the action checks.
           if (!accessKey)
             return (await PasskeyActions.register(config, {
@@ -658,26 +672,26 @@ export function passkey(options: passkey.Options = {}) {
             const selecting = select(parameters)
             const target =
               chainId === undefined ? loaded : Promise.resolve(chainId)
-            const handle = Promise.all([
-              target,
-              import('../actions/passkey.js'),
-            ]).then(([named, PasskeyActions]) =>
-              PasskeyActions.prepare(
-                { ...config, chainId: named, clientId, url },
-                {
-                  accessKey: resolved.accessKey,
-                  account: resolved.account,
-                  available,
-                  chainId: named,
-                  challenge: parameters.challenge,
-                  credentialId: parameters.credentialId,
-                  mediation: parameters.mediation,
-                  organization: parameters.organization,
-                  select: selecting,
-                  user: () => SignIn.cancellationUser(context.session),
-                },
-              ),
+            const handle = Promise.all([target, load()]).then(
+              ([named, PasskeyActions]) =>
+                PasskeyActions.prepare(
+                  { ...config, chainId: named, clientId, url },
+                  {
+                    accessKey: resolved.accessKey,
+                    account: resolved.account,
+                    available,
+                    chainId: named,
+                    challenge: parameters.challenge,
+                    credentialId: parameters.credentialId,
+                    mediation: parameters.mediation,
+                    organization: parameters.organization,
+                    select: selecting,
+                    user: () => SignIn.cancellationUser(context.session),
+                  },
+                ),
             )
+            // The sign-in reads a failed load, so a handle that never signs in throws nothing.
+            void handle.catch(() => undefined)
             return {
               // Whether passkeys run on the page needs no chain, so only the options request waits
               // for the stored selection.
@@ -729,7 +743,12 @@ export function passkey(options: passkey.Options = {}) {
                 if (prepared.stale(next))
                   // The realms read of the handle answered already, so the new options need none.
                   prepared = request(prepared.available, next)
-                const handle = await prepared.handle
+                // A load that failed, such as at an offline start of the page, left no handle, so the
+                // sign-in loads again.
+                const handle = await prepared.handle.catch(() => {
+                  prepared = request(prepared.available, next)
+                  return prepared.handle
+                })
                 const signing = ceremony(change)
                 let call: 'account' | 'assertion' = 'assertion'
                 const result = await handle
@@ -914,7 +933,7 @@ export function passkey(options: passkey.Options = {}) {
           const selecting = select(parameters)
           // An abort before `PasskeyActions.signIn` leaves `selecting` unawaited, so swallow its rejection.
           void selecting.catch(() => undefined)
-          const importing = import('../actions/passkey.js')
+          const importing = load()
           // An abort during the chain read leaves `importing` unawaited, so swallow its rejection.
           void importing.catch(() => undefined)
           const read = await reading
@@ -1063,7 +1082,7 @@ export function passkey(options: passkey.Options = {}) {
             const [, , actions] = await Promise.all([
               loading,
               context.session.emptied(),
-              import('../actions/passkey.js'),
+              load(),
             ])
             await change.check()
             return await actions.signInNative(config, {
