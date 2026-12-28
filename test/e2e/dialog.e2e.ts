@@ -1385,8 +1385,9 @@ test.describe('dialog', () => {
         await capture(`sign-in ${count + 1}`)
         await page.reload()
       }
-      // The page writes an expiry of the past, as an hour after the page load.
+      // The page writes an expiry of the past, as a day after the page load.
       expect(await items(true)).toBe(2)
+      await capture('reloaded')
     })
 
     await test.step('holds only its own item at the next sign-in', async () => {
@@ -1402,6 +1403,7 @@ test.describe('dialog', () => {
         { state: 'rejected', value: closed },
       )
       await expect.poll(() => items(false)).toBe(0)
+      await capture('closed')
     })
   })
 

@@ -1454,9 +1454,10 @@ const sharedTimeout = 10_000
 
 /**
  * How long a sign-in's item stays in the store of a page that closed before the sign-in ended, in
- * milliseconds. It equals the lifetime of a redirect's pending state.
+ * milliseconds. A popup can stay open for hours while its page waits, and its callback page still
+ * needs the item, so the lifetime is a day.
  */
-const itemLifetime = 60 * 60 * 1000
+const itemLifetime = 24 * 60 * 60 * 1000
 
 /**
  * Returns the store of a sign-in's item, which the popup's callback page reads. That page is another
