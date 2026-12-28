@@ -981,6 +981,214 @@ describe('BackendSessions.create', () => {
     expect(saved).toMatchInlineSnapshot(`"session_1"`)
   })
 
+  test('keeps a session whose client assertion fails before its refresh reaches Tempo ID', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token-2',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-2',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const stores = {
+      memory: { store: Store.memory() },
+      postgres: {
+        shared: true,
+        store: Store.postgres({
+          query: (text, values) => database.query(text, [...values]),
+        }),
+      },
+    }
+
+    const results: Record<string, unknown> = {}
+    for (const [name, options] of Object.entries(stores)) {
+      // The signer of the app fails for the first assertion, and then recovers.
+      let signed = 0
+      const { config } = Accounts.create({
+        clientAssertion() {
+          signed++
+          return signed === 1
+            ? Promise.reject(new Error('The signer is unavailable.'))
+            : Promise.resolve('assertion')
+        },
+        clientId: 'app',
+        url: `http://127.0.0.1:${port}`,
+      })
+      const sessions = BackendSessions.create(config, options)
+      const { id } = await sessions.save({
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now(),
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      })
+      requests.length = 0
+      const error = await sessions.get({ id }).catch((error: Error) => error)
+      const sent = requests.length
+      const session = await sessions.get({ id })
+      results[name] = {
+        accessToken:
+          session && 'accessToken' in session ? session.accessToken : undefined,
+        error: (error as Error).message,
+        sent,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "memory": {
+          "accessToken": "access-token-2",
+          "error": "The signer is unavailable.",
+          "sent": 0,
+        },
+        "postgres": {
+          "accessToken": "access-token-2",
+          "error": "The signer is unavailable.",
+          "sent": 0,
+        },
+      }
+    `)
+  }, 60_000)
+
+  test('keeps a session whose client assertion fails at the retry of a refused refresh', async () => {
+    const issuer = await refusing()
+    const store = Store.memory()
+    const sessions = BackendSessions.create(
+      issuer.auth((signed) =>
+        signed === 2
+          ? Promise.reject(new Error('The signer is unavailable.'))
+          : Promise.resolve('assertion'),
+      ),
+      { shared: true, store },
+    )
+    const { id } = await expired(sessions)
+
+    const error = await sessions.get({ id }).catch((error: Error) => error)
+    const session = await sessions.get({ id })
+
+    expect({
+      accessToken: session && 'accessToken' in session && session.accessToken,
+      error: (error as Error).message,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-2",
+        "error": "The signer is unavailable.",
+        "sent": [
+          "refresh-token",
+          "refresh-token",
+        ],
+      }
+    `)
+  })
+
+  test('returns the session that another process stored while the client assertion of a refresh failed', async () => {
+    const issuer = await refusing()
+    const store = Store.memory()
+    const b = BackendSessions.create(
+      issuer.auth(() => Promise.resolve('assertion')),
+      { shared: true, store },
+    )
+    const a = BackendSessions.create(
+      issuer.auth(async () => {
+        await b.save({
+          id,
+          session: Session.from({
+            accessToken: 'access-token-b',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token-b',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        })
+        throw new Error('The signer is unavailable.')
+      }),
+      { shared: true, store },
+    )
+    const { id } = await expired(a)
+
+    const session = await a.get({ id })
+
+    expect({
+      accessToken: session && 'accessToken' in session && session.accessToken,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-b",
+        "sent": [],
+      }
+    `)
+  })
+
+  test('keeps a session whose client assertion rejects with a RequestError, as the cause of a plain error', async () => {
+    const issuer = await refusing()
+    const results: unknown[] = []
+    for (const [code, status] of [
+      ['invalid_grant', 400],
+      ['server_error', 503],
+    ] as const) {
+      const sessions = BackendSessions.create(
+        issuer.auth(() =>
+          Promise.reject(
+            new Accounts.RequestError({
+              code,
+              message: 'The signer is unavailable.',
+              status,
+            }),
+          ),
+        ),
+        { store: Store.memory() },
+      )
+      const { id } = await expired(sessions)
+      const read = () =>
+        sessions.get({ id }).catch((error: Error) => ({
+          cause: (error.cause as Accounts.RequestError | undefined)?.status,
+          request: error instanceof Accounts.RequestError,
+        }))
+      results.push([await read(), await read()])
+    }
+
+    expect({ results, sent: issuer.sent }).toMatchInlineSnapshot(`
+      {
+        "results": [
+          [
+            {
+              "cause": 400,
+              "request": false,
+            },
+            {
+              "cause": 400,
+              "request": false,
+            },
+          ],
+          [
+            {
+              "cause": 503,
+              "request": false,
+            },
+            {
+              "cause": 503,
+              "request": false,
+            },
+          ],
+        ],
+        "sent": [],
+      }
+    `)
+  })
+
   test('returns the tokens that Tempo ID rotated behind an unanswered refresh, from a resend', async () => {
     const issuer = await rotating({ unanswered: ['503'] })
     const sessions = BackendSessions.create(issuer.auth, {
@@ -1382,6 +1590,51 @@ function replica(store: Store.Store) {
     url: 'http://127.0.0.1:9',
   })
   return BackendSessions.create(accounts.config, { shared: true, store })
+}
+
+/**
+ * Starts a token endpoint that refuses the first refresh with `invalid_grant`, and rotates at each
+ * later one. `auth` returns a configuration whose signer receives the count of its calls.
+ */
+async function refusing() {
+  const sent: string[] = []
+  const server = Http.createServer((request, response) => {
+    void Consumers.text(request).then((body) => {
+      sent.push(String(new URLSearchParams(body).get('refresh_token')))
+      const refused = sent.length === 1
+      response.writeHead(refused ? 400 : 200, {
+        'content-type': 'application/json',
+      })
+      response.end(
+        JSON.stringify(
+          refused
+            ? { error: 'invalid_grant' }
+            : {
+                access_token: 'access-token-2',
+                expires_in: 3600,
+                refresh_token: 'refresh-token-2',
+                token_type: 'Bearer',
+              },
+        ),
+      )
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () => new Promise<void>((resolve) => server.close(() => resolve())),
+  )
+  const { port } = server.address() as AddressInfo
+  return {
+    auth(sign: (signed: number) => Promise<string>) {
+      let signed = 0
+      return Accounts.create({
+        clientAssertion: () => sign(++signed),
+        clientId: 'app',
+        url: `http://127.0.0.1:${port}`,
+      }).config
+    },
+    sent,
+  }
 }
 
 /**

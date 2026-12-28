@@ -3,8 +3,10 @@
  * `accounts/mpp` in its worker, so its first load is still pending while the session changes.
  * @module
  */
+import { Redis as IORedis } from 'ioredis'
 import { Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
+import { GenericContainer, Wait } from 'testcontainers'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Plugin from '../Plugin.js'
@@ -92,4 +94,122 @@ describe('DefaultMpp', () => {
       }
     `)
   })
+
+  test('sends a fetch with the signal that a getter of its `init` answers first', async () => {
+    const accounts = DefaultAccounts.create({
+      chain: 42431,
+      clientId: 'example',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const signals = [
+      new AbortController().signal,
+      AbortSignal.abort(new Error('A later read stopped the payment.')),
+    ]
+    let reads = 0
+    const session = await signedIn('user_1')
+
+    // Nothing listens at the discard port, so a sent request rejects with a network error.
+    const error = await accounts
+      .mpp({ session })
+      .fetch('http://127.0.0.1:9/paid', {
+        get signal() {
+          return signals[Math.min(reads++, 1)]!
+        },
+      })
+      .catch((error: Error) => error)
+
+    expect({ message: (error as Error).message, reads }).toMatchInlineSnapshot(`
+      {
+        "message": "fetch failed",
+        "reads": 1,
+      }
+    `)
+  })
+
+  test('rejects a fetch and an MCP call with the reason of their abort while a stalled Redis holds the first session read', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const redis = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    let answers = 0
+    let reads = 0
+    const accounts = DefaultAccounts.create({
+      chain: 42431,
+      clientId: 'example',
+      store: Store.redis({
+        sendCommand: async (args) => {
+          reads++
+          const answer = await redis.call(...(args as [string, ...string[]]))
+          answers++
+          return answer
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    const tools: string[] = []
+    const client = {
+      callTool: (params: { name?: string | undefined }) => {
+        tools.push(params.name ?? '')
+        return Promise.resolve({ content: [] })
+      },
+    }
+    // Redis answers no command for this time.
+    await redis.call('CLIENT', 'PAUSE', '3000', 'ALL')
+    const controller = new AbortController()
+    const { signal } = controller
+    const settled = (value: Promise<unknown>) =>
+      value.then(
+        () => ({ answers, result: 'sent' }),
+        (error: Error) => ({ answers, result: error.message }),
+      )
+
+    const calls = Promise.all([
+      settled(accounts.fetch('http://127.0.0.1:9/paid', { signal })),
+      settled(
+        accounts.fetch(new Request('http://127.0.0.1:9/paid', { signal })),
+      ),
+      settled(
+        accounts
+          .mpp()
+          .mcp(client)
+          .callTool({ arguments: {}, name: 'paid' }, undefined, { signal }),
+      ),
+    ])
+    const waiting = accounts.fetch('http://127.0.0.1:9/paid').then(
+      () => 'sent',
+      (error: Error) => error.name,
+    )
+    await expect.poll(() => reads).toBeGreaterThan(0)
+    controller.abort(new Error('The app stopped the payment.'))
+    const [fetched, requested, called] = await calls
+    const waited = await waiting
+    redis.disconnect()
+    await container.stop()
+
+    // A call without an abort still waits for the read, and finds no session.
+    expect({ called, fetched, requested, tools, waited })
+      .toMatchInlineSnapshot(`
+      {
+        "called": {
+          "answers": 0,
+          "result": "The app stopped the payment.",
+        },
+        "fetched": {
+          "answers": 0,
+          "result": "The app stopped the payment.",
+        },
+        "requested": {
+          "answers": 0,
+          "result": "The app stopped the payment.",
+        },
+        "tools": [],
+        "waited": "Accounts.SignedOutError",
+      }
+    `)
+  }, 120_000)
 })

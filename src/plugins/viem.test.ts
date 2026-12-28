@@ -43,6 +43,7 @@ import * as Accounts from '../Accounts.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as TempoAccount from '../internal/TempoAccount.js'
+import * as ViemSettings from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -634,6 +635,176 @@ describe('viem', () => {
     `)
   })
 
+  test('rejects a retry with SignedOutError at a sign-out while its device grant waits for the approval, before the revocation has an answer, also beside a plugin whose hook rejects, for a client that another plugin builds, and while a sign-out with `everywhere` waits for the first', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    const revocations: Http.ServerResponse[] = []
+    const tempoId = Http.createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        if (request.url === '/device/code') {
+          response.writeHead(200, { 'Content-Type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              device_code: 'device-code',
+              expires_in: 600,
+              interval: 1,
+              user_code: 'ABCD-EFGH',
+              verification_uri: `${url}/device`,
+            }),
+          )
+          return
+        }
+        if (request.url === '/oauth2/token') {
+          response.writeHead(400, { 'Content-Type': 'application/json' })
+          response.end(JSON.stringify({ error: 'authorization_pending' }))
+          return
+        }
+        if (request.url === '/oauth2/revoke') {
+          revocations.push(response)
+          // Only the first revocation stays without an answer. A later sign-out sends it again.
+          if (revocations.length > 1) response.destroy()
+          return
+        }
+        response.writeHead(404)
+        response.end()
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+    // The node refuses each transaction for the access key's spent limit.
+    const transport = custom({
+      request(args: { method: string }) {
+        if (args.method === 'eth_chainId') return Promise.resolve('0xa5bf')
+        return Promise.reject(
+          Object.assign(
+            new Error(
+              'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+            ),
+            { code: 3, data: '0x8a9e71ea' },
+          ),
+        )
+      },
+    })
+
+    /** Signs out of an instance with `plugins` while its transfer waits for the approval. */
+    async function interrupt(
+      plugins: readonly Plugin.Option[],
+      options: { clientId?: string; everywhere?: boolean } = {},
+    ) {
+      const { clientId = 'cli:acme-example', everywhere = false } = options
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify([url, clientId, 42431])}`,
+        {
+          state: {
+            session: Session.from({
+              accessKey: createAccessKey({
+                chainId: 42431,
+                limits: [{ limit: 10_000_000n, token }],
+                owner: Secp256k1.randomPrivateKey(),
+              }),
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const codes: string[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId,
+        plugins: [
+          device({ onCode: (code) => void codes.push(code.userCode) }),
+          ...plugins,
+        ],
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      const sent = (accounts as unknown as { viem: viem.Namespace }).viem
+        .sendTransactionSync({
+          ...Actions.token.transfer.call({
+            amount: 20_000_000n,
+            to: '0x00000000000000000000000000000000000000b0',
+            token,
+          }),
+          feeToken: token,
+        })
+        .catch((reason: unknown) => reason)
+      await expect.poll(() => codes, { timeout: 5_000 }).toEqual(['ABCD-EFGH'])
+      revocations.length = 0
+      const signedOut = accounts.signOut().catch((reason: unknown) => reason)
+      const later = everywhere
+        ? accounts.signOut({ everywhere }).catch((reason: unknown) => reason)
+        : undefined
+      const transaction = await sent
+      await expect.poll(() => revocations.length).toBe(1)
+      revocations[0]!.destroy()
+      await later
+
+      return { signOut: await signedOut, transaction }
+    }
+
+    expect({
+      default: await interrupt([viem({ transport })]),
+      nested: await interrupt([
+        Plugin.from({
+          extend(instance: Accounts.Accounts, context: Plugin.Context) {
+            const client = viem({ transport }).actions!(
+              context,
+            ) as viem.Namespace & {
+              [ViemSettings.attach]: (instance: Accounts.Accounts) => void
+            }
+            client[ViemSettings.attach](instance)
+            return { viem: client }
+          },
+          id: 'nested',
+        }),
+      ]),
+      rejecting: await interrupt([
+        Plugin.from({
+          hooks: {
+            beforeSignOut: () => Promise.reject(new Error('hook refused')),
+          },
+          id: 'rejecting',
+        }),
+        viem({ transport }),
+      ]),
+      waiting: await interrupt([viem({ transport })], {
+        clientId: 'example',
+        everywhere: true,
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "default": {
+          "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+          "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        },
+        "nested": {
+          "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+          "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        },
+        "rejecting": {
+          "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+          "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        },
+        "waiting": {
+          "signOut": [Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.],
+          "transaction": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        },
+      }
+    `)
+  }, 20_000)
+
   test('starts the device funding retry with the reverted required balance when the RPC balance read fails', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const
     const deviceRequests: Record<string, string>[] = []
@@ -838,6 +1009,176 @@ describe('viem', () => {
       {
         "name": "ContractFunctionExecutionError",
         "requests": 0,
+      }
+    `)
+  })
+
+  test('sends a transfer above the limit with the access key that another process on a `Store.file` signed in for, and rejects it with SignedOutError once that process signed out, with no device grant', async () => {
+    const chainId = 42431
+    const token = Tokens.ousd(chainId).address
+    const owner = Secp256k1.randomPrivateKey()
+    const sessionOf = (limit: bigint, expiresIn: number) =>
+      Session.from({
+        accessKey: createAccessKey({
+          chainId,
+          limits: [{ limit, token }],
+          owner,
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + expiresIn,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+    const results: Record<string, unknown> = {}
+
+    for (const change of ['signIn', 'signOut'] as const) {
+      const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+      onTestFinished(() =>
+        Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+      )
+      const path = Path.join(directory, 'store.json')
+      // The instances of one process hear each other through `connect`, and two processes do not.
+      const { connect: _, ...store } = File.create(path)
+      let requests = 0
+      let sent = 0
+      const codes = Http.createServer((_request, response) => {
+        requests++
+        response.writeHead(404).end()
+      })
+      await new Promise<void>((resolve) =>
+        codes.listen(0, '127.0.0.1', resolve),
+      )
+      onTestFinished(
+        () => new Promise<void>((resolve) => codes.close(() => resolve())),
+      )
+      const url = `http://127.0.0.1:${(codes.address() as { port: number }).port}`
+      const name = `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', chainId])}`
+      const first = sessionOf(5_000_000n, 3_600_000)
+      const second = sessionOf(50_000_000n, 3_601_000)
+      const save = (session: Session.Any | undefined) =>
+        File.create(path).setItem(name, { state: { session }, version: 0 })
+      const keyId = first.accessKey!.keyAuthorization.keyId.toLowerCase()
+      const fills: ('first' | 'second')[] = []
+      const accounts = Accounts.create({
+        chain: chainId,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: () => {} }),
+          viem({
+            transport: custom(
+              {
+                request(args: { method: string; params?: unknown }) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0xa5bf')
+                  if (args.method === 'eth_fillTransaction') {
+                    const own = JSON.stringify(args.params)
+                      .toLowerCase()
+                      .includes(keyId)
+                    fills.push(own ? 'first' : 'second')
+                    // The limit of the first access key is below the transfer.
+                    if (own)
+                      return Promise.reject(
+                        Object.assign(
+                          new Error(
+                            'execution reverted: SpendingLimitExceeded',
+                          ),
+                          { code: 3, data: '0x8a9e71ea' },
+                        ),
+                      )
+                  }
+                  if (args.method === 'eth_fillTransaction') {
+                    const [request] = args.params as [Record<string, unknown>]
+                    return Promise.resolve({
+                      raw: '0x',
+                      tx: {
+                        ...request,
+                        chainId: '0xa5bf',
+                        gas: '0x186a0',
+                        maxFeePerGas: '0x3b9aca00',
+                        maxPriorityFeePerGas: '0x1',
+                        nonce: '0x7',
+                        nonceKey: '0x0',
+                        type: '0x76',
+                      },
+                    })
+                  }
+                  if (args.method === 'eth_sendRawTransactionSync') {
+                    const [serialized] = args.params as [
+                      TxEnvelopeTempo.Serialized,
+                    ]
+                    const { signature } =
+                      TxEnvelopeTempo.deserialize(serialized)
+                    if (signature) sent++
+                    return Promise.resolve({
+                      blockHash: `0x${'22'.repeat(32)}`,
+                      blockNumber: '0x1',
+                      contractAddress: null,
+                      cumulativeGasUsed: '0x5208',
+                      effectiveGasPrice: '0x1',
+                      from: first.accessKey!.account,
+                      gasUsed: '0x5208',
+                      logs: [],
+                      logsBloom: `0x${'00'.repeat(256)}`,
+                      status: '0x1',
+                      to: token,
+                      transactionHash: `0x${'11'.repeat(32)}`,
+                      transactionIndex: '0x0',
+                      type: '0x76',
+                    })
+                  }
+                  return Promise.reject(
+                    new Error('The node answers no other request.'),
+                  )
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store: Store.from(store),
+        url,
+      })
+      await save(first)
+      await accounts.session.get()
+
+      await save(change === 'signIn' ? second : undefined)
+      const error = await accounts.viem
+        .sendTransactionSync({
+          calls: [
+            Actions.token.transfer.call({
+              amount: 6_000_000n,
+              to: '0x00000000000000000000000000000000000000b0',
+              token,
+            }),
+          ],
+        })
+        .catch((error: unknown) => error)
+      results[change] = {
+        codeRequests: requests,
+        fills: [...new Set(fills)],
+        sent,
+        signedOut: error instanceof Accounts.SignedOutError,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "signIn": {
+          "codeRequests": 0,
+          "fills": [
+            "first",
+            "second",
+          ],
+          "sent": 1,
+          "signedOut": false,
+        },
+        "signOut": {
+          "codeRequests": 0,
+          "fills": [
+            "first",
+          ],
+          "sent": 0,
+          "signedOut": true,
+        },
       }
     `)
   })
@@ -1266,6 +1607,174 @@ describe('viem', () => {
     expect(error).toMatchInlineSnapshot(
       `[Accounts.RequestError: The code request received no response. Check the connection, and request a new code.]`,
     )
+  })
+
+  test('requests a new access key at a retry for the old lifetime or expiry, and for at least the time that the approval and the deposit can take', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    const requested: (number | undefined)[] = []
+    const tempoId = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        const encoded = new URLSearchParams(body).get('key_authorization')
+        const authorization = encoded
+          ? (JSON.parse(Base64.toString(encoded)) as { expiry?: number })
+          : undefined
+        requested.push(authorization?.expiry)
+        response.writeHead(400, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ error: 'invalid_request' }))
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url =
+      'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+    const refusals = {
+      balance: Object.assign(new Error('execution reverted'), {
+        code: 3,
+        data: encodeErrorResult({
+          abi: Abis.tip20,
+          args: [1_000_000n, 3_000_000n, token],
+          errorName: 'InsufficientBalance',
+        }),
+      }),
+      limit: Object.assign(
+        new Error(
+          'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+        ),
+        { code: 3, data: '0x8a9e71ea' },
+      ),
+    }
+
+    /** Returns the minutes until the expiry that the retry requests for an access key. */
+    async function minutes(options: {
+      /** The seconds until the old access key's expiry. */
+      expiry: number
+      lifetime: number
+      refusal: keyof typeof refusals
+    }) {
+      const { expiry, lifetime, refusal } = options
+      requested.length = 0
+      const store = Store.memory()
+      await store.setItem(
+        'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
+        {
+          state: {
+            session: Session.from({
+              accessKey: {
+                ...createAccessKey({
+                  chainId: 42431,
+                  expiry,
+                  limits: [{ limit: 10_000_000n, token }],
+                  owner: Secp256k1.randomPrivateKey(),
+                }),
+                lifetime,
+              },
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: () => {} }),
+          viem({
+            transport: custom(
+              {
+                request(args: { method: string }) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0xa5bf')
+                  if (args.method === 'eth_call')
+                    return Promise.reject(new Error('rpc unavailable'))
+                  return Promise.reject(refusals[refusal])
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store,
+        url,
+      })
+      await accounts.session.get()
+      const now = Date.now() / 1000
+      await accounts.viem
+        .sendTransactionSync({
+          ...Actions.token.transfer.call({
+            amount: 3_000_000n,
+            to: '0x00000000000000000000000000000000000000b0',
+            token,
+          }),
+          feeToken: token,
+        })
+        .catch(() => undefined)
+      return requested.map((value) =>
+        value === undefined ? 'none' : Math.round((value - now) / 60),
+      )
+    }
+
+    expect({
+      'deposit, 15 minutes left': await minutes({
+        expiry: 15 * 60,
+        lifetime: 2 * 60 * 60,
+        refusal: 'balance',
+      }),
+      'deposit, 25 minutes left': await minutes({
+        expiry: 25 * 60,
+        lifetime: 2 * 60 * 60,
+        refusal: 'balance',
+      }),
+      'deposit, lifetime of 2 minutes': await minutes({
+        expiry: 60,
+        lifetime: 120,
+        refusal: 'balance',
+      }),
+      'limit, 15 minutes left': await minutes({
+        expiry: 15 * 60,
+        lifetime: 2 * 60 * 60,
+        refusal: 'limit',
+      }),
+      'limit, lifetime of 2 minutes': await minutes({
+        expiry: 60,
+        lifetime: 120,
+        refusal: 'limit',
+      }),
+      'limit, lifetime that ended before the response': await minutes({
+        expiry: 60,
+        lifetime: -5,
+        refusal: 'limit',
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "deposit, 15 minutes left": [
+          120,
+        ],
+        "deposit, 25 minutes left": [
+          25,
+        ],
+        "deposit, lifetime of 2 minutes": [
+          21,
+        ],
+        "limit, 15 minutes left": [
+          15,
+        ],
+        "limit, lifetime of 2 minutes": [
+          11,
+        ],
+        "limit, lifetime that ended before the response": [
+          11,
+        ],
+      }
+    `)
   })
 
   test('pay rejects with AccessKeyRequiredError outside a page for an access key that the chain holds expired or does not hold, as for a revoked one', async () => {
@@ -1923,6 +2432,66 @@ describe('viem', () => {
     expect(route.authorizations).toMatchInlineSnapshot(`
       [
         "Bearer access-token",
+      ]
+    `)
+  })
+
+  test("sends each fill to the relay once, with the access token, when the instance's `fetch` rejects with an `Error` offline, as Expo's does", async () => {
+    // Viem sends a failed fill 4 times. A `fetch` of a browser or Node rejects with a `TypeError`,
+    // and Expo's with an `Error`.
+    const offline = async (error: Error) => {
+      const authorizations: (string | null)[] = []
+      const accounts = relayInstance({
+        fetch: (_, init) => {
+          authorizations.push(new Headers(init?.headers).get('authorization'))
+          return Promise.reject(error)
+        },
+        store: await sessionStore(),
+      })
+      await accounts.session.get()
+      await fill(accounts).catch(() => undefined)
+      return authorizations
+    }
+
+    const [expo, browser] = await Promise.all([
+      offline(new Error('fetch failed: The connection appears to be offline.')),
+      offline(new TypeError('Failed to fetch')),
+    ])
+
+    expect({ browser, expo }).toMatchInlineSnapshot(`
+      {
+        "browser": [
+          "Bearer access-token",
+          "Bearer access-token",
+          "Bearer access-token",
+          "Bearer access-token",
+        ],
+        "expo": [
+          "Bearer access-token",
+          "Bearer access-token",
+          "Bearer access-token",
+          "Bearer access-token",
+        ],
+      }
+    `)
+  })
+
+  test('sends a fill to the relay without a token after a store that fails the read of the session', async () => {
+    const route = relayRoute()
+    const store = await sessionStore()
+    const accounts = relayInstance({
+      fetch: route.fetch,
+      store: {
+        ...store,
+        getItem: () => Promise.reject(new Error('The device is locked.')),
+      },
+    })
+
+    await fill(accounts)
+
+    expect(route.authorizations).toMatchInlineSnapshot(`
+      [
+        null,
       ]
     `)
   })
@@ -3191,6 +3760,219 @@ describe('viem', () => {
     const pending = await manager(create()).get(registration)
 
     expect(pending).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test("keeps the registration mark of a fixed session's access key when its fill fails before the node answers, such as at a refusal of the relay route", async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const session = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      accessKey: createAccessKey({ chainId: 4217, owner }),
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const address = KeyAuthorization.fromRpc(
+      session.accessKey!.keyAuthorization,
+    ).address
+    const name = `tempo-id:registered:${JSON.stringify([4217, session.accessKey!.account.toLowerCase(), address.toLowerCase()])}`
+    // A route before the node refuses each request, as the relay route refuses a caller without a
+    // valid access token.
+    const route = Http.createServer((_, response) => {
+      response.writeHead(401, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          error: {
+            code: -32002,
+            data: { reason: 'invalid_token' },
+            message: 'Invalid access token.',
+          },
+          id: null,
+          jsonrpc: '2.0',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => route.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      route.close()
+    })
+    const { port } = route.address() as { port: number }
+    // Each request of a Worker creates its own instance on the shared store.
+    const create = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({ store }),
+          viem({
+            transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
+          }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+    // Viem removes the key authorization once the chain registered the access key, which marks it.
+    await (
+      create().viem({ session }).account as Account.AccessKeyAccount
+    ).keyAuthorizationManager!.remove({
+      accessKey: address,
+      address: session.accessKey!.account,
+      chainId: 4217,
+    })
+    await expect.poll(() => store.getItem(name)).toBeDefined()
+
+    const error = await Actions.token
+      .transferSync(create().viem({ session }), {
+        amount: 1n,
+        to: '0x0000000000000000000000000000000000000001',
+        token: Addresses.ousd,
+      })
+      .catch((error: Error) => error.name)
+    const marked = (await store.getItem(name)) !== undefined
+
+    expect({ error, marked }).toMatchInlineSnapshot(`
+      {
+        "error": "ContractFunctionExecutionError",
+        "marked": true,
+      }
+    `)
+  })
+
+  test("deletes the registration mark of a fixed session's access key only at a refusal that names an access key the chain does not hold", async () => {
+    const missing = 'Account keychain error: KeyNotFound(KeyNotFound)'
+    // The answer of the route to each fill, and to each other request that follows it.
+    const answers = {
+      'code -1': { error: { code: -1, message: missing } },
+      'error status': {
+        error: { code: -32003, message: missing, status: 503 },
+      },
+      'estimate after a refused fill': {
+        error: { code: -32003, message: missing },
+        fill: { code: -32002, message: 'Invalid access token.' },
+        status: 401,
+      },
+      'internal error': { error: { code: -32603, message: 'Internal error' } },
+      'lost service': {
+        error: { code: -32000, message: 'Unavailable' },
+        status: 503,
+      },
+      'missing access key': { error: { code: -32003, message: missing } },
+      'missing access key with HTTP 502': {
+        error: { code: -32003, message: missing },
+        status: 502,
+      },
+    } as Record<
+      string,
+      {
+        error: { code: number; message: string; status?: number }
+        fill?: { code: number; message: string }
+        status?: number
+      }
+    >
+    const marked: Record<string, boolean> = {}
+    for (const [label, answer] of Object.entries(answers)) {
+      const store = Store.memory()
+      const session = Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        accessKey: createAccessKey({
+          chainId: 4217,
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      const address = KeyAuthorization.fromRpc(
+        session.accessKey!.keyAuthorization,
+      ).address
+      const name = `tempo-id:registered:${JSON.stringify([4217, session.accessKey!.account.toLowerCase(), address.toLowerCase()])}`
+      const route = Http.createServer((request, response) => {
+        let body = ''
+        request.on('data', (chunk) => (body += chunk))
+        request.on('end', () => {
+          const { id, method } = JSON.parse(body) as {
+            id: number
+            method: string
+          }
+          const results: Record<string, unknown> = {
+            eth_chainId: '0x1079',
+            eth_getTransactionCount: '0x0',
+            eth_maxPriorityFeePerGas: '0x1',
+            eth_getBlockByNumber: {
+              baseFeePerGas: '0x1',
+              number: '0x1',
+              timestamp: '0x1',
+              transactions: [],
+            },
+          }
+          const refused = answer.fill && method !== 'eth_fillTransaction'
+          response.writeHead(
+            refused || results[method] ? 200 : (answer.status ?? 200),
+            { 'content-type': 'application/json' },
+          )
+          response.end(
+            JSON.stringify({
+              id,
+              jsonrpc: '2.0',
+              ...(results[method]
+                ? { result: results[method] }
+                : {
+                    error: refused
+                      ? answer.error
+                      : (answer.fill ?? answer.error),
+                  }),
+            }),
+          )
+        })
+      })
+      await new Promise<void>((resolve) =>
+        route.listen(0, '127.0.0.1', resolve),
+      )
+      onTestFinished(() => {
+        route.close()
+      })
+      const { port } = route.address() as { port: number }
+      // Each request of a Worker creates its own instance on the shared store.
+      const create = () =>
+        Accounts.create({
+          chain: 4217,
+          clientId: 'https://app.example.com',
+          plugins: [
+            backend({ store }),
+            viem({
+              transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
+            }),
+          ],
+          url: 'http://127.0.0.1:9',
+        })
+      // Viem removes the key authorization once the chain registered the access key, which marks it.
+      await (
+        create().viem({ session }).account as Account.AccessKeyAccount
+      ).keyAuthorizationManager!.remove({
+        accessKey: address,
+        address: session.accessKey!.account,
+        chainId: 4217,
+      })
+      await expect.poll(() => store.getItem(name)).toBeDefined()
+
+      await Actions.token
+        .transferSync(create().viem({ session }), {
+          amount: 1n,
+          to: '0x0000000000000000000000000000000000000001',
+          token: Addresses.ousd,
+        })
+        .catch(() => {})
+      marked[label] = (await store.getItem(name)) !== undefined
+    }
+
+    expect(marked).toMatchInlineSnapshot(`
+      {
+        "code -1": false,
+        "error status": false,
+        "estimate after a refused fill": false,
+        "internal error": true,
+        "lost service": true,
+        "missing access key": false,
+        "missing access key with HTTP 502": false,
+      }
+    `)
   })
 
   test('deletes the registration mark at a sign-out after a write of it that the store holds in flight', async () => {

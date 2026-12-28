@@ -1935,6 +1935,83 @@ describe('backend', () => {
     },
   )
 
+  test('keeps the nonce of the API, and sends no request again, when a redirect to another origin names a nonce', async () => {
+    const dpop = await Dpop.create()
+    const requests: string[] = []
+    // Two ports of one host are two origins. The other origin has nonces of its own.
+    const other = await listen((request, response) => {
+      requests.push(`other ${request.method} ${request.url}`)
+      response.writeHead(request.url === '/refused' ? 401 : 200, {
+        'dpop-nonce': 'other-nonce',
+        'www-authenticate': 'DPoP error="use_dpop_nonce"',
+      })
+      response.end()
+    })
+    const api = await listen((request, response) => {
+      const proof = String(request.headers.dpop ?? '')
+      const { nonce } = JSON.parse(
+        Base64.toString(proof.split('.')[1] ?? ''),
+      ) as { nonce?: string | undefined }
+      requests.push(`api ${request.method} ${request.url} nonce=${nonce}`)
+      if (nonce !== 'api-nonce')
+        response.writeHead(401, {
+          'dpop-nonce': 'api-nonce',
+          'www-authenticate': 'DPoP error="use_dpop_nonce"',
+        })
+      else if (request.url !== '/me')
+        response.writeHead(307, { location: `${other}${request.url}` })
+      response.end()
+    })
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop,
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 3600 }), accessToken: boundToken(dpop) },
+    })
+
+    const statuses: (number | undefined)[] = []
+    for (const [method, path] of [
+      ['GET', '/me'],
+      ['GET', '/file'],
+      ['GET', '/me'],
+      ['POST', '/refused'],
+      ['GET', '/me'],
+    ] as const) {
+      const response = await accounts.backend.fetch({
+        id,
+        init: { method },
+        url: `${api}${path}`,
+      })
+      statuses.push(response?.status)
+    }
+
+    // Only the first request learns the nonce of the API, so it alone goes twice.
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "api GET /me nonce=undefined",
+          "api GET /me nonce=api-nonce",
+          "api GET /file nonce=api-nonce",
+          "other GET /file",
+          "api GET /me nonce=api-nonce",
+          "api POST /refused nonce=api-nonce",
+          "other POST /refused",
+          "api GET /me nonce=api-nonce",
+        ],
+        "statuses": [
+          200,
+          200,
+          200,
+          401,
+          200,
+        ],
+      }
+    `)
+  })
+
   test('sends each concurrent request again with a proof of the nonce of its own refusal', async () => {
     const dpop = await Dpop.create()
     const accessToken = boundToken(dpop)

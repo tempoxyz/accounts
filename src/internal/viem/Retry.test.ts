@@ -4,7 +4,7 @@
  * kind of failure.
  * @module
  */
-import { custom, http, type Transport } from 'viem'
+import { custom, http, RpcRequestError, type Transport } from 'viem'
 import { Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import { AccessKeyRequiredError, RequestError } from '../../Accounts.js'
@@ -255,29 +255,6 @@ describe('attempt', () => {
     expect(error).toMatchInlineSnapshot(`"The call left."`)
     expect(sends.count).toMatchInlineSnapshot(`1`)
     await expect.poll(() => events).toEqual(['ended'])
-  })
-})
-
-describe('abortable', () => {
-  test('rejects with the reason of an aborted signal, and handles a later rejection of the value', async () => {
-    const unhandled: unknown[] = []
-    const record = (reason: unknown) => unhandled.push(reason)
-    process.on('unhandledRejection', record)
-
-    const error = await Retry.abortable(
-      Promise.reject(new Error('The store is offline.')),
-      { signal: AbortSignal.abort(new Error('The request timed out.')) },
-    ).catch((error: unknown) => error)
-    // Node reports an unhandled rejection after the microtasks of the current turn.
-    await new Promise((resolve) => setImmediate(resolve))
-    process.off('unhandledRejection', record)
-
-    expect({ error, unhandled }).toMatchInlineSnapshot(`
-      {
-        "error": [Error: The request timed out.],
-        "unhandled": [],
-      }
-    `)
   })
 })
 
@@ -566,6 +543,29 @@ describe('refused', () => {
         parameters: { data, to },
       }),
     ).toMatchInlineSnapshot(`null`)
+  })
+})
+
+describe('refusesAccessKey', () => {
+  test.each([
+    [
+      'KeyExpired',
+      'keychain validation failed: AccountKeychainError(KeyExpired(KeyExpired))',
+      true,
+    ],
+    ['the bare KeyExpired of the transaction pool', 'KeyExpired', true],
+    ['the bare SpendingLimitExceeded', 'SpendingLimitExceeded', false],
+    ['another failure', 'nonce too low', false],
+  ])('reads %s', (_, message, expected) => {
+    const error = new RpcRequestError({
+      body: {},
+      error: { code: -32003, message },
+      url: 'http://127.0.0.1:9',
+    })
+
+    expect(Retry.refusesAccessKey(error) === expected).toMatchInlineSnapshot(
+      `true`,
+    )
   })
 })
 

@@ -370,6 +370,114 @@ describe('mpp', () => {
     },
   )
 
+  test.each(['fetch', 'mcp', 'session'] as const)(
+    'refuses a payment of `%s` with Accounts.AccessKeyRequiredError outside a page for an access key that the chain holds expired or does not hold, as for a revoked one',
+    async (kind) => {
+      const errors: Record<string, unknown> = {}
+
+      for (const name of [
+        'ExpiryInPast',
+        'KeyAlreadyRevoked',
+        'KeyExpired',
+        'KeyNotFound',
+      ]) {
+        const request = {
+          amount: '0.01',
+          chainId: 42431,
+          currency: '0x20c0000000000000000000000000000000000000',
+          decimals: 6,
+          recipient: '0x00000000000000000000000000000000000000aa',
+        } as const
+        const challenge =
+          kind === 'session'
+            ? Challenge.fromMethod(Methods.session, {
+                id: 'refused',
+                realm: 'mpp.test',
+                request: {
+                  ...request,
+                  sessionProtocol: 'v2',
+                  suggestedDeposit: '0.05',
+                  unitType: 'request',
+                },
+              })
+            : Challenge.fromMethod(Methods.charge, {
+                id: 'refused',
+                realm: 'mpp.test',
+                request,
+              })
+        const payer = instance({
+          fetch: () =>
+            Promise.resolve(
+              new Response(null, {
+                headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+                status: 402,
+              }),
+            ),
+          // The server's clock reads the access key as live, while the node refuses it.
+          transport: custom(
+            {
+              request: () =>
+                Promise.reject(
+                  Object.assign(
+                    new Error(
+                      `keychain validation failed: AccountKeychainError(${name}(${name}))`,
+                    ),
+                    { code: -32003 },
+                  ),
+                ),
+            },
+            { retryCount: 0 },
+          ),
+        }).mpp({ session: session({ expiry: 3600 }) })
+
+        const error = await (async () => {
+          if (kind === 'fetch') return payer.fetch('https://mpp.test/paid')
+          if (kind === 'session')
+            return payer.session().fetch('https://mpp.test/paid')
+          return payer
+            .mcp({
+              callTool: () =>
+                Promise.reject(
+                  Object.assign(new Error('Payment Required'), {
+                    code: -32042,
+                    data: { challenges: [challenge], httpStatus: 402 },
+                  }),
+                ),
+            })
+            .callTool({ name: 'fortune' })
+        })().then(
+          () => undefined,
+          (error: Error) => error,
+        )
+        errors[name] = {
+          cause: error?.cause instanceof Error,
+          name: error?.name,
+        }
+      }
+
+      expect(errors).toMatchInlineSnapshot(`
+        {
+          "ExpiryInPast": {
+            "cause": true,
+            "name": "Accounts.AccessKeyRequiredError",
+          },
+          "KeyAlreadyRevoked": {
+            "cause": true,
+            "name": "Accounts.AccessKeyRequiredError",
+          },
+          "KeyExpired": {
+            "cause": true,
+            "name": "Accounts.AccessKeyRequiredError",
+          },
+          "KeyNotFound": {
+            "cause": true,
+            "name": "Accounts.AccessKeyRequiredError",
+          },
+        }
+      `)
+    },
+  )
+
   test('preserves inherited payment opt-outs before creating a credential', async () => {
     const resolveAccount = vi.fn()
     const offer = Challenge.fromMethod(Methods.session, {
@@ -1184,6 +1292,101 @@ describe('mpp', () => {
         ],
       }
     `)
+  })
+
+  test('rejects the iteration of a stream with Accounts.AccessKeyRequiredError for an automatic top-up that the node refuses for an expired access key', async () => {
+    const held = session({ expiry: 3600 })
+    const chainId = 42431
+    const escrow = Tip1034.Precompile.Protocol.tip20ChannelEscrow
+    const token = '0x20c0000000000000000000000000000000000000'
+    const descriptor = {
+      authorizedSigner: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: held.accessKey!.privateKey! }),
+      ),
+      expiringNonceHash: Bytes.toHex(Bytes.random(32)),
+      operator: '0x0000000000000000000000000000000000000000',
+      payee: '0x00000000000000000000000000000000000000aa',
+      payer: held.accessKey!.account,
+      salt: Bytes.toHex(Bytes.random(32)),
+      token,
+    } as const
+    const channelId = Tip1034.Precompile.Channel.computeId({
+      ...descriptor,
+      chainId,
+      escrow,
+    })
+    const channelStore = Tip1034.Client.createChannelStore()
+    await channelStore.set({
+      chainId,
+      channelId,
+      cumulativeAmount: 0n,
+      deposit: 10_000_000n,
+      descriptor,
+      escrow,
+      opened: true,
+      origin: 'https://mpp.test',
+    })
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'stream',
+      realm: 'mpp.test',
+      request: {
+        amount: '1',
+        chainId,
+        currency: token,
+        decimals: 6,
+        recipient: descriptor.payee,
+        sessionProtocol: 'v2',
+        unitType: 'chunk',
+      },
+    })
+    // The endpoint asks for a voucher above the channel's deposit, so the manager tops it up.
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!new Request(input, init).headers.has('authorization'))
+        return new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+          status: 402,
+        })
+      return new Response(
+        Tip1034.Precompile.Protocol.formatNeedVoucherEvent({
+          acceptedCumulative: '0',
+          channelId,
+          deposit: '10000000',
+          requiredCumulative: '20000000',
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      )
+    }) as typeof globalThis.fetch
+    // The node refuses each call of the access key, since it expired on the chain.
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: -32003,
+              message:
+                'keychain validation failed: AccountKeychainError(KeyExpired(KeyExpired))',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const manager = instance({ fetch, transport })
+      .mpp({ session: held })
+      .session({ channelStore })
+
+    const stream = await manager.sse('https://mpp.test/stream')
+    const error = await stream[Symbol.asyncIterator]()
+      .next()
+      .catch((error: unknown) => error)
+
+    expect((error as Error).name).toMatchInlineSnapshot(
+      `"Accounts.AccessKeyRequiredError"`,
+    )
   })
 
   test("reads only the fixed session's active registration mark from the store of `backend({ store })` without the `viem` plugin", async () => {
@@ -2652,6 +2855,94 @@ describe('mpp', () => {
         ],
       }
     `)
+  })
+
+  test.each(['error', 'result'] as const)(
+    "rejects an MCP tool call whose charge reverts once a concurrent charge spent the access key's limit with mpp.LimitError, after a failure as its %s",
+    async (failure) => {
+      const { error, requests } = await collision({ failure })
+
+      expect(error).toBeInstanceOf(LimitError)
+      expect({
+        amount: (error as LimitError).amount,
+        limit: (error as LimitError).limit,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "amount": "3",
+          "limit": "2",
+          "requests": [
+            "fill",
+            "paid call",
+            "getKey",
+            "receipt",
+            "getRemainingLimitWithPeriod",
+          ],
+        }
+      `)
+    },
+  )
+
+  test.each(['error', 'result'] as const)(
+    "rejects an MCP tool call whose charge in `push` mode reverts once a concurrent charge spent the access key's limit with mpp.LimitError, after a failure as its %s",
+    async (failure) => {
+      const { error, requests } = await collision({ failure, mode: 'push' })
+
+      expect(error).toBeInstanceOf(LimitError)
+      expect({
+        amount: (error as LimitError).amount,
+        limit: (error as LimitError).limit,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "amount": "3",
+          "limit": "2",
+          "requests": [
+            "fill",
+            "send",
+            "paid call",
+            "receipt",
+            "getRemainingLimitWithPeriod",
+          ],
+        }
+      `)
+    },
+  )
+
+  test('keeps the failure of an MCP tool call whose charge reverts within the limit, once a later charge spent the limit', async () => {
+    const { error } = await collision({ failure: 'error', later: true })
+
+    expect(error).toMatchInlineSnapshot(
+      `[Error: An internal payment error occurred.]`,
+    )
+  })
+
+  test("keeps the refusal of an MCP tool's second charge, once a concurrent charge spent the limit of the first one", async () => {
+    const { error, requests } = await collision({ failure: 'charge' })
+
+    expect({
+      name: (error as Error).name,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "name": "PaymentExpiredError",
+        "requests": [
+          "fill",
+          "paid call",
+          "getKey",
+        ],
+      }
+    `)
+  })
+
+  test("rejects an MCP tool call with the abort's reason once its signal aborts during the receipt read of a failed charge", async () => {
+    const controller = new AbortController()
+    const { error } = await collision({
+      controller,
+      failure: 'result',
+    })
+
+    expect(error).toMatchInlineSnapshot(`[Error: The user left the page.]`)
   })
 
   test("signs and sends no charge of a request in `push` mode once the request's signal aborts during the charge's preparation", async () => {
@@ -7365,6 +7656,99 @@ describe('mpp', () => {
     `)
   })
 
+  test.each(['error', 'result'] as const)(
+    'calls an MCP tool once more without the key authorization once another transaction registered its access key, after a failure as its %s',
+    async (tool) => {
+      const { credentials, status } = await registration({ other: true, tool })
+
+      expect({ credentials, status }).toMatchInlineSnapshot(`
+        {
+          "credentials": [
+            true,
+            false,
+          ],
+          "status": 200,
+        }
+      `)
+    },
+  )
+
+  test.each(['error', 'result'] as const)(
+    'calls an MCP tool once for a charge whose own transaction registered its access key, after a failure as its %s',
+    async (tool) => {
+      const { credentials, status } = await registration({ other: false, tool })
+
+      expect({ credentials, status }).toMatchInlineSnapshot(`
+        {
+          "credentials": [
+            true,
+          ],
+          "status": 500,
+        }
+      `)
+    },
+  )
+
+  test.each(['error', 'result'] as const)(
+    'calls an MCP tool once and rejects with Accounts.SignedOutError once another user signs in during the log read, after a failure as its %s',
+    async (tool) => {
+      const { calls, status } = await registration({
+        during: 'sign-in',
+        other: true,
+        tool,
+      })
+
+      expect({ calls, status }).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "unpaid",
+            "paid",
+          ],
+          "status": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        }
+      `)
+    },
+  )
+
+  test.each(['error', 'result'] as const)(
+    "calls an MCP tool once and rejects with the abort's reason once the call's signal aborts during the log read, after a failure as its %s",
+    async (tool) => {
+      const { calls, status } = await registration({
+        during: 'abort',
+        other: true,
+        tool,
+      })
+
+      expect({ calls, status }).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "unpaid",
+            "paid",
+          ],
+          "status": [Error: The user left the page.],
+        }
+      `)
+    },
+  )
+
+  test("calls an MCP tool once for a call that holds the app's own credential, once another transaction registered its access key", async () => {
+    const { calls, status } = await registration({
+      other: true,
+      own: true,
+      tool: 'result',
+    })
+
+    expect({ calls, status }).toMatchInlineSnapshot(`
+      {
+        "calls": [
+          "unpaid",
+          "paid",
+        ],
+        "status": 500,
+      }
+    `)
+  })
+
   test("returns the endpoint's failure once the node answers a registration log whose transaction hash is no string", async () => {
     const result = await registration({ malformed: true, other: true })
 
@@ -7936,18 +8320,183 @@ function offer(chainId?: number) {
 }
 
 /**
+ * Returns the outcome of an MCP tool call whose charge of 3 lands in block 1 and reverts, beside a
+ * concurrent charge of 3 of the access key's limit of 5, and the requests of the node and the tool.
+ */
+async function collision(options: {
+  /** Aborts at the receipt read, which the node then never answers. */
+  controller?: AbortController | undefined
+  /** How the tool answers the paid call. A `charge` is an expired second one. */
+  failure: 'charge' | 'error' | 'result'
+  /** Whether the concurrent charge lands after block 1, so another reason reverts the charge. */
+  later?: boolean | undefined
+  mode?: 'pull' | 'push' | undefined
+}) {
+  const token = '0x20c0000000000000000000000000000000000000'
+  const fixed = session({
+    expiry: 3600,
+    limits: [{ limit: 5_000_000n, token }],
+  })
+  const accessKey = fixed.accessKey!.keyAuthorization.keyId as Address.Address
+  const requests: string[] = []
+  const receipt = (transactionHash: string) => ({
+    blockHash: `0x${'11'.repeat(32)}`,
+    blockNumber: '0x1',
+    contractAddress: null,
+    cumulativeGasUsed: '0x1',
+    effectiveGasPrice: '0x1',
+    from: fixed.accessKey!.account,
+    gasUsed: '0x1',
+    logs: [],
+    logsBloom: `0x${'00'.repeat(256)}`,
+    status: '0x0',
+    to: token,
+    transactionHash,
+    transactionIndex: '0x0',
+    type: '0x76',
+  })
+  const transport = custom(
+    {
+      // oxlint-disable-next-line typescript/require-await
+      async request(args: { method: string; params?: unknown }) {
+        const [first, block] = (args.params ?? []) as [
+          Record<string, unknown>,
+          string | undefined,
+        ]
+        if (args.method === 'eth_chainId') return '0xa5bf'
+        if (args.method === 'eth_fillTransaction') {
+          requests.push('fill')
+          return {
+            tx: {
+              ...first,
+              chainId: '0xa5bf',
+              gas: '0x30d40',
+              maxFeePerGas: '0x4a817c800',
+              maxPriorityFeePerGas: '0x1',
+              type: '0x76',
+            },
+          }
+        }
+        if (args.method === 'eth_sendRawTransactionSync') {
+          requests.push('send')
+          return receipt(Hash.keccak256(first as unknown as Hex.Hex))
+        }
+        if (args.method === 'eth_getTransactionReceipt') {
+          requests.push('receipt')
+          if (options.controller) {
+            options.controller.abort(new Error('The user left the page.'))
+            return new Promise(() => undefined)
+          }
+          return receipt(first as unknown as string)
+        }
+        if (args.method !== 'eth_call')
+          throw new Error(`The node does not answer ${args.method}.`)
+        const { functionName } = decodeFunctionData({
+          abi: Abis.accountKeychain,
+          data: first.data as Hex.Hex,
+        })
+        requests.push(functionName)
+        if (functionName === 'getKey')
+          return encodeFunctionResult({
+            abi: Abis.accountKeychain,
+            functionName,
+            result: {
+              enforceLimits: true,
+              expiry: BigInt(fixed.accessKey!.keyAuthorization.expiry!),
+              isRevoked: false,
+              keyId: accessKey,
+              signatureType: 0,
+            },
+          })
+        // The concurrent charge spent 3 of the limit of 5.
+        const covers = options.later && block === '0x1'
+        return encodeFunctionResult({
+          abi: Abis.accountKeychain,
+          functionName: 'getRemainingLimitWithPeriod',
+          result: [covers ? 5_000_000n : 2_000_000n, 0n],
+        })
+      },
+    },
+    { retryCount: 0 },
+  )
+  // The tool answers a call without a credential with a charge of 3, and a paid call with the
+  // failure of its broadcast. The MCP SDK's server answers it as a result, and another server
+  // as an error.
+  const charge = (expires?: string) =>
+    Object.assign(new Error('Payment Required'), {
+      code: -32042,
+      data: {
+        challenges: [
+          Challenge.fromMethod(Methods.charge, {
+            ...(expires !== undefined ? { expires } : {}),
+            id: 'charge',
+            realm: 'mcp.test',
+            request: {
+              amount: '3',
+              chainId: 42431,
+              currency: token,
+              decimals: 6,
+              recipient: '0x00000000000000000000000000000000000000aa',
+            },
+          }),
+        ],
+      },
+    })
+  const client = {
+    callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+      if (params._meta?.['org.paymentauth/credential'] === undefined)
+        return Promise.reject(charge())
+      requests.push('paid call')
+      if (options.failure === 'charge')
+        return Promise.reject(charge('2020-01-01T00:00:00Z'))
+      const text = 'An internal payment error occurred.'
+      if (options.failure === 'error')
+        return Promise.reject(Object.assign(new Error(text), { code: -32603 }))
+      return Promise.resolve({
+        content: [{ text, type: 'text' as const }],
+        isError: true,
+      })
+    },
+  }
+
+  const error = await instance({ transport })
+    .mpp({
+      session: fixed,
+      ...(options.mode ? { mode: options.mode } : {}),
+    })
+    .mcp(client)
+    .callTool(
+      { arguments: {}, name: 'fortune' },
+      undefined,
+      options.controller ? { signal: options.controller.signal } : undefined,
+    )
+    .catch((error: unknown) => error)
+  return { error, requests }
+}
+
+/**
  * Runs one `fetch` of an access key that the chain does not hold, against an endpoint that answers
  * 500 to its first credential. The chain registers the access key through the first credential's
  * transaction, or with `options.other` through another transaction before it, which refuses the
  * first credential's. The node finds no receipt of any transaction. Its log read takes the range
- * that the request names, up to its latest block where the request names none.
+ * that the request names, up to its latest block where the request names none. With `options.tool`,
+ * one call of an MCP tool of the endpoint replaces the `fetch`.
  */
 async function registration(options: {
+  /**
+   * What happens during the log read: an abort of the tool call, after which the node never answers,
+   * or a sign-in of another user on the store of the payer's instance.
+   */
+  during?: 'abort' | 'sign-in' | undefined
   /** Whether the height read reaches a node behind the block of the registration. */
   lag?: boolean | undefined
   /** Whether each registration log names a number as its transaction hash. */
   malformed?: boolean | undefined
   other: boolean
+  /** Whether the `_meta` of the tool call holds a credential of the app. */
+  own?: boolean | undefined
+  /** How the MCP tool answers a failure of the endpoint. Absent, the payer sends a `fetch`. */
+  tool?: 'error' | 'result' | undefined
 }) {
   const token = '0x20c0000000000000000000000000000000000000'
   const owner = Secp256k1.randomPrivateKey()
@@ -7968,9 +8517,13 @@ async function registration(options: {
     fromBlock?: string | undefined
     toBlock?: string | undefined
   }[] = []
+  const controller = new AbortController()
+  // Processes share the store, without messages between them.
+  const store = Store.from({ ...Store.memory(), local: false })
+  if (options.during === 'sign-in')
+    await store.setItem(name, { state: { session: fixed }, version: 0 })
   const transport = custom(
     {
-      // oxlint-disable-next-line typescript/require-await
       async request(args: { method: string; params?: unknown }) {
         const [first] = (args.params ?? []) as [Record<string, unknown>]
         if (args.method === 'eth_chainId') return '0xa5bf'
@@ -8009,6 +8562,15 @@ async function registration(options: {
             toBlock?: Hex.Hex | undefined
           }
           ranges.push({ fromBlock, toBlock })
+          if (options.during === 'abort') {
+            controller.abort(new Error('The user left the page.'))
+            return new Promise(() => undefined)
+          }
+          if (options.during === 'sign-in')
+            await store.setItem(name, {
+              state: { session: session({ expiry: 3600 }) },
+              version: 0,
+            })
           // The node caps a log read at 1,000 blocks, as many providers do.
           if (BigInt(toBlock ?? head) - BigInt(fromBlock ?? 0) + 1n > 1_000n)
             throw new Error('The range exceeds 1,000 blocks.')
@@ -8076,11 +8638,69 @@ async function registration(options: {
     chain: 42431,
     clientId: 'https://app.example.com',
     plugins: [viem({ transport }), mpp({ fetch })],
+    store,
     url: 'http://127.0.0.1:9',
   })
 
-  const response = await accounts
-    .mpp({ session: fixed })
+  // Whether each call that the tool received holds a credential of the payer.
+  const calls: ('paid' | 'unpaid')[] = []
+  const payer = accounts.mpp(
+    options.during === 'sign-in' ? {} : { session: fixed },
+  )
+  if (options.tool) {
+    // The tool relays each call to the endpoint, with the credential of `_meta` in its header.
+    const client = {
+      async callTool(params: { _meta?: Record<string, unknown> | undefined }) {
+        const credential = params._meta?.['org.paymentauth/credential'] as
+          | Credential.Credential
+          | undefined
+        // The server takes no credential of the app, so it charges the call.
+        const paid = !!credential && credential.challenge.id !== 'own'
+        calls.push(paid ? 'paid' : 'unpaid')
+        const response = await fetch('http://mpp.test/paid', {
+          headers: paid
+            ? { Authorization: Credential.serialize(credential) }
+            : {},
+        })
+        if (response.status === 402)
+          throw Object.assign(new Error('Payment Required'), {
+            code: -32042,
+            data: { challenges: [Challenge.fromResponse(response)] },
+          })
+        const text = await response.text()
+        if (!response.ok && options.tool === 'error')
+          throw Object.assign(new Error(text), { code: -32603 })
+        return {
+          content: [{ text, type: 'text' as const }],
+          isError: !response.ok,
+        }
+      },
+    }
+    const status = await payer
+      .mcp(client)
+      .callTool(
+        {
+          ...(options.own
+            ? {
+                _meta: {
+                  'org.paymentauth/credential': { challenge: { id: 'own' } },
+                },
+              }
+            : {}),
+          arguments: {},
+          name: 'fortune',
+        },
+        undefined,
+        { signal: controller.signal },
+      )
+      .then(
+        (result) => (result.isError ? 500 : 200),
+        (error: { code?: number | undefined }) =>
+          error.code === -32603 ? 500 : error,
+      )
+    return { calls, credentials, ranges, status }
+  }
+  const response = await payer
     .fetch('http://mpp.test/paid')
     .catch((error: unknown) => error)
 

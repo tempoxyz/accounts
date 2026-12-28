@@ -384,6 +384,19 @@ export function create(options: create.Options): create.ReturnType {
         })
       : undefined
     const page = `${url.pathname}${url.search}`
+    /** Returns the `Set-Cookie` value that deletes the session cookie. */
+    const deletion = () =>
+      BackendCookie.serialize({ name: BackendCookie.names.session, scope })
+    // A sign-in in progress sets a new session cookie, and a deletion names no value, so a late one
+    // would delete the new cookie. A fetch with a session grant can run beside a page that exchanges it.
+    const signingIn = () =>
+      pendings(request, { scope }).length > 0 ||
+      BackendCookie.get(request, { name: BackendCookie.names.siwe, scope }) !==
+        undefined ||
+      (!navigation(request) && grantOf(request) !== undefined)
+    // Only a cookie that names no session goes. A refused read, such as one with `invalid_dpop_proof`,
+    // can come from the configuration of the app, so its session and cookie stay for a later read.
+    const ended = id !== undefined && read === undefined && !signingIn()
     // A session of another organization, or of none, is no member's session, so the request signs in
     // for `organization` as a browser without a session does, and the new session replaces it.
     const member =
@@ -543,6 +556,15 @@ export function create(options: create.Options): create.ReturnType {
     // reads the cookie's session. A session of another organization ends first, and the request
     // repeats at its own path without its cookie, so the route never reads a refused session.
     const leaveSignedOut = async (): Promise<authenticate.ReturnType> => {
+      if (ended)
+        return {
+          // No shared cache keeps the page, since it would delete the cookies of other browsers.
+          headers: new Headers({
+            'cache-control': 'private, no-store',
+            'set-cookie': deletion(),
+          }),
+          type: 'signedOut',
+        }
       if (!id || read === undefined || read instanceof RequestError || member)
         return { type: 'signedOut' }
       await backend.end({ id }).catch(() => undefined)
@@ -604,7 +626,9 @@ export function create(options: create.Options): create.ReturnType {
     // reads it with `session.get(request)`.
     if (!navigation(request) && request.headers.has('authorization'))
       return leaveSignedOut()
-    if (!navigation(request))
+    if (!navigation(request)) {
+      const headers = new Headers({ 'cache-control': 'no-store' })
+      if (ended) headers.set('set-cookie', deletion())
       return {
         response: Response.json(
           {
@@ -612,10 +636,11 @@ export function create(options: create.Options): create.ReturnType {
             error_description:
               'Missing session: the request names no session of the app. Sign in, then send the request again.',
           },
-          { headers: { 'cache-control': 'no-store' }, status: 401 },
+          { headers, status: 401 },
         ),
         type: 'response',
       }
+    }
     // A page that requires a session never renders without one, so a refused sign-in receives a
     // page of its own, which starts no new sign-in and so never loops.
     if (failed) return { response: retry(url), type: 'response' }
@@ -1679,6 +1704,13 @@ export declare namespace authenticate {
         type: 'response'
       }
     | {
+        /**
+         * The `Set-Cookie` value that deletes the cookie of an ended session, so the next request
+         * reads no session, and the `Cache-Control` value that keeps the page out of shared caches. Set
+         * them on the page's response. Absent without such a cookie, and during a sign-in, which
+         * replaces the cookie.
+         */
+        headers?: Headers | undefined
         /** The page renders without a session. */
         type: 'signedOut'
       }

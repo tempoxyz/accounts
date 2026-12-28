@@ -62,6 +62,7 @@ import * as Clock from '../internal/Clock.js'
 import * as InternalSession from '../internal/Session.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as GuestKey from '../internal/GuestKey.js'
+import * as Signal from '../internal/Signal.js'
 import * as SignIn from '../internal/SignIn.js'
 import type { Payment } from '../internal/Payment.js'
 import * as ViemSettings from '../internal/ViemSettings.js'
@@ -337,7 +338,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
     {
       accessToken: () => Promise<string>
       fetch: (
-        parameters: Actions_accounts.fetch.Parameters,
+        parameters: Actions_accounts.fetch.Parameters &
+          Pick<Actions_accounts.fetch.Options, 'onSend'>,
       ) => Promise<Response>
     }
   >()
@@ -837,7 +839,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           if (!earlier) break
           const left = earlier.expiresAt - Date.now()
           if (left <= 0) break
-          if (signal?.aborted) throw Retry.aborted(signal)
+          if (signal?.aborted) throw Signal.aborted(signal)
           await new Promise<void>((resolve, reject) => {
             const done = () => {
               clearTimeout(timer)
@@ -846,14 +848,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             }
             const abort = () => {
               clearTimeout(timer)
-              reject(Retry.aborted(signal!))
+              reject(Signal.aborted(signal!))
             }
             const timer = setTimeout(done, left)
             signal?.addEventListener('abort', abort, { once: true })
             void earlier.ended.then(done)
           })
         }
-        if (signal?.aborted) throw Retry.aborted(signal)
+        if (signal?.aborted) throw Signal.aborted(signal)
         let end = () => {}
         const current: Turn = {
           ended: new Promise<void>((resolve) => {
@@ -936,7 +938,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `machines.hold` describes, and at most {@link turnLimit}.
        */
       async function hold(name: string, signal?: AbortSignal) {
-        if (signal?.aborted) throw Retry.aborted(signal)
+        if (signal?.aborted) throw Signal.aborted(signal)
         // Two instances on one store, such as two runs of a CLI on `Store.file`, replicas on
         // `Store.redis`, or the instances of a server's requests on one `Store.memory`, hold no
         // actor in common. The node accepts both fills that carry the authorization before either
@@ -966,9 +968,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const wait = { ...(signal && { signal }), timeout: turnLimit }
         while (!machines.free(actor.getSnapshot()))
           await waitFor(actor, machines.free, wait).catch(() => {
-            if (signal?.aborted) throw Retry.aborted(signal)
+            if (signal?.aborted) throw Signal.aborted(signal)
           })
-        if (signal?.aborted) throw Retry.aborted(signal)
+        if (signal?.aborted) throw Signal.aborted(signal)
         // The transaction that held the registration registered the access key, so the fill
         // carries no authorization, and takes no hold.
         if (registeredHere.has(name)) return undefined
@@ -995,9 +997,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           !snapshot.matches('locking') || snapshot.context.holds !== holds
         while (!ready(actor.getSnapshot()))
           await waitFor(actor, ready, wait).catch(() => {
-            if (signal?.aborted) throw Retry.aborted(signal)
+            if (signal?.aborted) throw Signal.aborted(signal)
           })
-        if (signal?.aborted) throw Retry.aborted(signal)
+        if (signal?.aborted) throw Signal.aborted(signal)
         return {
           hold: holds,
           settle: (type: 'fill.done' | 'fill.refused') =>
@@ -1325,7 +1327,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   url: '',
                 })
               }
-              if (carried && signal?.aborted) throw Retry.aborted(signal)
+              if (carried && signal?.aborted) throw Signal.aborted(signal)
               const result = await instance
                 .request(args, options)
                 // The node holds a sent transaction once the send settles, so a later fill reads the
@@ -1381,7 +1383,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   throw error
                 })
               if (held) {
-                if (signal?.aborted) throw Retry.aborted(signal)
+                if (signal?.aborted) throw Signal.aborted(signal)
                 const key = nonceName(
                   carried!,
                   (result as { tx?: Nonced } | undefined)?.tx ?? {},
@@ -1549,13 +1551,24 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const session = sessions.get(config)
         if (!session) return send()
         // `session.fetch` reads the access token once. A failure of that read, such as a sign-out or
-        // a failed refresh, sends the request without a token. Only the request's own failure, a
-        // `TypeError` of `fetch` or an abort, rejects.
-        return session.fetch({ init, url }).catch((error: unknown) => {
-          if (error instanceof TypeError) throw error
-          if (error instanceof Error && error.name === 'AbortError') throw error
-          return send()
-        })
+        // a failed refresh, sends the request without a token. A failure of the request itself
+        // rejects. Its error has no common class: Expo's `fetch` rejects offline with an `Error`,
+        // and a browser's with a `TypeError`.
+        let sent = false
+        return session
+          .fetch({
+            init,
+            onSend: () => {
+              sent = true
+            },
+            url,
+          })
+          .catch((error: unknown) => {
+            if (sent || error instanceof TypeError) throw error
+            if (error instanceof Error && error.name === 'AbortError')
+              throw error
+            return send()
+          })
       }
 
       /**
@@ -2107,7 +2120,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         )
         // Prevent an unhandled rejection if `signal` aborts before the RPC calls settle.
         void query.catch(() => undefined)
-        const read = await Retry.abortable(query, { signal }).catch(
+        const read = await Signal.abortable(query, { signal }).catch(
           () => undefined,
         )
         const unconfirmed: Retry.PendingSpend[] = []
@@ -2199,11 +2212,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * which each call of the screen waits for. With `options.raise`, the limit of its token adds
        * its amount, and the sign-in
        * always shows, also for an expired access key. The new access key keeps the old one's
-       * expiry while it is more than {@link approvalTime} ahead. Otherwise it takes the instance's
-       * `accessKey` expiry.
-       * Without one, it takes the old one's lifetime from now, as a renewal does, or else the
-       * expiry that Tempo ID fills. A sign-in that returns another user or account sets no
-       * session, and rejects.
+       * expiry while it is more than {@link approvalTime} ahead, and {@link depositLimit} more where a
+       * deposit follows the approval. Otherwise it takes the instance's `accessKey` expiry.
+       * Without one, it takes the old one's lifetime from now, as a renewal does, and at least that
+       * time, or else the expiry that Tempo ID fills. A sign-in that returns another user or account
+       * sets no session, and rejects.
        */
       async function fix(
         failure: Retry.Failure,
@@ -2323,30 +2336,44 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // expiry, or the one that Tempo ID fills.
         const milliseconds =
           !!authorization.expiry && authorization.expiry >= 1_000_000_000_000
-        // `kept`: the earliest granted expiry, in Unix seconds, at which the new access key keeps the
-        // old one's lifetime. An earlier expiry means that Tempo ID shortened the request. Tempo ID
+        // The wait for the approval, and for the deposit after it, which the transaction sends after.
+        const waitTime = approvalTime + (funding ? depositLimit / 1_000 : 0)
+        // `full`: whether Tempo ID granted the request without a shorter expiry, so the new access key
+        // keeps the old one's lifetime. Absent for a request of no such lifetime. Tempo ID
         // refuses an approval after the requested expiry, so an old expiry that can pass while the
         // screen waits counts as expired.
-        const { expiry, kept } = (() => {
+        const { expiry, full } = ((): {
+          expiry: Permissions.Permissions['expiry']
+          full?: ((granted: Granted) => boolean) | undefined
+        } => {
           if (
             authorization.expiry &&
             !milliseconds &&
-            authorization.expiry > Math.floor(Date.now() / 1000) + approvalTime
-          )
-            return { expiry: authorization.expiry, kept: authorization.expiry }
-          if (resolved) return { expiry: resolved.expiry, kept: undefined }
-          if (milliseconds) return { expiry: undefined, kept: undefined }
+            authorization.expiry > Math.floor(Date.now() / 1000) + waitTime
+          ) {
+            const requested = authorization.expiry
+            return {
+              expiry: requested,
+              full: (granted) => granted.expiry >= requested,
+            }
+          }
+          if (resolved) return { expiry: resolved.expiry }
+          if (milliseconds) return { expiry: undefined }
           // An instance without `accessKey` renews an expired access key that the sign-in named for
           // the same lifetime, as `authorize` does, so the new access key lives no longer than the first.
           // A duration counts from the request, which a popup's Continue prompt can delay, so the
-          // request starts no earlier than now. A lifetime within `approvalTime` can end while the
-          // screen waits, so Tempo ID fills the expiry in its place.
-          if (previous.lifetime && previous.lifetime > approvalTime)
+          // sign-in's own lifetime tells whether Tempo ID shortened it, to the second that can pass as
+          // the request builds. A lifetime within `waitTime` can end while the screen waits, so the
+          // request names `waitTime` in its place. An expiry that the request leaves out takes the
+          // default of a day or Tempo ID's, which can exceed the first by far.
+          if (previous.lifetime !== undefined) {
+            const seconds = Math.max(previous.lifetime, waitTime)
             return {
-              expiry: `${previous.lifetime}s` as Permissions.Duration,
-              kept: Math.floor(Date.now() / 1000) + previous.lifetime,
+              expiry: `${seconds}s` as Permissions.Duration,
+              full: (granted) => (granted.lifetime ?? 0) >= seconds - 1,
             }
-          return { expiry: undefined, kept: undefined }
+          }
+          return { expiry: undefined }
         })()
         // On a chain without an access key, the instance's `accessKey` names the tokens by symbol,
         // which resolve on that chain. Without one, the other chain's limits and scopes apply.
@@ -2427,7 +2454,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           }
           // A canceled retry stops waiting for the renewal, so it frees the chain's fix at once, and a
           // later transaction starts its own. The renewal that arrives after it ends.
-          const renewed = await Retry.abortable(Promise.resolve(request), {
+          const renewed = await Signal.abortable(Promise.resolve(request), {
             signal,
           }).catch((reason: unknown) => {
             void request?.then((result) => (result ? end(result) : undefined))
@@ -2472,7 +2499,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // sign-in waits for no round trip. One without an answer is sent again at the next sign-out.
           if (revoke && renewed)
             context.session.discard(SignIn.toSession(renewed))
-          if (action === 'abort') throw Retry.aborted(signal!)
+          if (action === 'abort') throw Signal.aborted(signal!)
           if (action === 'supersede') {
             if (renewed) await end(renewed)
             else await renewal?.check().catch(() => undefined)
@@ -2504,6 +2531,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   },
                   signal,
                 }).catch((reason: unknown) => {
+                  // An aborted grant received no tokens, so the change ends nothing, except the
+                  // session that Tempo ID refused.
+                  if (signal?.aborted && !refusedSession(reason)) throw reason
                   // Only the user's denial closes the retry. A refusal of Tempo ID with a `reason`
                   // keeps its error.
                   if (
@@ -2531,13 +2561,16 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // then ends, and the session keeps its access key.
                 if (signal?.aborted) {
                   context.session.discard(SignIn.toSession(authorization))
-                  return change.fail(Retry.aborted(signal))
+                  return change.fail(Signal.aborted(signal))
                 }
                 return authorization
               }
               const Dialog = await import('../internal/DialogActionsLoader.js')
               return await Dialog.signIn(config, {
                 accessKey,
+                // Tokens that Tempo ID issued before the abort still arrive, so the retry revokes
+                // them.
+                cancel: signal,
                 mode: 'iframe',
                 organization: before.user?.organization?.id,
                 ...(grant.resource ? { resource: grant.resource } : {}),
@@ -2553,10 +2586,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       ].join(' '),
                     }
                   : {}),
-                signal,
               }).catch((reason: unknown) => {
+                // An aborted sign-in received no tokens, so the change ends nothing, such as the
+                // Tempo ID session that a sign-out kept, except the session that Tempo ID refused.
+                if (signal?.aborted && !refusedSession(reason)) throw reason
                 if (
-                  !signal?.aborted &&
                   reason instanceof DOMException &&
                   reason.name === 'AbortError'
                 )
@@ -2608,13 +2642,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           }
           // A new access key that Tempo ID granted in full keeps the old one's lifetime, which a later
           // renewal requests. The time left until its expiry is shorter by the sign-in's latency, which
-          // repeated retries would add up.
+          // repeated retries would add up. A lifetime that ended before its sign-in's response counts
+          // as none.
           const granted = KeyAuthorization.fromRpc(
             session.accessKey.keyAuthorization,
           )
           const { keyId } = session.accessKey.keyAuthorization
           const next =
-            kept !== undefined && granted.expiry && granted.expiry >= kept
+            granted.expiry &&
+            previous.lifetime !== undefined &&
+            previous.lifetime > 0 &&
+            full?.({
+              expiry: granted.expiry,
+              lifetime: session.accessKey.lifetime,
+            })
               ? {
                   ...session,
                   accessKey: {
@@ -2630,7 +2671,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const commit = async () => {
             if (signal?.aborted) {
               context.session.discard(next)
-              return change.fail(Retry.aborted(signal))
+              return change.fail(Signal.aborted(signal))
             }
             // The call that started the screen sends again with the new access key, so a check of
             // the new access key's limit reads the chain after that send.
@@ -2689,7 +2730,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               if (committing) return await committing
               if (signal?.aborted) {
                 context.session.discard(next)
-                return change.fail(Retry.aborted(signal))
+                return change.fail(Signal.aborted(signal))
               }
               throw reason
             })
@@ -2706,23 +2747,50 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       /**
        * Waits on `actor` until it settles, and resolves once it resolved. The screen serves each call
        * that waits on it, so one call's abort closes it only once no other call waits. A call without
-       * a signal never leaves. Rejects with the screen's error, or with the signal's reason.
+       * a signal leaves only at a sign-out that ends its session. Rejects with the screen's error,
+       * with the signal's reason, or with `SignedOutError` at that sign-out.
        */
       async function join(
         actor: machines.screen.Actor,
-        options: { signal: AbortSignal | undefined },
+        options: {
+          chainId: number
+          signal: AbortSignal | undefined
+          /** The session that the call started with. Absent for a call that no sign-out ends. */
+          state: Session.Any | undefined
+        },
       ) {
-        const { signal } = options
-        const leave = () => actor.send({ type: 'call.leave' })
+        const { chainId, signal, state } = options
+        let refuse: (() => void) | undefined
+        const signedOut = new Promise<never>((_, reject) => {
+          refuse = () => reject(new SignedOutError())
+        })
+        const detach = () => {
+          unlisten?.()
+          signal?.removeEventListener('abort', leave)
+        }
+        const leave = () => {
+          detach()
+          actor.send({ type: 'call.leave' })
+        }
+        const end = () => {
+          if (!state || holds(context.session.get(), state, { chainId })) return
+          // The rejection precedes the close of the screen, so the call reports the sign-out.
+          refuse?.()
+          leave()
+        }
         actor.send({ type: 'call.join' })
+        const unlisten = state ? context.session.onSignOut(end) : undefined
         signal?.addEventListener('abort', leave, { once: true })
         try {
-          const snapshot = await waitFor(actor, machines.settled)
+          const snapshot = await Promise.race([
+            signedOut,
+            waitFor(actor, machines.settled),
+          ])
           // Each call left a screen that closed for none, this one too.
-          if (signal?.aborted) throw Retry.aborted(signal)
+          if (signal?.aborted) throw Signal.aborted(signal)
           if (!machines.resolved(snapshot)) throw snapshot.context.error
         } finally {
-          signal?.removeEventListener('abort', leave)
+          detach()
         }
       }
 
@@ -2764,7 +2832,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           await new Promise<void>((resolve, reject) => {
             const abort = () => {
               clearTimeout(timer)
-              reject(Retry.aborted(signal))
+              reject(Signal.aborted(signal))
             }
             const timer = setTimeout(() => {
               signal.removeEventListener('abort', abort)
@@ -2866,7 +2934,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           !Retry.within(limits, { fees: Retry.fees, parameters: named }) &&
           (feeToken
             ? Address.isEqual(feeToken, named.token)
-            : await Retry.abortable(
+            : await Signal.abortable(
                 (paying ??= pays(named.token, {
                   account: address,
                   chainId,
@@ -2949,7 +3017,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     signal: checkSignal,
                     timeout: sendLimit,
                   })
-                  if (signal?.aborted) throw Retry.aborted(signal)
+                  if (signal?.aborted) throw Signal.aborted(signal)
                   const read = await remaining(next, {
                     chainId,
                     pending: resends.pending(keyId),
@@ -2957,7 +3025,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     token: named.token,
                     transport,
                   })
-                  if (signal?.aborted) throw Retry.aborted(signal)
+                  if (signal?.aborted) throw Signal.aborted(signal)
                   const limits = Retry.rest(next.keyAuthorization.limits, {
                     remaining: read.remaining,
                     token: named.token,
@@ -2965,7 +3033,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   const fits =
                     Retry.within(limits, { parameters: named }) !== false &&
                     !(await band(limits, checkSignal))
-                  if (signal?.aborted) throw Retry.aborted(signal)
+                  if (signal?.aborted) throw Signal.aborted(signal)
                   same()
                   if (!fits)
                     return {
@@ -2973,7 +3041,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       status: 'refused' as const,
                     }
                 }
-                if (signal?.aborted) throw Retry.aborted(signal)
+                if (signal?.aborted) throw Signal.aborted(signal)
                 held()
                 const latestSession = context.session.get()
                 const latest = accessKeyOn(latestSession, { chainId })
@@ -2998,7 +3066,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               { signal, timeout: sendLimit },
             )
             .catch((reason: unknown) => {
-              if (signal?.aborted) throw Retry.aborted(signal)
+              if (signal?.aborted) throw Signal.aborted(signal)
               if (reason instanceof RetryAccountError) throw reason
               // A check timeout frees the queue; take a fresh hold on the live session if still same.
               held()
@@ -3135,6 +3203,18 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           )
             throw error
           if (replaced()) return await again()
+          // Another process on the store, such as a second run of a CLI, signs in and signs out without
+          // a message to this one, so the store can hold a new access key whose limit holds the
+          // spend. The read precedes the screen, so the user approves no second access key. A failed
+          // read keeps the instance's session.
+          if (!DefaultStore.messaged(config.store)) {
+            await Signal.abortable(
+              context.session.reload({ hooks: true }).catch(() => undefined),
+              { signal },
+            )
+            if (!context.session.get()) throw new SignedOutError()
+            if (replaced()) return await again()
+          }
         }
         // Outside a page, a deposit signs in, so it sends only from the user and account that
         // failed, as a limit does. Its funding hint is the balance that the transaction needs, so a
@@ -3254,7 +3334,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           failure.kind === 'balance' && page
             ? `balance:${chainId}:${address.toLowerCase()}:${failure.token ?? ''}`
             : `signIn:${chainId}`
-        if (signal?.aborted) throw Retry.aborted(signal)
+        if (signal?.aborted) throw Signal.aborted(signal)
         held()
         // A screen that each of its calls left closes, so a later call opens a screen of its own.
         const joined = fixes.get(key)
@@ -3311,9 +3391,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (!shared) resolving.set(actor, screen)
         try {
           try {
-            await join(actor, { signal })
+            await join(actor, { chainId, signal, state: before })
           } finally {
-            if (fixes.get(key) === actor) fixes.delete(key)
+            // A call that a sign-out ended leaves the screen open for the calls that still wait.
+            if (
+              fixes.get(key) === actor &&
+              machines.settled(actor.getSnapshot())
+            )
+              fixes.delete(key)
           }
           held()
         } catch (reason) {
@@ -3365,7 +3450,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   }),
                 ).start()
           resolved.deposit = deposit
-          await join(deposit, { signal })
+          await join(deposit, { chainId, signal, state: before })
           same()
         }
         // The deposit of its own screen funds the call.
@@ -3832,7 +3917,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       ): Promise<{ transaction: `0x${string}` } | undefined> {
         const { account, again, raises, sponsored, transfer } = options
         const { chainId, memo, session, signal, to } = payment
-        if (signal?.aborted) throw Retry.aborted(signal)
+        if (signal?.aborted) throw Signal.aborted(signal)
         // The session that the transfer starts with, whose user and account send it.
         const started = context.session.get()
         // A fixed session's client signs for one request, and a signal ends the deposit page of one
@@ -4020,7 +4105,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               const pinned =
                 typeof held === 'function' ? undefined : held?.account
               try {
-                if (retrySignal?.aborted) throw Retry.aborted(retrySignal)
+                if (retrySignal?.aborted) throw Signal.aborted(retrySignal)
                 return await send(payment, {
                   account: pinned as LocalAccount | undefined,
                   again: true,
@@ -4246,14 +4331,15 @@ export declare namespace viem {
      * resource. The sign-in requests the resources and the API scopes of the session's access token
      * again.
      *
-     * The new access key keeps the old one's expiry while it is more than 10 minutes ahead, the
-     * longest wait of a device code. Tempo ID refuses an approval after the requested expiry. An
-     * access key that expires sooner counts as expired. An expired access key's replacement takes
+     * The new access key keeps the old one's expiry while it is more than 11 minutes ahead: the
+     * longest wait of a device code, and a minute to send. Outside a page, a retry that waits for a
+     * deposit after the approval needs 21 minutes. Tempo ID refuses an approval after the requested
+     * expiry. An access key that expires sooner counts as expired. An expired access key's replacement takes
      * the expiry of the instance's `accessKey`. Without it, the replacement
      * takes the expired access key's lifetime, counted from the retry's request, as
-     * `accounts.authorize` renews it, so it lives no longer than the first. An access key without a
-     * lifetime, such as one that never expires, or with a lifetime of 10 minutes or less, takes the
-     * expiry that Tempo ID fills. A sign-in
+     * `accounts.authorize` renews it, so it lives no longer than the first. A shorter lifetime
+     * than those 11 or 21 minutes counts as them, so the transaction sends before the expiry. An access key without
+     * a lifetime, such as one that never expires, takes the expiry that Tempo ID fills. A sign-in
      * that returns another user or Tempo Account sets no session, and the call rejects with
      * {@link RetryAccountError}.
      */
@@ -4346,6 +4432,12 @@ export declare namespace viem {
          * again from the new access key. Tempo ID can refuse that limit, such as with
          * `limit_exceeds_maximum`. A call's own amount above the whole limit, such as that of a
          * mint, can be no spend of the limit, so the call rejects with its error, without a screen.
+         *
+         * Another process on the store, such as a second run of a CLI on `Store.file`, sends no
+         * message of its sign-in. The retry thus reads the store before the screen. If the store
+         * holds a new access key of the same user and account whose limit holds the amount, the
+         * transaction sends again with no screen. If the store holds no session, the transaction
+         * rejects with `Accounts.SignedOutError`.
          *
          * For a refusal of the fee payment, or without an amount and token, the retry reads the
          * chain in one round. A transaction that the access key spent none of its limits for then
@@ -4621,7 +4713,8 @@ export declare namespace viem {
    * @throws {Accounts.SignedOutError} When an action reads the account while the instance holds no
    *   session, and, outside a page, for a transaction of an expired access key that this app holds
    *   on the client's chain. Before the instance reads its saved session, the message names
-   *   `session.get`, which restores it.
+   *   `session.get`, which restores it. Also for a transaction whose retry waits on its screen, or
+   *   on its device grant, when a sign-out ends the session. The screen closes then.
    * @throws {RetryAccountError} For a transaction whose retry signed in for a new access key, when
    *   the sign-in returned another user or Tempo Account.
    * @throws {RetryClosedError} For a transaction whose retry the user ended.
@@ -4739,12 +4832,16 @@ type Screen = {
  */
 const depositLimit = 600_000
 
+/** The grant of a retry's request: its expiry in Unix seconds, and its lifetime in seconds. */
+type Granted = { expiry: number; lifetime: number | undefined }
+
 /**
- * How long a retry's screen can wait for the user's approval, in seconds: the longest lifetime of a
- * device code. Tempo ID refuses an approval after the requested expiry, so a new access key keeps
- * the old one's expiry only if that expiry is later.
+ * How long a retry can take until its transaction sends, in seconds: the longest lifetime of a
+ * device code, 10 minutes, and a minute to send after an approval at its end. Tempo ID refuses an
+ * approval after the requested expiry, and the chain a transaction after it, so a new access key
+ * keeps the old one's expiry only if that expiry is later.
  */
-const approvalTime = 600
+const approvalTime = 660
 
 /** How often a retry outside a page reads the balance while it waits for a deposit, in milliseconds. */
 const depositInterval = 2_000
@@ -4863,6 +4960,11 @@ function refused(error: unknown, options: { refusals: WeakSet<Error> }) {
   )
     if (cause instanceof Error && options.refusals.has(cause)) return true
   return false
+}
+
+/** Returns whether `reason` is a refusal of Tempo ID that ends the instance's session. */
+function refusedSession(reason: unknown) {
+  return reason instanceof RequestError && reason.signedIn === true
 }
 
 /**

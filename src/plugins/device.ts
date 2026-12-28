@@ -6,9 +6,9 @@ import type { Account } from 'viem/tempo'
 import { type Config, SupersededError } from '../Accounts.js'
 import * as DeviceActions from '../actions/device.js'
 import type * as Funding from '../internal/Funding.js'
+import * as Signal from '../internal/Signal.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
-import * as Retry from '../internal/viem/Retry.js'
 import * as Plugin from '../Plugin.js'
 import type { Permissions, WithAccount } from '../Permissions.js'
 import type * as Session from '../Session.js'
@@ -214,7 +214,7 @@ export function device(options: device.Options = {}) {
         async authorize(
           parameters: device.authorize.Parameters,
         ): Promise<device.authorize.ReturnType> {
-          await Retry.abortable(
+          await Signal.abortable(
             context.chain.load().catch(() => undefined),
             {
               signal: parameters.signal,

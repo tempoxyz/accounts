@@ -207,17 +207,25 @@ export type ErrorBody = {
   signed_in?: boolean | undefined
 }
 
-/** Returns a {@link RequestError} for an OAuth error response, or a refusal without a body. */
+/**
+ * Returns a {@link RequestError} for an OAuth error response, or a refusal without a body. A gateway
+ * in front of Tempo ID can answer with an object in `error`, such as `{ code, message }`. That is no
+ * OAuth error code, so the refusal has `server_error`, and its message names the status.
+ */
 export function error(body: Partial<ErrorBody>, options: { status: number }) {
+  const code = typeof body.error === 'string' ? body.error : undefined
+  const description =
+    typeof body.error_description === 'string'
+      ? body.error_description
+      : undefined
+
   return new RequestError({
     // A malformed claim, such as one without an ID, is dropped, so no submission follows it.
     claim: Claim.fromResponse(body.claim),
-    code: body.error ?? 'server_error',
+    code: code ?? 'server_error',
     field: body.field,
     message:
-      body.error_description ??
-      body.error ??
-      `Request failed with status ${options.status}.`,
+      description ?? code ?? `Request failed with status ${options.status}.`,
     meta: body.meta,
     reason: body.reason,
     signedIn: body.signed_in === true,
@@ -307,6 +315,14 @@ export async function clientAuthentication(
 }
 
 /**
+ * Milliseconds that each `POST /v1/authorize` waits for its response and body, so a stalled
+ * authorization settles, and a page that renews its session leaves `pending` or `reauthorizing`.
+ * The request issues tokens, so the deadline is as long as {@link exchangeTimeout}, and a slow
+ * answer still arrives.
+ */
+export const authorizeTimeout = 25_000
+
+/**
  * Milliseconds after its fetch that a code exchange waits for its response and body, so a stalled
  * request settles, and the callback's page leaves `pending`. The code is single-use, so an exchange
  * that ends after Tempo ID redeemed the code cannot be retried. The deadline is as long as
@@ -316,6 +332,13 @@ export const exchangeTimeout = 25_000
 
 /** Milliseconds that a sign-out's logout waits for its response, so a stalled request settles. */
 export const logoutTimeout = 10_000
+
+/**
+ * Milliseconds after its fetch that a pushed authorization request waits for its response and body, so
+ * a stalled push settles, and the app offers the sign-in again. The deadline is as long as
+ * {@link exchangeTimeout}, so a slow answer still arrives.
+ */
+export const parTimeout = 25_000
 
 /**
  * Milliseconds after the first attempt's fetch until which each attempt of the session's refresh
@@ -602,6 +625,12 @@ const integrityAlgorithms = [
  * In a page, the browser follows the redirects, since `manual` hides `Location`. Each request then
  * sends the first request's headers. An `init.redirect` other than `follow` goes to `fn` as it is.
  *
+ * Returns the response, and whether the API of `url` sent it. A redirect to another origin drops the
+ * proof, so a `DPoP-Nonce` header after it names no nonce of the API. After redirects that `fn`
+ * follows itself, as in a page, the response counts as the API's: its URL can be of a host that
+ * `fn` sends the API's requests to, and a dropped nonce fails each request, while a wrong one costs
+ * one more.
+ *
  * @throws {TypeError} For a redirect to a URL other than `http:` or `https:`, to a URL with a
  * username or password, to another origin with `init.mode` `same-origin`, or after 20 redirects.
  * Also for a final response whose body matches no hash of `init.integrity`.
@@ -609,10 +638,10 @@ const integrityAlgorithms = [
 export async function tokenFetch(
   fn: typeof globalThis.fetch,
   options: tokenFetch.Options,
-): Promise<Response> {
+): Promise<tokenFetch.ReturnType> {
   const { init, url } = options
   if ((init.redirect ?? 'follow') !== 'follow' || page() !== undefined)
-    return fn(url, init)
+    return { answered: true, response: await fn(url, init) }
 
   // A redirect response never matches the metadata of the final response.
   const { integrity, ...rest } = init
@@ -625,6 +654,8 @@ export async function tokenFetch(
   let referrer = init.referrer
   let referrerPolicy = init.referrerPolicy
   let current = url
+  // Whether each redirect stayed at the origin of the request.
+  let same = true
   for (let redirects = 0; ; redirects++) {
     const response = await fn(current, {
       ...rest,
@@ -646,7 +677,13 @@ export async function tokenFetch(
       location === null ||
       (!changes && !resendable(body))
     )
-      return final(response, { integrity, redirected: redirects > 0 })
+      return {
+        answered: same,
+        response: await final(response, {
+          integrity,
+          redirected: redirects > 0,
+        }),
+      }
     void response.body?.cancel().catch(() => undefined)
     // The message never names the URL: its userinfo, query, or fragment can hold a token.
     const next = (() => {
@@ -687,7 +724,8 @@ export async function tokenFetch(
       ])
         headers.delete(name)
     }
-    if (next.origin !== current.origin)
+    if (next.origin !== current.origin) {
+      same = false
       for (const name of [
         'authorization',
         'cookie',
@@ -695,6 +733,7 @@ export async function tokenFetch(
         'proxy-authorization',
       ])
         headers.delete(name)
+    }
     // A DPoP proof names one URL and method, and an API accepts each proof once, so the next request
     // at the same origin sends a new one. After a hop to another origin, the request holds no proof,
     // and no later hop restores the access token.
@@ -756,6 +795,13 @@ export declare namespace tokenFetch {
       | undefined
     /** The URL of the request. */
     url: URL
+  }
+
+  type ReturnType = {
+    /** Whether `tokenFetch` followed no redirect to another origin. */
+    answered: boolean
+    /** The final response. */
+    response: Response
   }
 }
 
@@ -1336,7 +1382,8 @@ export async function dpop(
 /**
  * Pushes the authorization request `parameters` to `/oauth2/par` (RFC 9126), with any client
  * authentication, and returns the `request_uri` that `/oauth2/authorize` takes in their place. A push
- * without a response, such as offline, throws `Accounts.RequestError` with status 0.
+ * without its response and body within {@link parTimeout}, such as offline, throws
+ * `Accounts.RequestError` with status 0.
  */
 export async function par(
   auth: Accounts.Config,
@@ -1347,22 +1394,35 @@ export async function par(
   for (const [name, value] of Object.entries(authentication))
     body.set(name, value)
 
-  // Only a fetch that rejects is a push without a response. A fault in the client assertion keeps
-  // its own error.
-  const response = await (auth.fetch ?? fetch)(
-    new URL('/oauth2/par', auth.url),
-    // A redirect would send the client authentication to another origin.
-    { body, method: 'POST', redirect: 'manual' },
-  ).catch((error: unknown) => {
-    throw new RequestError({
-      cause: error,
-      code: 'server_error',
-      message:
-        'The authorization request received no response. Check the connection, and sign in again.',
-      status: 0,
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
+  // after the client assertion, and covers the response's body too.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), parTimeout)
+  try {
+    // Only a fetch that rejects is a push without a response. A fault in the client assertion keeps
+    // its own error.
+    const response = await (auth.fetch ?? fetch)(
+      new URL('/oauth2/par', auth.url),
+      {
+        body,
+        method: 'POST',
+        // A redirect would send the client authentication to another origin.
+        redirect: 'manual',
+        signal: controller.signal,
+      },
+    ).catch((error: unknown) => {
+      throw new RequestError({
+        cause: error,
+        code: 'server_error',
+        message:
+          'The authorization request received no response. Check the connection, and sign in again.',
+        status: 0,
+      })
     })
-  })
-  return json<{ expires_in: number; request_uri: string }>(response)
+    return await json<{ expires_in: number; request_uri: string }>(response)
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**
