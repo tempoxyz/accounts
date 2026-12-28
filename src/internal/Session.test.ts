@@ -472,6 +472,32 @@ describe('machines.session', () => {
       `)
     })
 
+    test('reads authorized once no authorization runs or one sets the session, and not while a callback inside one runs', () => {
+      const actor = createActor(machines.session).start()
+      const authorized: boolean[] = []
+
+      actor.send({ type: 'authorize.start' })
+      authorized.push(machines.authorized(actor.getSnapshot()))
+      actor.send({ type: 'delegate.start' })
+      authorized.push(machines.authorized(actor.getSnapshot()))
+      actor.send({ type: 'delegate.end' })
+      actor.send({ type: 'authorize.end' })
+      authorized.push(machines.authorized(actor.getSnapshot()))
+      actor.send({ type: 'authorize.start' })
+      actor.send({ type: 'load' })
+      actor.send({ session: renewed, type: 'set' })
+      authorized.push(machines.authorized(actor.getSnapshot()))
+
+      expect(authorized).toMatchInlineSnapshot(`
+        [
+          false,
+          false,
+          true,
+          true,
+        ]
+      `)
+    })
+
     test("reads no idle while an authorization's `before` runs, keeping the status, and through its authorization", () => {
       const actor = createActor(machines.session).start()
       actor.send({ type: 'load' })
@@ -698,6 +724,27 @@ describe('machines.session', () => {
           "changed": true,
           "emptied": true,
           "followed": false,
+        }
+      `)
+    })
+
+    test("joins no sign-out in progress once another context's sign-in waits for it, and ends the wait at the sign-out that starts instead", () => {
+      const join = { everywhere: false, type: 'signOut.join' } as const
+      const actor = createActor(machines.session).start()
+
+      actor.send({ everywhere: false, type: 'signOut.start' })
+      actor.send({ type: 'signOut' })
+      const before = actor.getSnapshot().can(join)
+      actor.send({ type: 'signIn.defer' })
+      const waiting = actor.getSnapshot().can(join)
+      actor.send({ everywhere: false, type: 'signOut.start' })
+      const { arrival } = actor.getSnapshot().context
+
+      expect({ arrival, before, waiting }).toMatchInlineSnapshot(`
+        {
+          "arrival": undefined,
+          "before": true,
+          "waiting": false,
         }
       `)
     })
@@ -2909,6 +2956,106 @@ describe('machines.session', () => {
       })
   })
 
+  describe('deferredSignIn', () => {
+    const start = { everywhere: true, type: 'signOut.start' } as const
+    const finish = { everywhere: true, type: 'signOut.finish' } as const
+    const defer = { type: 'signIn.defer' } as const
+    const refused = [{ refused: true, remote: 1 }]
+    const running = [{ refused: false, remote: 1 }]
+    const cases: readonly (readonly [
+      name: string,
+      events: readonly machines.session.Event[],
+      starts: readonly { refused: boolean; remote: number }[],
+      expected: ReturnType<typeof machines.deferredSignIn>,
+    ])[] = [
+      ['no sign-in that waits', [start, finish], [], undefined],
+      ['a sign-out that still runs', [start, defer], [], undefined],
+      [
+        'a logout here that revoked nothing',
+        [start, defer, finish],
+        [],
+        { revoked: false, settled: true },
+      ],
+      [
+        'a logout here that succeeded after the sign-in',
+        [start, defer, { type: 'logout.succeed' }, finish],
+        [],
+        { revoked: true, settled: true },
+      ],
+      [
+        'a logout here that succeeded before the message of the sign-in',
+        [start, { type: 'logout.succeed' }, defer, finish],
+        [],
+        { revoked: true, settled: true },
+      ],
+      [
+        'a logout here that succeeded before the sign-out started',
+        [
+          start,
+          { type: 'logout.succeed' },
+          finish,
+          { everywhere: false, type: 'signOut.start' },
+          defer,
+          { everywhere: false, type: 'signOut.finish' },
+        ],
+        [],
+        { revoked: false, settled: true },
+      ],
+      [
+        "another tab's logout that ended before the sign-in",
+        [
+          start,
+          { type: 'logout.remote' },
+          { type: 'logout.remote_end' },
+          defer,
+          finish,
+        ],
+        running,
+        { revoked: false, settled: true },
+      ],
+      [
+        "another tab's logout without an outcome",
+        [start, defer, { type: 'logout.remote' }, finish],
+        running,
+        { revoked: true, settled: false },
+      ],
+      [
+        "another tab's logout that ended",
+        [
+          start,
+          defer,
+          { type: 'logout.remote' },
+          { type: 'logout.remote_end' },
+          finish,
+        ],
+        running,
+        { revoked: true, settled: true },
+      ],
+      [
+        "another tab's logout that Tempo ID refused",
+        [
+          start,
+          defer,
+          { type: 'logout.remote' },
+          { type: 'logout.remote_refuse' },
+          finish,
+        ],
+        refused,
+        { revoked: false, settled: true },
+      ],
+    ]
+
+    for (const [name, events, starts, expected] of cases)
+      test(`returns ${JSON.stringify(expected)} for ${name}`, () => {
+        const actor = createActor(machines.session).start()
+        for (const event of events) actor.send(event)
+
+        const result = machines.deferredSignIn(actor.getSnapshot(), { starts })
+
+        expect(result).toEqual(expected)
+      })
+  })
+
   describe('tallies', () => {
     const cases = [
       ['a start without an ID', { id: undefined, refused: false }, true],
@@ -4041,6 +4188,21 @@ describe('machines.session', () => {
       { session: undefined, type: 'set' },
       { renewing: expired, session: undefined, type: 'set' },
     ],
+    // Another context's sign-in waits only for a sign-out here, which any status can hold. The graph
+    // explores it after the first run emptied a loaded instance, so the graph stays small.
+    'signIn.defer': (snapshot) => {
+      const { arrival, signingOut, version } = snapshot.context
+      return signingOut?.pending === 0 &&
+        signingOut.runs === 1 &&
+        !arrival &&
+        version === 1 &&
+        snapshot.matches('signedOut')
+        ? [{ type: 'signIn.defer' }]
+        : []
+    },
+    // The runner ends the wait only of a sign-in that waits.
+    'signIn.settle': (snapshot) =>
+      snapshot.context.arrival ? [{ type: 'signIn.settle' }] : [],
     // A sign-in hook run ends only after it starts.
     'signInHooks.end': (snapshot) =>
       snapshot.context.signInHooks > 0 ? [{ type: 'signInHooks.end' }] : [],
@@ -4114,54 +4276,63 @@ describe('machines.session', () => {
     ): readonly machines.session.Event[] =>
       // During an authorization's `before`, which changes no value of `select`, the traversal
       // explores only its end and its authorization's start, so the graph stays finite and small.
+      // While another context's sign-in waits, it explores only the events that end the wait.
       snapshot.context.preflights > 0
         ? [
             ...events['authorize.start'](snapshot),
             ...events['preflight.end'](snapshot),
           ]
-        : [
-            ...events.adopt(snapshot),
-            ...events['authorize.end'](snapshot),
-            ...events['authorize.start'](snapshot),
-            ...events['change.commit'](snapshot),
-            ...events['change.refuse'](snapshot),
-            ...events['delegate.end'](snapshot),
-            ...events['delegate.start'](snapshot),
-            ...events['exclusive.end'](snapshot),
-            ...events['exclusive.start'](snapshot),
-            ...events.hydrate(snapshot),
-            ...events['hydrate.defer'](snapshot),
-            ...events['lapsed.checked'](snapshot),
-            ...events['lapsed.loaded'](snapshot),
-            ...events.load(snapshot),
-            ...events['logout.remote'](snapshot),
-            ...events['logout.remote_end'](snapshot),
-            ...events['logout.remote_refuse'](snapshot),
-            ...events['logout.succeed'](snapshot),
-            ...events['logout.unknown'](snapshot),
-            ...events['preflight.end'](snapshot),
-            ...events['preflight.start'](snapshot),
-            ...events['read.end'](snapshot),
-            ...events['read.start'](snapshot),
-            ...events['refusal.end'](snapshot),
-            ...events['refusal.start'](snapshot),
-            ...events['renewing.move'](snapshot),
-            ...events.save(snapshot),
-            ...events.set(snapshot),
-            ...events['signInHooks.end'](snapshot),
-            ...events['signInHooks.start'](snapshot),
-            ...events.signOut(snapshot),
-            ...events['signOut.empty'](snapshot),
-            ...events['signOut.finish'](snapshot),
-            ...events['signOut.interrupt'](snapshot),
-            ...events['signOut.join'](snapshot),
-            ...events['signOut.reject'](snapshot),
-            ...events['signOut.remote'](snapshot),
-            ...events['signOut.start'](snapshot),
-            ...(snapshot.matches('signedIn') ? [expiry] : []),
-          ],
+        : snapshot.context.arrival
+          ? [
+              ...events['signIn.settle'](snapshot),
+              ...events['signOut.finish'](snapshot),
+              ...events['signOut.start'](snapshot),
+            ]
+          : [
+              ...events.adopt(snapshot),
+              ...events['signIn.defer'](snapshot),
+              ...events['authorize.end'](snapshot),
+              ...events['authorize.start'](snapshot),
+              ...events['change.commit'](snapshot),
+              ...events['change.refuse'](snapshot),
+              ...events['delegate.end'](snapshot),
+              ...events['delegate.start'](snapshot),
+              ...events['exclusive.end'](snapshot),
+              ...events['exclusive.start'](snapshot),
+              ...events.hydrate(snapshot),
+              ...events['hydrate.defer'](snapshot),
+              ...events['lapsed.checked'](snapshot),
+              ...events['lapsed.loaded'](snapshot),
+              ...events.load(snapshot),
+              ...events['logout.remote'](snapshot),
+              ...events['logout.remote_end'](snapshot),
+              ...events['logout.remote_refuse'](snapshot),
+              ...events['logout.succeed'](snapshot),
+              ...events['logout.unknown'](snapshot),
+              ...events['preflight.end'](snapshot),
+              ...events['preflight.start'](snapshot),
+              ...events['read.end'](snapshot),
+              ...events['read.start'](snapshot),
+              ...events['refusal.end'](snapshot),
+              ...events['refusal.start'](snapshot),
+              ...events['renewing.move'](snapshot),
+              ...events.save(snapshot),
+              ...events.set(snapshot),
+              ...events['signInHooks.end'](snapshot),
+              ...events['signInHooks.start'](snapshot),
+              ...events.signOut(snapshot),
+              ...events['signOut.empty'](snapshot),
+              ...events['signOut.finish'](snapshot),
+              ...events['signOut.interrupt'](snapshot),
+              ...events['signOut.join'](snapshot),
+              ...events['signOut.reject'](snapshot),
+              ...events['signOut.remote'](snapshot),
+              ...events['signOut.start'](snapshot),
+              ...(snapshot.matches('signedIn') ? [expiry] : []),
+            ],
     serializeState: (snapshot: machines.session.Snapshot) => {
       const {
+        arrival,
         authorizations,
         checked,
         deferred,
@@ -4183,6 +4354,7 @@ describe('machines.session', () => {
       } = snapshot.context
       return JSON.stringify([
         snapshot.value,
+        arrival !== undefined,
         authorizations,
         checked === version,
         deferred,
@@ -4314,6 +4486,54 @@ describe('create', () => {
         "signedIn": false,
         "signedOut": true,
       }
+    `)
+  })
+
+  test('runs `onSaved` once the store holds the session, and before the sign-in hooks, which can wait for another instance that reads it, also when it throws', async () => {
+    const store = Store.memory()
+    const calls: string[] = []
+    const session = Session.from({
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    let settle = () => {}
+    const saved = new Promise<void>((resolve) => {
+      settle = resolve
+    })
+    const options = {
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.from({ ...store, connect: undefined }),
+    }
+    const other = create(options)
+    await other.load()
+    const instance = create({
+      ...options,
+      async onSignIn() {
+        await saved
+        calls.push(`hook: ${(await other.reload())?.refreshToken}`)
+      },
+    })
+
+    await instance
+      .change({
+        onSaved() {
+          calls.push('saved')
+          settle()
+          throw new Error('onSaved')
+        },
+      })
+      .commit(session)
+
+    expect(calls).toMatchInlineSnapshot(`
+      [
+        "saved",
+        "hook: refresh-1",
+      ]
     `)
   })
 
