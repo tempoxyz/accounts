@@ -846,6 +846,52 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: the poll pause leaves a full second for the next attempt', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    await client.set('key:lock', 'other', 'PX', 10_000)
+    const started = performance.now()
+    const order: string[] = []
+    const store = Redis.create({
+      async sendCommand(args) {
+        const at = performance.now()
+        const reply = await client.call(...(args as [string, ...string[]]))
+        // Once the pause reaches 100 ms, the next refusal takes 950 ms to reach the caller.
+        if (args[0] === 'SET' && reply === null && at - started >= 2_000) {
+          await client.del('key:lock')
+          await expect
+            .poll(() => performance.now() - at, { interval: 5, timeout: 2_000 })
+            .toBeGreaterThanOrEqual(950)
+        }
+        return reply
+      },
+    })
+
+    try {
+      await Promise.all(
+        ['first', 'second'].map((name) =>
+          store.lock!('key', () => Promise.resolve(order.push(name))),
+        ),
+      )
+    } finally {
+      client.disconnect()
+      await container.stop()
+    }
+
+    expect(order).toMatchInlineSnapshot(`
+      [
+        "first",
+        "second",
+      ]
+    `)
+  }, 120_000)
+
   test('behavior: a lock that an attempt in flight takes after the abort goes back, and runs no fn', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)

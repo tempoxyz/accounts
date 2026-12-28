@@ -104,7 +104,7 @@ export function create(client: create.Client): Store.Store {
 
   // The holds of a key on the stores of the client wait in memory, so each takes the lock in Redis
   // with one attempt, and only a hold that waits for another process polls. Each answer of Redis to
-  // the hold renews its turn: an attempt for `attemptLease`, and the lock and each renewal that
+  // the hold renews its turn: a refusal for the pause plus `attemptLease`, and the lock and each renewal that
   // Redis confirms until the lock in Redis expires, counted from the command's start. The release
   // gets `attemptLease`. So a hold whose command gets no answer, or whose lock in Redis expired,
   // frees the queue no later than Redis.
@@ -154,14 +154,13 @@ export function create(client: create.Client): Store.Store {
       while (true) {
         const at = performance.now()
         if ((await attempt()) === 'OK') return at
-        // The holds of the key on the stores of the client keep waiting while this hold polls for
-        // another process.
-        options.renew(attemptLease)
+        // The next attempt needs its full lease after the pause. Otherwise a slow reply lets a
+        // second caller start a poll for the same lock.
+        const delay = pause(performance.now() - waiting)
+        options.renew(delay + attemptLease)
         // An abort ends the pause at once, so a waiter that gave up sends no further attempt.
         await Signal.abortable(
-          new Promise((resolve) =>
-            setTimeout(resolve, pause(performance.now() - waiting)),
-          ),
+          new Promise((resolve) => setTimeout(resolve, delay)),
           { signal: options.signal },
         )
       }
