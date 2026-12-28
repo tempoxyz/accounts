@@ -3939,6 +3939,57 @@ describe('machines.session', () => {
       })
   })
 
+<<<<<<< b040e09845b835ab5586eb9e2fdbb53f6097ac8d
+  test('updated returns whether the last change kept the grant before it', () => {
+    const first = { id: 'first', source: 'local', version: 1 } as const
+    const second = { id: 'second', source: 'local', version: 2 } as const
+    const unnamed = { ...first, id: undefined }
+    const refresh = { session: renewed, type: 'set', update: true } as const
+    const adopt = { session: renewed, signIn: false, type: 'adopt' } as const
+    const cases = {
+      'a sign-in': [first, { grant: second, session: renewed, type: 'set' }],
+      'a sign-out': [first, { type: 'signOut' }],
+      'a token refresh': [first, refresh],
+      'a token refresh of a record without an identifier': [unnamed, refresh],
+      "another tab's save without an identifier": [unnamed, adopt],
+      "another tab's sign-in": [
+        first,
+        { ...adopt, grantId: 'second', signIn: true },
+      ],
+      "another tab's token refresh": [first, { ...adopt, grantId: 'first' }],
+      'the restore of an earlier grant': [
+        second,
+        { grant: first, session: renewed, type: 'set' },
+      ],
+    } as const satisfies Record<
+      string,
+      readonly [machines.session.Context['grant'], machines.session.Event]
+    >
+
+    const updated = Object.entries(cases).map(([name, [grant, event]]) => {
+      const actor = createActor(machines.session).start()
+      actor.send({ grant, session: renewed, type: 'set' })
+      const before = actor.getSnapshot().context.grant
+      actor.send(event)
+      return [name, machines.updated(actor.getSnapshot(), before)]
+    })
+
+    expect(Object.fromEntries(updated)).toMatchInlineSnapshot(`
+      {
+        "a sign-in": false,
+        "a sign-out": false,
+        "a token refresh": true,
+        "a token refresh of a record without an identifier": true,
+        "another tab's save without an identifier": false,
+        "another tab's sign-in": false,
+        "another tab's token refresh": true,
+        "the restore of an earlier grant": false,
+      }
+    `)
+  })
+
+=======
+>>>>>>> cc53289b82695e183d744830c6666dfddfab4393
   describe('switches', () => {
     const cases = [
       ["another user's session", other, renewed, true],
