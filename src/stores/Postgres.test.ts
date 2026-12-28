@@ -591,6 +591,36 @@ describe('Store.postgres', () => {
     `)
   })
 
+  test('behavior: an abort during the retry pause leaves no timer that keeps the process alive', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const controller = new AbortController()
+    const timers = () =>
+      process.getActiveResourcesInfo().filter((type) => type === 'Timeout')
+        .length
+    const store = Postgres.create({
+      async query(text, values) {
+        const result = await database.query(text, [...values])
+        // Abort on the next turn, after the unsuccessful attempt starts the pause.
+        if (text.startsWith('with updated'))
+          setImmediate(() => controller.abort(new Error('gave up')))
+        return result
+      },
+    })
+    await store.setItem('session:lock', {
+      token: 'other',
+      until: Date.now() + 60_000,
+    })
+
+    const before = timers()
+    const error = await store.lock!('session', () => Promise.resolve(), {
+      signal: controller.signal,
+    }).catch((error: Error) => error.message)
+
+    expect(timers() - before).toMatchInlineSnapshot(`0`)
+    expect(error).toMatchInlineSnapshot(`"gave up"`)
+  })
+
   test('behavior: a lock that an attempt in flight takes after the abort goes back, and runs no fn', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())

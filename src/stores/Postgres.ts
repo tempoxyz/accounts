@@ -205,13 +205,18 @@ export function create(
       // another replica. A hold whose turn ended sends no further attempt, since the next hold
       // sends its own.
       if (!options.renew(attemptLease)) return { type: 'turn.lost' }
-      // An abort ends the pause at once.
-      await Signal.abortable(
-        new Promise((resolve) =>
-          setTimeout(resolve, pause(performance.now() - waiting)),
-        ),
-        { signal: options.signal },
-      )
+      // Keep the process alive only while the hold still waits for another attempt.
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Signal.abortable(
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, pause(performance.now() - waiting))
+          }),
+          { signal: options.signal },
+        )
+      } finally {
+        clearTimeout(timer)
+      }
     }
     // An attempt in flight at the abort can still take the lock, which then goes back at once, so
     // a waiter that gave up runs no fn and holds no lock.
