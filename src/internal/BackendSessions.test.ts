@@ -1400,19 +1400,11 @@ describe('BackendSessions.create', () => {
 
   test("returns the refreshed session to each Worker request that waits for another request's refresh on one Store.memory", async () => {
     const worker = await refreshing()
-    let settled = 0
 
     const first = worker.read()
     await worker.received
-    const waiting = Array.from({ length: 2 }, () =>
-      worker.read().finally(() => (settled += 1)),
-    )
-    // The runtime ends a request that waits without a timer at once. The bound ends the poll of
-    // requests that still wait, which the answer then settles.
-    await expect
-      .poll(() => settled, { timeout: 1_000 })
-      .toBe(2)
-      .catch(() => undefined)
+    const waiting = Array.from({ length: 2 }, () => worker.read())
+    await expect.poll(() => worker.attempts()).toBe(3)
     worker.answer()
     const reads = await Promise.all([first, ...waiting])
 
@@ -1439,16 +1431,25 @@ describe('BackendSessions.create', () => {
     `)
   }, 60_000)
 
-  test('keeps the refresh lock of one Store.memory while a client assertion outlasts its lease, so a waiting instance sends no refresh', async () => {
+  test('takes no expiring lease that lets another instance resend a refresh token after a stalled request', async () => {
     const issuer = await rotating({ unanswered: [] })
     const signed: string[] = []
-    const store = Store.memory()
-    const instance = (name: string, delay: number) =>
+    const release = Promise.withResolvers<void>()
+    const leases: (number | undefined)[] = []
+    const memory = Store.memory()
+    const store = Store.from({
+      ...memory,
+      lock(key, fn, options) {
+        if (key.startsWith('tempo-id:refresh:')) leases.push(options?.lease)
+        return memory.lock!(key, fn, options)
+      },
+    })
+    const instance = (name: string) =>
       BackendSessions.create(
         Accounts.create({
           async clientAssertion() {
             signed.push(name)
-            await new Promise((resolve) => setTimeout(resolve, delay))
+            await release.promise
             return 'assertion'
           },
           clientId: 'app',
@@ -1456,13 +1457,22 @@ describe('BackendSessions.create', () => {
         }).config,
         { store },
       )
-    const [slow, waiting] = [instance('slow', 30_000), instance('waiting', 0)]
+    const [slow, waiting] = [instance('slow'), instance('waiting')]
     const { id } = await expired(slow)
 
     const reading = slow.get({ id })
     await expect.poll(() => signed.length).toBe(1)
-    const sessions = await Promise.all([reading, waiting.get({ id })])
+    const second = waiting.get({ id })
+    await expect.poll(() => leases.length).toBe(2)
+    release.resolve()
+    const sessions = await Promise.all([reading, second])
 
+    expect(leases).toMatchInlineSnapshot(`
+      [
+        undefined,
+        undefined,
+      ]
+    `)
     expect({
       accessTokens: sessions.map(
         (session) => session && 'accessToken' in session && session.accessToken,
@@ -1727,10 +1737,19 @@ async function refreshing() {
         import * as Store from '../Store.ts'
         import { backend } from '../plugins/backend.ts'
         const id = 'a'.repeat(43)
-        const store = Store.memory()
+        let attempts = 0
+        const memory = Store.memory()
+        const store = Store.from({
+          ...memory,
+          lock(key, fn, options) {
+            if (key.startsWith('tempo-id:refresh:')) attempts++
+            return memory.lock(key, fn, options)
+          },
+        })
         let saved = false
         export default {
-          async fetch() {
+          async fetch(request) {
+            if (new URL(request.url).pathname === '/attempts') return Response.json(attempts)
             const accounts = Accounts.create({
               clientId: 'https://app.example.com',
               plugins: [backend({ store })],
@@ -1771,6 +1790,9 @@ async function refreshing() {
 
   return {
     answer: () => answered.resolve(),
+    async attempts() {
+      return Number(await (await fetch(new URL('/attempts', url))).text())
+    },
     async read() {
       const response = await fetch(url)
       const body = await response.text()

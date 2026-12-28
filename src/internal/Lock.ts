@@ -246,7 +246,14 @@ function wait(turn: Turn, options: wait.Options) {
     turn.wake = resolve
   })
   const wake = () => turn.wake?.()
-  const timer = left === undefined ? undefined : setTimeout(wake, left)
+  // Workerd ends a request that waits only on another request's promise. Give the waiter a
+  // timer of its own without imposing a deadline on an owner that has no lease.
+  const delay =
+    left ??
+    (typeof Reflect.get(globalThis, 'WebSocketPair') === 'function'
+      ? 30_000
+      : undefined)
+  const timer = delay === undefined ? undefined : setTimeout(wake, delay)
   signal?.addEventListener('abort', wake, { once: true })
   return {
     dispose() {
