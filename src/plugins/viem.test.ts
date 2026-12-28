@@ -5171,6 +5171,72 @@ describe('viem', () => {
 })
 
 describe('viem on a Worker', () => {
+  test('opens no per-registration topic without FinalizationRegistry', async () => {
+    const bundle = await Esbuild.build({
+      bundle: true,
+      conditions: ['workerd', 'worker', 'browser'],
+      external: ['cloudflare:workers'],
+      format: 'esm',
+      platform: 'browser',
+      stdin: {
+        contents: `
+          import { Secp256k1 } from 'ox'
+          import * as Accounts from '../Accounts.ts'
+          import * as Store from '../Store.ts'
+          import { dialog } from '../test/dialog.ts'
+          import { viem } from './viem.ts'
+
+          export default {
+            async fetch() {
+              const topics = new Map()
+              const store = Store.from({
+                ...Store.memory(),
+                connect(key, listener) {
+                  const peers = topics.get(key) ?? new Set()
+                  topics.set(key, peers)
+                  peers.add(listener)
+                  return message => {
+                    for (const peer of peers)
+                      if (peer !== listener) queueMicrotask(() => peer(message))
+                  }
+                },
+              })
+              const accounts = Accounts.create({
+                chain: 42431,
+                clientId: 'https://app.example.com',
+                plugins: [dialog({ privateKey: Secp256k1.randomPrivateKey() }), viem()],
+                store,
+              })
+              await accounts.dialog.signIn()
+              const registrations = [...topics.keys()].filter(key => key.startsWith('tempo-id:registered:'))
+              return Response.json([typeof FinalizationRegistry, registrations.length])
+            },
+          }
+        `,
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const worker = new Miniflare(
+      convertV4MiniflareOptions({
+        compatibilityDate: '2025-01-01',
+        compatibilityFlags: ['nodejs_compat'],
+        modules: true,
+        script: bundle.outputFiles[0]!.text,
+      }),
+    )
+    onTestFinished(() => worker.dispose())
+
+    const response = await worker.dispatchFetch('http://localhost/')
+    if (!response.ok) throw new Error(await response.text())
+    expect(await response.json()).toMatchInlineSnapshot(`
+      [
+        "undefined",
+        0,
+      ]
+    `)
+  })
+
   test('recovers a local registration hold after its owner and queued Worker requests end', async () => {
     const bundle = await Esbuild.build({
       bundle: true,

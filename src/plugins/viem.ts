@@ -247,8 +247,8 @@ export declare namespace RetryClosedError {
  * the node refuses the second fill as registered, and Viem fills it again without the key
  * authorization. A receipt of a transaction that attaches
  * it, or a fill that the node refuses for a registered access key, marks the access key in the
- * instance and in its `store`, or else in the `store` of `backend({ store })`. On a `store` with
- * `connect`, it also marks the access key in the other instances on the store that hold it. The next
+ * instance and in its `store`, or else in the `store` of `backend({ store })`. With `connect` and
+ * `FinalizationRegistry`, other instances on the store that hold the access key receive the mark. The next
  * transaction of the session after a synchronous send, such as `token.transferSync`, and of a
  * restored or refreshed session, then attaches no key authorization that the node refuses. A client
  * of a session, such as `accounts.viem({ session })` on a new instance of a backend, starts the
@@ -751,6 +751,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * that the store held, so the node still decides a fill that carries the authorization already.
        */
       function listen(name: string) {
+        // Without finalizers the store cannot reclaim a topic after its last listener leaves.
+        // Keep the stored mark, but skip the optional announcement.
+        if (typeof FinalizationRegistry !== 'function') return undefined
         const current = posts.get(name)
         if (current) return current
         const post = store()?.connect?.(name, (message) => {
