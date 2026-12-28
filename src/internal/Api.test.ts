@@ -410,6 +410,44 @@ describe('json', () => {
       `[Accounts.RequestError: Request failed with status 403.]`,
     )
   })
+
+  test('throws server_error, and names the status, for a gateway error whose body holds no OAuth error code', async () => {
+    const errors = await Promise.all(
+      [
+        { error: { code: '502', message: 'Bad gateway' } },
+        { error: 502, error_description: { text: 'Bad gateway' } },
+        { message: 'Bad gateway' },
+      ].map((body) =>
+        Api.json(Response.json(body, { status: 502 })).catch(
+          ({ code, message, status }: RequestError) => ({
+            code,
+            message,
+            status,
+          }),
+        ),
+      ),
+    )
+
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        {
+          "code": "server_error",
+          "message": "Request failed with status 502.",
+          "status": 502,
+        },
+        {
+          "code": "server_error",
+          "message": "Request failed with status 502.",
+          "status": 502,
+        },
+        {
+          "code": "server_error",
+          "message": "Request failed with status 502.",
+          "status": 502,
+        },
+      ]
+    `)
+  })
 })
 
 describe('sameHost', () => {

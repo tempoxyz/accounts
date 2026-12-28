@@ -454,6 +454,114 @@ describe('mpp', () => {
     },
   )
 
+  test.each(['fetch', 'mcp', 'session'] as const)(
+    'refuses a payment of `%s` with Accounts.AccessKeyRequiredError outside a page for an access key that the chain holds expired or does not hold, as for a revoked one',
+    async (kind) => {
+      const errors: Record<string, unknown> = {}
+
+      for (const name of [
+        'ExpiryInPast',
+        'KeyAlreadyRevoked',
+        'KeyExpired',
+        'KeyNotFound',
+      ]) {
+        const request = {
+          amount: '0.01',
+          chainId: 42431,
+          currency: '0x20c0000000000000000000000000000000000000',
+          decimals: 6,
+          recipient: '0x00000000000000000000000000000000000000aa',
+        } as const
+        const challenge =
+          kind === 'session'
+            ? Challenge.fromMethod(Methods.session, {
+                id: 'refused',
+                realm: 'mpp.test',
+                request: {
+                  ...request,
+                  sessionProtocol: 'v2',
+                  suggestedDeposit: '0.05',
+                  unitType: 'request',
+                },
+              })
+            : Challenge.fromMethod(Methods.charge, {
+                id: 'refused',
+                realm: 'mpp.test',
+                request,
+              })
+        const payer = instance({
+          fetch: () =>
+            Promise.resolve(
+              new Response(null, {
+                headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+                status: 402,
+              }),
+            ),
+          // The server's clock reads the access key as live, while the node refuses it.
+          transport: custom(
+            {
+              request: () =>
+                Promise.reject(
+                  Object.assign(
+                    new Error(
+                      `keychain validation failed: AccountKeychainError(${name}(${name}))`,
+                    ),
+                    { code: -32003 },
+                  ),
+                ),
+            },
+            { retryCount: 0 },
+          ),
+        }).mpp({ session: session({ expiry: 3600 }) })
+
+        const error = await (async () => {
+          if (kind === 'fetch') return payer.fetch('https://mpp.test/paid')
+          if (kind === 'session')
+            return payer.session().fetch('https://mpp.test/paid')
+          return payer
+            .mcp({
+              callTool: () =>
+                Promise.reject(
+                  Object.assign(new Error('Payment Required'), {
+                    code: -32042,
+                    data: { challenges: [challenge], httpStatus: 402 },
+                  }),
+                ),
+            })
+            .callTool({ name: 'fortune' })
+        })().then(
+          () => undefined,
+          (error: Error) => error,
+        )
+        errors[name] = {
+          cause: error?.cause instanceof Error,
+          name: error?.name,
+        }
+      }
+
+      expect(errors).toMatchInlineSnapshot(`
+        {
+          "ExpiryInPast": {
+            "cause": true,
+            "name": "Accounts.AccessKeyRequiredError",
+          },
+          "KeyAlreadyRevoked": {
+            "cause": true,
+            "name": "Accounts.AccessKeyRequiredError",
+          },
+          "KeyExpired": {
+            "cause": true,
+            "name": "Accounts.AccessKeyRequiredError",
+          },
+          "KeyNotFound": {
+            "cause": true,
+            "name": "Accounts.AccessKeyRequiredError",
+          },
+        }
+      `)
+    },
+  )
+
   test('preserves inherited payment opt-outs before creating a credential', async () => {
     const resolveAccount = vi.fn()
     const offer = Challenge.fromMethod(Methods.session, {
@@ -1268,6 +1376,101 @@ describe('mpp', () => {
         ],
       }
     `)
+  })
+
+  test('rejects the iteration of a stream with Accounts.AccessKeyRequiredError for an automatic top-up that the node refuses for an expired access key', async () => {
+    const held = session({ expiry: 3600 })
+    const chainId = 42431
+    const escrow = Tip1034.Precompile.Protocol.tip20ChannelEscrow
+    const token = '0x20c0000000000000000000000000000000000000'
+    const descriptor = {
+      authorizedSigner: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: held.accessKey!.privateKey! }),
+      ),
+      expiringNonceHash: Bytes.toHex(Bytes.random(32)),
+      operator: '0x0000000000000000000000000000000000000000',
+      payee: '0x00000000000000000000000000000000000000aa',
+      payer: held.accessKey!.account,
+      salt: Bytes.toHex(Bytes.random(32)),
+      token,
+    } as const
+    const channelId = Tip1034.Precompile.Channel.computeId({
+      ...descriptor,
+      chainId,
+      escrow,
+    })
+    const channelStore = Tip1034.Client.createChannelStore()
+    await channelStore.set({
+      chainId,
+      channelId,
+      cumulativeAmount: 0n,
+      deposit: 10_000_000n,
+      descriptor,
+      escrow,
+      opened: true,
+      origin: 'https://mpp.test',
+    })
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'stream',
+      realm: 'mpp.test',
+      request: {
+        amount: '1',
+        chainId,
+        currency: token,
+        decimals: 6,
+        recipient: descriptor.payee,
+        sessionProtocol: 'v2',
+        unitType: 'chunk',
+      },
+    })
+    // The endpoint asks for a voucher above the channel's deposit, so the manager tops it up.
+    // oxlint-disable-next-line typescript/require-await
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!new Request(input, init).headers.has('authorization'))
+        return new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+          status: 402,
+        })
+      return new Response(
+        Tip1034.Precompile.Protocol.formatNeedVoucherEvent({
+          acceptedCumulative: '0',
+          channelId,
+          deposit: '10000000',
+          requiredCumulative: '20000000',
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      )
+    }) as typeof globalThis.fetch
+    // The node refuses each call of the access key, since it expired on the chain.
+    const transport = custom(
+      {
+        // oxlint-disable-next-line typescript/require-await
+        async request(request: { method: string }) {
+          throw new RpcRequestError({
+            body: request,
+            error: {
+              code: -32003,
+              message:
+                'keychain validation failed: AccountKeychainError(KeyExpired(KeyExpired))',
+            },
+            url: 'http://127.0.0.1:9',
+          })
+        },
+      },
+      { retryCount: 0 },
+    )
+    const manager = instance({ fetch, transport })
+      .mpp({ session: held })
+      .session({ channelStore })
+
+    const stream = await manager.sse('https://mpp.test/stream')
+    const error = await stream[Symbol.asyncIterator]()
+      .next()
+      .catch((error: unknown) => error)
+
+    expect((error as Error).name).toMatchInlineSnapshot(
+      `"Accounts.AccessKeyRequiredError"`,
+    )
   })
 
   test("reads only the fixed session's active registration mark from the store of `backend({ store })` without the `viem` plugin", async () => {
