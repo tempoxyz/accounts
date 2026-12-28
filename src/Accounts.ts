@@ -5127,8 +5127,10 @@ export type AccountsHandler = Handler.Handler & {
    * sign-in, `required` sends `prompt=login`, and `silent` returns `signedOut`.
    *
    * The sign-in requests no access key by default, since an access key opens the approval
-   * page. Without an access key, the redirect is not pushed, which saves a round. With one,
-   * it follows the instance's `par`. An app that requires pushed requests passes `par: true`.
+   * page. With `accessKey`, `required` signs a session without an access key in again, and the
+   * new session replaces it. Without an access key, the redirect is not pushed, which saves a
+   * round. With one, it follows the instance's `par`. An app that requires pushed requests
+   * passes `par: true`.
    *
    * @throws {Error} Without the `backend` plugin.
    *
