@@ -1385,6 +1385,76 @@ describe('createUrl', () => {
     `)
   })
 
+  test('throws RequestError with status 0 when the pushed request receives no response and body within its deadline', async () => {
+    const requests: string[] = []
+    // Tempo ID accepts each push. It never answers the first, and never ends the body of the second.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      if (request.url !== '/body/oauth2/par') return
+      response.writeHead(201, { 'content-type': 'application/json' })
+      response.write('{"expires_in":')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const origin = `http://127.0.0.1:${port}`
+    /** Returns what a pushed request to `path` throws, or `pending` for one that never settles. */
+    const push = (path: string) =>
+      Promise.race([
+        createUrl(
+          from({
+            clientId: 'https://app.example.com',
+            fetch: (_, init) => fetch(`${origin}${path}`, init),
+            par: true,
+            url: origin,
+          }),
+          { redirectUri: 'https://app.example.com/' },
+        ).catch((error: unknown) => error),
+        new Promise((resolve) => setTimeout(() => resolve('pending'), 30_000)),
+      ])
+
+    const errors = await Promise.all([
+      push('/oauth2/par'),
+      push('/body/oauth2/par'),
+    ]).finally(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+
+    expect(requests.toSorted()).toMatchInlineSnapshot(`
+      [
+        "POST /body/oauth2/par",
+        "POST /oauth2/par",
+      ]
+    `)
+    expect(
+      errors.map((error) =>
+        error instanceof RequestError
+          ? {
+              code: error.code,
+              message: error.message,
+              signedIn: error.signedIn,
+              status: error.status,
+            }
+          : String(error),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "code": "server_error",
+          "message": "The authorization request received no response. Check the connection, and sign in again.",
+          "signedIn": false,
+          "status": 0,
+        },
+        {
+          "code": "server_error",
+          "message": "The response ended before its body arrived. Check the connection, then retry the request.",
+          "signedIn": false,
+          "status": 0,
+        },
+      ]
+    `)
+  }, 35_000)
+
   test('refuses an access key without bounds before any navigation, with the reason that the callback of Tempo ID omits', async () => {
     const auth = from({
       clientId: 'https://app.example.com',

@@ -207,17 +207,25 @@ export type ErrorBody = {
   signed_in?: boolean | undefined
 }
 
-/** Returns a {@link RequestError} for an OAuth error response, or a refusal without a body. */
+/**
+ * Returns a {@link RequestError} for an OAuth error response, or a refusal without a body. A gateway
+ * in front of Tempo ID can answer with an object in `error`, such as `{ code, message }`. That is no
+ * OAuth error code, so the refusal has `server_error`, and its message names the status.
+ */
 export function error(body: Partial<ErrorBody>, options: { status: number }) {
+  const code = typeof body.error === 'string' ? body.error : undefined
+  const description =
+    typeof body.error_description === 'string'
+      ? body.error_description
+      : undefined
+
   return new RequestError({
     // A malformed claim, such as one without an ID, is dropped, so no submission follows it.
     claim: Claim.fromResponse(body.claim),
-    code: body.error ?? 'server_error',
+    code: code ?? 'server_error',
     field: body.field,
     message:
-      body.error_description ??
-      body.error ??
-      `Request failed with status ${options.status}.`,
+      description ?? code ?? `Request failed with status ${options.status}.`,
     meta: body.meta,
     reason: body.reason,
     signedIn: body.signed_in === true,
@@ -317,6 +325,14 @@ export async function clientAuthentication(
 }
 
 /**
+ * Milliseconds that each `POST /v1/authorize` waits for its response and body, so a stalled
+ * authorization settles, and a page that renews its session leaves `pending` or `reauthorizing`.
+ * The request issues tokens, so the deadline is as long as {@link exchangeTimeout}, and a slow
+ * answer still arrives.
+ */
+export const authorizeTimeout = 25_000
+
+/**
  * Milliseconds after its fetch that a code exchange waits for its response and body, so a stalled
  * request settles, and the callback's page leaves `pending`. The code is single-use, so an exchange
  * that ends after Tempo ID redeemed the code cannot be retried. The deadline is as long as
@@ -326,6 +342,13 @@ export const exchangeTimeout = 25_000
 
 /** Milliseconds that a sign-out's logout waits for its response, so a stalled request settles. */
 export const logoutTimeout = 10_000
+
+/**
+ * Milliseconds after its fetch that a pushed authorization request waits for its response and body, so
+ * a stalled push settles, and the app offers the sign-in again. The deadline is as long as
+ * {@link exchangeTimeout}, so a slow answer still arrives.
+ */
+export const parTimeout = 25_000
 
 /**
  * Milliseconds after the first attempt's fetch until which each attempt of the session's refresh
@@ -1370,7 +1393,8 @@ export async function dpop(
 /**
  * Pushes the authorization request `parameters` to `/oauth2/par` (RFC 9126), with any client
  * authentication, and returns the `request_uri` that `/oauth2/authorize` takes in their place. A push
- * without a response, such as offline, throws `Accounts.RequestError` with status 0.
+ * without its response and body within {@link parTimeout}, such as offline, throws
+ * `Accounts.RequestError` with status 0.
  */
 export async function par(
   auth: Accounts.Config,
@@ -1381,22 +1405,36 @@ export async function par(
   for (const [name, value] of Object.entries(authentication))
     body.set(name, value)
 
-  // Only a fetch that rejects is a push without a response. A fault in the client assertion keeps
-  // its own error.
-  const response = await (auth.fetch ?? fetch)(
-    new URL('/oauth2/par', auth.url),
-    // A redirect would send the client authentication to another origin.
-    { body, headers: { ...formHeaders }, method: 'POST', redirect: 'manual' },
-  ).catch((error: unknown) => {
-    throw new RequestError({
-      cause: error,
-      code: 'server_error',
-      message:
-        'The authorization request received no response. Check the connection, and sign in again.',
-      status: 0,
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
+  // after the client assertion, and covers the response's body too.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), parTimeout)
+  try {
+    // Only a fetch that rejects is a push without a response. A fault in the client assertion keeps
+    // its own error.
+    const response = await (auth.fetch ?? fetch)(
+      new URL('/oauth2/par', auth.url),
+      {
+        body,
+        headers: { ...formHeaders },
+        method: 'POST',
+        // A redirect would send the client authentication to another origin.
+        redirect: 'manual',
+        signal: controller.signal,
+      },
+    ).catch((error: unknown) => {
+      throw new RequestError({
+        cause: error,
+        code: 'server_error',
+        message:
+          'The authorization request received no response. Check the connection, and sign in again.',
+        status: 0,
+      })
     })
-  })
-  return json<{ expires_in: number; request_uri: string }>(response)
+    return await json<{ expires_in: number; request_uri: string }>(response)
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**
