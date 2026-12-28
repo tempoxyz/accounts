@@ -951,6 +951,9 @@ export type Accounts<
      *   Tempo ID session or the authorization receives no response, such as offline. The check waits
      *   10 seconds, and each authorization request 25 seconds. The session stays as it was.
      *   Authorize again.
+     * @throws {Error} Named `AbortError`, when a call with `passkey: true` meets another passkey
+     *   prompt of the page that is pending, such as at a second click. That prompt continues, and
+     *   the session does not change.
      *
      * @example
      * ```ts
