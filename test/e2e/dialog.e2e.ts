@@ -1341,6 +1341,61 @@ test.describe('dialog', () => {
     })
   })
 
+  test('shows the dialog while the store still writes, and signs in once it wrote', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(`${url}?default=1`)
+    await expect(Playwright.frame(page)).toHaveCount(1)
+
+    await test.step('shows the dialog while another transaction holds the store', async () => {
+      // An open transaction of the page's origin, such as another tab's, holds back each later write.
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const opened = indexedDB.open('tempo-id')
+            opened.onerror = () => reject(opened.error)
+            opened.onsuccess = () => {
+              let held = true
+              window.addEventListener('test-app-web:release', () => {
+                held = false
+              })
+              const store = opened.result
+                .transaction('store', 'readwrite')
+                .objectStore('store')
+              const hold = () => {
+                if (!held) return
+                store.get('held').onsuccess = hold
+              }
+              store.get('held').onsuccess = () => {
+                hold()
+                resolve()
+              }
+            }
+          }),
+      )
+      await Playwright.start(page, { name: 'Sign in' })
+      await expect(
+        page.locator('dialog[data-tempo-id-dialog][open]'),
+      ).toBeVisible()
+      await capture('dialog')
+    })
+
+    await test.step('signs in once the transaction ends', async () => {
+      await page.evaluate(() =>
+        window.dispatchEvent(new Event('test-app-web:release')),
+      )
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        { state: 'fulfilled', value: { email } },
+      )
+      await capture('signed in')
+    })
+  })
+
   test('centers the dialog on a page whose CSS reset removes every margin', async ({
     capture,
     page,
