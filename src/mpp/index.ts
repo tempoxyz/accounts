@@ -396,6 +396,8 @@ type Charged = {
 
 /** The turn of one request of a payer, which `viem.Registrations['turn']` returns. */
 type Turn = {
+  /** The body of the request's `init`, which the paid retry sends again. Absent without one. */
+  body?: unknown
   /**
    * The challenges of the request, by their serialized form. A retry of the same challenge reuses
    * its credential, as mppx's own credential does. A challenge of the same ID with another field,
@@ -2204,9 +2206,9 @@ export declare namespace mpp {
      *
      * A payer of a fixed `session` never retries. Outside a page, only a charge retries, and only
      * on an instance whose `device` plugin has `onCode`, through a device code, as the viem
-     * plugin's `retry` describes. A request whose body
-     * is a stream, or a `Request` whose body the app read, cannot send again, so its failure
-     * rejects without a screen, such as with `BalanceError` for a low balance.
+     * plugin's `retry` describes. A `Request`
+     * whose body the app read cannot send again, so its failure rejects without a screen. Nor can a
+     * request whose `init.body` reads once, such as a stream, so the payer pays none.
      *
      * Each kind shows the screen of the viem plugin's `retry`. A payment and a transaction that
      * fail for one reason share one screen. A charge and a session's deposit retry only when the
@@ -2468,6 +2470,10 @@ export declare namespace mpp {
      *   page before a deposit, or a close of the sign-in for a new access key. Its `kind` is
      *   `accessKey`, `balance`, or `limit`, and its `cause` is the payment's error. The payment
      *   paid nothing. A new call of `fetch` retries.
+     * @throws {TypeError} For a payment of a request whose `init.body` is a stream or an async
+     *   iterator, which reads once, before the access key signs. The paid retry sends the body
+     *   again. Pass a string, a `Blob`, or a `Request`, whose stream the payer copies in memory. An
+     *   endpoint that asks for no payment receives a stream as `fetch` sends it.
      * @throws {Error} For a payment on a chain that is not a Tempo chain, when the `viem` plugin's
      *   options name no `chain` of that ID.
      */
@@ -2567,7 +2573,8 @@ export declare namespace mpp {
      *   the WebSocket instead.
      * @throws {ChainError} For a session challenge on another chain than the payer's, except during `close()`.
      * @throws {RangeError} If `allowedChainIds` excludes the payer's chain.
-     * @throws {TypeError} If every session offer names a malformed chain ID.
+     * @throws {TypeError} If every session offer names a malformed chain ID, or for a request whose
+     *   `init.body` reads once, before any payment, as for `fetch`.
      * @throws {MaxDepositInvalidError} For a `maxDeposit` that is no decimal amount above 0, before any request.
      * @throws {MaxDepositRequiredError} For a guest session without `maxDeposit`, before any request.
      * @throws {SubscriptionOnlyError} For a payer of a named `account`, before any request.
@@ -3440,6 +3447,7 @@ function create(options: {
     // mppx passes no signal to `onChallenge`, so each request's signal comes from its event.
     onChallenge: async (challenge, { createCredential }) => {
       const request = requests.get(createCredential)
+      assertRepeatable(request?.call.body)
       const paid = await check(challenge, {
         call: request?.call,
         select:
@@ -3983,7 +3991,7 @@ function create(options: {
       if (maxAmount !== undefined) assertMaxAmount(maxAmount)
       // The charge sends, and decides whether it can send again, from one read of its `init`.
       const init = request && Init.membersOf(request)
-      const call: Turn = {}
+      const call: Turn = { body: init?.body }
       const tracked = { ...init, [turnOf]: call }
       // A credential that the endpoint did not answer with success can still land, such as a
       // transaction that the endpoint broadcast before it failed. So its turn lasts until it expires,
@@ -4247,8 +4255,11 @@ function create(options: {
         const select = (
           init as (RequestInit & { orderChallenges?: typeof order }) | undefined
         )?.orderChallenges
-        return async (candidates) =>
-          order(select ? await select(candidates) : candidates)
+        return async (candidates) => {
+          // mppx orders the offers of each challenge before it opens a channel or signs a voucher.
+          assertRepeatable(init?.body)
+          return order(select ? await select(candidates) : candidates)
+        }
       }
       function orderedInit<init extends RequestInit | undefined>(init: init) {
         return new Proxy(
@@ -4423,6 +4434,29 @@ function transaction(serialized: string) {
 }
 
 /**
+ * Throws for a body of `init` that reads once, since the paid retry would throw, or send no body,
+ * after the payment.
+ */
+function assertRepeatable(body: unknown) {
+  if (readsOnce(body))
+    throw new TypeError(
+      'Unrepeatable body: the paid retry sends the body again, and a stream or an iterator reads once. Pass a string, a `Blob`, or a `Request`.',
+    )
+}
+
+/**
+ * Returns whether a body of `init` reads once: a stream, or an async iterator, such as a generator
+ * or a Node stream, which the `fetch` of Node and of Workers takes too. An async iterable that
+ * returns a new iterator for each read sends again.
+ */
+function readsOnce(body: unknown) {
+  if (typeof body !== 'object' || body === null) return false
+  // The shape decides, since a stream of a polyfill or another realm fails `instanceof`.
+  if ('getReader' in body) return true
+  return Symbol.asyncIterator in body && ('next' in body || 'pipe' in body)
+}
+
+/**
  * Returns whether mppx can copy a request for the identity's resend without a copy of a stream. The
  * body of a `Request` is a stream that a copy holds in memory, so only a body of `init` copies.
  */
@@ -4435,14 +4469,11 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
 }
 
 /**
- * Returns whether a request can send again. mppx sends a copy of a `Request`, so only a stream that
- * a request read, or a `Request` that the app read, cannot.
+ * Returns whether a request can send again. mppx sends a copy of a `Request`, so only a body of
+ * `init` that reads once, or a `Request` that the app read, cannot.
  */
 function resendable(input: RequestInfo | URL, init?: { body?: unknown }) {
-  return (
-    !(init?.body instanceof ReadableStream) &&
-    !(input instanceof Request && input.bodyUsed)
-  )
+  return !readsOnce(init?.body) && !(input instanceof Request && input.bodyUsed)
 }
 
 /**
