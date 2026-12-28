@@ -226,6 +226,12 @@ export type Context = {
   /** The instance's session. */
   session: {
     /**
+     * Returns the access token that the latest refresh after a refusal adopted, which Tempo ID did not
+     * issue since the refusal, or `undefined` before one. A caller that an API refuses with it calls
+     * `recover` with `last`.
+     */
+    adoption: () => string | undefined
+    /**
      * Runs `fn`, an authorization of the browser's Tempo ID session, and holds the session's status at
      * `pending`, or at `reauthorizing` while it renews a saved session that expired.
      */

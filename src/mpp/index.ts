@@ -373,6 +373,8 @@ const wrapper = Symbol.for('mppx.fetch.wrapper')
 
 /** A challenge of one request of a payer, which its `onChallenge` reads. */
 type Challenged = {
+  /** The request whose registration turn covers this credential. */
+  call: Turn
   /** The credential of the challenge's charge, once the access key creates one. */
   credential?: Promise<string> | undefined
   /** The signal of the request. Absent for a request without one. */
@@ -562,8 +564,8 @@ export function mpp(options: mpp.Options = {}) {
       // The unpaid requests of the prover that can go again, each with the read of the access token
       // and the ID token of its resend. mppx resends a refused request once, so the wrapper below
       // sends a DPoP request again at a `use_dpop_nonce` refusal, as `session.fetch` does, and a
-      // request with the tokens of `adoption` at a refusal of them. The resend of mppx stays for a
-      // refusal of the access token.
+      // request with adopted tokens at a refusal of them. The resend of mppx stays for a refusal of
+      // the access token.
       const resends = new WeakMap<
         Request,
         () => Promise<
@@ -576,12 +578,13 @@ export function mpp(options: mpp.Options = {}) {
       // The requests of the prover that the wrapper sent again, so mppx sends none of them again
       // at another `use_dpop_nonce` refusal.
       const nonceResent = new WeakSet<Request>()
-      // The access token that the latest refresh of the prover after a refusal adopted, which Tempo
-      // ID did not issue since the refusal. A refusal of it refreshes once more, as in
+      // Whether the latest refresh of the instance after a refusal adopted `token`, which Tempo ID
+      // did not issue since the refusal. A refusal of it refreshes once more, as in
       // `session.fetch`, so a Tempo ID session that ended elsewhere ends this session too.
-      let adoption: string | undefined
-      // The requests of the prover that the wrapper sent again after a refusal of the tokens of
-      // `adoption`, so mppx sends none of them again.
+      const adopts = (token: string | undefined) =>
+        token !== undefined && token === context.session.adoption()
+      // The requests of the prover that the wrapper sent again after a refusal of adopted
+      // tokens, so mppx sends none of them again.
       const adoptionResent = new WeakSet<Request>()
       // After a `use_dpop_nonce` refusal, each `DPoP-Nonce` header of the API names the nonce of
       // the next proof (RFC 9449 §8.2), also on a success, as `session.fetch` reads it.
@@ -594,11 +597,11 @@ export function mpp(options: mpp.Options = {}) {
           ): Promise<Response> {
             const request = input instanceof Request ? input : undefined
             // An `init` with headers or a body replaces those of the request, so only a request
-            // without them goes again. Only a DPoP request, or a request with the tokens of
-            // `adoption`, can go again, so the wrapper copies no other body.
-            const adopted =
-              adoption !== undefined &&
-              request?.headers.get('Authorization')?.split(' ')[1] === adoption
+            // without them goes again. Only a DPoP request, or a request with adopted tokens, can go
+            // again, so the wrapper copies no other body.
+            const adopted = adopts(
+              request?.headers.get('Authorization')?.split(' ')[1],
+            )
             let copy =
               request &&
               resends.has(request) &&
@@ -616,7 +619,7 @@ export function mpp(options: mpp.Options = {}) {
             }
             const response = await unwrap(fetch ?? globalThis.fetch)(sent, init)
             const headers = new Headers(init?.headers ?? request?.headers)
-            // A refusal of the tokens of `adoption` refreshes once more with `last`, as in
+            // A refusal of adopted tokens refreshes once more with `last`, as in
             // `session.fetch`, so a refused refresh token ends the session, and the call returns
             // the refusal. mppx sends a request again once only, so the wrapper sends it again with
             // the new access token.
@@ -626,7 +629,7 @@ export function mpp(options: mpp.Options = {}) {
               if (
                 !copy ||
                 !refusedToken ||
-                refusedToken !== adoption ||
+                !(adopted || adopts(refusedToken)) ||
                 requestedAt === undefined
               )
                 return response
@@ -718,6 +721,8 @@ export function mpp(options: mpp.Options = {}) {
             // goes unawaited, since a tee of the body that the app's fetch keeps unread holds it open.
             response.body?.cancel().catch(() => {})
             const resent = new Headers(copy.headers)
+            // The proof of the refused token proves nothing for a token that no DPoP key binds.
+            resent.delete('dpop')
             const tokenHeaders = await Api.tokenHeaders(instance.config, {
               accessToken: latest.accessToken,
               method: copy.method,
@@ -732,9 +737,9 @@ export function mpp(options: mpp.Options = {}) {
             // One request holds the headers of the resend, with no `init` headers over it, so an edit
             // of the transport to the request it receives holds on the resend too.
             const again = new Request(copy, { headers: resent })
-            // A resend with the tokens of `adoption` refreshes once more at a refusal of them, as
-            // the request does, and goes out with no other nonce.
-            if (adoption !== undefined && latest.accessToken === adoption) {
+            // A resend with adopted tokens refreshes once more at a refusal of them, as the request
+            // does, and goes out with no other nonce.
+            if (adopts(latest.accessToken)) {
               resends.set(again, resends.get(request!)!)
               requested.set(again, readAt)
               nonceResent.add(again)
@@ -820,7 +825,7 @@ export function mpp(options: mpp.Options = {}) {
        * retries once. A failure of a kind outside `options.kinds` rejects as it is.
        */
       function retried<value>(
-        send: () => Promise<value>,
+        send: (adopt?: (session: Session.Any) => void) => Promise<value>,
         options: {
           /**
            * The access key that pays, for a payment that keeps its own, such as a session manager's.
@@ -883,7 +888,10 @@ export function mpp(options: mpp.Options = {}) {
               !Payer.active(state, started)
             )
               throw new Accounts.SignedOutError()
-            return send()
+            // A limit refusal belongs to the access key that actually attempted the charge.
+            return send((session) => {
+              state = session
+            })
           },
           {
             classify: (error) => {
@@ -1166,10 +1174,14 @@ export function mpp(options: mpp.Options = {}) {
               owner
             ) {
               const subject = Session.subject(owner)
+              const token = accessToken
               resends.set(result, async () => {
                 const accessToken = await read()
                 const latest = context.session.get()
                 if (!latest || Session.subject(latest) !== subject)
+                  return undefined
+                // A sign-in for another resource brings a token that names other APIs.
+                if (!Api.sameAudience(token, { other: accessToken }))
                   return undefined
                 return { accessToken, idToken: idToken() }
               })
@@ -1190,7 +1202,8 @@ export function mpp(options: mpp.Options = {}) {
               // The wrapper sent this request again with a nonce already.
               if (nonceResent.has(request)) return undefined
               if (request.signal.aborted) throw Signal.aborted(request.signal)
-              return {}
+              // The session of another user or resource answers no refusal of this request.
+              return (await resends.get(request)?.()) ? {} : undefined
             }
             // An abort during the read of the response starts no refresh. The hook reads a copy, so
             // it returns no decision, and the caller gets the response and its body, as from fetch.
@@ -1203,7 +1216,6 @@ export function mpp(options: mpp.Options = {}) {
             const sent = request.headers.get('Authorization')?.split(' ')[1]
             const started = context.session.get()
             if (!sent || !started?.refreshToken || ended()) return undefined
-            const subject = Session.subject(started)
             // If another call replaced the refused token already, the resend sends its token. A
             // refused refresh token ends the session, and the call returns the first response.
             // An abort of the request's signal rejects the wait at once, as `session.fetch` does. The
@@ -1223,14 +1235,13 @@ export function mpp(options: mpp.Options = {}) {
                 { signal: request.signal },
               )
               if (!recovery) return undefined
-              if (!recovery.received) adoption = recovery.session?.accessToken
             }
-            // The resend never sends the token of another user that signed in during the refresh.
-            const latest = context.session.get()
-            if (!latest || ended() || Session.subject(latest) !== subject)
-              return undefined
-            if (!latest.accessToken || latest.accessToken === sent)
-              return undefined
+            // The resend never sends the token of another user or for another resource, which a
+            // sign-in since the request brought.
+            const latest = await resends
+              .get(request)?.()
+              .catch(() => undefined)
+            if (!latest || latest.accessToken === sent) return undefined
             // An aborted request does not go again.
             if (request.signal.aborted) throw Signal.aborted(request.signal)
             return {}
@@ -1262,6 +1273,7 @@ export function mpp(options: mpp.Options = {}) {
       function payer(
         overrides: mpp.Overrides,
         signing: {
+          adopt?: ((session: Session.Any) => void) | undefined
           balance?: boolean | undefined
           check?: (() => void) | undefined
           page?: boolean | undefined
@@ -1414,7 +1426,7 @@ export function mpp(options: mpp.Options = {}) {
             : new Accounts.SignedOutError()
         if (AccessKey.expired(current.accessKey)) throw expired(guest)
         const { clientId, maxAmount, maxDeposit, mode } = settings
-        const accessKey = AccessKey.from(current.accessKey)
+        let accessKey = AccessKey.from(current.accessKey)
         // The store read of the access key's registration runs beside the request, and the access
         // key's fill waits for it. A fixed session pays only with its active access key.
         registrations.hydrate(
@@ -1429,6 +1441,8 @@ export function mpp(options: mpp.Options = {}) {
         const held = overrides.session ? undefined : context.session.get()
         const reads =
           held !== undefined && !DefaultStore.messaged(instance.config.store)
+        // Only a single call can change its signer. A manager and an explicit signer stay pinned.
+        const selectable = reads && !signing.check && !overrides.signer
         // A sign-out ends the payer for good, so a later sign-in of the same user does not resume
         // its access key for a request that started before the sign-out.
         const started = ends
@@ -1459,6 +1473,7 @@ export function mpp(options: mpp.Options = {}) {
         // A store that stalls, such as one that queues commands while it reconnects, answers no
         // read, so an abort of the request's signal rejects the charge during the read.
         const verify = async (options: {
+          select?: boolean | undefined
           signal?: AbortSignal | undefined
         }) => {
           // Only the store read and the sign-out check below tell whether the session still holds,
@@ -1475,6 +1490,24 @@ export function mpp(options: mpp.Options = {}) {
           if (ended()) throw new Accounts.SignedOutError()
           // The access key can also expire while the store read runs, such as a store's timeout.
           if (AccessKey.expired(accessKey)) throw expired(context.session.get())
+          const next = context.session.get()
+          const previous = accessKey
+          if (
+            options.select &&
+            selectable &&
+            held &&
+            next?.accessKey &&
+            Payer.active(next, held) &&
+            !Address.isEqual(
+              next.accessKey.keyAuthorization.keyId,
+              accessKey.keyAuthorization.keyId,
+            )
+          ) {
+            if (AccessKey.expired(next.accessKey)) throw expired(next)
+            accessKey = AccessKey.from(next.accessKey)
+            registrations.hydrate(next)
+            signing.adopt?.(next)
+          }
           // Once the node refused a charge of the access key as revoked, a later challenge that only
           // the access key pays signs nothing and reads no chain. A payment page, a subscription's
           // dialog, or a retry that signs in for a new access key still pays it. The check runs
@@ -1489,6 +1522,13 @@ export function mpp(options: mpp.Options = {}) {
                 cause: revocation.error,
               })
           }
+          if (previous !== accessKey)
+            return {
+              fees: FeeAllowance.of(accessKey.keyAuthorization),
+              keyed: signingAccount(accessKey),
+              limits: accessKey.keyAuthorization.limits,
+            }
+          return undefined
         }
         // Only a page shows the dialog where the user approves a subscription, and only for the
         // instance's own session. The tab may sign out or switch accounts before the challenge
@@ -1504,24 +1544,25 @@ export function mpp(options: mpp.Options = {}) {
                 return subscribe(parameters, { balance })
               }
             : undefined
-        const tracked = registrations.track(
-          AccessKey.toAccount(accessKey, {
-            signer: overrides.signer,
-          }),
-        )
         // A charge prepares its transaction after `onChallenge`, such as with RPC reads, so the
         // access key can expire, and the session can end, before it signs. A session manager's own
         // check lets `close` sign after the expiry, so only a charge's access key checks both at
         // each signature.
-        const account = checked(tracked, {
-          check:
-            signing.check ??
-            (() => {
-              if (ended()) throw new Accounts.SignedOutError()
-              if (AccessKey.expired(accessKey))
-                throw expired(context.session.get())
-            }),
-        })
+        function signingAccount(accessKey: AccessKey.AccessKey) {
+          const tracked = registrations.track(
+            AccessKey.toAccount(accessKey, { signer: overrides.signer }),
+          )
+          return checked(tracked, {
+            check:
+              signing.check ??
+              (() => {
+                if (ended()) throw new Accounts.SignedOutError()
+                if (AccessKey.expired(accessKey))
+                  throw expired(context.session.get())
+              }),
+          })
+        }
+        const account = signingAccount(accessKey)
         const { limits } = current.accessKey.keyAuthorization
         const fees = FeeAllowance.of(current.accessKey.keyAuthorization)
         // Only a charge of the instance's session retries a spent limit, so only its refusal reads
@@ -1553,6 +1594,7 @@ export function mpp(options: mpp.Options = {}) {
         // whose registration hold ends at a request's abort, or a payer of an untyped `maxAmount` that
         // is not a string, whose name could match a valid payer's.
         if (
+          selectable ||
           overrides.signer ||
           overrides.autoSwap !== undefined ||
           overrides.orderChallenges ||
@@ -1580,7 +1622,7 @@ export function mpp(options: mpp.Options = {}) {
               turn: registrations.turn,
               verify,
             }),
-            accessKey,
+            () => accessKey,
           )
         let byAccessKey = payers.get(current.accessKey)
         if (!byAccessKey)
@@ -1623,7 +1665,7 @@ export function mpp(options: mpp.Options = {}) {
             turn: registrations.turn,
             verify,
           }),
-          accessKey,
+          () => accessKey,
         )
         byAccessKey.set(name, created)
         return created
@@ -1646,10 +1688,11 @@ export function mpp(options: mpp.Options = {}) {
        */
       function recording(
         payer: mpp.Payer,
-        accessKey: AccessKey.AccessKey,
+        selected: () => AccessKey.AccessKey,
       ): mpp.Payer {
         const record = (error: unknown): never => {
           if (retry.errorName(error) === 'KeyAlreadyRevoked') {
+            const accessKey = selected()
             for (const [name, entry] of revocations)
               if (AccessKey.expired(entry.accessKey)) revocations.delete(name)
             revocations.set(revocationName(accessKey), {
@@ -1731,9 +1774,10 @@ export function mpp(options: mpp.Options = {}) {
             // merchant decides, so the request that follows the page reads none, and its
             // subscription opens the dialog, also for a balance that is still too low.
             let balance = resendable(input, init)
-            const send = async () => {
+            const send = async (adopt?: (session: Session.Any) => void) => {
               try {
                 return await payer(overrides, {
+                  adopt,
                   balance,
                   page: true,
                   resend: copyable(input, init),
@@ -1961,15 +2005,15 @@ export function mpp(options: mpp.Options = {}) {
         // signs one also during a `close`, so the check refuses each signature once the session
         // ends.
         const paying = { count: 0 }
-        // The requests in progress with a streamed body, of which a copy holds the whole upload in
-        // memory. mppx sends one request of a manager at a time, so a send during one is its own, or
-        // one of a stream or a top-up, whose refusal then goes to the caller.
+        // The requests in progress that go out once, such as one with a streamed body, of which a copy
+        // holds the whole upload in memory. mppx sends one request of a manager at a time, so a send
+        // during one is its own, or one of a stream or a top-up, whose refusal then goes to the caller.
         const streaming = { count: 0 }
         const sending = async <value>(
-          args: Parameters<typeof copyable>,
+          args: Parameters<typeof repeatable>,
           send: () => Promise<value>,
         ) => {
-          if (copyable(...args)) return send()
+          if (repeatable(...args)) return send()
           streaming.count += 1
           try {
             return await send()
@@ -2105,7 +2149,8 @@ export declare namespace mpp {
      * proof with `use_dpop_nonce`, an unpaid request goes again once with the nonce of its
      * `DPoP-Nonce` header. Each later DPoP request to the origin signs one proof with the nonce
      * of its last `DPoP-Nonce` header. The requests of a session manager go again as those of
-     * `fetch` do. A request with a streamed body goes out once. A paid request to an endpoint
+     * `fetch` do, except one with a `Blob`, which goes out once. A request with a streamed body goes
+     * out once. A paid request to an endpoint
      * without mppx's `requiresAuth`, which takes the credential in `Authorization`, carries no
      * identity. A payer of a fixed `session` or a named `account` sends none. Defaults to no
      * identity.
@@ -2393,7 +2438,9 @@ export declare namespace mpp {
      * the session ends while the request waits for its 402 challenge, the access key
      * signs nothing, also if this instance signs the same user in again. If another instance signs
      * out and signs the same user in again before this one reads the store, such as at the message
-     * of the sign-out, the change counts as a renewal, as for `session`.
+     * of the sign-out, the change counts as a renewal, as for `session`. Without a `signer`
+     * override, the first charge uses the replacement access key of the same account and chain.
+     * The replacement does not resend the request or the MCP call.
      *
      * In a browser, the `fetch` of the instance's session also pays a 402 subscription challenge. A
      * subscription's credential is the Tempo Account's own signature of the merchant's access key.
@@ -2418,7 +2465,9 @@ export declare namespace mpp {
      * @throws {Accounts.AccessKeyRequiredError} For a session without an access key. For the
      *   instance's session whose access key on the chain expired while another of its access keys
      *   holds, before any request, or before the access key signs a charge if it expires while the
-     *   request waits for its 402 challenge. For a charge that the chain refuses, since it
+     *   request waits for its 402 challenge. For a proof that the endpoint refuses with status 402,
+     *   once a read of the chain finds the access key revoked, without a `cause`.
+     *   For a charge that the chain refuses, since it
      *   holds the access key revoked or expired, or does not hold it, with the chain's refusal as
      *   `cause`, after a retry of the `accessKey` kind, if one runs. If no such retry, payment page,
      *   or dialog pays a charge of a revoked access key, a later charge of the same access key throws
@@ -3044,6 +3093,13 @@ async function assertLimit(options: {
   })
 }
 
+/** A replacement signer and the limits of its own authorization. */
+type Replacement = {
+  fees: NonNullable<KeyAuthorization.Rpc['limits']>
+  keyed: Account.AccessKeyAccount
+  limits: KeyAuthorization.Rpc['limits']
+}
+
 /** Creates the payer of `account`, or of `address` alone, which pays only subscriptions. */
 function create(options: {
   /**
@@ -3113,7 +3169,10 @@ function create(options: {
    * `options.signal`, the request's signal, rejects it with the signal's reason.
    */
   verify:
-    | ((options: { signal?: AbortSignal | undefined }) => Promise<void>)
+    | ((options: {
+        select?: boolean | undefined
+        signal?: AbortSignal | undefined
+      }) => Promise<Replacement | void>)
     | undefined
 }): mpp.Payer {
   const {
@@ -3123,12 +3182,10 @@ function create(options: {
     chainId,
     classify,
     clientId,
-    fees,
     fetch,
     getClient,
     identity,
     landed,
-    limits,
     marks,
     maxAmount,
     maxDeposit,
@@ -3142,7 +3199,9 @@ function create(options: {
   } = options
   // The access key of `account`, whose registration and limits the chain holds. A guest session's
   // root account holds none.
-  const keyed = account?.source === 'accessKey' ? account : undefined
+  // Only an uncached payer can replace its signer, and only before its first credential.
+  let keyed = account?.source === 'accessKey' ? account : undefined
+  let { fees, limits } = options
   // The request's signal of each account that `signer` returns, which mppx passes to
   // `resolveAccount` as its `account`.
   const signals = new WeakMap<object, AbortSignal>()
@@ -3172,7 +3231,11 @@ function create(options: {
    */
   async function check(
     challenge: Challenge.Challenge,
-    options: { signal?: AbortSignal | undefined } = {},
+    options: {
+      call?: Turn | undefined
+      select: boolean
+      signal?: AbortSignal | undefined
+    },
   ): Promise<string | undefined> {
     // Only a guest session's account signs as the root account, with no limits but `maxAmount`.
     if (
@@ -3191,7 +3254,21 @@ function create(options: {
     }
     // The store read of `verify` runs first, so another instance's sign-out refuses the charge with
     // `Accounts.SignedOutError`, and the instance adopts the stored session.
-    await verify?.({ signal: options.signal })
+    const replacement = await verify?.({
+      select: options.select,
+      signal: options.signal,
+    })
+    if (replacement) {
+      ;({ fees, keyed, limits } = replacement)
+      // Release the old turn before waiting for the new one. The wait can outlast a sign-out.
+      if (options.call && BigInt(String(challenge.request.amount ?? 0)) > 0n) {
+        options.call.end?.()
+        options.call.end = await acquire(replacement.keyed, {
+          signal: options.signal,
+        })
+        await verify?.({ signal: options.signal })
+      }
+    }
     // A charge in a token that the signed limits do not name, or above a whole limit, needs a
     // limit that the chain raised since the sign-in, such as through `updateLimit`. So does a
     // charge in a token whose limit pays only network fees, which no scope sends. A proof spends
@@ -3410,7 +3487,12 @@ function create(options: {
     // mppx passes no signal to `onChallenge`, so each request's signal comes from its event.
     onChallenge: async (challenge, { createCredential }) => {
       const request = requests.get(createCredential)
-      const paid = await check(challenge, { signal: request?.signal })
+      const paid = await check(challenge, {
+        call: request?.call,
+        select:
+          !!request && !request.call.sent && challenge.intent === 'charge',
+        signal: request?.signal,
+      })
       // A subscription's credential is the Tempo Account's own signature, which no access key signs.
       if (
         paid !== undefined ||
@@ -3425,7 +3507,10 @@ function create(options: {
       // does, and an abort refuses the reuse too.
       if (request.signal?.aborted) throw Signal.aborted(request.signal)
       request.credential ??= createCredential({
-        account: signer(account, { challenge, signal: request.signal }),
+        account: signer(keyed ?? account, {
+          challenge,
+          signal: request.signal,
+        }),
       })
       return request.credential
     },
@@ -3463,7 +3548,7 @@ function create(options: {
       // The endpoint chooses the challenge's ID, so only an identical challenge reuses an entry.
       const key = Challenge.serialize(payload.challenge)
       const challenges = (call.challenges ??= new Map())
-      const request = challenges.get(key) ?? { signal }
+      const request = challenges.get(key) ?? { call, signal }
       challenges.set(key, request)
       requests.set(payload.createCredential, request)
     }
@@ -3474,7 +3559,15 @@ function create(options: {
     // A guest session's root account reads the charge too, for a refusal of its balance.
     call.charge = charged(payload.challenge)
     if (!keyed || call.end) return undefined
-    call.end = await turn(
+    call.end = await acquire(keyed, { signal })
+    return undefined
+  })
+
+  function acquire(
+    keyed: Account.AccessKeyAccount,
+    options: { signal: AbortSignal | undefined },
+  ) {
+    return turn(
       {
         accessKey: keyed.accessKeyAddress,
         address: keyed.address,
@@ -3482,11 +3575,10 @@ function create(options: {
       },
       {
         keyAuthorizationManager: keyed.keyAuthorizationManager,
-        signal: SessionManager.signalOf(payload.input, payload.init),
+        signal: options.signal,
       },
     )
-    return undefined
-  })
+  }
   // In `pull` mode, the endpoint broadcasts the charge's transaction, and returns a paid response only
   // once it landed. The endpoint's receipt is unverified, so the chain's keychain confirms the access
   // key before it counts as registered.
@@ -3542,11 +3634,11 @@ function create(options: {
       !credential.payload.signature
     )
       return
-    const { accessKeyAddress } = keyed
+    const { accessKeyAddress, address } = keyed
     landed(credential.payload.signature, async () => {
       const metadata = await Actions.accessKey.getMetadata(
         getClient({ chainId }),
-        { accessKey: accessKeyAddress, account: keyed.address },
+        { accessKey: accessKeyAddress, account: address },
       )
       return (
         !metadata.isRevoked &&
@@ -3680,6 +3772,36 @@ function create(options: {
       limit: formatUnits(read.remaining, 6),
       token: charge.token,
     })
+  }
+
+  /**
+   * Returns `Accounts.AccessKeyRequiredError` for a refused credential of a proof whose access key
+   * the chain holds revoked. A proof sends no transaction, so no node refuses the access key, and
+   * the endpoint's refusal does not name the cause. Only a refused proof reads the access key.
+   * Returns `undefined` for another credential or access key, a failed read, and an abort of
+   * `options.signal`, so the endpoint's own answer stays.
+   */
+  async function unproven(
+    serialized: string | undefined,
+    options: { signal: AbortSignal | undefined },
+  ) {
+    if (!keyed || !serialized) return undefined
+    try {
+      const { payload } = Credential.deserialize<{ type?: unknown }>(serialized)
+      if (payload.type !== 'proof') return undefined
+    } catch {
+      // A challenge can make the credential larger than the decoder accepts.
+      return undefined
+    }
+    const metadata = await Signal.abortable(
+      Actions.accessKey.getMetadata(getClient({ chainId }), {
+        accessKey: keyed.accessKeyAddress,
+        account: keyed.address,
+      }),
+      { signal: options.signal },
+    ).catch(() => undefined)
+    if (!metadata?.isRevoked) return undefined
+    return new Accounts.AccessKeyRequiredError()
   }
 
   /**
@@ -3935,6 +4057,16 @@ function create(options: {
         call.end?.()
         return response
       }
+      if (response.status === 402) {
+        const revoked = await unproven(call.credential, {
+          signal: SessionManager.signalOf(input, init),
+        })
+        if (revoked) {
+          // The refusal is not the app's, so its body buffers nothing.
+          void response.body?.cancel().catch(() => undefined)
+          throw revoked
+        }
+      }
       const receipt = call.credential ? receiptOf(call.credential) : undefined
       // Another instance on the store can register the access key while this charge carries its
       // key authorization, so the endpoint's broadcast fails. The first transaction never lands
@@ -4011,7 +4143,7 @@ function create(options: {
                     ...parameters,
                     context: {
                       ...parameters.context,
-                      account: signer(account, {
+                      account: signer(keyed ?? account, {
                         challenge: parameters.challenge,
                         signal,
                       }),
@@ -4035,7 +4167,7 @@ function create(options: {
             paid.callTool(params, resultSchema, {
               ...options,
               onPaymentRequired: async (challenge) => {
-                await check(challenge, { signal: options?.signal })
+                await check(challenge, { select: credentials === 0, signal })
                 current = charged(challenge)
                 return true
               },
@@ -4354,12 +4486,34 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
 }
 
 /**
+ * Returns whether mppx can copy a request of a session manager for the identity's resend. A copy of a
+ * `Blob` or a `File`, also in a `FormData`, holds the whole upload in memory, and the `Request` of
+ * React Native reads an empty body as it copies it.
+ */
+function repeatable(input: RequestInfo | URL, init?: { body?: unknown }) {
+  if (!copyable(input, init)) return false
+  const body = init?.body
+  if (body === '') {
+    const request = new Request('https://localhost', { body, method: 'POST' })
+    request.clone()
+    return !request.bodyUsed
+  }
+  const blob = (value: unknown) =>
+    typeof (value as Partial<Blob> | null | undefined)?.stream === 'function'
+  if (typeof FormData !== 'undefined' && body instanceof FormData)
+    return ![...body.values()].some(blob)
+  return !blob(body)
+}
+
+/**
  * Returns whether a request can send again. mppx sends a copy of a `Request`, so only a stream that
  * a request read, or a `Request` that the app read, cannot.
  */
 function resendable(input: RequestInfo | URL, init?: { body?: unknown }) {
   return (
-    !(init?.body instanceof ReadableStream) &&
+    // React Native has no global `ReadableStream`, so the shape of the body decides.
+    typeof (init?.body as Partial<ReadableStream> | null | undefined)
+      ?.getReader !== 'function' &&
     !(input instanceof Request && input.bodyUsed)
   )
 }
