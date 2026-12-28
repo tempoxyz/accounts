@@ -1,6 +1,7 @@
 /**
- * Tests the snippets of the documentation site as an app that copies them: the React
- * Native component of the "Getting started" page renders in Node, from the page's own source.
+ * Tests the snippets of the documentation site as an app that copies them, in Node, from each page's
+ * own source: the React Native component of the "Getting started" page renders, and the Expo
+ * instance of the "Bind DPoP keys" page loads.
  * @module
  */
 import * as Esbuild from 'esbuild'
@@ -15,6 +16,15 @@ const web = Path.resolve(import.meta.dirname, '../examples/web')
 /** The "Getting started" page. */
 const page = Fs.readFileSync(
   Path.resolve(import.meta.dirname, '../site/src/pages/index.mdx'),
+  'utf8',
+)
+
+/** The "Bind DPoP keys" page. */
+const dpopPage = Fs.readFileSync(
+  Path.resolve(
+    import.meta.dirname,
+    '../site/src/pages/docs/guides/api-authentication/bind-dpop-keys.mdx',
+  ),
   'utf8',
 )
 
@@ -43,52 +53,94 @@ describe('site/src/pages/index.mdx', () => {
       './App.js': component!,
       './tempo.config.js': instance!,
     }
-    const output = await Esbuild.build({
-      bundle: true,
-      conditions: ['src'],
-      format: 'cjs',
-      jsx: 'automatic',
-      logLevel: 'silent',
-      platform: 'node',
-      plugins: [
-        {
-          name: 'page',
-          setup(build) {
-            build.onResolve({ filter: /.*/ }, (args) =>
-              args.path in files
-                ? { namespace: 'page', path: args.path }
-                : undefined,
-            )
-            build.onLoad({ filter: /.*/, namespace: 'page' }, (args) => ({
-              contents: files[args.path]!,
-              loader: 'tsx',
-              resolveDir: web,
-            }))
-          },
-        },
-      ],
-      stdin: {
-        contents: [
-          "import { createElement } from 'react'",
-          "import { renderToStaticMarkup } from 'react-dom/server'",
-          "import { App } from './App.js'",
-          'console.log(JSON.stringify(renderToStaticMarkup(createElement(App))))',
-        ].join('\n'),
-        resolveDir: web,
-      },
-      write: false,
+    const html = await run({
+      files,
+      script: [
+        "import { createElement } from 'react'",
+        "import { renderToStaticMarkup } from 'react-dom/server'",
+        "import { App } from './App.js'",
+        'console.log(JSON.stringify(renderToStaticMarkup(createElement(App))))',
+      ].join('\n'),
     })
 
-    // The first render reads no store yet, so the status is `pending`. `spawnSync` blocks the
-    // test's timeout, so the child has a timeout of its own.
-    const result = ChildProcess.spawnSync(process.execPath, [], {
-      encoding: 'utf8',
-      input: output.outputFiles[0]!.text,
-      timeout: 10_000,
-    })
-    if (result.error) throw result.error
-    if (result.status !== 0) throw new Error(result.stderr)
-
-    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`""`)
+    // The first render reads no store yet, so the status is `pending`.
+    expect(html).toMatchInlineSnapshot(`""`)
   }, 20_000)
 })
+
+describe('site/src/pages/docs/guides/api-authentication/bind-dpop-keys.mdx', () => {
+  test('creates the instance of the Expo snippet, with its DPoP key, in a bundle without top-level `await`, as Metro writes it', async () => {
+    const snippet = [
+      ...dpopPage.matchAll(/```ts \[tempo\.config\.ts\]\n([\s\S]*?)\n```/g),
+    ]
+      .map((match) => match[1]!)
+      .find((text) => text.includes("from 'accounts/expo'"))
+
+    const bound = await run({
+      files: { ...device, './tempo.config.js': snippet! },
+      script: [
+        "import { accounts } from './tempo.config.js'",
+        'void Promise.resolve(accounts).then((instance) =>',
+        '  console.log(JSON.stringify(instance.config.dpop !== undefined)))',
+      ].join('\n'),
+    })
+
+    expect(bound).toMatchInlineSnapshot(`true`)
+  }, 20_000)
+})
+
+/**
+ * Bundles `script` with `files` as a CommonJS script, runs it in Node, and returns the JSON that it
+ * prints. As in a bundle of Metro, a module runs in a function that is not async, so esbuild refuses
+ * a top-level `await`. Metro reads it as a call of a function `await`, which throws at the launch.
+ */
+async function run(options: run.Options): Promise<unknown> {
+  const { files, script } = options
+  const output = await Esbuild.build({
+    bundle: true,
+    conditions: ['src'],
+    format: 'cjs',
+    jsx: 'automatic',
+    logLevel: 'silent',
+    platform: 'node',
+    plugins: [
+      {
+        name: 'page',
+        setup(build) {
+          build.onResolve({ filter: /.*/ }, (args) =>
+            args.path in files
+              ? { namespace: 'page', path: args.path }
+              : undefined,
+          )
+          build.onLoad({ filter: /.*/, namespace: 'page' }, (args) => ({
+            contents: files[args.path]!,
+            loader: 'tsx',
+            resolveDir: web,
+          }))
+        },
+      },
+    ],
+    stdin: { contents: script, resolveDir: web },
+    write: false,
+  })
+
+  // `spawnSync` blocks the test's timeout, so the child has a timeout of its own.
+  const result = ChildProcess.spawnSync(process.execPath, [], {
+    encoding: 'utf8',
+    input: output.outputFiles[0]!.text,
+    timeout: 10_000,
+  })
+  if (result.error) throw result.error
+  if (result.status !== 0) throw new Error(result.stderr)
+
+  return JSON.parse(result.stdout)
+}
+
+declare namespace run {
+  type Options = {
+    /** The source of each module that the bundle takes from a page or this file, by its import. */
+    files: Record<string, string>
+    /** The entry of the bundle, which prints one JSON value. */
+    script: string
+  }
+}

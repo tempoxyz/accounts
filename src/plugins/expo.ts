@@ -88,7 +88,9 @@ export function expo(options: expo.Options) {
  * JWK, which only the app reads. The store orders writes to each key independently of any name
  * the app holds through `lock`. Every store that the function returns shares the device's secure
  * store, its lock, and its sign-outs with the preset's store. React Native has no `crypto.subtle`,
- * so the app installs a WebCrypto polyfill before it calls `dpop`.
+ * so the app installs a WebCrypto polyfill before it calls `dpop`. Metro does not support a
+ * top-level `await`, and a module that holds one throws at the launch, so an async function creates
+ * the instance.
  *
  * @example
  * ```ts
@@ -96,13 +98,17 @@ export function expo(options: expo.Options) {
  * import { Accounts } from 'accounts/lite'
  * import { dpop } from 'accounts/plugins/dpop'
  *
- * const accounts = Accounts.create({
- *   clientId: 'client_…',
- *   plugins: [
- *     expo({ redirectUri: 'com.example.app:/callback' }),
- *     await dpop({ store: secureStore() }),
- *   ],
- * })
+ * const accounts = create()
+ *
+ * async function create() {
+ *   return Accounts.create({
+ *     clientId: 'client_…',
+ *     plugins: [
+ *       expo({ redirectUri: 'com.example.app:/callback' }),
+ *       await dpop({ store: secureStore() }),
+ *     ],
+ *   })
+ * }
  * ```
  */
 export function secureStore(): Store.Store {
