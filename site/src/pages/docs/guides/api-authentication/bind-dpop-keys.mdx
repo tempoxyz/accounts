@@ -237,31 +237,9 @@ Outside a browser, the wagmi connector's `reconnect` skips such a session, and i
 
 An Expo app passes <SourceLink name="secureStore" path="src/plugins/expo.ts">`secureStore`</SourceLink> of `accounts/expo`, the store of the <SourceLink name="expo" path="src/plugins/expo.ts">`expo`</SourceLink> preset, so the DPoP key stays in the device's secure store beside the session. Without it, <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> throws, since the next launch could not refresh the session. React Native has no `crypto.subtle`, so the app installs a WebCrypto polyfill before it calls `dpop`.
 
-Metro does not support a top-level `await`, so an async function creates the instance. The app reads its promise with React's `use`, below a `Suspense` boundary.
+Metro does not support a top-level `await`, so an async function creates the instance. The app reads its promise with `use` of React 19, below a `Suspense` boundary.
 
 :::code-group
-
-```ts [tempo.config.ts]
-import { expo, secureStore } from 'accounts/expo'
-import { Accounts } from 'accounts/lite'
-import { dpop } from 'accounts/plugins/dpop'
-import { react } from 'accounts/react'
-
-// [!code hl:start]
-export const accounts = create()
-
-async function create() {
-  return Accounts.create({
-    clientId: 'example-mobile',
-    plugins: [
-      expo({ redirectUri: 'com.example.app:/callback' }),
-      await dpop({ store: secureStore() }),
-      react(),
-    ],
-  })
-}
-// [!code hl:end]
-```
 
 ```tsx [App.tsx]
 import { Suspense, use } from 'react'
@@ -291,6 +269,28 @@ function Account() {
 
   return <Text>Signed in as {session.user.email}</Text>
 }
+```
+
+```ts [tempo.config.ts]
+import { expo, secureStore } from 'accounts/expo'
+import { Accounts } from 'accounts/lite'
+import { dpop } from 'accounts/plugins/dpop'
+import { react } from 'accounts/react'
+
+// [!code hl:start]
+export const accounts = create()
+
+async function create() {
+  return Accounts.create({
+    clientId: 'example-mobile',
+    plugins: [
+      expo({ redirectUri: 'com.example.app:/callback' }),
+      await dpop({ store: secureStore() }),
+      react(),
+    ],
+  })
+}
+// [!code hl:end]
 ```
 
 :::

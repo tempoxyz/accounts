@@ -87,10 +87,11 @@ export function expo(options: expo.Options) {
  * session that the app restores after a restart refreshes. The store keeps the private key as a
  * JWK, which only the app reads. The store orders writes to each key independently of any name
  * the app holds through `lock`. Every store that the function returns shares the device's secure
- * store, its lock, and its sign-outs with the preset's store. React Native has no `crypto.subtle`,
- * so the app installs a WebCrypto polyfill before it calls `dpop`. Metro does not support a
- * top-level `await`, and a module that holds one throws at the launch, so an async function creates
- * the instance.
+ * store, its lock, and its sign-outs with the preset's store.
+ *
+ * React Native has no `crypto.subtle`, so the app installs a WebCrypto polyfill before it calls
+ * `dpop`. Metro does not support a top-level `await`, and a module that holds one throws at the
+ * launch, so an async function creates the instance.
  *
  * @example
  * ```ts
