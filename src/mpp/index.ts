@@ -957,7 +957,6 @@ export function mpp(options: mpp.Options = {}) {
       ) {
         const { chainId, signal } = options
         const account = await Token.payer(context, { chainId })
-        if (!account) throw new Accounts.SignedOutError()
 
         const { transaction } = await AccountActions.pay(instance.config, {
           account,

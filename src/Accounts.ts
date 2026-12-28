@@ -73,6 +73,9 @@ import type * as TempoAccount from './internal/TempoAccount.js'
  * - A transaction from the account of a `viem` client whose session holds no access key, outside a
  *   page, or with `retry.accessKey` off for a session with an access key on another chain.
  * - `accounts.viem({ session })` for a session without an access key.
+ * - A read of the account of a `viem` client, or a payment, for a signed-in user without a Tempo
+ *   Account, such as a new user's sign-in with `accessKey: false`. A sign-in with an access key
+ *   creates the account.
  * - `accounts.pay({ session })` for a session without a live access key on the payment's chain,
  *   unless every access key of the session expired, which throws `Accounts.SignedOutError`.
  * - A payment of `accounts.pay` outside a page that the chain refuses, since it holds the access key
@@ -1274,7 +1277,8 @@ export type Accounts<
      * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request. So does a call with a session that `Session.expired` reports, such as one whose every access key expired, once no plugin sent the payment. Once no plugin sent the payment, a session without a live access key on the payment's chain throws {@link AccessKeyRequiredError}. Examples are a sign-in with `accessKey: false`, and an access key without its private key. On an instance without a `store`, the message of a call without a session names `session`.
      * Call it in a click handler, with `account` for a popup on another chain than the instance's,
      * since a popup opens only before any read. Throws the
-     * errors of `Actions.account.pay`, and {@link SignedOutError} without an account.
+     * errors of `Actions.account.pay`, {@link AccessKeyRequiredError} for a signed-in user without a
+     * Tempo Account, and {@link SignedOutError} without a session and an account.
      *
      * With `challenge`, a sign-in message from the app's server, such as from `siwe.start`, the
      * payment needs no session: the page signs the user in if needed, pays from the account
@@ -3860,7 +3864,11 @@ export function create<
         }
       }
       const { account, chainId } = resolved
-      if (!account) throw new SignedOutError()
+      if (!account) {
+        // A signed-in user can hold no Tempo Account, which a sign-in with an access key creates.
+        if (context.session.get()) throw new AccessKeyRequiredError()
+        throw new SignedOutError()
+      }
 
       const payment = { ...parameters, account, chainId, memo, session: fixed }
       /**

@@ -212,7 +212,9 @@ export declare namespace RetryClosedError {
  * or typed data reads nothing from the chain. If no owner signs alone, such as passkeys below the threshold, the
  * signature throws `Accounts.AccessKeyRequiredError`. A transaction of such a session throws it
  * before the node receives a fill, also through a standalone action, such as
- * `Actions.token.transferSync`. A prepare or an estimate of it still fills.
+ * `Actions.token.transferSync`. A prepare or an estimate of it still fills. A session of a user
+ * without a Tempo Account, such as a new user's sign-in with `accessKey: false`, throws it at each
+ * read of the client's account.
  *
  * A session without its account, such as after a dialog's sign-in, reads the account at the owner's
  * first signature, with the access token that `session.accessToken` returns. A token that holds for
@@ -3591,6 +3593,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 const { status } = context.session.status.get()
                 return status === 'pending' || status === 'reauthorizing'
               },
+              // A new user's session can hold no Tempo Account, which a sign-in with an access key
+              // creates.
+              signedIn: () =>
+                context.session.status.get().status === 'signedIn',
               stateless: DefaultStore.none(context.config.store),
             })
 
