@@ -4880,6 +4880,83 @@ describe('viem', () => {
     `)
   })
 
+  test("throws PageRequiredError for a payment of a fixed session's whole limit whose fee the `relay` route refuses to pay, and sends no transaction", async () => {
+    const { accounts, relayed, sent } = relayedPayment({ sponsored: false })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session: limitedSession({ limit: 1_000_000n }),
+        to: '0x0000000000000000000000000000000000000001',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      )
+
+    // The sender would pay the fee from the same limit, so the chain would revert the transfer and
+    // charge its fee.
+    expect({
+      error: error?.name,
+      relayed: [...new Set(relayed)],
+      sends: sent.filter((method) => method.startsWith('eth_sendRaw')),
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "Actions.account.PageRequiredError",
+        "relayed": [
+          "eth_fillTransaction",
+        ],
+        "sends": [],
+      }
+    `)
+  })
+
+  test("sends a payment below a fixed session's whole limit from the account once the `relay` route refuses to pay its fee", async () => {
+    const { accounts, sent } = relayedPayment({ sponsored: false })
+
+    // The node stand-in reverts each transfer whose fee the sender pays, so only the send counts.
+    await accounts
+      .pay({
+        amount: '1',
+        session: limitedSession({ limit: 2_000_000n }),
+        to: '0x0000000000000000000000000000000000000001',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .catch(() => undefined)
+
+    expect(sent.filter((method) => method.startsWith('eth_sendRaw')))
+      .toMatchInlineSnapshot(`
+      [
+        "eth_sendRawTransactionSync",
+      ]
+    `)
+  })
+
+  test("sends a payment of a fixed session's whole limit whose fee the `relay` route pays, with one fill", async () => {
+    const { accounts, relayed, sent } = relayedPayment({ sponsored: true })
+
+    const { transaction } = await accounts.pay({
+      amount: '1',
+      session: limitedSession({ limit: 1_000_000n }),
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    })
+
+    expect({ relayed, sent, transaction }).toMatchInlineSnapshot(`
+      {
+        "relayed": [
+          "eth_fillTransaction",
+        ],
+        "sent": [
+          "eth_sendRawTransactionSync",
+          "feePayerSignature",
+        ],
+        "transaction": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      }
+    `)
+  })
+
   test("appends the client's `dataSuffix` to the calldata of a sponsored payment of a fixed session's whole limit", async () => {
     const owner = Secp256k1.randomPrivateKey()
     const data: string[] = []
@@ -6134,6 +6211,82 @@ function relayInstance(options: {
     store,
     url: 'http://127.0.0.1:9',
   })
+}
+
+/** Returns a session whose access key spends at most `limit` base units of pathUSD on chain 4217. */
+function limitedSession(options: { limit: bigint }) {
+  return Session.from({
+    accessKey: createAccessKey({
+      chainId: 4217,
+      limits: [
+        {
+          limit: options.limit,
+          token: '0x20c0000000000000000000000000000000000000',
+        },
+      ],
+      owner: Secp256k1.randomPrivateKey(),
+    }),
+    accessToken: 'access-token',
+    expiresAt: Date.now() + 60 * 60 * 1000,
+    user: { email: 'user@example.com', id: 'user_1' },
+  })
+}
+
+/**
+ * Returns an instance on chain 4217 whose `relay` route records each method in `relayed`, and whose
+ * node records each in `sent`. With `sponsored`, the route's fee payer signs each fill. Otherwise the
+ * route refuses each caller with 403, as an `authorize` does.
+ */
+function relayedPayment(options: { sponsored: boolean }) {
+  const { sponsored } = options
+  const relayed: string[] = []
+  const sent: string[] = []
+  const node = payTransport({ sent, sponsored })({})
+  const sponsor = payTransport({ sent: relayed, sponsored: true })({})
+  // Viem prepares a transaction whose fill the route refused with these reads of the node.
+  const reads: Record<string, unknown> = {
+    eth_call: `0x${'00'.repeat(32 * 5)}`,
+    eth_estimateGas: '0x186a0',
+    eth_getBlockByNumber: {
+      baseFeePerGas: '0x1',
+      number: '0x1',
+      timestamp: '0x1',
+    },
+    eth_getTransactionCount: '0x7',
+    eth_maxPriorityFeePerGas: '0x1',
+  }
+  const accounts = Accounts.create({
+    chain: 4217,
+    clientId: 'https://app.example.com',
+    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = (await new Request(input, init).json()) as {
+        id: number
+        method: string
+        params: unknown
+      }
+      if (!sponsored) {
+        relayed.push(body.method)
+        return Response.json({ error: 'access_denied' }, { status: 403 })
+      }
+      return Response.json({
+        id: body.id,
+        jsonrpc: '2.0',
+        result: await sponsor.request(body as never),
+      })
+    }) as typeof globalThis.fetch,
+    plugins: [
+      viem({
+        relay: 'https://app.example.com/relay',
+        transport: custom({
+          request: (args) =>
+            Promise.resolve(reads[args.method] ?? node.request(args)),
+        }),
+      }),
+    ],
+    store: Store.memory(),
+    url: 'http://127.0.0.1:9',
+  })
+  return { accounts, relayed, sent }
 }
 
 /** Returns a store that holds a session of `user_1` without a refresh token, which expires at `expiresAt`. */

@@ -294,7 +294,8 @@ export declare namespace RetryClosedError {
  * limit of the fee token must also hold 0.1 for the fee: `feeToken` or the chain's, else the payment's token if
  * it is a `USD` stablecoin other than MACH. A sponsoring `transport` counts as
  * no relay. Outside a page, the access key sends any amount below the whole limit, also up to it
- * with `relay`, a `transport`, or a fee token of another limit. With the `device` plugin, it also sends an amount
+ * with `relay`, a `transport`, or a fee token of another limit. If the `relay` route refuses to pay
+ * the fee, a payment of the whole limit sends no transaction. With the `device` plugin, it also sends an amount
  * above the limit, and the retry of the spent limit raises it. A transfer that the chain reverts
  * since its fee spent the rest of the limit, such as one of the whole limit, retries in the same way.
  *
@@ -3916,7 +3917,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
            * the transfer sends once again. Defaults to `false`.
            */
           raises?: boolean | undefined
-          /** Whether a fee payer must sign the fill before the transfer sends. Defaults to `false`. */
+          /**
+           * Whether a fee payer must sign the fill before the transfer sends. On a page, a fill that
+           * none signs returns `undefined`. Defaults to `false`.
+           */
           sponsored?: boolean | undefined
           /** The transfer of `payment` that `Token.payable` returned. */
           transfer: Token.payable.ReturnType
@@ -3971,36 +3975,47 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   suffix.length % 2 ? `0x0${suffix.slice(2)}` : suffix,
                 ])
               : call.data
-            const prepared = await client.prepareTransactionRequest({
-              calls: [{ ...call, data }],
-            } as never)
-            // A fill whose fee another token pays spends none of the transfer's limit on the fee.
-            const { feeToken } = prepared as { feeToken?: unknown }
-            const separate =
-              typeof feeToken === 'string' &&
-              Address.validate(feeToken) &&
-              !Address.isEqual(feeToken, transfer.token)
-            if (
-              !separate &&
-              !Retry.sponsored(prepared, {
-                account: client.account.address,
-                relayed: false,
+            const prepared = await client
+              .prepareTransactionRequest({
+                calls: [{ ...call, data }],
+              } as never)
+              .catch((error: unknown) => {
+                // On a page, only a send opens the deposit page for a low balance.
+                if (page && retry.classify(error)?.kind === 'balance')
+                  return undefined
+                throw error
               })
-            ) {
-              const AccountActions = await import('../actions/account.js')
-              throw new AccountActions.PageRequiredError({ payment: true })
+            if (prepared) {
+              // A fill whose fee another token pays spends none of the transfer's limit on the fee.
+              const { feeToken } = prepared as { feeToken?: unknown }
+              const separate =
+                typeof feeToken === 'string' &&
+                Address.validate(feeToken) &&
+                !Address.isEqual(feeToken, transfer.token)
+              if (
+                !separate &&
+                !Retry.sponsored(prepared, {
+                  account: client.account.address,
+                  relayed: false,
+                })
+              ) {
+                // On a page, the payment page takes a payment that no fee payer signs.
+                if (page) return undefined
+                const AccountActions = await import('../actions/account.js')
+                throw new AccountActions.PageRequiredError({ payment: true })
+              }
+              // The preparation holds the nonce, the gas, the fees, and any fee payer's signature. Viem
+              // fills again unless the chain's ID and the nonce are numbers, and the fill holds the nonce
+              // as a `bigint`.
+              const { nonce } = prepared as { nonce: bigint | number }
+              const receipt = await client.sendTransactionSync({
+                ...(prepared as object),
+                chainId: client.chain.id,
+                nonce: Number(nonce),
+                throwOnReceiptRevert: true,
+              } as never)
+              return { transaction: receipt.transactionHash }
             }
-            // The preparation holds the nonce, the gas, the fees, and any fee payer's signature. Viem
-            // fills again unless the chain's ID and the nonce are numbers, and the fill holds the nonce
-            // as a `bigint`.
-            const { nonce } = prepared as { nonce: bigint | number }
-            const receipt = await client.sendTransactionSync({
-              ...(prepared as object),
-              chainId: client.chain.id,
-              nonce: Number(nonce),
-              throwOnReceiptRevert: true,
-            } as never)
-            return { transaction: receipt.transactionHash }
           }
           const { receipt } = await Actions.token.transferSync(client, {
             ...transfer,
@@ -4191,7 +4206,19 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             ? Token.payable(session, { ...options, relayed: true })
             : undefined
         if (!chainOf(payment.chainId)) return undefined
-        if (transfer) return send(payment, { raises: options.raises, transfer })
+        // The relay route can refuse to pay the fee, such as above the limit of its `authorize`, and
+        // the sender then pays it. An amount that leaves the limit no fee thus sends only after a fill
+        // that a fee payer signs. With `raises`, the retry of the reverted transfer raises the limit.
+        const sponsored =
+          relayed &&
+          !options.raises &&
+          !Token.payable(session, { ...options, fee: 'any', relayed: false })
+        if (transfer)
+          return send(payment, {
+            raises: options.raises,
+            sponsored,
+            transfer,
+          })
         if (sponsors)
           return send(payment, { sponsored: true, transfer: sponsors })
         return undefined
