@@ -183,6 +183,8 @@ type Message = {
    * after it in another tab follows the sign-out. Absent from a message that states no time.
    */
   at?: number | undefined
+  /** Whether an ordinary sign-out can leave another tab's grant live. */
+  cleanup?: boolean | undefined
   /**
    * Whether the sign-out ends the Tempo ID session, whose logout revokes every tab's restore. The
    * logout starts after the message, and Tempo ID can refuse it, so the message ends no session that
@@ -439,6 +441,7 @@ export function create(options: create.Options): create.ReturnType {
     const options = {
       answered: message?.answered === true,
       at: message?.at,
+      cleanup: message?.cleanup === true,
       connected,
       everywhere: message?.everywhere === true,
       logout: message?.logout === true,
@@ -536,7 +539,18 @@ export function create(options: create.Options): create.ReturnType {
               writes
                 ?.save(name, args.context.session, args.context.grant.id)
                 .then(() => {
-                  broadcast({ at: Date.now(), everywhere, id, signOut, update })
+                  const cleanup =
+                    (args.event.type === 'signOut' ||
+                      args.event.type === 'signOut.empty') &&
+                    args.event.cleanup
+                  broadcast({
+                    at: Date.now(),
+                    cleanup,
+                    everywhere,
+                    id,
+                    signOut,
+                    update,
+                  })
                 })
                 .catch(() => undefined)
             },
@@ -1084,7 +1098,6 @@ export function create(options: create.Options): create.ReturnType {
     if (!adopt) return current
     const since = obtained
     const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
-    const local = machines.localGrant(actor.getSnapshot())
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
     const hidden = machines.lapsed(actor.getSnapshot())
     const session_ = machines.arranged({
@@ -1133,10 +1146,8 @@ export function create(options: create.Options): create.ReturnType {
         renewing: context().renewing,
         session,
       })
-    ) {
-      if (local) revokeErased(current, { obtained: logouts, since })
+    )
       void (async () => onSignOut?.())().catch(() => undefined)
-    }
     return session
   }
 
@@ -1157,6 +1168,8 @@ export function create(options: create.Options): create.ReturnType {
     answered?: boolean | undefined
     /** When the other tab posted its message, in milliseconds since the epoch. */
     at?: number | undefined
+    /** Whether the sender requests cleanup of a grant that its sign-out missed. */
+    cleanup?: boolean | undefined
     /**
      * Whether the message came through the store's `connect`, from an instance on the same store. The
      * store then holds that instance's values too, so it counts as shared, not local.
@@ -1256,8 +1269,8 @@ export function create(options: create.Options): create.ReturnType {
         marked: !options.everywhere && !(options.logout && options.answered),
         type: 'signOut.remote',
       })
-      // A sign-out with `everywhere` ends every token of the Tempo ID session at its logout.
-      if (local && options.signOut && !options.everywhere)
+      // An empty read alone cannot distinguish a sign-out from a stale replica.
+      if (local && options.cleanup)
         revokeErased(current, { obtained: logouts, since })
       if (options.logout && options.at !== undefined)
         remoteEnds.push({ at: options.at, signOuts: context().signOuts })
@@ -1380,8 +1393,11 @@ export function create(options: create.Options): create.ReturnType {
     },
     /** Reads the digests, or none when the read fails. */
     async read(): Promise<readonly string[]> {
-      const value = await (async () =>
-        store?.getItem(`${name}:revoked`))().catch(() => undefined)
+      return revoked.checked().catch(() => [])
+    },
+    /** Rejects on a failed read so another tab never repeats an unknown revocation. */
+    async checked(): Promise<readonly string[]> {
+      const value = await store?.getItem(`${name}:revoked`)
       return Array.isArray(value) ? value : []
     },
     // ponytail: the 32 latest digests, enough for a sign-out's own token, the 16 pending tokens of
@@ -1744,10 +1760,13 @@ export function create(options: create.Options): create.ReturnType {
     const { refreshToken } = session
     if (!refreshToken) return
     await exclusive(
-      async () => {
+      async (hold) => {
         if (rotated.has(refreshToken)) return
+        // Only a shared lock orders the digest read after the other tab's revocation.
+        if (commit?.erased && !hold.store && !globalThis.navigator?.locks)
+          return
         const [digests, entries, record, earlier] = await Promise.all([
-          revoked.read(),
+          commit?.erased ? revoked.checked() : revoked.read(),
           rotations.read(),
           // A failed read resolves with undefined, unlike a read of an empty store.
           (async () => ({
@@ -3639,6 +3658,7 @@ export function create(options: create.Options): create.ReturnType {
         let signInUrl: string | undefined
         await Promise.all([
           end({
+            cleanup: !options.disconnected && !everywhere,
             everywhere,
             logout,
             onSignInUrl: (url) => {
@@ -3717,6 +3737,7 @@ export function create(options: create.Options): create.ReturnType {
 
   /** Ends the session: at once in this instance, then at Tempo ID under the refresh lock. */
   async function end(options: {
+    cleanup: boolean
     everywhere: boolean
     /** The ID of the logout of a sign-out with `everywhere`, which its messages name. */
     logout?: string | undefined
@@ -3766,7 +3787,8 @@ export function create(options: create.Options): create.ReturnType {
     // The time before the logout, which the message of its end names, as the sign-out's own does.
     const at = Date.now()
     // The session empties at once, also while a refresh in another tab holds the lock.
-    actor?.send({ logout: options.logout, type: 'signOut' })
+    const { cleanup, logout } = options
+    actor?.send({ cleanup, logout, type: 'signOut' })
     const ownSignIns = actor ? context().signIns : 0
     const deferredRotated =
       deferredSuccessors.size > 0 ? new Set(rotated.keys()) : undefined
@@ -3842,7 +3864,7 @@ export function create(options: create.Options): create.ReturnType {
         actor?.send(
           current
             ? { type: 'save' }
-            : { logout: options.logout, type: 'signOut.empty' },
+            : { cleanup, logout, type: 'signOut.empty' },
         )
 
       // A failed save still ends the server session and revokes the refresh token. Its error wins
@@ -4516,6 +4538,8 @@ export declare namespace create {
      * `undefined` without one.
      */
     signOut: (options?: {
+      /** Whether a disconnection revoked the user's other grants too. Defaults to `false`. */
+      disconnected?: boolean | undefined
       /** Whether the user's Tempo ID session ends too, for every app. Defaults to `false`. */
       everywhere?: boolean | undefined
       /** The page that the next sign-in returns to, whose session handoff the logout starts. */
@@ -5941,12 +5965,16 @@ export namespace machines {
           type: 'signInHooks.start'
         }
       | {
+          /** Whether another tab should check for an erased grant. */
+          cleanup?: boolean | undefined
           /** The ID of the sign-out's logout, for a sign-out with `everywhere`. */
           logout?: string | undefined
           /** A sign-out emptied the session, and overtakes every change that started before it. */
           type: 'signOut'
         }
       | {
+          /** Whether another tab should check for an erased grant. */
+          cleanup?: boolean | undefined
           /** The ID of the sign-out's logout, for a sign-out with `everywhere`. */
           logout?: string | undefined
           /** A sign-out emptied the store again, after another context saved the session it ended. */

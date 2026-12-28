@@ -3454,11 +3454,13 @@ export function create<
         // the refresh token that it read, so the sign-out sends no revocation of it.
         const current = context.session.get()
         if (!current || Session.same(started, current))
-          await signOut({ revoked }).catch((error: unknown) => {
-            if (typeof error === 'object' && error && unanswered.has(error))
-              return
-            throw error
-          })
+          await signOut({ disconnected: true, revoked }).catch(
+            (error: unknown) => {
+              if (typeof error === 'object' && error && unanswered.has(error))
+                return
+              throw error
+            },
+          )
         return result
       },
       get: async () => {
@@ -4742,6 +4744,7 @@ export function create<
    */
   async function signOut(
     options: {
+      disconnected?: boolean | undefined
       everywhere?: boolean | undefined
       returnTo?: string | undefined
       revoked?: string | undefined

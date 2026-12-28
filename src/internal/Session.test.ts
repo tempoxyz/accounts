@@ -4222,6 +4222,71 @@ describe('machines.session', () => {
 })
 
 describe('create', () => {
+  for (const cause of [
+    'digest read failure',
+    'disconnection',
+    ...(globalThis.navigator?.locks ? [] : ['missing shared lock']),
+    'reload',
+  ] as const)
+    test(`skips erased grant cleanup after a ${cause}`, async () => {
+      const name = 'tempo-id:session'
+      const backing = Store.memory()
+      const store =
+        cause === 'missing shared lock'
+          ? Store.from({ ...backing, lock: undefined })
+          : backing
+      const effects: string[] = []
+      const tab = create({
+        chainId: () => 42431,
+        enabled: true,
+        name,
+        signOut(session) {
+          if (session) effects.push('revoke')
+          return Promise.resolve()
+        },
+        store: Store.from({
+          ...store,
+          async getItem(key) {
+            if (cause === 'digest read failure' && key === `${name}:revoked`)
+              throw new Error('Unavailable digests')
+            return store.getItem(key)
+          },
+        }),
+      })
+      await tab.change({ signIn: true }).commit(
+        Session.from({
+          accessToken: 'access',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh',
+          user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+        }),
+      )
+
+      if (cause === 'reload') {
+        await store.removeItem(name)
+        await tab.reload()
+      } else {
+        if (cause !== 'digest read failure') await store.removeItem(name)
+        const other = create({
+          chainId: () => 42431,
+          enabled: true,
+          name,
+          async signOut(session, options) {
+            if (session) await options?.onRevoked?.()
+          },
+          store,
+        })
+        await other.signOut({
+          disconnected: cause === 'disconnection',
+          revoked: cause === 'disconnection' ? 'another' : undefined,
+        })
+      }
+      await expect.poll(() => tab.get()).toBeUndefined()
+      await tab.exclusive(() => Promise.resolve())
+
+      expect(effects).toMatchInlineSnapshot(`[]`)
+    })
+
   test('recognizes only a later sign-in after a failed session handoff', async () => {
     const name = 'tempo-id:session'
     const backing = Store.memory()
