@@ -2309,6 +2309,96 @@ describe('passkey', () => {
     expect((error as Error).name).toMatchInlineSnapshot(`"AbortError"`)
   })
 
+  test("register requests its own options, with no prompt before them, in place of the options of a sign-in whose user is not the session's, such as after another tab signed another user in", async () => {
+    const calls: string[] = []
+    const shared = Store.memory()
+    const create = (store = shared) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          calls.push(
+            new URL(input instanceof Request ? input.url : input).pathname,
+          )
+          return fetch(input, init)
+        },
+        plugins: [
+          passkey({
+            createFn: () => {
+              calls.push('create')
+              return Promise.reject(
+                new DOMException(
+                  'The user closed the prompt.',
+                  'NotAllowedError',
+                ),
+              )
+            },
+          }),
+          // Commits a session, as the sign-in of another instance, such as another tab, does.
+          Plugin.from({
+            actions: (context) => ({
+              commit: (id: string) =>
+                context.session.change().commit(
+                  Session.from({
+                    accessToken: `access-token-${id}`,
+                    expiresAt: Date.now() + 60 * 60 * 1000,
+                    user: { email: `${id}@example.com`, id },
+                  }),
+                ),
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    // The options that `email.signIn` returned for the first user.
+    const registration = {
+      expiresAt: Date.now() + 60_000,
+      options: {
+        publicKey: {
+          challenge: `0x${'00'.repeat(16)}` as const,
+          pubKeyCredParams: [{ alg: -7, type: 'public-key' as const }],
+          rp: { id: 'app.example.com', name: 'Tempo' },
+          user: { displayName: 'user', id: 'AAAA', name: 'user' },
+        },
+      },
+      userId: 'user_1',
+    }
+    const run = async (accounts: ReturnType<typeof create>) => {
+      calls.length = 0
+      await accounts.passkey.register({ registration }).catch(() => undefined)
+      return [...calls]
+    }
+
+    const accounts = create()
+    await accounts.test.commit('user_1')
+    const own = await run(accounts)
+    // The same user's later sign-in keeps the options.
+    await create().test.commit('user_1')
+    const again = await run(accounts)
+    await create().test.commit('user_2')
+    const other = await run(create())
+    const none = await run(create(Store.memory()))
+
+    expect({ again, none, other, own }).toMatchInlineSnapshot(`
+      {
+        "again": [
+          "create",
+        ],
+        "none": [
+          "/v1/account/passkey/options",
+        ],
+        "other": [
+          "/v1/account/passkey/options",
+        ],
+        "own": [
+          "create",
+        ],
+      }
+    `)
+  })
+
   test('register throws RequestError with status 0 when the request receives no response', async () => {
     const accounts = create()
 
@@ -2918,6 +3008,183 @@ describe('passkey', () => {
     `)
   })
 
+  test("signIn, prepare's signIn, and register send no logout for a prompt that ends after another tab's signOut with everywhere, so the prompt ends no later sign-in of another app, and signIn sends one once Tempo ID received its assertion", async () => {
+    /**
+     * Runs `start` in one instance, signs out with `everywhere` in another instance on the same
+     * store, such as another tab, once the first one's prompt or verification runs, and then ends
+     * that prompt or verification. Returns the first instance's error and the requests of both.
+     */
+    async function run(options: {
+      end: 'approve' | 'dismiss' | 'verify'
+      start: (
+        accounts: Accounts.Accounts<readonly [ReturnType<typeof passkey>]>,
+      ) => Promise<unknown>
+    }) {
+      const { end, start } = options
+      const ended = Promise.withResolvers<void>()
+      const reached = Promise.withResolvers<void>()
+      const requests: string[] = []
+      const store = Store.memory()
+      const serialized = Authentication.serializeOptions(
+        Authentication.getOptions({ challenge: '0x01', rpId: 'example.com' }),
+      )
+      const prompt = async () => {
+        if (end === 'verify') return assertion
+        reached.resolve()
+        await ended.promise
+        if (end === 'approve') return assertion
+        throw new DOMException('The user closed the prompt.', 'NotAllowedError')
+      }
+      const tab = (name: string) => ({
+        chain: 1337,
+        clientId: 'first-party-app',
+        fetch: async (input: RequestInfo | URL) => {
+          const { pathname } = new URL(
+            input instanceof Request ? input.url : input,
+          )
+          requests.push(`${name} ${pathname}`)
+          if (pathname === '/v1/auth/passkey/options')
+            return Response.json({ options: serialized })
+          if (pathname === '/v1/account/passkey/options')
+            return Response.json({
+              options: {
+                publicKey: {
+                  challenge: `0x${'00'.repeat(16)}`,
+                  pubKeyCredParams: [{ alg: -7, type: 'public-key' }],
+                  rp: { id: 'example.com', name: 'Tempo' },
+                  user: { displayName: 'user', id: 'AAAA', name: 'user' },
+                },
+              },
+            })
+          if (pathname === '/v1/auth/passkey/verify') {
+            reached.resolve()
+            await ended.promise
+            return Response.json({
+              result: { type: 'signed_in' },
+              user: { id: 'user_1' },
+            })
+          }
+          return Response.json({})
+        },
+        store,
+        url: 'https://id.example.com',
+      })
+      const accounts = Accounts.create({
+        ...tab('prompt'),
+        plugins: [passkey({ createFn: prompt, getFn: prompt })],
+      })
+      const other = Accounts.create({
+        ...tab('other'),
+        plugins: [committer()],
+      })
+      await other.test.commit()
+      await accounts.session.get()
+
+      const signingIn = start(accounts).catch((error: Error) => error.name)
+      await reached.promise
+      await other.signOut({ everywhere: true })
+      await expect
+        .poll(() => accounts.session.status.get().status)
+        .toBe('signedOut')
+      ended.resolve()
+
+      return { error: await signingIn, requests }
+    }
+    // The user confirms a passkey that the options offer.
+    const assertion = {
+      authenticatorAttachment: 'platform',
+      id: 'Y3JlZGVudGlhbC0x',
+      rawId: new TextEncoder().encode('credential-1').buffer,
+      response: {
+        authenticatorData: new TextEncoder().encode('data').buffer,
+        clientDataJSON: new TextEncoder().encode(
+          '{"type":"webauthn.get","challenge":"AQ"}',
+        ).buffer,
+        signature: new Uint8Array([
+          0x30,
+          0x44,
+          0x02,
+          0x20,
+          ...new Uint8Array(32).fill(0x11),
+          0x02,
+          0x20,
+          ...new Uint8Array(32).fill(0x22),
+        ]).buffer,
+      },
+      type: 'public-key',
+    } as never
+
+    expect({
+      approved: await run({
+        end: 'approve',
+        start: ({ passkey }) => passkey.signIn({ accessKey: false }),
+      }),
+      dismissed: await run({
+        end: 'dismiss',
+        start: ({ passkey }) => passkey.signIn({ accessKey: false }),
+      }),
+      prepared: await run({
+        end: 'dismiss',
+        start: ({ passkey }) =>
+          passkey.prepare({ accessKey: false, available: true }).signIn(),
+      }),
+      registered: await run({
+        end: 'dismiss',
+        start: ({ passkey }) =>
+          passkey.register({ accessKey: { expiry: '1h' } }),
+      }),
+      verified: await run({
+        end: 'verify',
+        start: ({ passkey }) => passkey.signIn({ accessKey: false }),
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "approved": {
+          "error": "Accounts.SupersededError",
+          "requests": [
+            "prompt /v1/auth/passkey/options",
+            "other /oauth2/revoke",
+            "other /v1/auth/logout",
+          ],
+        },
+        "dismissed": {
+          "error": "Accounts.SupersededError",
+          "requests": [
+            "prompt /v1/auth/passkey/options",
+            "other /oauth2/revoke",
+            "other /v1/auth/logout",
+          ],
+        },
+        "prepared": {
+          "error": "Accounts.SupersededError",
+          "requests": [
+            "prompt /v1/auth/passkey/options",
+            "other /oauth2/revoke",
+            "other /v1/auth/logout",
+          ],
+        },
+        "registered": {
+          "error": "Accounts.SupersededError",
+          "requests": [
+            "prompt /v1/account/passkey/options",
+            "other /oauth2/revoke",
+            "other /v1/auth/logout",
+          ],
+        },
+        "verified": {
+          "error": "Accounts.SupersededError",
+          "requests": [
+            "prompt /v1/auth/passkey/options",
+            "prompt /v1/auth/passkey/verify",
+            "other /oauth2/revoke",
+            "other /v1/auth/logout",
+            "prompt /v1/auth/logout",
+          ],
+        },
+      }
+    `)
+  })
+
   test('signIn throws AbortError, and sends no request, while a passkey prompt of the instance runs, such as at a second click, and runs once an abort ends an autofill prompt', async () => {
     const log: string[] = []
     // The browser runs one ceremony at a time, and refuses another while one runs.
@@ -3021,7 +3288,7 @@ describe('passkey', () => {
     `)
   })
 
-  describe('a sign-in during a prompt of the instance', () => {
+  describe('a sign-in or a registration during a prompt of the instance', () => {
     // Returns an instance whose prompts run until `ends` of the prompt settles it, and the number
     // of its options requests.
     const start = (
@@ -3176,6 +3443,53 @@ describe('passkey', () => {
           "during": "AbortError: Another passkey prompt is pending on the page. Complete or close it, then try again.",
           "registered": "AbortError",
           "requests": [],
+        }
+      `)
+    })
+
+    test('sends no request of a registration during the prompt of a sign-in or of a registration', async () => {
+      const { accounts, ends, requests, signIn } = start()
+      const register = (parameters: passkey.register.Parameters = {}) =>
+        accounts.passkey.register(parameters).then(
+          () => 'registered',
+          (error: Error) => `${error.name}: ${error.message}`,
+        )
+      const signedIn = signIn()
+      await expect.poll(() => ends.length).toBe(1)
+      const duringSignIn = await register()
+      ends[0]!()
+      await signedIn
+
+      const first = register({
+        registration: {
+          expiresAt: Date.now() + 60_000,
+          options: {
+            publicKey: {
+              challenge: `0x${'00'.repeat(16)}`,
+              pubKeyCredParams: [{ alg: -7, type: 'public-key' }],
+              rp: { id: 'app.example.com', name: 'Tempo' },
+              user: { displayName: 'user', id: 'AAAA', name: 'user' },
+            },
+          },
+        },
+      })
+      await expect.poll(() => ends.length).toBe(2)
+      const duringRegistration = await register()
+      ends[1]!()
+
+      expect({
+        duringRegistration,
+        duringSignIn,
+        first: await first,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "duringRegistration": "AbortError: Another passkey prompt is pending on the page. Complete or close it, then try again.",
+          "duringSignIn": "AbortError: Another passkey prompt is pending on the page. Complete or close it, then try again.",
+          "first": "AbortError: The user closed the passkey prompt.",
+          "requests": [
+            "/v1/auth/passkey/options",
+          ],
         }
       `)
     })
