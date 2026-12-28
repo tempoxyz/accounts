@@ -188,10 +188,15 @@ export function passkey(options: passkey.Options = {}) {
         change: ReturnType<Plugin.Context['session']['change']>,
         signal?: AbortSignal,
       ): {
+        /** Fails the change with `error`, as `change.fail` does, without a logout before the assertion. */
+        fail: (error: unknown) => Promise<never>
         getFn: NonNullable<passkey.Options['getFn']>
         settle: () => void
       } {
         let call: 'account' | 'assertion' | 'signIn' = 'assertion'
+        // Only the assertion starts a Tempo ID session, so a sign-in that fails before it has none
+        // for a logout to end.
+        let unsent = true
         const run: NonNullable<passkey.Options['getFn']> = async (
           parameters,
         ) => {
@@ -230,9 +235,12 @@ export function passkey(options: passkey.Options = {}) {
             throw new Error('The sign-in was aborted.')
           if (signingIn && change.overtaken())
             throw new Accounts.SupersededError()
+          // The caller sends the assertion once this returns.
+          unsent = false
           return credential as never
         }
         return {
+          fail: (error) => change.fail(error, { unsent }),
           getFn: run,
           settle: () => {
             call = 'account'
@@ -412,8 +420,8 @@ export function passkey(options: passkey.Options = {}) {
          *   passkey. The session does not change.
          * @throws {Accounts.SupersededError} When a sign-out completes during the call, before the
          *   proof's assertion. If it completes before the creation prompt, the call shows no prompt.
-         *   If it completes later, the call sends no verify request, so Tempo ID stores no passkey,
-         *   and the authenticator drops the new passkey. With `accessKey`, a sign-out that completes
+         *   If it completes later, the call sends no verify request and no logout, so Tempo ID stores
+         *   no passkey, and the authenticator drops the new passkey. With `accessKey`, a sign-out that completes
          *   after the proof's assertion also throws it. Tempo ID then holds the passkey, and the call
          *   revokes the new tokens, so the user can sign in with the new passkey.
          * @throws {Store.InvalidFileError} Before any request, when the `Store.file` file holds no
@@ -563,7 +571,7 @@ export function passkey(options: passkey.Options = {}) {
             accessKey,
             ...ceremonies,
             sessionId,
-          }).catch(change.fail)
+          }).catch(proof.fail)
           proof.settle()
           // The registration's response lists the new passkey's account, so the session holds it.
           const session = SignIn.toSession({
@@ -768,7 +776,7 @@ export function passkey(options: passkey.Options = {}) {
                     },
                     superseded: change.overtaken,
                   })
-                  .catch(change.fail)
+                  .catch(signing.fail)
                 signing.settle()
                 return finish(change, result, resolved.account)
               })()
@@ -867,7 +875,8 @@ export function passkey(options: passkey.Options = {}) {
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending, also after the email step. If a sign-out completes before
          *   the passkey prompt, the call shows no prompt. If it completes during the prompt, the
-         *   call sends no assertion. If it completes after the assertion, but before the passkey
+         *   call sends no assertion. Neither sends a logout, so a Tempo ID session that another app
+         *   started since stays. If it completes after the assertion, but before the passkey
          *   step that signs the access key ends, the call sends no authorization request. A
          *   sign-in that starts before a sign-out empties the session sends no request until the
          *   session empties. It then throws for a sign-out with `everywhere`, and continues after
@@ -1017,7 +1026,7 @@ export function passkey(options: passkey.Options = {}) {
           }).catch((error: unknown) =>
             // The options request wraps a fetch abort as a network error. Keep the original
             // reason for that abort and the ceremony, but preserve a refusal from Tempo ID.
-            change.fail(
+            signing.fail(
               signal?.aborted &&
                 (!(error instanceof Accounts.RequestError) ||
                   error.cause === signal)
