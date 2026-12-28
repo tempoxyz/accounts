@@ -298,7 +298,12 @@ export async function signIn<
     // A response without the options leaves `Actions.passkey.register` to request them, and to
     // throw their refusal. The creation of the passkey carries its own options.
     ...(offered
-      ? { registration: RegistrationOptions.from(offered, { requestedAt }) }
+      ? {
+          registration: RegistrationOptions.from(offered, {
+            requestedAt,
+            userId: body.user.id,
+          }),
+        }
       : {}),
   } as unknown as signIn.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
 }
