@@ -27,6 +27,7 @@ import {
   http,
   multicall3Abi,
 } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
 import * as TempoViem from 'viem/tempo'
 import { Abis, type Account, Actions, Addresses } from 'viem/tempo'
 import { tempo } from 'viem/tempo/chains'
@@ -2996,18 +2997,24 @@ describe('viem', () => {
       authorization: boolean
       nonce: string | undefined
       nonceKey: string | undefined
+      validBefore: number
     }
     const fills: Fill[] = []
     // The chain holds the access key, which the instance does not read from its store.
     const server = Http.createServer((request, response) => {
       // Node ignores the listener's promise, so a body that fails to parse ends the connection.
       void Consumers.json(request).then(
-        (body) => {
+        async (body) => {
           const { id, method, params } = body as {
             id: number
             method: string
             params: readonly [
-              { keyAuthorization?: unknown; nonce?: string; nonceKey?: string },
+              {
+                keyAuthorization?: unknown
+                nonce?: string
+                nonceKey?: string
+                validBefore?: string
+              },
             ]
           }
           const registered =
@@ -3017,7 +3024,13 @@ describe('viem', () => {
               authorization: registered,
               nonce: params[0].nonce,
               nonceKey: params[0].nonceKey,
+              validBefore: Number(params[0].validBefore),
             })
+          // The refusal arrives a second later, so a deadline that starts again is a later one.
+          if (registered)
+            await expect
+              .poll(() => Math.floor(Date.now() / 1000) + 270)
+              .toBeGreaterThan(Number(params[0].validBefore))
           response.writeHead(200, { 'content-type': 'application/json' })
           response.end(
             JSON.stringify({
@@ -3066,6 +3079,7 @@ describe('viem', () => {
       authorization: fills.map((fill) => fill.authorization),
       // Without a nonce, the node fills the same one for each transaction.
       kept: first?.nonce !== undefined && first.nonce === second?.nonce,
+      later: second!.validBefore > first!.validBefore,
       nonceKeys: fills.map((fill) => fill.nonceKey),
     }).toMatchInlineSnapshot(`
       {
@@ -3074,10 +3088,153 @@ describe('viem', () => {
           false,
         ],
         "kept": true,
+        "later": true,
         "nonceKeys": [
           "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
           "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         ],
+      }
+    `)
+  })
+
+  test("keeps the nonce of a fixed session's first transaction to the node where an expiring nonce would end it too early", async () => {
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const nonceKeys: (string | undefined)[] = []
+    // Each call takes an instance of its own, since one that holds a refused transaction in flight
+    // gives the next one an expiring nonce.
+    const create = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({ store: Store.memory() }),
+          viem({
+            transport: custom(
+              {
+                // oxlint-disable-next-line typescript/require-await
+                async request(args: { method: string; params?: unknown }) {
+                  if (args.method === 'eth_fillTransaction')
+                    nonceKeys.push(
+                      (args.params as readonly [{ nonceKey?: string }])[0]
+                        .nonceKey,
+                    )
+                  // The refusal ends each transaction, so no fill waits for an earlier one to land.
+                  throw Object.assign(new Error('execution reverted'), {
+                    code: 3,
+                  })
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+    /** Returns the nonce key of the fill that `fn` sends. */
+    const nonceKeyOf = async (
+      fn: (
+        client: ReturnType<ReturnType<typeof create>['viem']>,
+      ) => Promise<unknown>,
+    ) => {
+      nonceKeys.length = 0
+      await fn(create().viem({ session })).catch(() => undefined)
+      return nonceKeys[0] ?? 'protocol'
+    }
+    const now = Math.floor(Date.now() / 1000)
+
+    expect({
+      later: await nonceKeyOf((client) =>
+        client.sendTransaction({ ...transaction, validBefore: now + 3600 }),
+      ),
+      prepared: await nonceKeyOf((client) =>
+        client.prepareTransactionRequest(transaction),
+      ),
+      scheduled: await nonceKeyOf((client) =>
+        client.sendTransaction({ ...transaction, validAfter: now + 600 }),
+      ),
+      soon: await nonceKeyOf((client) =>
+        client.sendTransaction({ ...transaction, validBefore: now + 60 }),
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "later": "protocol",
+        "prepared": "protocol",
+        "scheduled": "protocol",
+        "soon": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      }
+    `)
+  })
+
+  test('gives a coordinated transaction of a fixed session no expiring nonce, since its other owners approve it later', async () => {
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store: Store.memory() }), viem()],
+      url: 'http://127.0.0.1:9',
+    })
+    const client = accounts.viem({ session })
+    const [prepare] = client.chain.prepareTransactionRequest as unknown as [
+      (
+        request: object,
+        args: object,
+      ) => Promise<{ nonceKey?: bigint; validBefore?: number }>,
+    ]
+    const owner = Secp256k1.randomPrivateKey()
+
+    const prepared = await prepare(
+      {
+        ...transaction,
+        account: {
+          ...client.account,
+          delegate: {
+            address: `0x${'44'.repeat(20)}`,
+            config: {
+              owners: [
+                { owner: privateKeyToAccount(owner).address, weight: 1 },
+              ],
+              salt: `0x${'00'.repeat(32)}`,
+              threshold: 1,
+            },
+            owners: [],
+          },
+        },
+        chainId: 4217,
+        owner: TempoViem.Account.fromSecp256k1(owner),
+        parameters: ['gas', 'nonce', 'sidecars'],
+      },
+      // The transport states that the node holds configurable accounts, so nothing reads the node.
+      {
+        client: { transport: { accounts: true } },
+        phase: 'beforeFillTransaction',
+      },
+    )
+
+    expect({
+      expiring: prepared.nonceKey === 2n ** 256n - 1n,
+      own: prepared.nonceKey !== undefined,
+      validBefore: prepared.validBefore,
+    }).toMatchInlineSnapshot(`
+      {
+        "expiring": false,
+        "own": true,
+        "validBefore": undefined,
       }
     `)
   })
@@ -5734,6 +5891,19 @@ describe('machines.hold', () => {
         transaction: { ...transaction, feePayerSignature: {} },
       }),
     ).toMatchInlineSnapshot(`"registration:255:7::0x"`)
+    // A fill can omit the nonce key that the request names, or name another one, such as zero.
+    expect(
+      machines.fillName('registration', {
+        request,
+        transaction: { nonce: '0x2a' },
+      }),
+    ).toMatchInlineSnapshot(`"registration:255:42::0x"`)
+    expect(
+      machines.fillName('registration', {
+        request,
+        transaction: { nonce: '0x2a', nonceKey: '0x0' },
+      }),
+    ).toMatchInlineSnapshot(`"registration:0:42::0x"`)
   })
 
   test('holds the registration from a fill through its signature until a registration, a failure, or an expiry', () => {
@@ -5816,6 +5986,56 @@ describe('machines.hold', () => {
         ],
       }
     `)
+  })
+
+  test('takes over the hold of a signed charge for the next charge of its payment, with the same lock, and keeps it at the failure of the earlier one', () => {
+    const events: string[] = []
+    const actor = createActor(
+      machines.hold.provide({
+        actors: {
+          lock: fromCallback((args) => {
+            events.push('lock')
+            args.sendBack({ type: 'lock.taken' })
+            return () => events.push('release')
+          }),
+        },
+      }),
+      { input: { shared: true } },
+    ).start()
+    actor.send({ type: 'fill.start' })
+    actor.send({ hold: 1, type: 'fill.done' })
+    actor.send({ hold: 1, type: 'transaction.signed' })
+
+    actor.send({ hold: 1, type: 'fill.supersede' })
+    const filling = actor.getSnapshot()
+    actor.send({ hold: 2, type: 'fill.done' })
+    actor.send({ hold: 2, type: 'transaction.signed' })
+    actor.send({ hold: 1, type: 'transaction.failed' })
+    const sending = [actor.getSnapshot().value, ...events]
+    actor.send({ hold: 2, type: 'transaction.failed' })
+
+    expect({
+      end: [actor.getSnapshot().value, ...events],
+      filling: [filling.value, filling.context.holds],
+      sending,
+    }).toMatchInlineSnapshot(`
+      {
+        "end": [
+          "free",
+          "lock",
+          "release",
+        ],
+        "filling": [
+          "filling",
+          2,
+        ],
+        "sending": [
+          "sending",
+          "lock",
+        ],
+      }
+    `)
+    actor.stop()
   })
 
   test('waits on a shared store for its lock, until it holds it or a registration, also past the longest hold of another process', () => {
@@ -5984,6 +6204,10 @@ describe('machines.hold', () => {
         : [],
     'fill.start': (snapshot) =>
       snapshot.matches('free') ? [{ type: 'fill.start' }] : [],
+    'fill.supersede': (snapshot) =>
+      snapshot.matches('sending')
+        ? [{ hold: snapshot.context.holds, type: 'fill.supersede' }]
+        : [],
     'lock.taken': (snapshot) =>
       snapshot.matches('locking') ? [{ type: 'lock.taken' }] : [],
     registered: (snapshot) =>
