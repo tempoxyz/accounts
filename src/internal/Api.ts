@@ -321,7 +321,9 @@ export function answered(
           signal.removeEventListener('abort', cancel)
           reader.releaseLock()
         }
-        if (signal.aborted) throw Signal.aborted(signal)
+        // On success, json reports the canceled body with status 0. The caller still needs the
+        // sign-in header to recognize a spent code. A refusal would keep its HTTP status instead.
+        if (signal.aborted && !response.ok) throw Signal.aborted(signal)
         return response
       } catch (error) {
         throw new RequestError({

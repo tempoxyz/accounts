@@ -37,7 +37,7 @@ describe('email', () => {
   // an empty JSON object.
   async function dropped(
     headers: Record<string, string>,
-    options: { body?: string | undefined } = {},
+    options: { body?: string | undefined; stall?: boolean } = {},
   ) {
     const requests: string[] = []
     const server = Http.createServer((request, response) => {
@@ -60,6 +60,7 @@ describe('email', () => {
           'content-length': '1024',
           'content-type': 'application/json',
         })
+        if (options.stall) return response.write('{"result":')
         response.write('{"result":', () => response.socket?.destroy())
       })
     })
@@ -421,8 +422,15 @@ describe('email', () => {
     })
     const address = 'user@example.com'
     const settled: Record<string, unknown> = {}
+    const spent = await dropped(
+      { 'tempo-id-signed-in': 'true' },
+      { stall: true },
+    )
 
     try {
+      expect(
+        (await spent.accounts.session.get())?.user?.id,
+      ).toMatchInlineSnapshot(`"user_1"`)
       for (const [name, call] of Object.entries({
         'backend sendCode': backend.email.sendCode({ email: address }),
         'backend signIn': backend.email.signIn({
@@ -435,6 +443,10 @@ describe('email', () => {
           code: '123456',
           email: address,
         }),
+        'page signIn, spent': spent.accounts.email.signIn({
+          code: '123456',
+          email: address,
+        }),
       }))
         void call.catch((error: Accounts.RequestError) => {
           settled[name] = [error.message, error.signedIn, error.status]
@@ -442,7 +454,7 @@ describe('email', () => {
 
       await expect
         .poll(() => Object.keys(settled).length, { timeout: 30_000 })
-        .toBe(5)
+        .toBe(6)
       expect(settled).toMatchInlineSnapshot(`
         {
           "backend sendCode": [
@@ -470,9 +482,18 @@ describe('email', () => {
             false,
             0,
           ],
+          "page signIn, spent": [
+            "The sign-in response ended before its body arrived, so the code is spent. Check the connection, then request a new code.",
+            true,
+            0,
+          ],
         }
       `)
+      expect(await spent.accounts.session.get()).toMatchInlineSnapshot(
+        `undefined`,
+      )
     } finally {
+      await spent.close()
       server.closeAllConnections()
       await new Promise((resolve) => server.close(resolve))
     }
