@@ -3383,7 +3383,7 @@ describe('redirect', () => {
 
           const dynamic = accounts.redirect.signIn()
           const immediate = calls
-          await dynamic
+          await Promise.all([dynamic, accounts.redirect.signIn()])
           limit = 64n
           await accounts.redirect.signIn()
 
@@ -3409,7 +3409,7 @@ describe('redirect', () => {
 
     expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
       {
-        "calls": 2,
+        "calls": 3,
         "immediate": 0,
         "requests": [
           {

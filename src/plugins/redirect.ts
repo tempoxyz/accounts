@@ -167,7 +167,7 @@ export function redirect(options: redirect.Options = {}) {
   // joins while the page still takes clicks.
   const leaving = new WeakMap<
     Plugin.Context['config'],
-    { actor: machines.leave.Actor; promise: Promise<undefined> }
+    { actor: machines.leave.Actor; at: number; promise: Promise<undefined> }
   >()
   // The email that each instance wrote last, so a refresh of the same user's session writes nothing.
   const hinted = new WeakMap<Plugin.Context['config'], string>()
@@ -213,8 +213,7 @@ export function redirect(options: redirect.Options = {}) {
   async function hint(
     context: Plugin.Context,
     parameters: redirect.signIn.Parameters,
-    getItem = (key: string) =>
-      DefaultStore.get(context.config.store)?.getItem(key),
+    batch?: Entry['batch'],
   ) {
     if (parameters.loginHint) return parameters.loginHint
     const current = context.session.get() ?? context.session.renewing()
@@ -225,7 +224,17 @@ export function redirect(options: redirect.Options = {}) {
       (async () => {
         const pending = hintWrites.get(context.config)
         if (pending) await pending
-        return getItem(hintKey(context.config))
+        // Calls that compare permissions after the reads can share the pending hint read.
+        const key = hintKey(context.config)
+        const existing = batch?.get(key)
+        if (existing) return existing
+        const read = DefaultStore.get(context.config.store)?.getItem(key)
+        if (batch && read) {
+          batch.set(key, read)
+          const clear = () => batch.delete(key)
+          void read.then(clear, clear)
+        }
+        return read
       })().catch(() => undefined),
     ])
     if (session?.user) return session.user.email
@@ -248,21 +257,9 @@ export function redirect(options: redirect.Options = {}) {
     // opens without waiting for its revocation and logout, and asks for `prompt=login`.
     const ended = context.session.ended()
     const landed = written.get(context.config)
-    // Overlapping calls can share a pending login hint. A peer can sign out between calls,
-    // so each independent request reads the flag and its answer from the store.
-    const getItem = (key: string) => {
-      const pending = batch?.get(key)
-      if (pending) return pending
-      const read = store?.getItem(key)
-      if (batch && read) {
-        batch.set(key, read)
-        const clear = () => batch.delete(key)
-        void read.then(clear, clear)
-      }
-      return read
-    }
+    // A peer can sign out between calls, so each request reads the flag and its answer.
     const values = Promise.all([
-      hint(context, parameters, getItem),
+      hint(context, parameters, batch),
       store?.getItem(signedOutKey(context.config)).then(
         (value) => ({ value }),
         (error: unknown) => ({ error }),
@@ -282,6 +279,7 @@ export function redirect(options: redirect.Options = {}) {
   return Plugin.from({
     actions: (context) => {
       const config = configOf(context)
+      const pageHints = new Map<string, Promise<unknown>>()
 
       // `login` takes a request on a server, or nothing on a page.
       function login_(
@@ -398,8 +396,9 @@ export function redirect(options: redirect.Options = {}) {
         /**
          * Sends the user to Tempo ID's sign-in. Without `open`, the page leaves, and the promise
          * resolves with `undefined`. A call of the same parameters within a second, such as at a
-         * double click, joins the first, so the page sends one request. Calls that use an
-         * `accessKey` function from the call or the instance never join on the page. A call after a failure, a
+         * double click, joins the first, so the page sends one request. Each call that inherits
+         * the instance's `accessKey` resolves it once and joins only for equal permissions.
+         * A call with its own `accessKey` function joins none. A call after a failure, a
          * stopped navigation, a sign-out, or a return to the page joins none. If a sign-out runs,
          * such as at a switch of account, the page leaves only after the sign-out revokes its
          * refresh token. With `open`, it builds the URL, redeems the callback, sets the instance's
@@ -697,34 +696,25 @@ export function redirect(options: redirect.Options = {}) {
         }
         if (Array.isArray(copy.resource)) copy.resource = [...copy.resource]
 
-        const { chainId, clientId, redirectUri, resource, scope, url } =
-          context.config
-        const version = context.session.signOutVersion
-          ? context.session.signOutVersion()
-          : 0
-        const request =
-          copy.accessKey === undefined && context.accessKeyDynamic
-            ? undefined
-            : snapshotOf(copy, {
-                chainId,
-                clientId,
-                redirectUri,
-                resource,
-                scope,
-                signOuts: version,
-                url,
-              })
+        return signIn_(copy)
+      }
+
+      function navigate(options: {
+        at: number
+        request: string | undefined
+        signingOut: boolean
+        start: () => Promise<void>
+      }) {
+        const { at, request, signingOut, start } = options
         const current = leaving.get(context.config)
         if (
           current &&
-          machines.joins(current.actor.getSnapshot(), {
-            request,
-            signingOut: version === undefined,
-          })
+          Math.abs(at - current.at) < joinInterval &&
+          machines.joins(current.actor.getSnapshot(), { request, signingOut })
         )
           return current.promise
 
-        const promise = signIn_(copy).then(() => {
+        const promise = start().then(() => {
           // An older request can navigate last and displace a newer navigation.
           const latest = leaving.get(context.config)
           if (latest?.actor === actor) actor.send({ type: 'page.leave' })
@@ -752,7 +742,7 @@ export function redirect(options: redirect.Options = {}) {
           }),
           { input: { request } },
         ).start()
-        leaving.set(context.config, { actor, promise })
+        leaving.set(context.config, { actor, at, promise })
         // The caller handles the failure of its own promise.
         void promise.catch(() => actor.send({ type: 'signIn.fail' }))
         return promise
@@ -844,6 +834,7 @@ export function redirect(options: redirect.Options = {}) {
           resource: parameters.resource,
         })
         if (!change) {
+          const at = Date.now()
           // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
           // sign-in after it would sign the user straight back in.
           if (silent && (await context.session.signedOut())) return undefined
@@ -855,7 +846,7 @@ export function redirect(options: redirect.Options = {}) {
           // that runs, such as at a switch of account, revokes its refresh token first. The
           // revocation and the logout each settle within their own deadline.
           const [loginHint] = await Promise.all([
-            hint(context, parameters),
+            hint(context, parameters, pageHints),
             context.session.ended(),
             kept,
           ])
@@ -866,11 +857,44 @@ export function redirect(options: redirect.Options = {}) {
           // A sign-out that started during the reads keeps the Tempo ID session too.
           if (silent && (await context.session.signedOut())) return undefined
           if (!silent) {
-            await RedirectActions.start(config, {
-              ...request(),
-              ...requestHint(loginHint),
+            // Resolve the instance's permissions once on the restored chain. The join decision
+            // and the authorization must use the same values even if the app changes them later.
+            const resolved = request()
+            if (parameters.accessKey === undefined && resolved.accessKey)
+              resolved.accessKey = copyPermissions(resolved.accessKey)
+            const {
+              chainId,
+              clientId,
+              par,
+              redirectUri,
+              resource,
+              scope,
+              url,
+            } = config
+            return navigate({
+              at,
+              request: snapshotOf(parameters, {
+                accessKey:
+                  parameters.accessKey === undefined
+                    ? resolved.accessKey
+                    : undefined,
+                chainId,
+                clientId,
+                loginHint,
+                par,
+                redirectUri,
+                resource,
+                scope,
+                signOuts: version,
+                url,
+              }),
+              signingOut: version === undefined || version !== versionOf(),
+              start: () =>
+                RedirectActions.start(config, {
+                  ...resolved,
+                  ...requestHint(loginHint),
+                }),
             })
-            return undefined
           }
           // The copy and the mark read the configuration in one tick, after the last await, so an
           // app that changes it during the reads, such as its `redirectUri` or `url`, starts with
