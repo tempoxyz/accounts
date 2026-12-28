@@ -127,7 +127,7 @@ Each use case reads one property of <SourceLink name="RequestError" path="src/Ac
 
 Tempo ID's OAuth endpoints return no <SourceLink name="RequestError.reason" path="src/Accounts.ts">`reason`</SourceLink>, so the app branches on the <SourceLink name="RequestError.code" path="src/Accounts.ts">`code`</SourceLink>. A refresh with a revoked or expired refresh token fails with `invalid_grant`.
 
-If the sign-in response holds a malformed ID token, <SourceLink name="signIn" path="src/plugins/email.ts">`email.signIn`</SourceLink> throws `server_error` with status 200. Start a new sign-in.
+If the sign-in response holds a malformed ID token, <SourceLink name="signIn" path="src/plugins/email.ts">`email.signIn`</SourceLink> throws `server_error` with status 200. Start a new sign-in. A response that holds no sign-in, such as the JSON of a proxy, throws the same error. The session stays, unless the error has <SourceLink name="RequestError.signedIn" path="src/Accounts.ts">`signedIn`</SourceLink>.
 
 <SourceLink name="userInfo" path="src/plugins/tokens.ts">`tokens.userInfo`</SourceLink> sets the reason `invalid_token` itself, for each access token that Tempo ID refuses.
 
@@ -265,7 +265,7 @@ A closed dialog is no refusal. <SourceLink name="signIn" path="src/plugins/dialo
 
 The browser runs one passkey prompt at a time. While another prompt of the page is pending, such as at a second click, the plugins throw the same `AbortError`, and that prompt continues. An autofill sign-in with `mediation: 'conditional'` stays pending until another prompt of the `passkey` plugin shows, such as of a button. The autofill then throws the `AbortError`. The app aborts it through `signal` before a prompt of another plugin.
 
-While a sign-in or registration prompt of the `passkey` plugin runs, a second <SourceLink name="signIn" path="src/plugins/passkey.ts">`passkey.signIn`</SourceLink> of the same instance throws before its options request. For any other prompt of the page, it throws after that request.
+While a sign-in or registration prompt of the `passkey` plugin runs, another <SourceLink name="signIn" path="src/plugins/passkey.ts">`passkey.signIn`</SourceLink> or <SourceLink name="register" path="src/plugins/passkey.ts">`passkey.register`</SourceLink> of the same instance throws before its options request. For any other prompt of the page, it throws after that request.
 
 If the app aborts <SourceLink name="signIn" path="src/plugins/passkey.ts">`passkey.signIn`</SourceLink> during the options request, the browser cancels the fetch. The call rejects with the signal's reason instead of a network error.
 
@@ -273,9 +273,11 @@ An authenticator that already holds one of the user's passkeys refuses a new one
 
 If another sign-in or a sign-out completes first, it throws <SourceLink name="SupersededError" path="src/Accounts.ts">`Accounts.SupersededError`</SourceLink>. The app ignores both.
 
-If the app's fetch function throws or rejects a passkey options request, <SourceLink name="signIn" path="src/plugins/passkey.ts">`passkey.signIn`</SourceLink> and <SourceLink name="register" path="src/plugins/passkey.ts">`passkey.register`</SourceLink> throw <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> with `server_error` and status 0. The original error is its `cause`.
+If the app's fetch function throws or rejects a passkey options request, <SourceLink name="signIn" path="src/plugins/passkey.ts">`passkey.signIn`</SourceLink> and <SourceLink name="register" path="src/plugins/passkey.ts">`passkey.register`</SourceLink> throw <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> with `server_error` and status 0. The original error is its `cause`. In a browser without a connection, both calls throw this error, also while the browser holds none of their scripts.
 
 In a browser without a connection, <SourceLink name="signIn" path="src/plugins/dialog.ts">`dialog.signIn`</SourceLink>, <SourceLink name="revokeAccessKey" path="src/plugins/dialog.ts">`dialog.revokeAccessKey`</SourceLink>, and <SourceLink name="updateAccessKey" path="src/plugins/dialog.ts">`dialog.updateAccessKey`</SourceLink> open no dialog, and throw <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> with `server_error` and status 0. The app shows its message.
+
+A <SourceLink name="signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink> without `open` throws the same error in such a browser, and the page stays.
 
 :::code-group
 
