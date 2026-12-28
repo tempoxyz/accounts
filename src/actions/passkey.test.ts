@@ -235,6 +235,28 @@ describe('register', () => {
     `)
   })
 
+  test('reports supersession when the proof prompt closes after a sign-out', async () => {
+    const { accessKey, auth, createFn, verify } = await setup()
+    const change = new AbortController()
+
+    const error = await Passkey.register(auth, {
+      accessKey: { account: accessKey, expiry: 0 },
+      createFn: createFn as never,
+      getFn: () => {
+        change.abort()
+        return Promise.reject(
+          new DOMException('The prompt closed.', 'NotAllowedError'),
+        )
+      },
+      superseded: () => change.signal.aborted,
+    }).catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.]`,
+    )
+    expect(verify.arrivedAt).toMatchInlineSnapshot(`0`)
+  })
+
   test('throws SupersededError, and sends no verify request, once a change supersedes the registration during its DPoP proof', async () => {
     const { accessKey, auth, createFn, getFn } = await setup()
     const key = await Dpop.create()

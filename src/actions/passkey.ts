@@ -411,7 +411,10 @@ export async function register<
       const signed = await Authentication.sign(
         // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.
         getFn ? ({ ...proof, getFn } as never) : proof,
-      ).catch(Headless.closed)
+      ).catch((error: unknown) => {
+        if (superseded?.()) throw new SupersededError()
+        return Headless.closed(error)
+      })
       // The authorization's code redeems in the verify request.
       const headers = headless ? await Headless.redemption(auth) : undefined
       // Tempo ID stores the passkey at the verify request, so a change during the prompt or the
