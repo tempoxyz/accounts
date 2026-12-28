@@ -35,10 +35,13 @@ const requestMembers = [
  * `Accept-Payment`. The copy reads each member that `Request` reads once, as `fetch` does, so a
  * getter that answers differently on each read gives the copy one value. It also takes each other
  * member that a spread takes, and each other data member of `init` and its prototypes, such as the
- * `cf` option of the runtime's `fetch`. It calls no inherited getter outside
- * them, since `fetch` reads none, and a getter of a `Request` subclass can throw.
+ * `cf` option of the runtime's `fetch`. For a session manager, it also reads the offer selector.
+ * It skips unrelated inherited getters, since a getter of a `Request` subclass can throw.
  */
-export function membersOf(init: RequestInit | undefined): RequestInit {
+export function membersOf(
+  init: RequestInit | undefined,
+  options: membersOf.Options = {},
+): RequestInit {
   const members: Record<PropertyKey, unknown> = {}
   if (!init) return members
 
@@ -61,6 +64,8 @@ export function membersOf(init: RequestInit | undefined): RequestInit {
   for (const key of requestMembers)
     // A getter reads with `init` as its receiver, as `Request` reads it.
     copy(key, (init as Record<PropertyKey, unknown>)[key])
+  if (options.session)
+    copy('orderChallenges', Reflect.get(init, 'orderChallenges'))
   // A proxy can give a cycle of prototypes, so the walk visits each object once.
   const visited = new Set<object>()
   for (
@@ -104,6 +109,13 @@ export function membersOf(init: RequestInit | undefined): RequestInit {
     }
   }
   return members
+}
+
+export declare namespace membersOf {
+  type Options = {
+    /** A session manager reads the request's offer selector before it filters by chain. */
+    session?: boolean | undefined
+  }
 }
 
 /** Returns the prototype of `object`, or `null` when a proxy refuses to give it. */

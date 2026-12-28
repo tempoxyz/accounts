@@ -158,10 +158,14 @@ describe('mpp', () => {
   test.each([
     { chainless: false, skip: false },
     { chainless: true, skip: false },
-    { chainless: false, skip: true },
+    { chainless: false, skip: 'data' },
+    { chainless: false, skip: 'inherited' },
+    { chainless: false, skip: 'non-enumerable' },
+    { chainless: false, skip: 'inherited', stream: true },
+    { chainless: false, skip: 'non-enumerable', stream: true },
   ])(
     'selects a payable session offer before signing: %j',
-    async ({ chainless, skip }) => {
+    async ({ chainless, skip, stream }) => {
       const stopped = new Error('account resolution reached')
       const resolveAccount = vi.fn((_parameters: { chainId: number }) =>
         Promise.reject(stopped),
@@ -183,8 +187,10 @@ describe('mpp', () => {
         }),
       )
       const credentials: boolean[] = []
+      const store = Store.memory()
+      const guarded = skip === 'inherited' || skip === 'non-enumerable'
       const accounts = instance({
-        chain: 4217,
+        chain: guarded ? 42431 : 4217,
         fetch: ((input, init) => {
           credentials.push(
             new Headers(
@@ -201,20 +207,46 @@ describe('mpp', () => {
             }),
           )
         }) as typeof globalThis.fetch,
+        store,
       })
-      const manager = accounts
-        .mpp({ session: session({ expiry: 3600 }) })
-        .session({
-          allowedChainIds: [42431, 42431, 4217],
-          resolveAccount,
-        })
+      const held = session({ expiry: 3600 })
+      const parameters = {
+        allowedChainIds: [42431, 42431, 4217],
+        resolveAccount,
+      }
+      const manager = await (async () => {
+        if (!guarded) return accounts.mpp({ session: held }).session(parameters)
+        await store.setItem(name, { state: { session: held }, version: 0 })
+        await accounts.session.get()
+        return accounts.mpp.session(parameters)
+      })()
       if (skip) {
-        const orderChallenges = vi.fn(() => [])
-        const init = { orderChallenges, signal: new AbortController().signal }
-        await expect(
-          manager.fetch('https://mpp.test/paid', init),
-        ).rejects.toThrow('No method found for challenges')
-        expect(orderChallenges).toHaveBeenCalledOnce()
+        const calls: string[] = []
+        const orderChallenges = () => {
+          calls.push('veto')
+          return []
+        }
+        const init = { signal: new AbortController().signal }
+        if (skip === 'data') Object.assign(init, { orderChallenges })
+        else {
+          const target = skip === 'inherited' ? {} : init
+          if (target !== init) Object.setPrototypeOf(init, target)
+          Object.defineProperty(target, 'orderChallenges', {
+            get() {
+              calls.push('read')
+              return orderChallenges
+            },
+          })
+        }
+
+        const request = stream
+          ? manager.sse('https://mpp.test/paid', init)
+          : manager.fetch('https://mpp.test/paid', init)
+
+        await expect(request).rejects.toThrow('No method found for challenges')
+        if (skip === 'data')
+          expect(calls.join(',')).toMatchInlineSnapshot('"veto"')
+        else expect(calls.join(',')).toMatchInlineSnapshot('"read,veto"')
         expect(resolveAccount).not.toHaveBeenCalled()
       } else {
         await expect(manager.fetch('https://mpp.test/paid')).rejects.toBe(

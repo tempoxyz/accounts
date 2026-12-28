@@ -2022,7 +2022,7 @@ export function mpp(options: mpp.Options = {}) {
           fetch: {
             value: async (...args: Parameters<mpp.SessionManager['fetch']>) => {
               // The resend check and the manager must read the same body, even from a getter.
-              if (args[1]) args[1] = Init.membersOf(args[1])
+              if (args[1]) args[1] = Init.membersOf(args[1], { session: true })
               return funded(() => sending(args, () => manager.fetch(...args)), {
                 replayable: () => resendable(...args),
                 signal: SessionManager.signalOf(...args),
@@ -2032,7 +2032,10 @@ export function mpp(options: mpp.Options = {}) {
           sse: {
             value: async (...args: Parameters<mpp.SessionManager['sse']>) => {
               // The copy preserves the narrower signal type of the stream options.
-              if (args[1]) args[1] = Init.membersOf(args[1]) as (typeof args)[1]
+              if (args[1])
+                args[1] = Init.membersOf(args[1], {
+                  session: true,
+                }) as (typeof args)[1]
               return funded(() => sending(args, () => manager.sse(...args)), {
                 replayable: () => resendable(...args),
                 signal: SessionManager.signalOf(...args),
