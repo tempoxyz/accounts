@@ -1001,7 +1001,8 @@ export function create(options: create.Options): create.ReturnType {
       )
     // Without a `lock` of the store's own, the lock in memory orders only this process's runs.
     if (!locks) return finish(lock(key, unheld))
-    if (!store?.lock || store.local || options.local)
+    // A local store's lock orders callers across a change in the page's access to Web Locks.
+    if (!store?.lock || (options.local && !store.local))
       return finish(locks.request(`${name}:exclusive`, unheld))
     // Web Locks span one browser or one Node process only, so a shared store's own lock, such as
     // `Store.redis`'s, also serializes the runs of other processes, which then rotate its refresh
