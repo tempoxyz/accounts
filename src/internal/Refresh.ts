@@ -8,6 +8,24 @@ import type * as Plugin from '../Plugin.js'
 import type * as Session from '../Session.js'
 import * as Api from './Api.js'
 import * as InternalSession from './Session.js'
+
+/** Returns whether the browser reports no connection for a fresh attempt with its own fetch. */
+export function offline(
+  config: Pick<Plugin.Context['config'], 'fetch'>,
+  options: offline.Options,
+) {
+  return !config.fetch && options.online === false && !options.sent
+}
+
+export declare namespace offline {
+  type Options = {
+    /** The browser's network hint. Absent on some platforms. */
+    online: boolean | undefined
+    /** Whether an earlier attempt could have rotated the token. */
+    sent: boolean
+  }
+}
+
 /**
  * Refreshes the session's tokens with its refresh token, saves them, and returns the session.
  * Returns `undefined` without a session or without a refresh token. With `margin`, returns the
@@ -21,8 +39,7 @@ import * as InternalSession from './Session.js'
  * session.
  * If the session's access keys expire while the refresh runs, the session empties for renewal, the
  * new refresh token is revoked, and the call returns `undefined`.
- * In a browser without a connection, the call throws at once, unless an unanswered send of another
- * refresh can have rotated the token.
+ * Without a custom fetch, an offline browser skips a fresh attempt but still retries an unanswered send.
  */
 export async function refresh(
   context: Plugin.Context,
@@ -418,13 +435,12 @@ export async function refresh(
     // `invalid_client`, so no attempt rotated the token.
     let rotatedNothing = true
     const tokens = await (async () => {
-      // A browser without a connection contacts no network, so an attempt and its retries would only
-      // hold the call, and the lock that a sign-out waits for, until the last delay passes. While an
-      // unanswered send of another refresh can have rotated the token, also after a failed read of
-      // the rotations, the retries can still recover that rotation, so they stay. Outside a browser,
-      // `onLine` is absent.
+      // A custom fetch can reach the server without the browser's network. A failed read of the
+      // rotations leaves a prior send possible, so the retries stay in that case too.
       const sent = !latest || earlier !== undefined
-      if (globalThis.navigator?.onLine === false && !sent)
+      if (
+        offline(context.config, { online: globalThis.navigator?.onLine, sent })
+      )
         throw new RequestError({
           code: 'server_error',
           message:
