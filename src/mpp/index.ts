@@ -26,7 +26,7 @@ import {
 import { Mppx, Transport as MppxTransport, tempo } from 'mppx/client'
 import * as TempoId from 'mppx/extensions/identity/tempo'
 import { McpClient } from 'mppx/mcp/client'
-import { Address, Hash, Hex } from 'ox'
+import { Address, Base64, Hash, Hex } from 'ox'
 import { KeyAuthorization, TempoAddress, TxEnvelopeTempo } from 'ox/tempo'
 import type {
   Chain,
@@ -4431,6 +4431,9 @@ declare namespace Inclusion {
     | { receipt: Pick<TransactionReceipt, 'blockNumber' | 'status'> }
 }
 
+/** The most reverted receipts that an instance holds for its failed charges. */
+const revertsLimit = 100
+
 /** The reverted receipt of each transaction that a client sent, by its hash. */
 type Reverts = Map<Hex.Hex, Pick<TransactionReceipt, 'blockNumber' | 'status'>>
 
@@ -4455,11 +4458,16 @@ function reverting(
             receipt?.status === '0x0' &&
             receipt.blockNumber &&
             receipt.transactionHash
-          )
+          ) {
+            // An endpoint can accept the payment, and nothing then reads the receipt, so the oldest
+            // goes first.
+            if (reverts.size >= revertsLimit)
+              reverts.delete(reverts.keys().next().value!)
             reverts.set(receipt.transactionHash, {
               blockNumber: BigInt(receipt.blockNumber),
               status: 'reverted',
             })
+          }
         }
         return result
       },
@@ -4473,13 +4481,13 @@ function reverting(
  */
 function pushedHash(serialized: string) {
   try {
-    const { payload } = Credential.deserialize<{
-      hash?: Hex.Hex | undefined
-      type: string
-    }>(serialized)
+    // The payer serialized the credential itself. A challenge can make it larger than mppx decodes,
+    // so this reads only the payload.
+    const { payload } = JSON.parse(
+      Base64.toString(serialized.slice(serialized.indexOf(' ') + 1)),
+    ) as { payload: { hash?: Hex.Hex | undefined; type: string } }
     return payload.type === 'hash' ? payload.hash : undefined
   } catch {
-    // A challenge can make the credential larger than the decoder accepts.
     return undefined
   }
 }

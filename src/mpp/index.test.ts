@@ -3118,18 +3118,21 @@ describe('mpp', () => {
     },
   )
 
-  test("rejects a charge of `fetch` in `push` mode that reverts once a concurrent charge spent the access key's limit with mpp.LimitError", async () => {
-    const { error, requests } = await collision({
-      failure: 'response',
-      mode: 'push',
-    })
+  test.each([undefined, 'x'.repeat(50_000)])(
+    "rejects a charge of `fetch` in `push` mode that reverts once a concurrent charge spent the access key's limit with mpp.LimitError, also for a credential that exceeds the decoder limit",
+    async (description) => {
+      const { error, requests } = await collision({
+        description,
+        failure: 'response',
+        mode: 'push',
+      })
 
-    expect({
-      amount: (error as LimitError).amount,
-      limit: (error as LimitError).limit,
-      name: (error as Error).name,
-      requests,
-    }).toMatchInlineSnapshot(`
+      expect({
+        amount: (error as LimitError).amount,
+        limit: (error as LimitError).limit,
+        name: (error as Error).name,
+        requests,
+      }).toMatchInlineSnapshot(`
       {
         "amount": "3",
         "limit": "2",
@@ -3142,7 +3145,8 @@ describe('mpp', () => {
         ],
       }
     `)
-  })
+    },
+  )
 
   test("returns the endpoint's failure of a charge of `fetch` in `push` mode that reverts within the limit, once a later charge spent the limit", async () => {
     const { error } = await collision({
@@ -8637,6 +8641,8 @@ function offer(chainId?: number) {
 async function collision(options: {
   /** Aborts at the receipt read, which the node then never answers. */
   controller?: AbortController | undefined
+  /** The challenge text that the credential echoes. */
+  description?: string | undefined
   /**
    * How the tool answers the paid call. A `charge` is an expired second one, and a `response` is
    * the status 500 of an endpoint.
@@ -8742,6 +8748,9 @@ async function collision(options: {
       data: {
         challenges: [
           Challenge.fromMethod(Methods.charge, {
+            ...(options.description
+              ? { description: options.description }
+              : {}),
             ...(expires !== undefined ? { expires } : {}),
             id: 'charge',
             realm: 'mcp.test',
