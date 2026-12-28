@@ -56,7 +56,7 @@ import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
 import * as Signer from '../internal/Signer.js'
 import type * as SignIn from '../internal/SignIn.js'
-import { pluginOptions, settings } from '../internal/ViemSettings.js'
+import { pay, pluginOptions, settings } from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
 import { viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
@@ -550,7 +550,7 @@ export function wagmi(options: wagmi.Options = {}) {
   // instance's payments with the access key, as the hook of a `viem` plugin in `plugins` does.
   const viems = new WeakMap<Plugin.Context, ReturnType<typeof viem>>()
 
-  return Plugin.from({
+  const plugin = Plugin.from({
     extend(instance: Accounts.Accounts, context: Plugin.Context) {
       // The instance's `viem` plugin, or one of the plugin's own, whose members the plugin adds.
       const held = (instance as unknown as { viem?: viem.Namespace }).viem
@@ -650,6 +650,8 @@ export function wagmi(options: wagmi.Options = {}) {
     },
     id: 'wagmi',
   })
+  // The hook only forwards to the `viem` plugin's own, so a payment can retry through it.
+  return Object.assign(plugin, { [pay]: plugin.hooks?.pay })
 }
 
 export declare namespace wagmi {

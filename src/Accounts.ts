@@ -3585,11 +3585,35 @@ export function create<
           if (!handed) reserved?.popup?.close()
         }
       }
+      /**
+       * Reads the stored session again outside a page, if no other instance on the store sends a
+       * message of its sign-in. A failed read keeps the instance's session.
+       */
+      const adopt = async () => {
+        if (typeof document !== 'undefined') return
+        if (DefaultStore.messaged(config.store)) return
+        if (parameters.signal?.aborted) throw aborted(parameters.signal)
+        await Signal.abortable(
+          context.session.reload({ hooks: true }).catch(() => undefined),
+          { signal: parameters.signal },
+        )
+      }
+      let restored: Promise<Session.Any | undefined> | undefined
+      /**
+       * Loads the stored session once for the payment. The reload takes the result of an unfinished
+       * first read, so only an instance that read the store earlier reads it again. The load then
+       * empties an expired session, and rejects with the error of a failed read.
+       */
+      const restore = () =>
+        (restored ??= (async () => {
+          if (!context.session.get()) await adopt()
+          return await context.session.load()
+        })())
       // A guest session's account pays on the page, which posts the transfer for its key pair to
       // sign. The reads are local, so the dialog or the popup opens with no request.
       if (config.guest && !fixed && parameters.account === undefined) {
         const cached = context.session.get()
-        const held = cached ?? (await context.session.load())
+        const held = cached ?? (await restore())
         if (offered?.overtaken()) throw new SupersededError()
         if (held && Session.guest(held)) {
           const { attempt: _attempt, ...rest } = parameters
@@ -3809,34 +3833,24 @@ export function create<
           return { ...paid, authError: error }
         }
       }
-      /**
-       * Reads the stored session again outside a page, if no other instance on the store sends a
-       * message of its sign-in. A failed read keeps the instance's session.
-       */
-      const adopt = async () => {
-        if (typeof document !== 'undefined') return
-        if (DefaultStore.messaged(config.store)) return
-        if (parameters.signal?.aborted) throw aborted(parameters.signal)
-        await Signal.abortable(
-          context.session.reload({ hooks: true }).catch(() => undefined),
-          { signal: parameters.signal },
-        )
-      }
+      // A named account skips the read below, and outside a page only the stored session holds the
+      // access key that sends its payment.
+      if (
+        typeof document === 'undefined' &&
+        !fixed &&
+        parameters.account !== undefined &&
+        !context.session.get()
+      )
+        await restore()
       const held = named() ?? parameters.account ?? own()
       const resolved = held
         ? { account: held, chainId: chainOf() }
         : await (async () => {
             // A stored session, such as on a server after a restart, holds the account, so the
-            // store read comes before a read of Tempo ID.
-            let read = false
-            await context.session.load({
-              onRead: () => {
-                read = true
-              },
-            })
-            // Another process on the store signs in without a message to this one, so an instance
-            // that read an empty store earlier reads it again.
-            if (!read && !context.session.get()) await adopt()
+            // store read comes before a read of Tempo ID. Another process on the store signs in
+            // without a message to this one, so an instance that read an empty store earlier reads it
+            // again.
+            await restore()
             const chainId = chainOf()
             const loaded = own()
             if (loaded) return { account: loaded, chainId }
@@ -3917,15 +3931,15 @@ export function create<
         })
       }
       // An app hook can reject after submission or switch the access key before Viem runs.
-      // Only the original Viem hook alone can retry a refusal without a second submission.
-      const sender = senders?.length === 1 ? senders[0] : undefined
-      const retry =
+      // Only the original Viem hook, also one that the `relay` or `wagmi` plugin forwards to, can
+      // retry a refusal without a second submission.
+      const retries =
         !fixed &&
-        sender &&
-        ViemSettings.pay in sender &&
-        sender[ViemSettings.pay] === sender.hooks?.pay
-          ? sender.hooks?.pay
-          : undefined
+        senders?.every(
+          (sender) =>
+            ViemSettings.pay in sender &&
+            sender[ViemSettings.pay] === sender.hooks?.pay,
+        )
       const generation = signOuts.version()
       const before = session.actor?.getSnapshot().context
       const started = context.session.get()
@@ -3987,7 +4001,7 @@ export function create<
           return await settle(attempt)
         } catch (error) {
           if (
-            !retry ||
+            !retries ||
             generation === undefined ||
             generation !== signOuts.version() ||
             !before ||
@@ -4016,11 +4030,7 @@ export function create<
           )
             throw error
           if (parameters.signal?.aborted) throw aborted(parameters.signal)
-          return settle(
-            retry(context, payment)?.then(
-              (sent) => sent && { ...sent, address: account },
-            ),
-          )
+          return settle(send(0))
         }
       }
       const settled = typeof document === 'undefined' ? resettle() : attempt

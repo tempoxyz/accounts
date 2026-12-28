@@ -36,6 +36,7 @@ import * as ClientAssertion from './internal/ClientAssertion.js'
 import * as DefaultAccounts from './internal/DefaultAccounts.js'
 import * as Dpop from './internal/Dpop.js'
 import * as Refresh from './internal/Refresh.js'
+import * as SignIn from './internal/SignIn.js'
 import * as StoreValue from './internal/StoreValue.js'
 import * as Plugin from './Plugin.js'
 import * as Session from './Session.js'
@@ -44,6 +45,7 @@ import { dpop } from './plugins/dpop.js'
 import { local } from './plugins/local.js'
 import { relay } from './plugins/relay.js'
 import { viem } from './plugins/viem.js'
+import { wagmi } from './wagmi/index.js'
 
 describe('account.get', () => {
   test('throws SignedOutError outside a page without a session, and sends no account read, since no cookie reaches Tempo ID', async () => {
@@ -3475,13 +3477,112 @@ describe('pay', () => {
     }
   })
 
+  test('pays from the guest session that another instance on the store starts after an empty read', async () => {
+    const store = Store.memory()
+    const requests: string[] = []
+    const instance = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'client_1',
+        fetch: (input, init) => {
+          requests.push(new URL(new Request(input, init).url).pathname)
+          return Promise.resolve(Response.json({}, { status: 400 }))
+        },
+        guest: true,
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({
+              guest: () =>
+                SignIn.guest(context, { change: context.session.change() }),
+            }),
+            id: 'test',
+          }),
+          viem(),
+        ],
+        // Processes share the store without messages between them.
+        store: Store.from({
+          getItem: (key) => store.getItem(key),
+          removeItem: (key) => store.removeItem(key),
+          setItem: (key, value, options) => store.setItem(key, value, options),
+        }),
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = instance()
+    await accounts.session.get()
+    await instance().test.guest()
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        to: '0x0000000000000000000000000000000000000001',
+        token: 'pathusd',
+      })
+      .catch((error: Error) => error.name)
+
+    expect(error).toMatchInlineSnapshot(`"Accounts.RequestError"`)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "/i/guest/pay",
+      ]
+    `)
+  })
+
+  test('reads the store once for two payments that share its unfinished first read', async () => {
+    const memory = Store.memory()
+    const gate = Promise.withResolvers<void>()
+    const reads: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      store: Store.from({
+        getItem: async (key) => {
+          if (key.startsWith('tempo-id:session:')) {
+            reads.push(key)
+            await gate.promise
+          }
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    const pay = () =>
+      accounts
+        .pay({
+          amount: '1',
+          to: '0x0000000000000000000000000000000000000001',
+          token: 'pathusd',
+        })
+        .catch((error: Error) => error.name)
+
+    const payments = Promise.all([pay(), pay()])
+    gate.resolve()
+
+    expect(await payments).toMatchInlineSnapshot(`
+      [
+        "Accounts.SignedOutError",
+        "Accounts.SignedOutError",
+      ]
+    `)
+    expect(reads).toMatchInlineSnapshot(`
+      [
+        "tempo-id:session:["http://127.0.0.1:9","client_1",1337]",
+        "tempo-id:session:["http://127.0.0.1:9","client_1",1337]:chain",
+      ]
+    `)
+  })
+
   test.each([
+    'account',
     'expired',
     'hook',
     'pending',
+    'relay',
     'revoked',
     'signedOut',
     'switched',
+    'wagmi',
   ] as const)(
     'checks payment after another instance on the store signs in for the same account: %s',
     async (state) => {
@@ -3592,6 +3693,10 @@ describe('pay', () => {
           viem({
             transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
           }),
+          ...(state === 'relay'
+            ? [relay({ apiKey: 'key', verify: false })]
+            : []),
+          ...(state === 'wagmi' ? [wagmi()] : []),
         ],
         store: Store.from({
           getItem: async (key) => {
@@ -3606,7 +3711,7 @@ describe('pay', () => {
         }),
         url: 'http://127.0.0.1:9',
       })
-      if (state !== 'signedOut')
+      if (state !== 'account' && state !== 'signedOut')
         await store.setItem(name, { state: { session: first }, version: 0 })
       await accounts.session.get()
       if (state === 'expired')
@@ -3620,6 +3725,7 @@ describe('pay', () => {
       if (ending) await entered.promise
       const error = await accounts
         .pay({
+          ...(state === 'account' && { account: second.accessKey!.account }),
           amount: '1',
           to: '0x0000000000000000000000000000000000000001',
           token: '0x20c0000000000000000000000000000000000000',
