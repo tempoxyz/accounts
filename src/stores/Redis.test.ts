@@ -1190,6 +1190,11 @@ describe('Store.redis', () => {
       sendCommand: (args) => {
         if (args[0] === 'SET' && args[1] === key)
           writes.push(JSON.parse(args[2]!).state.session.refreshToken)
+        // The conditional write of `update` names its keys, then the value read and the new value.
+        if (args[0] === 'EVAL' && args[3] === key && args.length > 7)
+          writes.push(
+            JSON.parse(args[Number(args[2]) + 5]!).state.session.refreshToken,
+          )
         return client.call(...(args as [string, ...string[]]))
       },
     })

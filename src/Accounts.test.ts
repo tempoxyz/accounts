@@ -23,6 +23,7 @@ import {
   describe,
   expect,
   expectTypeOf,
+  onTestFinished,
   test,
 } from 'vite-plus/test'
 import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
@@ -38,6 +39,7 @@ import * as StoreValue from './internal/StoreValue.js'
 import * as Plugin from './Plugin.js'
 import * as Session from './Session.js'
 import * as Store from './Store.js'
+import { device } from './plugins/device.js'
 import { dpop } from './plugins/dpop.js'
 import { local } from './plugins/local.js'
 import { relay } from './plugins/relay.js'
@@ -13358,6 +13360,227 @@ describe('session.status', () => {
 })
 
 describe('session.refresh', () => {
+  test('ends the session, and revokes the refreshed token once, when another process signs out between the last read of the refresh and its save', async () => {
+    const memory = Store.memory()
+    // Another process on the store sends no message to this one, so no instance connects.
+    const shared: Store.Store = { ...memory, connect: undefined }
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    const options = {
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const { pathname } = new URL(String(input))
+        const body = new URLSearchParams(String(init?.body))
+        requests.push(
+          `${pathname} ${body.get('refresh_token') ?? body.get('token')}`,
+        )
+        return Promise.resolve(
+          pathname === '/oauth2/revoke'
+            ? new Response(null)
+            : Response.json({
+                access_token: 'refreshed',
+                expires_in: 3600,
+                refresh_token: 'refresh-refreshed',
+                token_type: 'Bearer',
+              }),
+        )
+      }) as typeof fetch,
+      url: 'http://127.0.0.1:9',
+    } as const
+    await shared.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const other = Accounts.create({ ...options, store: shared })
+    await other.session.get()
+    // The sign-out empties the store right after the refresh read it for its save, and then waits for
+    // the lock that the refresh holds.
+    let signOut: Promise<void> | undefined
+    const accounts = Accounts.create({
+      ...options,
+      store: {
+        ...shared,
+        async getItem(key) {
+          const value = await shared.getItem(key)
+          if (key !== name || signOut || requests.length === 0) return value
+          signOut = other.signOut()
+          await expect
+            .poll(async () => {
+              const saved = (await shared.getItem(name)) as {
+                state: { session?: unknown }
+              }
+              return saved.state.session
+            })
+            .toBeUndefined()
+          return value
+        },
+      },
+    })
+    await accounts.session.get()
+
+    const refreshed = await accounts.session.refresh()
+    await signOut
+
+    expect({
+      refreshed: refreshed?.refreshToken,
+      requests,
+      status: accounts.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "refreshed": undefined,
+        "requests": [
+          "/oauth2/token refresh-token",
+          "/oauth2/revoke refresh-refreshed",
+        ],
+        "status": "signedOut",
+      }
+    `)
+  })
+
+  test.each([
+    { signedIn: 'another user', store: 'file' },
+    { signedIn: 'another user', store: 'memory' },
+    { signedIn: 'the same user', store: 'file' },
+  ] as const)(
+    "keeps a device sign-in of $signedIn that another process saves on one $store store between the refresh's last read and its save, and revokes the refreshed token",
+    async ({ signedIn, store: kind }) => {
+      const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+      onTestFinished(() =>
+        Fs.rmSync(directory, { force: true, recursive: true }),
+      )
+      const memory = Store.memory()
+      // Another process on the store sends no message to this one, so no instance connects.
+      const open = (): Store.Store => ({
+        ...(kind === 'file'
+          ? Store.file(Path.join(directory, 'store.json'))
+          : memory),
+        connect: undefined,
+      })
+      const name =
+        'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+      const user = { email: 'user@example.com', id: 'user_1' }
+      const next =
+        signedIn === 'the same user'
+          ? user
+          : { email: 'another@example.com', id: 'user_2' }
+      const claims = Base64.fromString(
+        JSON.stringify({
+          aud: 'https://app.example.com',
+          email: next.email,
+          email_verified: true,
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          iss: 'http://127.0.0.1:9',
+          sub: next.id,
+        }),
+        { pad: false, url: true },
+      )
+      const requests: string[] = []
+      const options = {
+        account: false,
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+          const { pathname } = new URL(String(input))
+          const body = new URLSearchParams(String(init?.body))
+          const token = body.get('refresh_token') ?? body.get('token')
+          requests.push([pathname, token].filter(Boolean).join(' '))
+          if (pathname === '/device/code')
+            return Promise.resolve(
+              Response.json({
+                device_code: 'device-code',
+                expires_in: 600,
+                interval: 0.01,
+                user_code: 'BCDF-GHJK',
+                verification_uri: 'http://127.0.0.1:9/device',
+                verification_uri_complete:
+                  'http://127.0.0.1:9/device?code=BCDF-GHJK',
+              }),
+            )
+          if (pathname === '/oauth2/revoke')
+            return Promise.resolve(new Response(null))
+          return Promise.resolve(
+            Response.json({
+              access_token: token ? 'refreshed' : 'signed-in',
+              expires_in: 3600,
+              ...(token ? {} : { id_token: `e30.${claims}.e30` }),
+              refresh_token: token ? 'refresh-refreshed' : 'refresh-signed-in',
+              token_type: 'Bearer',
+            }),
+          )
+        }) as typeof fetch,
+        url: 'http://127.0.0.1:9',
+      } as const
+      const other = Accounts.create({
+        ...options,
+        plugins: [device({ onCode() {} })],
+        store: open(),
+      })
+      const store = open()
+      await store.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user,
+          }),
+        },
+        version: 0,
+      })
+      // The sign-in lands right after the refresh read the store for its save, as on a slow disk.
+      let signIn: Promise<unknown> | undefined
+      const accounts = Accounts.create({
+        ...options,
+        store: {
+          ...store,
+          async getItem(key) {
+            const value = await store.getItem(key)
+            if (key !== name || signIn || requests.length === 0) return value
+            signIn = other.device.signIn()
+            await signIn
+            return value
+          },
+        },
+      })
+      await accounts.session.get()
+
+      const refreshed = await accounts.session.refresh()
+      const restored = await Accounts.create({
+        ...options,
+        store: open(),
+      }).session.get()
+      expect({
+        other: other.session.status.get().session?.refreshToken,
+        refreshed: refreshed?.refreshToken,
+        restored: restored?.refreshToken,
+      }).toMatchInlineSnapshot(`
+        {
+          "other": "refresh-signed-in",
+          "refreshed": "refresh-signed-in",
+          "restored": "refresh-signed-in",
+        }
+      `)
+      await expect.poll(() => requests.length).toBe(4)
+      expect(requests).toMatchInlineSnapshot(`
+        [
+          "/oauth2/token refresh-token",
+          "/device/code",
+          "/oauth2/token",
+          "/oauth2/revoke refresh-refreshed",
+        ]
+      `)
+    },
+  )
+
   test("refreshes the tokens on the `expo` preset's store in React Native, whose `crypto` holds only `getRandomValues`", async () => {
     // The program runs in a new `node:vm` realm with the globals of React Native. Its `crypto` is
     // the one that `react-native-get-random-values` installs, with `getRandomValues` only.
