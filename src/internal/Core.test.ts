@@ -669,7 +669,7 @@ describe('getSession', () => {
     `)
   })
 
-  test('returns the renewed session to a `session.fetch` that starts at `reauthorizing`, for a function `reauthorize` as for `true`', async () => {
+  test('waits for renewal in a fetch that starts at `reauthorizing` unless the callback awaits the fetch first', async () => {
     const requests: string[] = []
     const server = Http.createServer((request, response) => {
       const { pathname } = new URL(request.url ?? '/', 'http://127.0.0.1')
@@ -711,7 +711,7 @@ describe('getSession', () => {
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 
     /** Fetches at `reauthorizing`, as a component that renders the expired session does. */
-    async function restore(reauthorize: 'function' | true) {
+    async function restore(reauthorize: 'awaitFetch' | 'function' | true) {
       const store = Store.memory()
       await store.setItem(
         `tempo-id:session:${JSON.stringify([url, 'tempo-example-web', 42431])}`,
@@ -743,6 +743,8 @@ describe('getSession', () => {
           reauthorize === true
             ? true
             : async () => {
+                // The callback can depend on the same read that began before it ran.
+                if (reauthorize === 'awaitFetch') await fetched
                 const { upgradeAvailable: _, ...session } =
                   (await accounts.authorize({ passkey: 'skip' }))!
                 return session
@@ -752,16 +754,19 @@ describe('getSession', () => {
     }
 
     expect({
+      awaitFetch: await restore('awaitFetch'),
       function: await restore('function'),
       true: await restore(true),
     }).toMatchInlineSnapshot(`
       {
+        "awaitFetch": "Accounts.SignedOutError",
         "function": 200,
         "true": 200,
       }
     `)
     expect(requests).toMatchInlineSnapshot(`
       [
+        "POST /v1/authorize undefined",
         "POST /v1/authorize undefined",
         "GET /me Bearer access-new",
         "POST /v1/authorize undefined",

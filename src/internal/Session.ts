@@ -3438,10 +3438,11 @@ export function create(options: create.Options): create.ReturnType {
     },
     async idle() {
       if (!actor || machines.idle(actor.getSnapshot())) return false
-      // A call that starts before a callback of an authorization cannot come from it, so it waits
-      // for that authorization too.
-      const nested = actor.getSnapshot().context.delegations > 0
-      await waitFor(actor, nested ? machines.idle : machines.authorized)
+      // A callback can await this read, so its start releases the wait. Check again in case it
+      // started an authorization synchronously, as the React plugin does.
+      do {
+        await waitFor(actor, machines.idle)
+      } while (!machines.idle(actor.getSnapshot()))
       return true
     },
     lapsed: () => !!actor && machines.lapsed(actor.getSnapshot()),
@@ -4310,8 +4311,8 @@ export declare namespace create {
     contended: () => Promise<boolean>
     /**
      * Runs `fn`, a callback inside an authorization, such as a function `reauthorize` or a plugin's
-     * `restore` hook. A call of `idle` that starts while it runs waits for that authorization no
-     * more, so a call in `fn` that waits for `idle` never waits for itself.
+     * `restore` hook. While it runs, `idle` excludes that authorization because `fn` can await
+     * even a read that started before the callback.
      */
     delegate: <value>(fn: () => Promise<value>) => Promise<value>
     /**
@@ -4347,8 +4348,8 @@ export declare namespace create {
     hydrate: () => void
     /**
      * Resolves once every authorization that runs now settles, or one sets the session, with whether
-     * it waited. A call while a callback that `delegate` runs is in progress can come from it, so it
-     * waits for one authorization less per callback. Never rejects.
+     * it waited. Each callback that `delegate` runs exempts its own authorization but not another
+     * one that the callback starts. Never rejects.
      */
     idle: () => Promise<boolean>
     /**
@@ -7564,8 +7565,7 @@ export namespace machines {
   }
 
   /**
-   * Returns whether a read of the session that started before any callback inside an authorization
-   * waits no more: the session is set, or no authorization runs.
+   * Returns whether the session is set or no authorization runs, with no preflight in progress.
    */
   export function authorized(snapshot: machines.session.Snapshot) {
     const { authorizations, preflights } = snapshot.context
