@@ -279,7 +279,8 @@ describe('challengeSignature', () => {
 })
 
 describe('formHeaders', () => {
-  test('names the media type of each form request through a fetch that adds none, such as the fetch of Expo on Android', async () => {
+  test('names the media type of each form request and isolates in-place header edits', async () => {
+    const leaks: string[] = []
     const requests: string[] = []
     const server = Http.createServer((request, response) => {
       request.resume()
@@ -308,11 +309,14 @@ describe('formHeaders', () => {
     const auth = Accounts.from({
       clientId: 'client_1',
       // The fetch of Expo encodes the form to bytes, and OkHttp sends only the headers of the call.
-      fetch: (input, init) =>
-        fetch(input, {
+      fetch: (input, init) => {
+        if (new Headers(init?.headers).has('x-trace')) leaks.push(String(input))
+        if (init?.headers) Object.assign(init.headers, { 'x-trace': 'trace' })
+        return fetch(input, {
           ...init,
           body: new TextEncoder().encode(String(init?.body)),
-        }),
+        })
+      },
       url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     })
 
@@ -328,6 +332,7 @@ describe('formHeaders', () => {
     })
     await OauthActions.introspect(auth, { token: 'access-token' })
 
+    expect(leaks).toMatchInlineSnapshot(`[]`)
     expect(requests).toMatchInlineSnapshot(`
       [
         "/oauth2/par application/x-www-form-urlencoded;charset=UTF-8",

@@ -382,7 +382,7 @@ export async function revoke(
         body,
         // A session cookie fails the issuer's origin check, and the revocation needs none.
         credentials: 'omit',
-        headers: formHeaders,
+        headers: { ...formHeaders },
         ...(keepalive ? { keepalive: true } : {}),
         method: 'POST',
         // A redirect would send the refresh token and the client authentication to another origin.
@@ -1386,7 +1386,7 @@ export async function par(
   const response = await (auth.fetch ?? fetch)(
     new URL('/oauth2/par', auth.url),
     // A redirect would send the client authentication to another origin.
-    { body, headers: formHeaders, method: 'POST', redirect: 'manual' },
+    { body, headers: { ...formHeaders }, method: 'POST', redirect: 'manual' },
   ).catch((error: unknown) => {
     throw new RequestError({
       cause: error,
