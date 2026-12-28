@@ -1341,6 +1341,70 @@ test.describe('dialog', () => {
     })
   })
 
+  test('deletes the item of a sign-in whose page closed, once the item expired', async ({
+    capture,
+    page,
+  }) => {
+    /** Runs `fn` on the store's items of dialogs, and returns the count of items before it. */
+    const items = (age: boolean) =>
+      page.evaluate(
+        (age) =>
+          new Promise<number>((resolve, reject) => {
+            const opened = indexedDB.open('tempo-id')
+            opened.onerror = () => reject(opened.error)
+            opened.onsuccess = () => {
+              const transaction = opened.result.transaction(
+                'store',
+                'readwrite',
+              )
+              const store = transaction.objectStore('store')
+              const range = IDBKeyRange.bound(
+                'tempo-id:dialog:',
+                'tempo-id:dialog:\uffff',
+              )
+              const keys = store.getAllKeys(range)
+              keys.onsuccess = () => {
+                if (age) for (const key of keys.result) store.put(1, key)
+              }
+              transaction.oncomplete = () => {
+                opened.result.close()
+                resolve(keys.result.length)
+              }
+              transaction.onabort = () => reject(transaction.error)
+            }
+          }),
+        age,
+      )
+
+    await page.goto(`${url}?default=1`)
+
+    await test.step('leaves the item of each sign-in that a page load ends', async () => {
+      for (let count = 0; count < 2; count++) {
+        await Playwright.start(page, { name: 'Sign in' })
+        await Playwright.dialog(page)
+        await capture(`sign-in ${count + 1}`)
+        await page.reload()
+      }
+      // The page writes an expiry of the past, as an hour after the page load.
+      expect(await items(true)).toBe(2)
+    })
+
+    await test.step('holds only its own item at the next sign-in', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.dialog(page)
+      expect(await items(false)).toBe(1)
+      await capture('next sign-in')
+    })
+
+    await test.step('holds no item once the sign-in ends', async () => {
+      await page.keyboard.press('Escape')
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        { state: 'rejected', value: closed },
+      )
+      await expect.poll(() => items(false)).toBe(0)
+    })
+  })
+
   test('centers the dialog on a page whose CSS reset removes every margin', async ({
     capture,
     page,
