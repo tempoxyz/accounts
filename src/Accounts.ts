@@ -4341,9 +4341,15 @@ export function create<
             // A sign-out without `everywhere`, or one with it until its logout ends, stops the
             // authorization, in this instance or in another tab. A signed-out instance then holds no
             // authorization, and its status stays `signedOut`.
-            if (await session.declined()) {
+            const declined = await session.declined()
+            if (declined) {
               await restore()
-              return await context.session.load()
+              // A logout can finish during a restore hook. Recheck before skipping the callback.
+              if (
+                typeof reauthorize !== 'function' ||
+                (await session.declined())
+              )
+                return await context.session.load()
             }
 
             // A session that an authorization in flight sets needs no second authorization.
@@ -4351,7 +4357,7 @@ export function create<
             // One authorization spans the restore, so the status shows no sign-out between the two.
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {
-              await restore(() => session.delegate(runRestore))
+              if (!declined) await restore(() => session.delegate(runRestore))
               // A page that returns from Tempo ID's sign-in holds the state of its handoff, and only
               // the authorization takes that sign-in's session. So it runs over a saved session and
               // the sign-out mark, or each load of the page would start the sign-in again.

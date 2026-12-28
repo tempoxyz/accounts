@@ -11728,6 +11728,75 @@ describe('session.get', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('calls reauthorize once when the local logout ends during a restore hook', async () => {
+    const requested = Promise.withResolvers<void>()
+    const logout = Promise.withResolvers<void>()
+    const restoring = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const calls: string[] = []
+    const store = Store.memory()
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/v1/auth/logout') {
+        requested.resolve()
+        // The test releases this response after the restore hook starts.
+        void logout.promise.then(() => response.end('{}'))
+        return
+      }
+      response.end('{}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            async restore() {
+              calls.push('restore')
+              restoring.resolve()
+              await release.promise
+            },
+          },
+          id: 'callback',
+        }),
+      ],
+      store,
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    })
+
+    try {
+      const signedOut = accounts.signOut({ everywhere: true })
+      await requested.promise
+      const read = accounts.session.get({
+        reauthorize() {
+          calls.push('reauthorize')
+          return Promise.resolve(undefined)
+        },
+      })
+      await restoring.promise
+      logout.resolve()
+      await signedOut
+      // Only a logout outside a browser leaves a mark after its answer.
+      await store.removeItem(
+        `tempo-id:session:["${accounts.config.url}","client_test",42431]:signed-out`,
+      )
+      release.resolve()
+      await read
+
+      expect(calls).toMatchInlineSnapshot(`
+        [
+          "restore",
+          "reauthorize",
+        ]
+      `)
+    } finally {
+      logout.resolve()
+      release.resolve()
+      server.close()
+    }
+  })
+
   test('keeps the status `signedOut`, with no `pending`, at `reauthorize` during the logout of a sign-out with `everywhere`, in each instance on the store', async () => {
     let respond = () => {}
     const requested = new Promise<void>((resolve) => {
