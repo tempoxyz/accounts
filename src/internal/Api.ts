@@ -295,6 +295,16 @@ export declare namespace answered {
 }
 
 /**
+ * The header that names the media type of a form body. A browser and Node add it to a
+ * `URLSearchParams` body, but Expo's `fetch` on Android sends none, so each form request names it.
+ * Tempo ID's `/oauth2/par`, for example, reads no form without it. The value is the browser's own,
+ * which starts no CORS preflight.
+ */
+export const formHeaders = {
+  'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+} as const
+
+/**
  * Returns the client authentication fields of the instance: a new client assertion, the client
  * secret, or none for a public app. The issuer, Tempo ID's URL, is the assertion's `aud`, which
  * every endpoint accepts.
@@ -395,6 +405,7 @@ export async function revoke(
         body,
         // A session cookie fails the issuer's origin check, and the revocation needs none.
         credentials: 'omit',
+        headers: { ...formHeaders },
         ...(keepalive ? { keepalive: true } : {}),
         method: 'POST',
         // A redirect would send the refresh token and the client authentication to another origin.
@@ -1405,6 +1416,7 @@ export async function par(
       new URL('/oauth2/par', auth.url),
       {
         body,
+        headers: { ...formHeaders },
         method: 'POST',
         // A redirect would send the client authentication to another origin.
         redirect: 'manual',
@@ -1448,7 +1460,7 @@ export async function token(
         client_id: auth.clientId,
         ...form,
       }),
-      headers,
+      headers: { ...headers, ...formHeaders },
       method: 'POST',
       // A redirect would send the grant, such as a refresh token, and the client authentication to
       // another origin.
@@ -1553,7 +1565,7 @@ export async function refresh(
             client_id: auth.clientId,
             ...form,
           }),
-          headers,
+          headers: { ...headers, ...formHeaders },
           method: 'POST',
           // A redirect would send the refresh token and the client authentication to another
           // origin.
