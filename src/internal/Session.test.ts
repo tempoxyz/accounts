@@ -2622,6 +2622,14 @@ describe('machines.session', () => {
       test(name, () => {
         expect(machines.ahead({ ...base, ...values })).toEqual(expected)
       })
+
+    test('leaves a full entry intact until the pending revocations answer', () => {
+      const pending = Array.from({ length: 16 }, (_, index) => String(index))
+
+      const ahead = machines.ahead({ ...base, entry: pending, pending })
+
+      expect(ahead).toMatchInlineSnapshot(`undefined`)
+    })
   })
 
   describe('sameTokens', () => {

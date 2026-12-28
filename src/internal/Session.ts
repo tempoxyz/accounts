@@ -1340,7 +1340,7 @@ export function create(options: create.Options): create.ReturnType {
       tokens: readonly string[],
     ): Promise<readonly string[] | undefined> {
       const key = `${name}:unanswered`
-      const held = tokens.slice(-16)
+      const held = tokens.slice(-unansweredLimit)
       return (async () => {
         await (held.length === 0
           ? store?.removeItem(key)
@@ -4562,6 +4562,9 @@ const markLife = 86_400_000
 /** The number of rotations that the store keeps. */
 const rotationLimit = 8
 
+/** The number of unanswered revocations that the store keeps. */
+const unansweredLimit = 16
+
 /**
  * The most milliseconds after the first attempt's fetch in which a refresh sends the token again
  * after an attempt without a response, so the retries stay within the 30 seconds in which a rotated
@@ -6351,6 +6354,7 @@ export namespace machines {
    * | Read no entry, which a write would replace                          | unchanged             |
    * | Failed to erase the session, which the next sign-out then ends      | unchanged             |
    * | Revokes no session, so each pending token has its place already     | unchanged             |
+   * | Would evict a pending token before its revocation answers           | unchanged             |
    * | Otherwise, such as a CLI's                                          | `pending` and `token` |
    */
   export function ahead(
@@ -6359,6 +6363,7 @@ export namespace machines {
     const { entry, erased, page, pending, token } = options
     if (page || !erased) return undefined
     if (!entry || !token) return undefined
+    if (pending.length >= unansweredLimit) return undefined
     return [...pending, token]
   }
 
