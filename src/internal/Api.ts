@@ -303,13 +303,25 @@ export function answered(
         // The timer covers the body too. A body that fails here fails again at the caller's read,
         // whose error describes it.
         message = missingBody
-        await Signal.abortable(
-          response
-            .clone()
-            .arrayBuffer()
-            .catch(() => undefined),
-          { signal },
-        )
+        // A fetch without streams, such as React Native's, already holds the whole body.
+        const reader = response.clone().body?.getReader()
+        if (!reader) return response
+        const cancel = () => {
+          // Each branch waits for the other. Neither cancel may delay the deadline.
+          void reader.cancel().catch(() => undefined)
+          void response.body?.cancel().catch(() => undefined)
+        }
+        signal.addEventListener('abort', cancel, { once: true })
+        try {
+          while (!signal.aborted) {
+            const chunk = await reader.read().catch(() => undefined)
+            if (!chunk || chunk.done) break
+          }
+        } finally {
+          signal.removeEventListener('abort', cancel)
+          reader.releaseLock()
+        }
+        if (signal.aborted) throw Signal.aborted(signal)
         return response
       } catch (error) {
         throw new RequestError({

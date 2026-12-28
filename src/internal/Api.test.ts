@@ -278,11 +278,14 @@ describe('challengeSignature', () => {
 
 describe('answered', () => {
   test('refuses a redirect without waiting for its body and bounds requests even when fetch drops the signal', async () => {
+    const closed: string[] = []
     const server = Http.createServer((request, response) => {
       request.resume()
       if (request.url === '/stall') return
       if (request.url === '/redirect')
         response.writeHead(302, { location: '/stall' })
+      if (request.url === '/body')
+        response.on('close', () => closed.push('body'))
       response.write('{')
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -302,6 +305,8 @@ describe('answered', () => {
         ),
       )
 
+      // Check the connection before teardown, which closes every request.
+      await expect.poll(() => closed, { timeout: 2000 }).toContain('body')
       expect(errors).toMatchInlineSnapshot(`
         [
           [
