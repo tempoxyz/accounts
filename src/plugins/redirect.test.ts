@@ -4008,7 +4008,11 @@ describe('machines.leave', () => {
     const before = actor.getSnapshot().value
     await waitFor(actor, (snapshot) => snapshot.status === 'done')
 
-    expect(before).toMatchInlineSnapshot(`"leaving"`)
+    expect(before).toMatchInlineSnapshot(`
+      {
+        "leaving": "pending",
+      }
+    `)
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"settled"`)
     expect(effects).toMatchInlineSnapshot(`
       [
@@ -4020,6 +4024,8 @@ describe('machines.leave', () => {
 
   test('reaches every state along its shortest paths, and joins only while the page leaves', () => {
     const events = {
+      'page.displace': { type: 'page.displace' },
+      'page.leave': { type: 'page.leave' },
       'page.stay': { type: 'page.stay' },
       'signIn.fail': { type: 'signIn.fail' },
     } satisfies Record<machines.leave.Event['type'], machines.leave.Event>
@@ -4038,9 +4044,18 @@ describe('machines.leave', () => {
     ).toMatchInlineSnapshot(`
       [
         {
-          "handled": 2,
+          "handled": 3,
           "joins": true,
-          "value": "leaving",
+          "value": {
+            "leaving": "pending",
+          },
+        },
+        {
+          "handled": 3,
+          "joins": true,
+          "value": {
+            "leaving": "assigned",
+          },
         },
         {
           "handled": 0,
@@ -4049,6 +4064,24 @@ describe('machines.leave', () => {
         },
       ]
     `)
+  })
+
+  test('never joins during a sign-out or after another navigation displaced the request', () => {
+    const { actor } = start()
+    const pending = machines.joins(actor.getSnapshot(), {
+      request: 'a',
+      signingOut: true,
+    })
+    actor.send({ type: 'page.displace' })
+    const earlier = machines.joins(actor.getSnapshot(), { request: 'a' })
+    actor.send({ type: 'page.leave' })
+    actor.send({ type: 'page.displace' })
+
+    expect(pending).toMatchInlineSnapshot(`false`)
+    expect(earlier).toMatchInlineSnapshot(`true`)
+    expect(
+      machines.joins(actor.getSnapshot(), { request: 'a' }),
+    ).toMatchInlineSnapshot(`false`)
   })
 
   test.for([

@@ -688,20 +688,35 @@ export function redirect(options: redirect.Options = {}) {
           return signIn_(copy)
         const { chainId, clientId, redirectUri, resource, scope, url } =
           context.config
+        const version = context.session.signOutVersion
+          ? context.session.signOutVersion()
+          : 0
         const request = snapshotOf(copy, {
           chainId,
           clientId,
           redirectUri,
           resource,
           scope,
-          signOuts: context.session.signOutVersion?.(),
+          signOuts: version,
           url,
         })
         const current = leaving.get(context.config)
-        if (current && machines.joins(current.actor.getSnapshot(), { request }))
+        if (
+          current &&
+          machines.joins(current.actor.getSnapshot(), {
+            request,
+            signingOut: version === undefined,
+          })
+        )
           return current.promise
 
-        const promise = signIn_(copy).then(() => undefined)
+        const promise = signIn_(copy).then(() => {
+          // An older request can navigate last and displace a newer navigation.
+          const latest = leaving.get(context.config)
+          if (latest?.actor === actor) actor.send({ type: 'page.leave' })
+          else latest?.actor.send({ type: 'page.displace' })
+          return undefined
+        })
         const actor = createActor(
           machines.leave.provide({
             actors: {
@@ -1681,8 +1696,13 @@ export namespace machines {
     states: {
       leaving: {
         after: { joinInterval: 'settled' },
+        initial: 'pending',
         invoke: { src: 'page' },
         on: { 'page.stay': 'settled', 'signIn.fail': 'settled' },
+        states: {
+          assigned: { on: { 'page.displace': '#leave.settled' } },
+          pending: { on: { 'page.leave': 'assigned' } },
+        },
       },
       settled: { type: 'final' },
     },
@@ -1701,6 +1721,10 @@ export namespace machines {
 
     /** An event of the machine. */
     export type Event =
+      /** An earlier sign-in assigned the location. */
+      | { type: 'page.displace' }
+      /** This sign-in assigned the location. */
+      | { type: 'page.leave' }
       /** The page returned from the back-forward cache, or the user stopped the navigation. */
       | { type: 'page.stay' }
       /** The sign-in failed before the page left. */
@@ -1717,11 +1741,18 @@ export namespace machines {
   }
 
   /** Returns whether a sign-in of `options.request` joins the one of `snapshot`. */
-  export function joins(snapshot: leave.Snapshot, options: leave.Input) {
-    if (options.request === undefined) return false
+  export function joins(snapshot: leave.Snapshot, options: joins.Options) {
+    if (options.signingOut || options.request === undefined) return false
     return (
       snapshot.matches('leaving') &&
       snapshot.context.request === options.request
     )
+  }
+
+  export declare namespace joins {
+    type Options = leave.Input & {
+      /** A pending sign-out has no stable version to match. */
+      signingOut?: boolean
+    }
   }
 }
