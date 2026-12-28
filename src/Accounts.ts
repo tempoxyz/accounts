@@ -1425,10 +1425,10 @@ export type Accounts<
        * as the renewal of an expired access key while the status is `reauthorizing`, waits for its
        * session.
        *
-       * A call from a function `reauthorize` or a plugin's `restore` hook waits for no
-       * authorization, since that authorization waits for it. The instance cannot tell such a call
-       * from another one. While the callback runs, every call waits only for the authorizations
-       * that the callback starts, such as `authorize`, and throws {@link SignedOutError} otherwise.
+       * A function `reauthorize` or a plugin's `restore` hook can await a call that started
+       * before it ran. The call therefore waits for no authorization that awaits the callback.
+       * If the callback starts `authorize` synchronously, the call waits for that authorization.
+       * Otherwise, without a session, it throws {@link SignedOutError}.
        *
        * @throws {SignedOutError} Without a session, when the access token expires within 5 seconds
        *   and the session holds no refresh token, such as after a sign-in without `offline_access`,
