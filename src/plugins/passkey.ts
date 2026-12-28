@@ -122,8 +122,20 @@ export function passkey(options: passkey.Options = {}) {
           )
       }
 
+      // An account that the session restores, or that another action reads, signs through the instance's
+      // `getFn`, so its prompt ends an autofill one too. Without `getFn` or a browser's credentials,
+      // the instance runs no ceremony, so it keeps none.
+      if (getFn || globalThis.navigator?.credentials)
+        config.getFn = async (parameters) => {
+          endAutofill()
+          return getFn
+            ? await getFn(parameters)
+            : ((await navigator.credentials.get(parameters as never)) as never)
+        }
+
       // Runs an autofill prompt, which takes `request`, until it ends, `signal` aborts, or
-      // `endAutofill` ends it. A `getFn` can ignore its signal, so the end also rejects the call.
+      // `endAutofill` ends it, as the next autofill prompt does. A `getFn` can ignore its signal, so the
+      // end also rejects the call.
       async function autofill<value>(
         request: unknown,
         options: {
@@ -132,6 +144,8 @@ export function passkey(options: passkey.Options = {}) {
         },
       ): Promise<value> {
         const { show, signal } = options
+        endAutofill()
+        if (signal?.aborted) throw Signal.aborted(signal)
         const controller = new AbortController()
         // Native composition survives a caller that stops propagation of the abort event.
         const combined =
@@ -171,6 +185,8 @@ export function passkey(options: passkey.Options = {}) {
         if (mediation === 'conditional')
           return await autofill(request, { show, signal })
         if (mediation !== 'silent') endAutofill()
+        // The app's own listener of the autofill's abort can abort this sign-in.
+        if (signal?.aborted) throw Signal.aborted(signal)
         const running = {
           expiresAt: Date.now() + (publicKey?.timeout ?? promptLifetime),
           signal,

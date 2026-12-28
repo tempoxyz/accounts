@@ -8,8 +8,9 @@ import * as Fs from 'node:fs'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { P256, PublicKey, Secp256k1 } from 'ox'
+import { Address, P256, PublicKey, Secp256k1 } from 'ox'
 import { Authentication } from 'ox/webauthn'
+import { Account } from 'viem/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Dpop from '../internal/Dpop.js'
@@ -3295,10 +3296,11 @@ describe('passkey', () => {
           | readonly CredentialMediationRequirement[]
           | undefined
         onPrompt?: ((request: { signal?: AbortSignal }) => void) | undefined
+        store?: ReturnType<typeof Store.memory> | undefined
         timeout?: number | undefined
       } = {},
     ) => {
-      const { mediation, onPrompt, timeout } = options
+      const { mediation, onPrompt, store = Store.memory(), timeout } = options
       const ends: (() => void)[] = []
       const requests: string[] = []
       const prompt = (request: unknown) =>
@@ -3338,7 +3340,7 @@ describe('passkey', () => {
           )
         },
         plugins: [passkey({ createFn: prompt, getFn: prompt })],
-        store: Store.memory(),
+        store,
         url: 'https://id.example.com',
       })
       const signIn = (
@@ -3575,6 +3577,103 @@ describe('passkey', () => {
           },
         }
       `)
+    })
+
+    test('ends an autofill sign-in once the next one shows, so a form that mounts again keeps its autofill', async () => {
+      const signals: (AbortSignal | undefined)[] = []
+      const { ends, signIn } = start({
+        mediation: 'conditional',
+        onPrompt: (request) => signals.push(request.signal),
+      })
+      const first = signIn({ mediation: 'conditional' })
+      await expect.poll(() => ends.length).toBe(1)
+      const second = signIn({ mediation: 'conditional' })
+      await expect.poll(() => ends.length).toBe(2)
+
+      expect(await first).toMatchInlineSnapshot(
+        `"AbortError: The user closed the passkey prompt."`,
+      )
+      expect(signals.map((signal) => signal?.aborted)).toMatchInlineSnapshot(`
+        [
+          true,
+          false,
+        ]
+      `)
+      ends[1]!()
+      await second
+    })
+
+    test('shows no prompt for a sign-in that the end of an autofill sign-in aborts', async () => {
+      const controller = new AbortController()
+      const { ends, signIn } = start({
+        mediation: ['conditional', 'optional'],
+        onPrompt: (request) =>
+          request.signal?.addEventListener('abort', () =>
+            controller.abort(new Error('Canceled.')),
+          ),
+      })
+      void signIn({ mediation: 'conditional' })
+      await expect.poll(() => ends.length).toBe(1)
+
+      expect(await signIn({ signal: controller.signal })).toMatchInlineSnapshot(
+        `"Error: Canceled."`,
+      )
+      expect(ends.length).toMatchInlineSnapshot(`1`)
+    })
+
+    test('ends an autofill sign-in once the account of a restored session signs', async () => {
+      const store = Store.memory()
+      const signals: (AbortSignal | undefined)[] = []
+      const publicKey = PublicKey.toHex(P256.createKeyPair().publicKey)
+      const owner = Address.fromPublicKey(PublicKey.fromHex(publicKey))
+      const account = {
+        ...Account.serialize(
+          Account.fromConfig({ owners: [{ owner, weight: 1 }], threshold: 1 }),
+        ),
+        keys: [
+          {
+            address: owner,
+            credential: { id: 'credential-1', publicKey, rpId: 'example.com' },
+            type: 'webAuthn',
+          },
+        ],
+        owner: 'webAuthn',
+        realm: { id: 'default', name: 'Tempo' },
+      }
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify(['https://id.example.com', 'https://app.example.com', 42431])}`,
+        {
+          state: {
+            session: {
+              ...Session.from({
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+              account,
+            },
+          },
+          version: 0,
+        },
+      )
+      const { accounts, ends, signIn } = start({
+        mediation: 'conditional',
+        onPrompt: (request) => signals.push(request.signal),
+        store,
+      })
+      const autofill = signIn({ mediation: 'conditional' })
+      await expect.poll(() => ends.length).toBe(1)
+      const session = await accounts.session.get()
+
+      const signing = session!.account!.sign({ hash: `0x${'00'.repeat(32)}` })
+      await expect.poll(() => ends.length).toBe(2)
+
+      expect(signals[0]?.aborted).toMatchInlineSnapshot(`true`)
+      expect(await autofill).toMatchInlineSnapshot(
+        `"AbortError: The user closed the passkey prompt."`,
+      )
+      ends[1]!()
+      await signing.catch(() => undefined)
     })
 
     test('sends no request of a registration during the prompt of a sign-in or of a registration', async () => {

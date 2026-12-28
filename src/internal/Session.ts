@@ -393,7 +393,9 @@ export function create(options: create.Options): create.ReturnType {
   const localAccounts = new WeakSet<object>()
   const writes = store
     ? queue(store, {
-        getFn: options.getFn,
+        get getFn() {
+          return options.getFn
+        },
         guest: options.guest === true,
         local: localAccounts,
       })
