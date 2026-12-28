@@ -3290,7 +3290,10 @@ describe('passkey', () => {
     // of its options requests.
     const start = (
       options: {
-        mediation?: 'conditional' | undefined
+        mediation?:
+          | 'conditional'
+          | readonly CredentialMediationRequirement[]
+          | undefined
         onPrompt?: ((request: { signal?: AbortSignal }) => void) | undefined
         timeout?: number | undefined
       } = {},
@@ -3325,7 +3328,12 @@ describe('passkey', () => {
           )
           return Promise.resolve(
             Response.json({
-              options: { mediation, publicKey: { ...publicKey, timeout } },
+              options: {
+                mediation: Array.isArray(mediation)
+                  ? mediation[requests.length - 1]
+                  : mediation,
+                publicKey: { ...publicKey, timeout },
+              },
             }),
           )
         },
@@ -3442,6 +3450,42 @@ describe('passkey', () => {
           "requests": [],
         }
       `)
+    })
+
+    test('keeps autofill during a silent sign-in', async () => {
+      const signals: (AbortSignal | undefined)[] = []
+      const { ends, signIn } = start({
+        mediation: ['conditional', 'silent'],
+        onPrompt: (request) => signals.push(request.signal),
+      })
+      const autofill = signIn({ mediation: 'conditional' })
+      await expect.poll(() => ends.length).toBe(1)
+      const silent = signIn({ mediation: 'silent' })
+      await expect.poll(() => ends.length).toBe(2)
+      ends[1]!()
+      await silent
+
+      expect(signals[0]?.aborted).toMatchInlineSnapshot(`false`)
+      ends[0]!()
+      await autofill
+    })
+
+    test('aborts autofill even when the caller stops propagation of the abort event', async () => {
+      const controller = new AbortController()
+      controller.signal.addEventListener('abort', (event) =>
+        event.stopImmediatePropagation(),
+      )
+      const signals: (AbortSignal | undefined)[] = []
+      const { ends, signIn } = start({
+        mediation: 'conditional',
+        onPrompt: (request) => signals.push(request.signal),
+      })
+      const autofill = signIn({ signal: controller.signal })
+      await expect.poll(() => ends.length).toBe(1)
+      controller.abort(new Error('Canceled.'))
+
+      expect(signals[0]?.aborted).toMatchInlineSnapshot(`true`)
+      expect(await autofill).toMatchInlineSnapshot(`"Error: Canceled."`)
     })
 
     test('ends an autofill sign-in once another prompt of the instance shows, also of a prepared sign-in, which takes no signal', async () => {

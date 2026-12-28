@@ -7,6 +7,7 @@ import type * as PasskeyActions from '../actions/passkey.js'
 import * as Api from '../internal/Api.js'
 import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as Signal from '../internal/Signal.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -132,24 +133,26 @@ export function passkey(options: passkey.Options = {}) {
       ): Promise<value> {
         const { show, signal } = options
         const controller = new AbortController()
+        // Native composition survives a caller that stops propagation of the abort event.
+        const combined =
+          signal &&
+          typeof globalThis.AbortSignal?.any === 'function' &&
+          signal instanceof AbortSignal
+            ? AbortSignal.any([signal, controller.signal])
+            : controller.signal
         const abort = () => controller.abort(signal?.reason)
-        const ended = new Promise<never>((_, reject) => {
-          controller.signal.addEventListener(
-            'abort',
-            () => reject(controller.signal.reason),
-            { once: true },
-          )
-        })
-        signal?.addEventListener('abort', abort, { once: true })
+        if (combined === controller.signal)
+          signal?.addEventListener('abort', abort, { once: true })
         autofills.add(controller)
         try {
-          return await Promise.race([
-            show({ ...(request as object), signal: controller.signal }),
-            ended,
-          ])
+          return await Signal.abortable(
+            show({ ...(request as object), signal: combined }),
+            { signal: combined },
+          )
         } finally {
           autofills.delete(controller)
-          signal?.removeEventListener('abort', abort)
+          if (combined === controller.signal)
+            signal?.removeEventListener('abort', abort)
         }
       }
 
@@ -167,6 +170,7 @@ export function passkey(options: passkey.Options = {}) {
         }
         if (mediation === 'conditional')
           return await autofill(request, { show, signal })
+        if (mediation === 'silent') return await show(request)
         endAutofill()
         const running = {
           expiresAt: Date.now() + (publicKey?.timeout ?? promptLifetime),
