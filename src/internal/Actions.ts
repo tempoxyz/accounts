@@ -44,6 +44,8 @@ export declare namespace fetch {
  * wallet.tempo passkey's account that waits for its upgrade signs the access key as the passkey's own
  * account, and `upgradeAvailable` is `true`. `Actions.account.upgrade` with the access key then upgrades
  * it. Without `passkey`, such an account throws `upgrade_required`.
+ * While another passkey prompt of the page is pending, such as at a second click, a call with
+ * `passkey` throws an `Error` named `AbortError`. That prompt continues.
  *
  * @example
  * ```ts
@@ -156,6 +158,11 @@ export async function authorize<
       ...(skipping ? { skip_passkey: true as const } : {}),
     },
     passkey: options.passkey === true,
+    // A pending prompt of the page continues, so its refusal of this one asks for no redirect.
+    signStep: (config, step) =>
+      Headless.sign(config, step).catch((error: unknown) => {
+        throw Headless.pendingStep(error)
+      }),
   })
   // The browser holds a live session now, so the page's handoff states go.
   if (response.ok && typeof document !== 'undefined')

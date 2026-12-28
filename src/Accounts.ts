@@ -80,6 +80,8 @@ import type * as TempoAccount from './internal/TempoAccount.js'
  * - A charge of `accounts.fetch`, or a payment of a payer of `accounts.mpp`, that the chain refuses,
  *   since it holds the access key revoked or expired, or does not hold it, with the chain's refusal
  *   as `cause`.
+ * - A proof of `accounts.fetch` or a payer's `fetch` that the endpoint refuses, since the
+ *   chain holds the access key revoked, without a `cause`.
  * - A charge of `accounts.fetch` or of a payer of `accounts.mpp` for the instance's session whose access
  *   key on the chain expired, while another of its access keys holds.
  */
@@ -949,6 +951,9 @@ export type Accounts<
      *   Tempo ID session or the authorization receives no response, such as offline. The check waits
      *   10 seconds, and each authorization request 25 seconds. The session stays as it was.
      *   Authorize again.
+     * @throws {Error} Named `AbortError`, when a call with `passkey: true` meets another passkey
+     *   prompt of the page that is pending, such as at a second click. That prompt continues, and
+     *   the session does not change.
      *
      * @example
      * ```ts
@@ -1420,10 +1425,10 @@ export type Accounts<
        * as the renewal of an expired access key while the status is `reauthorizing`, waits for its
        * session.
        *
-       * A call from a function `reauthorize` or a plugin's `restore` hook waits for no
-       * authorization, since that authorization waits for it. The instance cannot tell such a call
-       * from another one. While the callback runs, every call waits only for the authorizations
-       * that the callback starts, such as `authorize`, and throws {@link SignedOutError} otherwise.
+       * A function `reauthorize` or a plugin's `restore` hook can await a call that started
+       * before it ran. The call therefore waits for no authorization that awaits the callback.
+       * If the callback starts `authorize` synchronously, the call waits for that authorization.
+       * Otherwise, without a session, it throws {@link SignedOutError}.
        *
        * @throws {SignedOutError} Without a session, when the access token expires within 5 seconds
        *   and the session holds no refresh token, such as after a sign-in without `offline_access`,
