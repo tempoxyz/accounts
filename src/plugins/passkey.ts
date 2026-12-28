@@ -312,6 +312,10 @@ export function passkey(options: passkey.Options = {}) {
          * it is. Call it from a click, since the user approves two prompts.
          * Without `accessKey`, the call uses the optional `chain` and does not wait for the stored chain.
          *
+         * `registration` saves the options request while the user of its sign-in stays signed in. If
+         * the instance's session is another user's, such as after a sign-in in another tab, or
+         * absent, the call requests its own options before any prompt.
+         *
          * After a `signOut` without `everywhere`, or one with it that rejects or whose logout has
          * no answer yet, such as after a reload during it, and before the next sign-in, the call throws `session_required` before any request or prompt, also in a new
          * instance on the same store, and in one that holds the session from before the sign-out,
@@ -469,13 +473,25 @@ export function passkey(options: passkey.Options = {}) {
           // where another user's sign-in, such as in another tab, replaced the browser's session.
           // `get` returns an expired session that `load` kept, and `renewing` one that an earlier
           // load moved to renewal.
-          const accessToken = (
-            context.session.get() ?? context.session.renewing()
-          )?.accessToken
+          const current = context.session.get() ?? context.session.renewing()
+          const accessToken = current?.accessToken
           const sessionId = accessToken ? Api.sessionId(accessToken) : undefined
 
+          // Tempo ID accepts the options of a sign-in only for its user. Another tab can sign another
+          // user in since then, so the registration requests options of its own, in place of two
+          // prompts whose passkey Tempo ID refuses.
+          const { registration: offered } = parameters
+          const registration =
+            offered?.userId === undefined ||
+            offered.userId === (current && Session.subject(current))
+              ? offered
+              : undefined
+
           // The type parameter follows the caller's parameters. The union narrows on `accessKey`.
-          const input: passkey.register.Parameters = parameters
+          const input: passkey.register.Parameters = {
+            ...parameters,
+            registration,
+          }
           const proof = ceremony(change)
           const ceremonies = {
             createFn: creation(change, input.createFn ?? config.createFn),

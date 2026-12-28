@@ -2306,6 +2306,96 @@ describe('passkey', () => {
     expect((error as Error).name).toMatchInlineSnapshot(`"AbortError"`)
   })
 
+  test("register requests its own options, with no prompt before them, in place of the options of a sign-in whose user is not the session's, such as after another tab signed another user in", async () => {
+    const calls: string[] = []
+    const shared = Store.memory()
+    const create = (store = shared) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          calls.push(
+            new URL(input instanceof Request ? input.url : input).pathname,
+          )
+          return fetch(input, init)
+        },
+        plugins: [
+          passkey({
+            createFn: () => {
+              calls.push('create')
+              return Promise.reject(
+                new DOMException(
+                  'The user closed the prompt.',
+                  'NotAllowedError',
+                ),
+              )
+            },
+          }),
+          // Commits a session, as the sign-in of another instance, such as another tab, does.
+          Plugin.from({
+            actions: (context) => ({
+              commit: (id: string) =>
+                context.session.change().commit(
+                  Session.from({
+                    accessToken: `access-token-${id}`,
+                    expiresAt: Date.now() + 60 * 60 * 1000,
+                    user: { email: `${id}@example.com`, id },
+                  }),
+                ),
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    // The options that `email.signIn` returned for the first user.
+    const registration = {
+      expiresAt: Date.now() + 60_000,
+      options: {
+        publicKey: {
+          challenge: `0x${'00'.repeat(16)}` as const,
+          pubKeyCredParams: [{ alg: -7, type: 'public-key' as const }],
+          rp: { id: 'app.example.com', name: 'Tempo' },
+          user: { displayName: 'user', id: 'AAAA', name: 'user' },
+        },
+      },
+      userId: 'user_1',
+    }
+    const run = async (accounts: ReturnType<typeof create>) => {
+      calls.length = 0
+      await accounts.passkey.register({ registration }).catch(() => undefined)
+      return [...calls]
+    }
+
+    const accounts = create()
+    await accounts.test.commit('user_1')
+    const own = await run(accounts)
+    // The same user's later sign-in keeps the options.
+    await create().test.commit('user_1')
+    const again = await run(accounts)
+    await create().test.commit('user_2')
+    const other = await run(create())
+    const none = await run(create(Store.memory()))
+
+    expect({ again, none, other, own }).toMatchInlineSnapshot(`
+      {
+        "again": [
+          "create",
+        ],
+        "none": [
+          "/v1/account/passkey/options",
+        ],
+        "other": [
+          "/v1/account/passkey/options",
+        ],
+        "own": [
+          "create",
+        ],
+      }
+    `)
+  })
+
   test('register throws RequestError with status 0 when the request receives no response', async () => {
     const accounts = create()
 
