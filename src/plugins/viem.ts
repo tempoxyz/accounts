@@ -3480,7 +3480,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /** Returns a new client with `overrides`. */
-      function create(overrides: viem.Overrides = {}): viem.Client {
+      function create(
+        overrides: viem.Overrides = {},
+        options: { payer?: Transport } = {},
+      ): viem.Client {
         const {
           chainId = config.chainId,
           retry: retryOverride,
@@ -3515,7 +3518,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const reads = (() => {
           // A fixed session's client sends no token of the instance's session to the relay route.
           const value = watch(
-            transport ?? own.transport(chainId, { token: !session }),
+            transport ??
+              options.payer ??
+              own.transport(chainId, { token: !session }),
             chainId,
           )
           // The clock shows an expired access key, so its transaction never reaches the node, which
@@ -3841,6 +3846,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         return client
       }
 
+      // A ranked fallback starts a poller at each construction. Share the underlying transport per
+      // chain, but keep each payment's retry bookkeeping on its own client.
+      const payers = new Map<number, ReturnType<Transport>>()
       // The retry of a payment of `pay` with the session's access key. On a page, a low balance shows
       // the deposit page, and the access key sends again. The payment page takes each other refusal,
       // so no other screen of a retry shows. Outside a page, no payment page exists, so with the
@@ -3901,11 +3909,21 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // more, so a refusal holds no grant of its own.
         const client = (() => {
           if (session) return create({ chainId, session })
-          if (again) return create({ chainId, retry: false })
-          return create({
-            chainId,
-            retry: signal ? { ...payerRetry, signal } : payerRetry,
-          })
+          const payer: Transport = (parameters) => {
+            const cached = payers.get(chainId)
+            if (cached) return cached
+            const instance = own.transport(chainId)(parameters)
+            payers.set(chainId, instance)
+            return instance
+          }
+          if (again) return create({ chainId, retry: false }, { payer })
+          return create(
+            {
+              chainId,
+              retry: signal ? { ...payerRetry, signal } : payerRetry,
+            },
+            { payer },
+          )
         })()
 
         try {
