@@ -2100,6 +2100,7 @@ describe('viem', () => {
     for (const [name, reason] of [
       ['error', new Error('The app cancelled the payment.')],
       ['none', undefined],
+      ['null', null],
       ['text', 'cancelled'],
     ] as const) {
       const controller = new AbortController()
@@ -2129,6 +2130,7 @@ describe('viem', () => {
         "error": "Error: The app cancelled the payment.",
         "native": "AbortError: The operation was aborted.",
         "none": "AbortError: This operation was aborted",
+        "null": "null",
         "retry": "Error: The program ends.",
         "text": "cancelled",
       }

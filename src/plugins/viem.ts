@@ -127,6 +127,16 @@ export class OwnerRequiredError extends Error {
 /** Marks only the abort of a payment retry, never a transport failure with the same reason. */
 class PaymentAbortError extends Error {
   override readonly name = 'Plugins.viem.PaymentAbortError'
+  /**
+   * The reason of the signal, which can be any value. It is no `cause`, since Viem reads the data of
+   * each cause, which fails for `null`.
+   */
+  readonly reason: unknown
+
+  constructor(options: { reason: unknown }) {
+    super('The payment retry stopped.')
+    this.reason = options.reason
+  }
 }
 
 /**
@@ -3888,9 +3898,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         : { balance: false }
 
       function paymentAbort(signal: AbortSignal) {
-        return new PaymentAbortError('The payment retry stopped.', {
-          cause: Signal.aborted(signal),
-        })
+        return new PaymentAbortError({ reason: Signal.aborted(signal) })
       }
 
       /**
@@ -4051,7 +4059,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             }
             return undefined
           })()
-          if (ended instanceof PaymentAbortError) throw ended.cause
+          if (ended instanceof PaymentAbortError) throw ended.reason
           if (ended) throw ended
           const resolvable =
             retry.classify(error) !== undefined ||
