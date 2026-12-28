@@ -5554,6 +5554,36 @@ describe('mpp', () => {
     `)
   })
 
+  test('reads the body once for both the session manager resend check and the request', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    const accounts = instance({
+      dpop,
+      fetch: api.fetch,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+    const manager = accounts.mpp.session()
+    let reads = 0
+    const init = {
+      get body() {
+        return ++reads === 1 ? 'text' : new Blob(['stream']).stream()
+      },
+      duplex: 'half',
+      method: 'POST',
+    }
+
+    await manager.fetch('https://api.example.com/notes', init)
+
+    expect(reads).toMatchInlineSnapshot(`1`)
+    expect(api.requests.map((request) => request.body)).toMatchInlineSnapshot(`
+      [
+        "text",
+        "text",
+      ]
+    `)
+  })
+
   test('signs once per request after the API supplies a DPoP nonce', async () => {
     const { dpop, store } = await dpopSession()
     const api = nonceApi()
