@@ -5,8 +5,6 @@
 import type { Account } from 'viem/tempo'
 import { type Config, SupersededError } from '../Accounts.js'
 import * as DeviceActions from '../actions/device.js'
-import * as Api from '../internal/Api.js'
-import * as DefaultStore from '../internal/DefaultStore.js'
 import type * as Funding from '../internal/Funding.js'
 import * as Signal from '../internal/Signal.js'
 import * as SignIn from '../internal/SignIn.js'
@@ -77,8 +75,8 @@ export class OnCodeRequiredError extends Error {
 export function device(options: device.Options = {}) {
   const { device: name, onCode } = options
   // The sign-ins in progress of each instance, with whether a completed change overtook each. An
-  // instance without a session serves many users, so it has no entry, and no change of one user's
-  // ends another's sign-in.
+  // instance without a session serves many users, and saves none, so no change of one user's ends
+  // another's sign-in.
   const pending = new WeakMap<Config, Set<Entry>>()
 
   /** Aborts each sign-in of the instance that a completed sign-out overtook. */
@@ -474,10 +472,11 @@ export function device(options: device.Options = {}) {
          *   poll failed with a network error, a rate limit, or a server error, `cause` holds that
          *   error. Request a new code.
          * @throws {Accounts.SupersededError} When another `device.signIn` of the instance or a sign-out
-         *   completed while this sign-in was pending. The other sign-in throws it once it sets its
-         *   session. A sign-out of the instance throws it once the sign-out completes. Both also
+         *   completed while this sign-in was pending. The other sign-in throws it once the store holds
+         *   its session, so one whose save fails ends no other. A sign-out of the instance throws it once the sign-out completes. Both also
          *   apply while the code request or `onCode` is pending, and no poll follows. The call
-         *   revokes the tokens of an approval that a poll in flight carries. A sign-in that
+         *   revokes the tokens of an approval that a poll in flight carries, and a revocation
+         *   without an answer stays for the next sign-out. A sign-in that
          *   starts while a sign-out runs requests no code until the sign-out settles. It then throws
          *   for a sign-out with `everywhere`, and continues after one without, unless another
          *   sign-out started here, or another tab signed in or out, while it ran.
@@ -511,9 +510,10 @@ export function device(options: device.Options = {}) {
             followsSignOut: true,
             loading: loading.catch(() => undefined),
             // The instance holds one session, so the user completed one sign-in of several. The polls
-            // of the others would otherwise run until their codes expire. A sign-in that an
-            // `afterSignIn` hook starts follows this one, and those hooks run later.
-            onSet() {
+            // of the others would otherwise run until their codes expire. A failed save leaves no
+            // session, so the others continue. A sign-in that an `afterSignIn` hook starts follows
+            // this one, and those hooks run later.
+            onSaved() {
               for (const other of entries)
                 if (other !== entry) other.controller.abort()
             },
@@ -548,9 +548,7 @@ export function device(options: device.Options = {}) {
           else signal?.addEventListener('abort', abort_signal, { once: true })
           const entry = { controller, overtaken: change.overtaken }
           const entries = pending.get(context.config) ?? new Set()
-          entries.add(entry)
-          if (!DefaultStore.none(context.config.store))
-            pending.set(context.config, entries)
+          pending.set(context.config, entries.add(entry))
           // React Native's `AbortSignal` has no `reason`, so the sign-out's error comes from here.
           const cancelled = new Promise<never>((_, reject) =>
             controller.signal.addEventListener(
@@ -619,13 +617,11 @@ export function device(options: device.Options = {}) {
               return fail(error)
             })
             // Another sign-in completed while the poll that carried this approval was in flight. The
-            // instance keeps that session, so no one uses these tokens. A sign-out also aborts the
-            // sign-in, and the commit below then revokes them.
+            // instance keeps that session, so no one uses these tokens. The session revokes them
+            // beside the call, and keeps a token without an answer for the next sign-out. A sign-out
+            // also aborts the sign-in, and the commit below then revokes them.
             if (controller.signal.aborted && !change.overtaken()) {
-              if (result?.refreshToken)
-                await Api.revoke(context.config, {
-                  refreshToken: result.refreshToken,
-                }).catch(() => undefined)
+              if (result) context.session.discard(SignIn.toSession(result))
               throw new SupersededError()
             }
             if (!result)

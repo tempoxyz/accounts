@@ -11,8 +11,10 @@ import * as Http from 'node:http'
 import * as Net from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Esbuild from 'esbuild'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { P256, PublicKey } from 'ox'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -134,6 +136,87 @@ describe('device', () => {
       await new Promise((resolve) => server.close(resolve))
     }
   })
+
+  test('signIn names the access key `Unknown device` in a Cloudflare Worker, whose `node:os` returns `localhost` as each hostname', async () => {
+    // The server records the `device` parameter of each code request, and refuses the request.
+    const devices: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        devices.push(new URLSearchParams(body).get('device'))
+        response.statusCode = 400
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          JSON.stringify({ error: 'invalid_request', reason: 'rejected' }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(async () => {
+      await new Promise((resolve) => server.close(resolve))
+    })
+    const { port } = server.address() as Net.AddressInfo
+    const output = await Esbuild.build({
+      bundle: true,
+      conditions: ['workerd', 'worker', 'browser'],
+      format: 'esm',
+      logLevel: 'silent',
+      mainFields: ['browser', 'module', 'main'],
+      platform: 'neutral',
+      stdin: {
+        contents: [
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { device } from './device.ts'",
+          'export default {',
+          '  async fetch() {',
+          '    const accounts = Accounts.create({',
+          "      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },",
+          '      chain: 42431,',
+          "      clientId: 'cli:acme-example',",
+          '      plugins: [device({ onCode: () => {} })],',
+          '      store: Store.memory(),',
+          `      url: 'http://127.0.0.1:${port}',`,
+          '    })',
+          "    await accounts.device.signIn({ device: 'Build server' }).catch(() => {})",
+          '    await accounts.device.signIn().catch(() => {})',
+          '    return new Response()',
+          '  },',
+          '}',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    // `no_global_navigator` removes `navigator`, so the check holds without it.
+    for (const flags of [
+      ['nodejs_compat'],
+      ['nodejs_compat', 'no_global_navigator'],
+    ]) {
+      const miniflare = new Miniflare(
+        convertV4MiniflareOptions({
+          compatibilityDate: '2026-10-01',
+          compatibilityFlags: flags,
+          modules: true,
+          script: output.outputFiles[0]!.text,
+        }),
+      )
+      onTestFinished(() => miniflare.dispose())
+      const response = await miniflare.dispatchFetch('http://localhost/')
+      await response.body?.cancel()
+    }
+
+    expect(devices).toMatchInlineSnapshot(`
+      [
+        "Build server",
+        "Unknown device",
+        "Build server",
+        "Unknown device",
+      ]
+    `)
+  }, 20_000)
 
   test('request removes its listener of `signal` once it settles, so a shared signal keeps no listener of each call', async () => {
     const accounts = create()
@@ -797,14 +880,84 @@ describe('device', () => {
       expect((error as Error).name).toMatchInlineSnapshot(
         `"Accounts.SupersededError"`,
       )
-      expect(server.revoked).toMatchInlineSnapshot(`
-        [
-          "refresh-first",
-        ]
-      `)
+      await expect.poll(() => server.revoked).toEqual(['refresh-first'])
       expect(await tokenOf(accounts)).toMatchInlineSnapshot(`"access-second"`)
     } finally {
       completed.resolve()
+      await server.close()
+    }
+  }, 10_000)
+
+  test('signOut revokes the tokens of a late approval whose first revocation received no answer', async () => {
+    const completed = Promise.withResolvers<void>()
+    const server = await grants(
+      async (code) => {
+        if (code === 'first') await completed.promise
+        return 'approved' as const
+      },
+      { unanswered: 1 },
+    )
+    const { accounts } = server.create({ store: Store.memory() })
+
+    try {
+      const first = accounts.device.signIn().catch((error: unknown) => error)
+      await expect.poll(() => server.polls('first')).toBe(1)
+      await accounts.device.signIn()
+      completed.resolve()
+      await first
+      await expect.poll(() => server.dropped).toEqual(['refresh-first'])
+
+      await expect
+        .poll(async () => {
+          await accounts.signOut()
+          return new Set(server.revoked)
+        })
+        .toEqual(new Set(['refresh-first', 'refresh-second']))
+    } finally {
+      completed.resolve()
+      await server.close()
+    }
+  }, 10_000)
+
+  test('signIn keeps polling after another signIn of the instance whose session the store refuses, and signs in', async () => {
+    let refuse = false
+    const approved = new Set(['second'])
+    const server = await grants((code) => {
+      if (!approved.has(code)) return 'authorization_pending'
+      // The save that follows the approval of the second code fails.
+      refuse = code === 'second'
+      return 'approved'
+    })
+    const memory = Store.memory()
+    const { accounts, shown } = server.create({
+      store: Store.from({
+        ...memory,
+        setItem(key, value, options) {
+          if (refuse && key.startsWith('tempo-id:session:'))
+            return Promise.reject(new Error('The store is full.'))
+          return memory.setItem(key, value, options)
+        },
+      }),
+    })
+
+    try {
+      const first = accounts.device.signIn()
+      first.catch(() => undefined)
+      await expect.poll(() => shown).toEqual(['first'])
+      const error = await accounts.device
+        .signIn()
+        .catch((error: unknown) => error)
+      refuse = false
+      approved.add('first')
+
+      expect((error as Error).message).toMatchInlineSnapshot(
+        `"The store is full."`,
+      )
+      expect(
+        ((await first) as Session.Session).accessToken,
+      ).toMatchInlineSnapshot(`"access-first"`)
+      expect(await tokenOf(accounts)).toMatchInlineSnapshot(`"access-first"`)
+    } finally {
       await server.close()
     }
   }, 10_000)
@@ -833,7 +986,7 @@ describe('device', () => {
     }
   }, 10_000)
 
-  test('signIn rejects as soon as another signIn sets its session, while an afterSignIn hook of that sign-in still runs', async () => {
+  test('signIn rejects as soon as the store holds the session of another signIn, while an afterSignIn hook of that sign-in still runs', async () => {
     const hook = Promise.withResolvers<void>()
     const server = await grants((code) =>
       code === 'second' ? 'approved' : 'authorization_pending',
@@ -1135,11 +1288,15 @@ type Answer = 'approved' | 'authorization_pending' | 'guest_selected'
 
 /**
  * Starts a server of the device grant, whose first two codes are `first` and `second`, and which
- * live 4 seconds. `answer` returns the answer of each poll of a code.
+ * live 4 seconds. `answer` returns the answer of each poll of a code. The server drops the connection
+ * of the first `unanswered` revocations.
  */
 async function grants(
   answer: (code: 'first' | 'second') => Answer | Promise<Answer>,
+  options: { unanswered?: number } = {},
 ) {
+  const { unanswered = 0 } = options
+  const dropped: (string | null)[] = []
   const polls: string[] = []
   const revoked: (string | null)[] = []
   let codes = 0
@@ -1162,6 +1319,10 @@ async function grants(
         )
       }
       if (request.url === '/oauth2/revoke') {
+        if (dropped.length < unanswered) {
+          dropped.push(parameters.get('token'))
+          return request.socket.destroy()
+        }
         revoked.push(parameters.get('token'))
         return response.end('{}')
       }
@@ -1234,6 +1395,8 @@ async function grants(
         shown,
       }
     },
+    /** The refresh tokens whose revocation the server dropped. */
+    dropped,
     /** Returns the number of polls of `code`. */
     polls: (code: 'first' | 'second') =>
       polls.filter((entry) => entry === code).length,
