@@ -65,6 +65,44 @@ describe('create', () => {
     `)
   })
 
+  test('keeps a wait at two checks that each find the hold of another tab before it has a name', async () => {
+    const key = crypto.randomUUID()
+    const a = Promise.withResolvers<void>()
+    const b = Promise.withResolvers<void>()
+    const first = navigator.locks.request(key, () => a.promise)
+    const second = navigator.locks.request(key, () => b.promise)
+    let checks = 0
+    // One process is one client of the lock manager, so each check names the tab of the hold.
+    let tab = 'a'
+    const { lock } = WebLock.create(
+      {
+        async query() {
+          const { held = [], pending = [] } = await navigator.locks.query()
+          checks += 1
+          return {
+            held: held.map((lock) => ({ ...lock, clientId: tab })),
+            pending,
+          }
+        },
+        request: navigator.locks.request.bind(navigator.locks),
+      },
+      { longest: 200 },
+    )
+
+    const wait = lock(key, () => Promise.resolve('locked')).catch(
+      (error: unknown) => error,
+    )
+    await expect.poll(() => checks, { interval: 5 }).toBe(1)
+    tab = 'b'
+    a.resolve()
+    await first
+    await expect.poll(() => checks, { interval: 5 }).toBe(2)
+    b.resolve()
+    await second
+
+    expect(await wait).toMatchInlineSnapshot(`"locked"`)
+  })
+
   test('rejects a wait with the reason of its signal, and runs no function', async () => {
     const key = crypto.randomUUID()
     const { lock } = WebLock.create(navigator.locks, { longest: 5_000 })

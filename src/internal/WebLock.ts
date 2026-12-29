@@ -31,22 +31,24 @@ export function create(
       let timer: ReturnType<typeof setTimeout> | undefined
       let waiting = true
       const abort = () => controller.abort(Signal.aborted(signal!))
-      /** Checks the holder after `ms`. `unnamed` states that the last check found no hold's name. */
-      const schedule = (ms: number, unnamed: boolean) => {
+      /** Checks the holder after `ms`. `unnamed` is the tab whose hold had no name at the last check. */
+      const schedule = (ms: number, unnamed: string | undefined) => {
         timer = setTimeout(() => {
           check(unnamed).catch((error: unknown) => controller.abort(error))
         }, ms)
       }
-      const check = async (unnamed: boolean) => {
+      const check = async (unnamed: string | undefined) => {
         const { held = [] } = await locks.query()
         if (!waiting) return
         const name = held.find((lock) => lock.name?.startsWith(`${key}:`))?.name
         const takenAt = name ? Number(name.slice(key.length + 1)) : undefined
-        // Between two holders, no lock carries a name yet. A tab that stopped before it named its
-        // hold never does, so the second such check ends the wait.
-        if (takenAt === undefined && !unnamed) return schedule(longest, true)
+        // A tab names its hold just after it takes the lock. A tab that stopped in between never
+        // does, so the second such check of the same tab ends the wait.
+        const holder = held.find((lock) => lock.name === key)?.clientId
+        if (takenAt === undefined && (!holder || holder !== unnamed))
+          return schedule(longest, holder)
         const left = (takenAt ?? 0) + longest - Date.now()
-        if (left > 0) return schedule(Math.min(left, longest), false)
+        if (left > 0) return schedule(Math.min(left, longest), undefined)
         controller.abort(
           new Error('The holder of the lock did not end it in time.'),
         )
@@ -57,7 +59,7 @@ export function create(
         signal?.removeEventListener('abort', abort)
       }
       signal?.addEventListener('abort', abort, { once: true })
-      schedule(longest, false)
+      schedule(longest, undefined)
       try {
         return await locks.request(
           key,

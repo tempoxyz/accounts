@@ -636,6 +636,80 @@ describe('device', () => {
     }
   })
 
+  test.each([
+    [
+      'organization_app_access_required',
+      'Organization app access required: app_1 signs in only for an organization that holds access to it, and the sign-in has none. Name the organization in `organization`.',
+    ],
+    [
+      'organization_membership_required',
+      'Organization membership required: the signed-in user is not a member of org_7Hq2LmN9pR4sT6vW8xY0zA1b. Sign in with a member account, or ask an organization admin for an invitation.',
+    ],
+    [
+      'sso_required',
+      'SSO required: org_7Hq2LmN9pR4sT6vW8xY0zA1b requires sign-in through its SSO provider. Sign in through the organization SSO provider.',
+    ],
+  ])(
+    'signIn throws %s with its description when the token endpoint refuses the organization of an approved code',
+    async (reason, description) => {
+      const directory = await Fs.promises.mkdtemp(
+        Path.join(Os.tmpdir(), 'device-'),
+      )
+      // The token endpoint answers such a refusal as `invalid_grant`, without a `reason`.
+      const server = Http.createServer((request, response) => {
+        request.resume()
+        response.setHeader('content-type', 'application/json')
+        if (request.url === '/device/code') {
+          response.end(
+            JSON.stringify({
+              device_code: 'code',
+              expires_in: 60,
+              interval: 0.05,
+              user_code: 'BCDF-GHJK',
+              verification_uri: 'https://id.tempo.xyz/device',
+            }),
+          )
+          return
+        }
+        response.statusCode = 400
+        response.end(
+          JSON.stringify({
+            error: 'invalid_grant',
+            error_description: description,
+          }),
+        )
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      const { port } = server.address() as Net.AddressInfo
+      const accounts = Accounts.create({
+        accessKey: false,
+        clientId: 'app_1',
+        plugins: [device({ onCode: () => {} })],
+        store: Store.file(Path.join(directory, 'session.json')),
+        url: `http://127.0.0.1:${port}`,
+      })
+
+      try {
+        const error = (await accounts.device
+          .signIn()
+          .catch((error: unknown) => error)) as Accounts.RequestError
+
+        expect(error.message === description).toMatchInlineSnapshot(`true`)
+        expect(error.reason === reason).toMatchInlineSnapshot(`true`)
+        expect(error.code).toMatchInlineSnapshot(`"invalid_grant"`)
+        expect(error.field).toMatchInlineSnapshot(`"organization"`)
+      } finally {
+        server.closeAllConnections()
+        await Promise.all([
+          new Promise((resolve) => server.close(resolve)),
+          Fs.promises.rm(directory, { force: true, recursive: true }),
+        ])
+      }
+    },
+  )
+
   test('signIn rejects at expiry without a poll when onCode stays pending', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
     const paths: string[] = []
