@@ -12,6 +12,7 @@ import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
 import type { Permissions, WithAccount } from '../Permissions.js'
 import type * as Session from '../Session.js'
+import type { Store } from '../Store.js'
 
 /**
  * The plugin has no `onCode`, so the device grant cannot show its user code. `device.request` and
@@ -497,6 +498,8 @@ export function device(options: device.Options = {}) {
          *   fails, such as for a database that does not respond. The store also holds the session,
          *   so its save would fail after the user approves the code. A stored chain selection that
          *   throws `Store.InvalidValueError` keeps the configured chain instead.
+         * @throws {Error} Before the code request, with the file system's error, such as `EACCES`, when
+         *   the program cannot write to the folder of the `Store.file` file.
          * @throws {Plugins.device.OnCodeRequiredError} Without the plugin's `onCode`, since the user
          *   then never sees the code.
          *
@@ -589,11 +592,17 @@ export function device(options: device.Options = {}) {
             // that the user approves in vain. Without a sign-out, the wait ends at once.
             const [, signingOut] = await until(
               Promise.all([
-                loading.catch((error: unknown) => {
-                  // A store that parses each entry alone, such as `Store.postgres`, saves the session
-                  // under its own entry, so an invalid selection keeps the configured chain.
-                  if (error instanceof StoreValue.InvalidValueError)
-                    return undefined
+                Promise.all([
+                  loading.catch((error: unknown) => {
+                    // A store that parses each entry alone, such as `Store.postgres`, saves the
+                    // session under its own entry, so an invalid selection keeps the configured
+                    // chain.
+                    if (error instanceof StoreValue.InvalidValueError)
+                      return undefined
+                    throw error
+                  }),
+                  writable(context.config.store, { signal: stop.signal }),
+                ]).catch((error: unknown) => {
                   // The sign-out that aborted the sign-in ended the session already, so the change
                   // runs no cleanup of its own.
                   if (controller.signal.aborted) throw new SupersededError()
@@ -673,6 +682,25 @@ export function device(options: device.Options = {}) {
     },
     id: 'device',
   })
+}
+
+/**
+ * Rejects with the store's error when the program cannot write to the file of a `private` store,
+ * such as in a folder that another user owns. The store's `lock` writes and removes a file beside
+ * it, as each save does. Every sign-in takes one key, so the next one removes the lock file of a
+ * process that ended during the check. A `local` store, such as the `expo` preset's, holds no file.
+ * Any other store resolves at once, since a write to a database costs the sign-in a round trip.
+ */
+async function writable(
+  store: Store | undefined,
+  options: { signal: AbortSignal },
+) {
+  if (!store?.private || store.local) return
+  await store.lock?.(
+    'tempo-id:device:writable',
+    () => Promise.resolve(),
+    options,
+  )
 }
 
 /** A sign-in in progress of the device plugin. */
