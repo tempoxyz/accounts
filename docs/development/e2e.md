@@ -4,6 +4,8 @@ The end-to-end suite runs the package in Chromium, in small apps that use it as 
 
 Without `code` or `state`, the redirect page loads no redirect actions for the app’s `error` and `guest` parameters.
 
+With `code` or `state`, the page requests the redirect actions beside the first reads of the store. The redirect spec checks the order over a store with latency.
+
 The redirect spec checks that cleanup removes an unsolicited code without adding absent query parameters from the registered redirect URI.
 
 The session suite sends a `Blob` from an iframe with a DPoP proof. If the API refuses the access token, the app refreshes once and sends the same bytes with a new proof.

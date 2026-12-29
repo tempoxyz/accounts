@@ -1275,10 +1275,7 @@ export function redirect(options: redirect.Options = {}) {
               // Skip loading redirect actions when the URL carries no callback parameters and this
               // store has not already started completing a callback on this page.
               const store = DefaultStore.get(context.config.store)
-              const params = new URLSearchParams(location.search)
-              // A denial or guest selection needs state. An unsolicited code still needs cleanup.
-              const hasCallback = params.has('code') || params.has('state')
-              if (!hasCallback && (!store || !completedStores.has(store)))
+              if (!hasCallback() && (!store || !completedStores.has(store)))
                 return Promise.resolve()
               if (store) completedStores.add(store)
               let settle = () => {}
@@ -1404,7 +1401,26 @@ export function redirect(options: redirect.Options = {}) {
       },
     },
     id: 'redirect',
+    setup() {
+      // The restore waits for the store before it completes a callback, so the actions load beside
+      // the reads. A store over a network then adds no round trip before the code exchange. The
+      // restore reports a failed load.
+      if (!open && hasCallback())
+        void import('../actions/redirect.js').catch(() => undefined)
+    },
   })
+}
+
+/**
+ * Returns whether the page's URL holds the parameters of a callback. A denial and a guest selection
+ * hold `state`, and an unsolicited code still needs its cleanup. `false` outside a page.
+ */
+function hasCallback() {
+  // Deno without `--location` throws at a read of `location`, so only a document shows a page.
+  if (typeof document === 'undefined' || typeof location === 'undefined')
+    return false
+  const params = new URLSearchParams(location.search)
+  return params.has('code') || params.has('state')
 }
 
 /**
