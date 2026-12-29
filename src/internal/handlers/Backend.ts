@@ -442,7 +442,8 @@ export function create(options: create.Options): create.ReturnType {
         : undefined)
     // A presence mark that differs from the one that the app saw shows that the browser switched
     // to another Tempo ID session, such as another user's. A session without an access key runs the
-    // check of the switch too, so the new user's sign-in never names the earlier user's organization.
+    // check of the switch only if its sign-in would name the session's own organization, so the new
+    // user's sign-in never names the earlier user's organization.
     const presence = presenceOf(request)
     const switched =
       navigation(request) &&
@@ -456,7 +457,8 @@ export function create(options: create.Options): create.ReturnType {
       read &&
       !(read instanceof RequestError) &&
       member &&
-      (!keyless || switched)
+      (!keyless ||
+        (switched && organization === undefined && target !== undefined))
     ) {
       // A silent sign-in follows the browser's Tempo ID session. The start saves the mark, so a
       // check runs once for each mark. A start that fails returns to the page once, which then

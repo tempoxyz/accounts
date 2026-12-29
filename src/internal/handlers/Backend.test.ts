@@ -4228,7 +4228,7 @@ describe('authenticate', () => {
     `)
   })
 
-  test("checks a session without an access key with prompt=none, and names no organization, after Tempo ID's presence mark changes", async () => {
+  test("checks a session without an access key with prompt=none, and names no organization, after Tempo ID's presence mark changes, unless the page names the organization or the session has none", async () => {
     const accounts = instance()
     const { id } = await accounts.backend.save({
       session: Session.from({
@@ -4240,15 +4240,19 @@ describe('authenticate', () => {
         },
       }),
     })
-    const authenticate = async (saved: string) => {
+    const plain = await accounts.backend.save({ session: session() })
+    const authenticate = async (
+      saved: string,
+      options: { organization?: string; session?: string } = {},
+    ) => {
       const result = await accounts.handler.authenticate(
         new Request(page, {
           headers: {
             ...navigate,
-            cookie: `__Host-tempo-id.sid=${id}; tempo-id-signed-in=b; __Host-tempo-id.presence=${saved}`,
+            cookie: `__Host-tempo-id.sid=${options.session ?? id}; tempo-id-signed-in=b; __Host-tempo-id.presence=${saved}`,
           },
         }),
-        { accessKey: { expiry: '1d' } },
+        { accessKey: { expiry: '1d' }, organization: options.organization },
       )
       if (result.type !== 'response') return result.type
       const { searchParams } = new URL(result.response.headers.get('location')!)
@@ -4257,12 +4261,24 @@ describe('authenticate', () => {
 
     expect({
       changed: await authenticate('a'),
+      named: await authenticate('a', {
+        organization: 'org_aaaaaaaaaaaaaaaaaaaaaaaa',
+      }),
+      none: await authenticate('a', { session: plain.id }),
       same: await authenticate('b'),
     }).toMatchInlineSnapshot(`
       {
         "changed": [
           null,
           "none",
+        ],
+        "named": [
+          "org_aaaaaaaaaaaaaaaaaaaaaaaa",
+          null,
+        ],
+        "none": [
+          null,
+          null,
         ],
         "same": [
           "org_aaaaaaaaaaaaaaaaaaaaaaaa",
