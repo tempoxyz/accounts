@@ -178,6 +178,7 @@ test.describe('session', () => {
     capture,
     code,
     email,
+    errors,
     page,
   }) => {
     // Only a saved session that holds an account loads the module at a restore. A sign-in through the
@@ -219,6 +220,10 @@ test.describe('session', () => {
       )
       await capture('restored')
     })
+    // The console logs each request that the test aborts, and nothing else.
+    expect(new Set(errors.splice(0))).toEqual(
+      new Set(['Failed to load resource: net::ERR_FAILED']),
+    )
   })
 
   test('sets the session hint at a sign-in and a restore, and expires it at a sign-out and at a load without a session', async ({
