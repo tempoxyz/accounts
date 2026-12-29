@@ -56,6 +56,7 @@ import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
 import * as Signer from '../internal/Signer.js'
 import type * as SignIn from '../internal/SignIn.js'
+import * as SiteStorage from '../internal/SiteStorage.js'
 import { pluginOptions, settings } from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
 import { viem } from '../plugins/viem.js'
@@ -2181,9 +2182,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       fn: (waited: boolean) => Promise<value>,
     ): Promise<value> {
       const key = `${context!.session.name}:account:${Hash.sha256(Hex.fromString(accessToken))}`
-      const locks = (
-        globalThis.navigator as { locks?: LockManager } | undefined
-      )?.locks
+      const locks = SiteStorage.locks()
       // A wait that ends, such as behind a stalled response, reads on its own, as without the lock.
       let started = false
       const waited = <result>(wait: Promise<result>) =>

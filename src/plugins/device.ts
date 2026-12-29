@@ -340,7 +340,10 @@ export function device(options: device.Options = {}) {
          *   - `expired_token`: The code expired.
          *   - `invalid_grant`: The code was already collected, is unknown, or belongs to another
          *     client ID. A poll whose approval received no response collected it, and its tokens
-         *     stay live until they expire. Request a new code.
+         *     stay live until they expire. Request a new code. With the `reason`
+         *     `organization_app_access_required`, `organization_membership_required`, or
+         *     `sso_required`, Tempo ID refused the user's organization, and a new code meets the same
+         *     refusal.
          * @throws {Accounts.RequestError} For a poll without a decision, after which the code stays
          *   valid. A poll without a response, such as offline, has `server_error` and status 0, and
          *   `cause` holds the platform's error. Poll again.
