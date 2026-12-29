@@ -4908,6 +4908,7 @@ export function create<
     signOuts.start()
     try {
       const before = (async () => {
+        for (const plugin of plugins) plugin.hooks?.signOutStart?.(context)
         for (const plugin of plugins)
           await plugin.hooks?.beforeSignOut?.(context)
       })()
