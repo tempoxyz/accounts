@@ -51,6 +51,7 @@ import * as DefaultStore from '../internal/DefaultStore.js'
 import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as ClientId from '../internal/ClientId.js'
+import * as Clock from '../internal/Clock.js'
 import * as DefaultDialog from '../internal/DefaultDialog.js'
 import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
@@ -2149,6 +2150,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // later change.
       getInstance()
       const current = options.current || context!.session.unread()
+      const since = Clock.now()
       const session = await restored(options)
       if (typeof document !== 'undefined') return session
       if (current) return session
@@ -2156,8 +2158,11 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       if (store?.local && store.connect) return session
       // A held session can be stale: another context can end it, or save one that replaces it.
       // A failed read keeps the held session, or leaves none. No commit follows the adoption, so the
-      // reload runs the plugins' hooks.
-      return await context!.session.reload({ hooks: true }).catch(() => session)
+      // reload runs the plugins' hooks. After an expiry, `restored` took in a read of the store,
+      // so the reload reads nothing more.
+      return await context!.session
+        .reload({ hooks: true, since })
+        .catch(() => session)
     }
 
     /**

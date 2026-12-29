@@ -3763,6 +3763,70 @@ describe('tempoId', () => {
     `)
   }, 10_000)
 
+  test('reads a shared store once at each reconnect after one emptied the expired session, and connects the sign-in of another process', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const memory = await sessionStore({ expiresIn: 2, owner })
+    // A store that processes share, such as `Store.redis`, tells the instance of no change.
+    let reads = 0
+    const store = Store.from({
+      getItem(name) {
+        if (name === key) reads += 1
+        return memory.getItem(name)
+      },
+      removeItem: (name) => memory.removeItem(name),
+      setItem: (name, value, options) => memory.setItem(name, value, options),
+    })
+    const config = createConfig({
+      chains: [tempo],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: { [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }) },
+    })
+    await reconnect(config)
+    await expect
+      .poll(() => getConnection(config).status, { timeout: 5_000 })
+      .toBe('disconnected')
+    /** Reconnects, and returns wagmi's status and the reads of the session. */
+    async function measure() {
+      reads = 0
+      await reconnect(config)
+      return { reads, status: getConnection(config).status }
+    }
+
+    const emptying = await measure()
+    const emptied = await measure()
+    // Another process signs the user in.
+    await memory.setItem(
+      key,
+      await (await sessionStore({ owner })).getItem(key),
+    )
+    const signedIn = await measure()
+
+    expect({ emptied, emptying, signedIn }).toMatchInlineSnapshot(`
+      {
+        "emptied": {
+          "reads": 1,
+          "status": "disconnected",
+        },
+        "emptying": {
+          "reads": 2,
+          "status": "disconnected",
+        },
+        "signedIn": {
+          "reads": 1,
+          "status": "connected",
+        },
+      }
+    `)
+  }, 10_000)
+
   test('disconnects once when a renewal fails after a read emptied the expired session', async () => {
     const { connector, events, instance } = await expiring({
       owner: Secp256k1.randomPrivateKey(),

@@ -18,6 +18,7 @@ import * as Session from '../Session.js'
 import type { Store } from '../Store.js'
 import * as AccessKeyMeta from './AccessKeyMeta.js'
 import * as Api from './Api.js'
+import * as Clock from './Clock.js'
 import * as Lock from './Lock.js'
 import * as SiteStorage from './SiteStorage.js'
 import * as StoreValue from './StoreValue.js'
@@ -688,6 +689,10 @@ export function create(options: create.Options): create.ReturnType {
   // The read of `replaceLapsed` in progress, and the version it started at, which a load at the same
   // version shares.
   let lapsed: { run: Promise<void>; version: number } | undefined
+  // When the latest read of the store that the instance took in started, by `performance.now()`, so a
+  // `reload` after a read of the same call reads nothing more. Other reads, such as a revocation's,
+  // only compare the stored session, so they leave it.
+  let reconciled = Number.NEGATIVE_INFINITY
   // The run of `load` in progress that empties an expired session under the lock, and that session,
   // which an overlapping load of the same session shares.
   let emptying: { run: Promise<unknown>; session: Session.Any } | undefined
@@ -722,12 +727,19 @@ export function create(options: create.Options): create.ReturnType {
 
   /** Runs the read of {`link replaceLapsed} that started at version `started`. */
   async function replace(started: number) {
-    const record = await readRecord()
+    const at = Clock.now()
+    let read: 'failed' | 'succeeded' = 'succeeded'
+    const record = await readRecord({
+      onError() {
+        read = 'failed'
+      },
+    })
     const stored = record?.session
     // Another user's session, or the same user's for another Tempo Account, valid or expired, is a
     // sign-in, which overtakes a restore that started before it, as in another tab's message.
     const signIn = machines.switches({ current: context().renewing, stored })
     if (context().version !== started) return
+    if (read === 'succeeded') reconciled = Math.max(reconciled, at)
     // The authorizations in progress read the store, so their later loads read it no more.
     actor!.send({ type: 'lapsed.checked' })
     if (!writes || !stored) return
@@ -862,6 +874,7 @@ export function create(options: create.Options): create.ReturnType {
       return Promise.resolve(undefined)
     }
     hydrating = (async () => {
+      const at = Clock.now()
       // The stored chain selection loads beside the session, so the session selects the access
       // key of the instance's chain. After a failed read of the selection, the chain can still
       // change, so the session stays as the store holds it.
@@ -903,6 +916,8 @@ export function create(options: create.Options): create.ReturnType {
         session,
         type: 'hydrate',
       })
+      // A change since the start, such as a sign-in, kept the read out.
+      if (context().version === 0) reconciled = Math.max(reconciled, at)
       hydrating = 'read'
       return stored
     })()
@@ -1108,15 +1123,19 @@ export function create(options: create.Options): create.ReturnType {
    * sign-out, another user's sign-in, or the same user's later tokens. An earlier copy, such as one
    * that a failed save left behind, never replaces the session. It writes nothing to the store.
    * With `options.hooks`, an adoption that `machines.signsIn` counts runs the plugins' hooks. An
-   * adoption revokes the refresh token that it drops, as {@link revokeDropped} describes.
+   * adoption revokes the refresh token that it drops, as {@link revokeDropped} describes. A read
+   * that the instance took in, and that started since `options.since`, covers the reload.
    */
   async function reload(
     options: {
       hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
+      since?: number | undefined
     } = {},
   ) {
     if (!actor) return undefined
+    if (options.since !== undefined && reconciled > options.since)
+      return context().session
     // The first read of the store, such as a page's preload beside its restore, holds the store's
     // latest copy, so the reload reads nothing more. A change before it keeps the second read.
     if ((await hydrate().catch(() => undefined)) && context().version === 0)
@@ -1127,6 +1146,7 @@ export function create(options: create.Options): create.ReturnType {
     // A sign-out here during the wait empties the session before its empty write reaches the store,
     // so the reload waits for that write too. The read then never returns the ended session.
     const started = await flushed()
+    const at = Clock.now()
     const [read, loaded] = await Promise.all([
       writes.storage.getItem(name),
       chainLoaded(),
@@ -1138,6 +1158,7 @@ export function create(options: create.Options): create.ReturnType {
     // another context saved after it, such as another tab's refresh of the session that ends.
     if (!machines.reloadable({ current: context(), version: started }))
       return current
+    reconciled = Math.max(reconciled, at)
     const adopt = (() => {
       // The store keeps a session that a refusal ended until the end takes the lock, so a reload
       // before it never sets the session again.
@@ -2628,6 +2649,9 @@ export function create(options: create.Options): create.ReturnType {
       }
       // The next authorization renews the expired session, and the status shows it while one runs.
       set(undefined, { renewing: latest })
+      // Another context can sign in right after the empty write, so the read before it covers no
+      // later reload.
+      reconciled = Number.NEGATIVE_INFINITY
       // The read covers the authorizations in progress, so their later loads read the store no more.
       actor.send({ type: 'lapsed.checked' })
       await writes?.flush()
@@ -4713,6 +4737,11 @@ export declare namespace create {
        * revokes nothing, and takes no lock. Absent, the adoption reads them under the lock.
        */
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
+      /**
+       * The `performance.now()` at the start of the caller's call. If the instance took in a read of
+       * the store that started since then, the reload reads nothing more. Absent, the reload reads.
+       */
+      since?: number | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * Moves the access keys of the kept session whose access key expired to `chainId`, as a switch of

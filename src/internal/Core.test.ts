@@ -1023,6 +1023,90 @@ describe('getSession', () => {
       ]
     `)
   })
+  test('reads the store no more in a reload with `since` after the first load since, and again in one with a later `since`', async () => {
+    const memory = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    await memory.setItem(name, {
+      state: {
+        session: await expired({
+          accessToken: 'a',
+          expiresIn: 60_000,
+          valid: true,
+        }),
+      },
+      version: 0,
+    })
+    let reads = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [lock()],
+      store: Store.from({
+        getItem(key) {
+          if (key === name) reads += 1
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const since = performance.now()
+    await accounts.session_.load()
+    await accounts.session_.reload({ since })
+    const covered = reads
+    await accounts.session_.reload({ since: performance.now() })
+
+    expect(covered).toMatchInlineSnapshot(`1`)
+    expect(reads).toMatchInlineSnapshot(`2`)
+  })
+
+  test('reads the store in a reload with `since` after only a revocation read it since, and takes in the sign-in of another context', async () => {
+    const memory = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    await memory.setItem(name, {
+      state: { session: await expired({ accessToken: 'a', expiresIn: -1000 }) },
+      version: 0,
+    })
+    let since: number | undefined
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [lock()],
+      store: Store.from({
+        getItem(key) {
+          // The revocation of the emptied session only compares the stored session.
+          if (key === name && new Error().stack?.includes('revokeExpired'))
+            since = performance.now()
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    await settled(accounts)
+    await memory.setItem(name, {
+      state: {
+        session: await expired({
+          accessToken: 'b',
+          expiresIn: 60_000,
+          valid: true,
+        }),
+      },
+      version: 0,
+    })
+
+    const session = await accounts.session_.reload({ since })
+
+    expect(since === undefined).toMatchInlineSnapshot(`false`)
+    expect(session?.accessToken).toMatchInlineSnapshot(`"b"`)
+  })
+
   test("renews another context's later expired session in an authorization that starts after an earlier one read the store", async () => {
     const memory = Store.memory()
     const name =
