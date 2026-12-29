@@ -565,6 +565,72 @@ describe('Callback.error', () => {
       ]
     `)
   })
+
+  test('returns the `reason` and the `field` of a refused resource and of a refused request field, and none for another invalid request', () => {
+    const refusals = [
+      [
+        'invalid_target',
+        'Invalid resource: the issuer serves no tokens for it, or it is disabled. Name a registered resource that the grant authorized, or leave out resource.',
+      ],
+      ['invalid_target', undefined],
+      [
+        'invalid_request',
+        'Invalid request. `challenge`: Too big: expected string to have <=1024 characters.',
+      ],
+      [
+        'invalid_request',
+        'Invalid request. `organization`: Use `org_` and 24 base-62 characters. `prompt`: Unsupported value.',
+      ],
+      ['invalid_request', 'The request is missing a required parameter.'],
+      ['invalid_request', undefined],
+    ] as const
+
+    const errors = refusals.map(([code, description]) => {
+      const url = new URL('https://app.example/callback')
+      url.searchParams.set('error', code)
+      if (description) url.searchParams.set('error_description', description)
+      url.searchParams.set('state', 's')
+      return Callback.error(url, {
+        redirectUri: 'https://app.example/callback',
+      })
+    })
+
+    expect(errors.map((error) => [error?.code, error?.reason, error?.field]))
+      .toMatchInlineSnapshot(`
+      [
+        [
+          "invalid_target",
+          "invalid_target",
+          "resource",
+        ],
+        [
+          "invalid_target",
+          "invalid_target",
+          "resource",
+        ],
+        [
+          "invalid_request",
+          "invalid_field",
+          "challenge",
+        ],
+        [
+          "invalid_request",
+          "invalid_field",
+          "organization",
+        ],
+        [
+          "invalid_request",
+          undefined,
+          undefined,
+        ],
+        [
+          "invalid_request",
+          undefined,
+          undefined,
+        ],
+      ]
+    `)
+  })
 })
 
 describe('Callback.received', () => {

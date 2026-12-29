@@ -24,6 +24,12 @@ const organizationId = /\borg_[0-9A-Za-z]{24}\b/
  */
 const rateLimitRefusal = 'Too many token requests: '
 
+/**
+ * The start of the `error_description` of an `invalid_request` callback for a request field that Tempo
+ * ID refuses, which names the field.
+ */
+const fieldRefusal = /^Invalid request\. `([^`]+)`: /
+
 /** The default port of each web scheme, which a WHATWG `URL` leaves out of the host. */
 const webPorts: Record<string, string> = { http: ':80', https: ':443' }
 
@@ -300,12 +306,8 @@ export declare namespace checkState {
  * the fault and the fix. A callback with `guest=1` and no `code` returns {@link guestSelected}.
  * Returns `undefined` for a callback without an `error`.
  *
- * A callback carries no `reason`. An `access_denied` whose description starts as a refusal of
- * Tempo ID for an organization returns its `reason`: `organization_app_access_required`,
- * `organization_membership_required`, or `sso_required`. It has the `field` `organization`, and
- * `meta.organization` if the description names one. {@link denied} thus reads it as no user's denial.
- * A `temporarily_unavailable` whose description starts as a refused redemption of Tempo ID's page
- * returns the `reason` `rate_limited`.
+ * A callback carries no `reason`, so the `error` and its description name it, as {@link refusal}
+ * lists. {@link denied} thus reads a refusal for an organization as no user's denial.
  */
 export function error(url: URL, options: error.Options) {
   const code = parameter(url, { ...options, name: 'error' })
@@ -327,14 +329,40 @@ export function error(url: URL, options: error.Options) {
       (Object.hasOwn(messages, code)
         ? messages[code as keyof typeof messages]
         : `Refused callback: \`${code}\`, without a description. Start the request again.`),
-    ...(code === 'access_denied' ? organizationRefusal(description) : {}),
-    ...(code === 'temporarily_unavailable' &&
-    description?.startsWith(rateLimitRefusal)
-      ? { reason: 'rate_limited' as const }
-      : {}),
+    ...refusal(code, description),
     status: 0,
     uri: parameter(url, { ...options, name: 'error_uri' }),
   })
+}
+
+/**
+ * Returns the `field`, `meta`, and `reason` of a callback's refusal, or nothing for any other
+ * `error` or description:
+ *
+ * | `error`                   | Description                       | `reason`                             |
+ * | ------------------------- | --------------------------------- | ------------------------------------ |
+ * | `access_denied`           | A refusal for an organization     | As {@link organizationRefusal} reads |
+ * | `invalid_request`         | Names a refused request field     | `invalid_field`                      |
+ * | `invalid_target`          | Any                               | `invalid_target`                     |
+ * | `temporarily_unavailable` | A refused redemption of its page  | `rate_limited`                       |
+ */
+function refusal(
+  code: string,
+  description: string | undefined,
+): Pick<RequestError.Options, 'field' | 'meta' | 'reason'> {
+  if (code === 'access_denied') return organizationRefusal(description)
+  if (code === 'invalid_request') {
+    const field = fieldRefusal.exec(description ?? '')?.[1]
+    return field ? { field, reason: 'invalid_field' } : {}
+  }
+  if (code === 'invalid_target')
+    return { field: 'resource', reason: 'invalid_target' }
+  if (
+    code === 'temporarily_unavailable' &&
+    description?.startsWith(rateLimitRefusal)
+  )
+    return { reason: 'rate_limited' }
+  return {}
 }
 
 /**
