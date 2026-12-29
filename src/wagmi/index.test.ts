@@ -2413,6 +2413,36 @@ describe('tempoId', () => {
     expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
   })
 
+  test('ends the connection of a sign-in during the sign-out of `disconnect` with its session, beside another config that shares the connector', async () => {
+    const release = Promise.withResolvers<void>()
+    const config = tabs({
+      plugins: [
+        Plugin.from({
+          hooks: { beforeSignOut: () => release.promise },
+          id: 'hold',
+        }),
+      ],
+    })()
+    const connector = config.connectors[0]!
+    await connect(config, { connector, signIn })
+    const other = createConfig({ chains, storage: null, transports })
+    await connect(other, { connector })
+    const instance = await connector.getInstance()
+
+    const disconnecting = disconnect(config, { connector })
+    await expect.poll(() => connector.getAccounts()).toEqual([])
+    await signIn(instance as unknown as Parameters<typeof signIn>[0])
+    release.resolve()
+    await disconnecting
+    await expect.poll(() => getConnection(config).status).toBe('connected')
+    await instance.switchChain({ chainId: tempo.id })
+    const { chainId } = getConnection(config)
+    await instance.signOut()
+
+    expect(chainId).toMatchInlineSnapshot(`4217`)
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
   test("keeps another wallet's connection after a sign-in during the sign-out of `disconnect`, without a state in wagmi's storage", async () => {
     const release = Promise.withResolvers<void>()
     const reads: string[] = []

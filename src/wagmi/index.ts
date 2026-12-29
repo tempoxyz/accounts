@@ -56,6 +56,7 @@ import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
 import * as Signer from '../internal/Signer.js'
 import type * as SignIn from '../internal/SignIn.js'
+import * as SiteStorage from '../internal/SiteStorage.js'
 import { pluginOptions, settings } from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
 import { viem } from '../plugins/viem.js'
@@ -1003,8 +1004,11 @@ function emitConnection(
     | { handlers: readonly object[]; removed: () => void; type: 'disconnect' }
     | {
         data: { accounts: readonly Address.Address[]; chainId: number }
-        /** wagmi's own `change` and `disconnect` listeners, to which the call adds new ones. */
-        owned: WeakSet<object>
+        /**
+         * wagmi's own `change` and `disconnect` listeners, each with the `connect` handler of its
+         * config. The call adds new ones.
+         */
+        owned: WeakMap<object, object>
         setup: (() => void) | undefined
         type: 'connect'
       },
@@ -1041,6 +1045,7 @@ function emitConnection(
         const added = follow(emitter, {
           connect: () => listener.fn.call(listener.context, event),
           owned,
+          setup: options.setup,
         })
         if (added) handler = added
       } else listener.fn.call(listener.context, event)
@@ -1064,20 +1069,28 @@ function emitConnection(
 /**
  * Runs wagmi's `connect` handler, and returns the `disconnect` listener that it adds, if any. wagmi
  * adds its `change` and `disconnect` listeners only if the emitter has none, so an app's listener
- * would leave the connection without them. During the call, the emitter counts only wagmi's own.
+ * would leave the connection without them, and so would those of another config that shares the
+ * connector. During the call, the emitter counts only the listeners of the handler's own config.
  */
 function follow(
   emitter: Parameters<CreateConnectorFn>[0]['emitter'],
-  options: { connect: () => void; owned: WeakSet<object> },
+  options: {
+    connect: () => void
+    owned: WeakMap<object, object>
+    /** wagmi's `connect` handler, which identifies its config. */
+    setup: object
+  },
 ) {
-  const { connect, owned } = options
+  const { connect, owned, setup } = options
   const events = ['change', 'disconnect'] as const
   const before = new Set<object>(
     events.flatMap((event) => emitter._emitter.listeners(event)),
   )
   emitter.listenerCount = (event) =>
     event === 'change' || event === 'disconnect'
-      ? emitter._emitter.listeners(event).filter((fn) => owned.has(fn)).length
+      ? emitter._emitter
+          .listeners(event)
+          .filter((fn) => owned.get(fn) === setup).length
       : emitter._emitter.listenerCount(event)
   try {
     connect()
@@ -1088,7 +1101,7 @@ function follow(
 
   for (const event of events)
     for (const fn of emitter._emitter.listeners(event))
-      if (!before.has(fn)) owned.add(fn)
+      if (!before.has(fn)) owned.set(fn, setup)
   return emitter._emitter.listeners('disconnect').find((fn) => !before.has(fn))
 }
 
@@ -1158,8 +1171,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // next `disconnect` calls the connector again, whose sign-out then revokes the refresh token. The
     // next sign-out or sign-in of the instance itself ends that connection too.
     const disconnects = createActor(machines.disconnect).start()
-    // wagmi's own listeners of the connection, apart from those that the app adds to the emitter.
-    const listening = new WeakSet<object>()
+    // wagmi's own listeners of the connection, apart from those that the app adds to the emitter,
+    // each with the `connect` handler of its config.
+    const listening = new WeakMap<object, object>()
     // The refusals of restores that the running `isAuthorized` calls emitted. Concurrent calls share
     // one restore, so each refusal is one wagmi `error`. The last call to end clears them, so an equal
     // value of a later restore is a new `error`.
@@ -1933,14 +1947,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         if (event === 'change') {
           // The setup callback can reattach change itself. Only an action switches callbacks.
           if (listener !== registration.connect) {
-            listening.add(listener)
+            listening.set(listener, registration.connect)
             next = { ...registration, event: 'disconnect' }
           }
         } else if (
           !registration.expected ||
           listener === registration.expected
         ) {
-          listening.add(listener)
+          listening.set(listener, registration.connect)
           register(
             { connect: registration.connect, disconnect: listener },
             true,
@@ -2262,9 +2276,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       fn: (waited: boolean) => Promise<value>,
     ): Promise<value> {
       const key = `${context!.session.name}:account:${Hash.sha256(Hex.fromString(accessToken))}`
-      const locks = (
-        globalThis.navigator as { locks?: LockManager } | undefined
-      )?.locks
+      const locks = SiteStorage.locks()
       // A wait that ends, such as behind a stalled response, reads on its own, as without the lock.
       let started = false
       const waited = <result>(wait: Promise<result>) =>

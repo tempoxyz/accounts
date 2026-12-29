@@ -763,6 +763,8 @@ function server(options: siwe.Options) {
          * signer from its `address`, and the signature binds it.
          * @throws {InvalidError} With the `reason` `origin`, for a request from another origin than
          *   the plugin's `origin`.
+         * @throws {Accounts.RequestError} With `temporarily_unavailable` and status 503, when the
+         *   store fails to keep the challenge.
          *
          * @example
          * ```ts
