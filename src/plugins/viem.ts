@@ -260,13 +260,14 @@ export declare namespace RetryClosedError {
  * that send settles, for at most 35 seconds, then fills the next nonce, so the two keep their order.
  * A transaction with a fee payer does not wait. A client of a fixed `session` takes an
  * expiring nonce for each such transaction that attaches no key authorization, since another
- * instance, such as that of another request of a Worker, can send for the session at once. On a
- * `store` with `lock`, a sent transaction that attaches it takes one too. A transaction with an
+ * instance, such as that of another request of a Worker, can send for the session at once. Outside
+ * a page, so does each client of an instance with `shared`, such as one of several processes on
+ * `Store.postgres`. On a `store` with `lock`, a sent transaction that attaches it takes one too. A transaction with an
  * `owner`, a later `validAfter`, or a `validBefore` past 300 seconds takes none of these.
  * Concurrent requests of a server for one session thus each land, without a request more, once the
  * chain registered the access key. On a `store` with `lock`, the first requests of the access key
  * each land too. Expiring nonces put no order on transactions, so a transaction
- * of a fixed `session` that depends on an earlier one waits for that one's receipt, as
+ * of such a client that depends on an earlier one waits for that one's receipt, as
  * `token.transferSync` and the other synchronous actions do.
  *
  * The access key attaches its key authorization to transactions until the chain registers the
@@ -646,7 +647,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * the same protocol nonce, and the node keeps one of them. Viem detects only transactions that
        * start in one turn of the event loop, and a server's requests start in turns of their own. A
        * client of a fixed session is `shared`, since another instance, such as that of another
-       * request or replica, can send for the session at once. A send of `options.account`,
+       * request or replica, can send for the session at once. So is each client outside a page with
+       * the plugin's `shared`. A send of `options.account`,
        * the client's own account, that no access key signs rejects with `options.refusal` before
        * the fill, so the node receives no request.
        */
@@ -853,7 +855,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
 
       /** Returns whether `request` attaches the key authorization of its access key. */
       async function carries(request: Prepare.Request) {
-        const { account } = request
+        const { account, keyAuthorization } = request
+        // A request can name its own key authorization.
+        if (keyAuthorization) return true
         const chainId = request.chainId ?? request.chain?.id
         if (!account?.keyAuthorizationManager || chainId === undefined)
           return false
@@ -4052,7 +4056,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 if (!page) return lapse_current()
                 return new AccessKeyRequiredError()
               },
-              shared: Boolean(session),
+              // Another process on the store, such as another replica on `Store.postgres`, signs
+              // with the same access key, and no memory shows its transactions to this instance.
+              shared: Boolean(session) || (!page && !!resolve(chainId).shared),
             }),
             transport: reads,
           },
@@ -4837,6 +4843,17 @@ export declare namespace viem {
      * them.
      */
     relay?: string | Relay | undefined
+    /**
+     * Whether other processes on the instance's `store` send transactions with the session's
+     * access key at once, such as replicas of a server on `Store.postgres`. Outside a page, each
+     * transaction of the access key that attaches no key authorization then takes an expiring nonce,
+     * so concurrent transactions of two processes do not collide. Expiring nonces put no order on
+     * transactions, so a transaction that depends on an earlier one waits for that one's receipt. A
+     * transaction with an `owner`, a later `validAfter`, or a `validBefore` past 300 seconds keeps
+     * the protocol nonce, and a prepared request expires 270 seconds after its preparation. A page
+     * ignores it. Defaults to `false`.
+     */
+    shared?: boolean | undefined
     /**
      * The transport of the chain's clients. In the object form, it applies to the options' `chain`,
      * or to the instance's configured `chain` without one, which `accounts.switchChain` never
