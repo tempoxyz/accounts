@@ -657,39 +657,56 @@ test.describe('session', () => {
     })
   })
 
-  test('keeps the default store while it holds an owner key of the `local` plugin', async ({
-    capture,
-    code,
-    email,
-    page,
-  }) => {
-    await page.goto(passive)
-    await enter(page, { code, email })
+  for (const [name, key] of [
+    ['an owner key of the `local` plugin', 'tempo-id:local:"app"'],
+    ['the key pair of a guest account', 'tempo-id:guest:["https://id","app"]'],
+  ] as const)
+    test(`keeps the default store while it holds ${name}`, async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      await page.goto(passive)
+      await enter(page, { code, email })
 
-    const outcome = await page.evaluate(async () => {
-      // The page has no `local` plugin, so the test writes the entry that the plugin keeps.
-      const database = await new Promise<IDBDatabase>((resolve, reject) => {
-        const request = indexedDB.open('tempo-id')
-        request.onerror = () => reject(request.error)
-        request.onsuccess = () => resolve(request.result)
-      })
-      await new Promise<void>((resolve, reject) => {
-        const transaction = database.transaction('store', 'readwrite')
-        transaction.objectStore('store').put({}, 'tempo-id:local:"app"')
-        transaction.oncomplete = () => resolve()
-        transaction.onabort = () => reject(transaction.error)
-      })
-      database.close()
-      return await new Promise<string>((resolve) => {
-        const request = indexedDB.deleteDatabase('tempo-id')
-        request.onblocked = () => resolve('blocked')
-        request.onsuccess = () => resolve('deleted')
-      })
+      const outcome = await page.evaluate(async (key) => {
+        // The page has no plugin that keeps the entry, so the test writes it.
+        const database = await new Promise<IDBDatabase>((resolve, reject) => {
+          const request = indexedDB.open('tempo-id')
+          request.onerror = () => reject(request.error)
+          request.onsuccess = () => resolve(request.result)
+        })
+        await new Promise<void>((resolve, reject) => {
+          const transaction = database.transaction('store', 'readwrite')
+          transaction.objectStore('store').put({}, key)
+          transaction.oncomplete = () => resolve()
+          transaction.onabort = () => reject(transaction.error)
+        })
+        const read = (key: string) =>
+          new Promise<unknown>((resolve, reject) => {
+            const request = database
+              .transaction('store')
+              .objectStore('store')
+              .get(key)
+            request.onerror = () => reject(request.error)
+            request.onsuccess = () => resolve(request.result)
+          })
+        // The test's own connection stays open, so it reads the page's decision, and the deletion
+        // waits whatever the page decides.
+        const blocked = new Promise<void>((resolve) => {
+          indexedDB.deleteDatabase('tempo-id').onblocked = () => resolve()
+        })
+        await blocked
+        while (!(await read('tempo-id:deletion')))
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        const { keep } = (await read('tempo-id:deletion')) as { keep: boolean }
+        return { keep, kept: await read(key) }
+      }, key)
+
+      expect(outcome).toEqual({ keep: true, kept: {} })
+      await capture('kept')
     })
-
-    expect(outcome).toBe('blocked')
-    await capture('blocked')
-  })
 
   test('ends the browser’s Tempo ID session with `everywhere`, and the session of another app with it', async ({
     capture,
