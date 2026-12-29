@@ -911,6 +911,8 @@ export type Accounts<
      *     error as `cause`. Pass `passkey: true`, or authorize through `redirect.signIn`. With
      *     `passkey: 'skip'`, a call with an access key and without a challenge authorizes such an
      *     account without the access key in the same request, and the session holds no access key.
+     *     The renewal of an expired access key that only passkeys signed throws with `status` 0,
+     *     with no request.
      *   - `webauthn_rejected`: The assertion of the passkey step did not verify, or was spent
      *     before.
      * @throws {RequestError} When Tempo ID refuses the access key, with one of these `reason`
@@ -1584,8 +1586,8 @@ export type Accounts<
        * the object names `passkey`. A passkey-owned account then restores without an access key,
        * and its passkey signs each later request. An instance with its own `accessKey` also restores
        * an expired session without an access key. Only an expired access key that the sign-in alone
-       * named renews: the renewal needs the passkey, so Tempo ID refuses it, and the status becomes
-       * `signedOut`.
+       * named renews: the renewal needs the passkey, so the call sends no authorization, and the
+       * status becomes `signedOut`.
        * If an authorization runs, it spans the restore, so `session.status` is `pending`
        * throughout, or `reauthorizing` with the expired session. If no authorization can run, as
        * the next paragraph describes, the status keeps its value, such as `signedOut`. The result
@@ -1608,7 +1610,9 @@ export type Accounts<
        * The renewal of an expired access key requests it again, as `authorize` describes. If Tempo
        * ID refuses that access key, the call returns `undefined`, and the status becomes
        * `signedOut`, so the page shows its sign-in. A refusal that the access key does not cause,
-       * such as `rejected` for the app, throws, as for a call without a renewal.
+       * such as `rejected` for the app, throws, as for a call without a renewal. For an expired access
+       * key that only passkeys signed, the call sends no authorization, so it returns `undefined` also
+       * where Tempo ID would refuse the app. The next sign-in throws that refusal.
        *
        * With the `backend` plugin, `get(request)` returns the session of a server request: the
        * Tempo ID or SIWE session that its session cookie names, after a refresh if its access token
@@ -4461,8 +4465,8 @@ export function create<
                 const authorized = await Core.runAuthorize(context, {
                   // A restore runs no passkey prompt, so a passkey-owned account restores without
                   // an access key, and its passkey signs each later request. Only the renewal of an
-                  // access key that the sign-in alone named runs no skip, so Tempo ID refuses it,
-                  // and the visitor signs in again.
+                  // access key that the sign-in alone named runs no skip, so the authorization
+                  // refuses it before a request, and the visitor signs in again.
                   passkey: 'skip',
                   ...authorizeParameters,
                   change,

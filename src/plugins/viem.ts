@@ -65,6 +65,7 @@ import * as Clock from '../internal/Clock.js'
 import * as InternalSession from '../internal/Session.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as GuestKey from '../internal/GuestKey.js'
+import * as Renewal from '../internal/Renewal.js'
 import * as Signal from '../internal/Signal.js'
 import * as SignIn from '../internal/SignIn.js'
 import type { Payment } from '../internal/Payment.js'
@@ -2706,7 +2707,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const headlessly =
             renewal &&
             onChain &&
-            Retry.headless({ accessKey: onChain, session: before })
+            Renewal.headless({ accessKey: onChain, session: before })
           const request = headlessly
             ? import('../internal/Actions.js')
                 .then((Actions) =>
