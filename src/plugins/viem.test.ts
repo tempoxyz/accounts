@@ -27,6 +27,7 @@ import {
   encodeFunctionResult,
   http,
   multicall3Abi,
+  RpcRequestError,
 } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import * as TempoViem from 'viem/tempo'
@@ -901,6 +902,56 @@ describe('viem', () => {
         "b:protocol",
         "a:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         "b:protocol",
+      ]
+    `)
+  })
+
+  test('ends the claim of the protocol nonce at a transfer that the node reverts, such as one above the spending limit, so a transfer of another instance on the origin starts at once', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const nonceKeys: string[] = []
+    const b = sharedInstance({ log, name: 'b', nonceKeys, owner, path })
+    await b.dialog.signIn()
+    // The chain registers the access key, so no later transaction waits for its registration.
+    await b.viem.sendTransactionSync(transaction)
+    // The node reverts only the second fill. The first transfer makes the access key known as
+    // registered to the instance, so no later fill waits for a registration.
+    const reverts = [false, true]
+    const a = sharedInstance({
+      log,
+      name: 'a',
+      nonceKeys,
+      owner,
+      path,
+      reverts: () => reverts.shift() ?? false,
+    })
+    await a.session.get()
+    await a.viem.sendTransactionSync(transaction)
+
+    const error = await a.viem
+      .sendTransactionSync(transaction)
+      .catch((error: BaseError) => error)
+    const startedAt = performance.now()
+    await b.viem.sendTransactionSync(transaction)
+    const waited = performance.now() - startedAt
+    await a.viem.sendTransactionSync(transaction)
+
+    expect(String(error)).toContain('SpendingLimitExceeded')
+    // The claim of a transaction without a signature ends after 5 seconds.
+    expect(waited).toBeLessThan(2_500)
+    // The refused transfer is in flight no more, so the next one of its instance keeps the order.
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "b:protocol",
+        "a:protocol",
+        "a:protocol",
+        "b:protocol",
+        "a:protocol",
       ]
     `)
   })
@@ -7341,6 +7392,7 @@ describe('machines.claim', () => {
     expect(
       [
         step(held, { type: 'claim.start' }),
+        step(held, { type: 'fill.refused' }),
         step(held, expiries.held),
         step(sending, { type: 'claim.start' }),
         step(sending, expiries.sending),
@@ -7349,6 +7401,7 @@ describe('machines.claim', () => {
     ).toMatchInlineSnapshot(`
       [
         "held",
+        "releasing",
         "releasing",
         "held",
         "releasing",
@@ -7432,6 +7485,7 @@ describe('machines.claim', () => {
       snapshot.matches('claiming') || snapshot.matches('releasing')
         ? []
         : [{ type: 'claim.start' }],
+    'fill.refused': () => [{ type: 'fill.refused' }],
     'lock.end': (snapshot) =>
       snapshot.matches('free') ? [] : [{ type: 'lock.end' }],
     'lock.taken': (snapshot) =>
@@ -8312,6 +8366,8 @@ function sharedInstance(
     /** Receives the nonce key of each fill, or `protocol` for a fill without one. */
     nonceKeys?: string[] | undefined
     owner: `0x${string}`
+    /** Returns whether the node reverts a fill for a spent limit. Absent, it fills each one. */
+    reverts?: (() => boolean) | undefined
   } & ({ path: string } | { store: Store.Store }),
 ) {
   const { chain = 42431, lock = true, log, name, nonceKeys, owner } = options
@@ -8335,6 +8391,16 @@ function sharedInstance(
               nonceKeys?.push(
                 `${name}:${typeof request.nonceKey === 'string' ? request.nonceKey : 'protocol'}`,
               )
+              if (options.reverts?.())
+                throw new RpcRequestError({
+                  body: args,
+                  error: {
+                    code: 3,
+                    message:
+                      'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                  },
+                  url: '',
+                })
               return {
                 raw: '0x',
                 tx: {

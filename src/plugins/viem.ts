@@ -257,9 +257,9 @@ export declare namespace RetryClosedError {
  * transaction of the same account is in flight in the instance, takes an expiring nonce, as Viem's
  * own transactions do within one turn of the event loop. Where Web Locks exist, a transaction that
  * takes the protocol nonce while another tab of the origin prepares or sends one with it waits until
- * that send settles, for at most 35 seconds, then fills the next nonce, so the two keep their order.
- * A transaction with a fee payer does not wait. A client of a fixed `session` takes an
- * expiring nonce for each such transaction that attaches no key authorization, since another
+ * that send settles, or until a refusal ends it, for at most 35 seconds. It then fills the next
+ * nonce, so the two keep their order. A transaction with a fee payer does not wait.
+ * A client of a fixed `session` takes an expiring nonce for each such transaction that attaches no key authorization, since another
  * instance, such as that of another request of a Worker, can send for the session at once. Outside
  * a page, so does each client of an instance with `shared`, such as one of several processes on
  * `Store.postgres`. On a `store` with `lock`, a sent transaction that attaches it takes one too. A transaction with an
@@ -544,7 +544,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const filled = new Map<string, { hold: number; key: string }>()
       // The transactions in flight of each access key's account, by account, as the expiry of each:
       // from the start of its preparation until its send settles. A send that never follows, such as
-      // after a refused fill, leaves its entry until it expires.
+      // of a prepared request that the app never sends, leaves its entry until it expires.
       const sending = new Map<string, readonly number[]>()
       // The fills whose expiring nonce and deadline `coordinate` chose, by the name that
       // `deadlineName` returns, so a second fill of one starts its deadline again.
@@ -600,6 +600,18 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const [, ...rest] = sending.get(address) ?? []
         if (rest.length > 0) sending.set(address, rest)
         else sending.delete(address)
+      }
+
+      /**
+       * Ends the claim of the protocol nonce that `request` took, and its entry in `sending`, once a
+       * refusal ended its preparation. No signature and no send follows, so another instance of the
+       * origin waits no longer. A request without a claim changes nothing.
+       */
+      function abandon(request: Prepare.Request) {
+        const { account, [claimOf]: name } = request
+        if (name === undefined || typeof account?.address !== 'string') return
+        endSend(account.address.toLowerCase())
+        claims.get(name)?.send({ type: 'fill.refused' })
       }
 
       /**
@@ -693,12 +705,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 if (
                   refused(args.error, { refusals }) ||
                   refusedWith(args.error, { name: 'KeyAlreadyRevoked' })
-                )
+                ) {
+                  abandon(request)
                   throw args.error
+                }
                 const refilled = (await fn(request, args)) as
                   | Prepare.Request
                   | undefined
-                if (!refilled) return reattach(request, args)
+                if (!refilled) {
+                  const reattached = await reattach(request, args)
+                  // Viem ends the preparation at a reverted fill, such as one of a transfer above the
+                  // spending limit. After any other refusal, it reads the fields itself, and sends.
+                  if (!reattached && reverted(args.error)) abandon(request)
+                  return reattached
+                }
                 // The refused fill can have waited for the store's lock for most of the time that its
                 // deadline allows, so a deadline that this hook chose starts again.
                 return expiring_filled.delete(deadlineName(request))
@@ -723,7 +743,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       tokens,
                     }).catch(() => undefined),
                 })
-                if (error) throw error
+                if (error) {
+                  abandon(request)
+                  throw error
+                }
                 // The fill holds the nonce of the transaction that took the claim, which its
                 // signature names.
                 const name = request[claimOf]
@@ -5370,8 +5393,8 @@ const turnLimit = 5_000
 
 /**
  * How long a transaction of an access key counts as in flight without its send, in milliseconds. A
- * preparation that no send follows, such as after a refused fill, then gives the next transaction
- * of the account the protocol nonce again.
+ * preparation that no send follows, such as of a request that the app never sends, then gives the next
+ * transaction of the account the protocol nonce again.
  */
 const sendLimit = 30_000
 
@@ -5970,8 +5993,9 @@ export namespace machines {
   /**
    * The machine of an instance's claim of one account's protocol nonce, among the instances of the
    * origin. The transaction that takes the nonce holds the claim until its send settles, and at most
-   * {@link sendLimit}. One that no signature follows, such as after a refused fill, holds it for at
-   * most {@link turnLimit}. The `lock` actor asks for the lock in `claiming`, and waits for
+   * {@link sendLimit}. A refusal that ends its preparation, such as for a spent limit, ends the claim.
+   * One that no signature follows otherwise, such as a prepared request that the app never sends,
+   * holds it for at most {@link turnLimit}. The `lock` actor asks for the lock in `claiming`, and waits for
    * another instance's claim, at most {@link claimLimit}. It holds the lock in `held` and
    * `sending`.
    *
@@ -6018,6 +6042,7 @@ export namespace machines {
         on: {
           // The instance counts no transaction in flight, so the next one takes over the claim.
           'claim.start': { reenter: true, target: 'held' },
+          'fill.refused': { target: 'releasing' },
           'lock.end': { target: 'free' },
           'transaction.signed': { target: 'sending' },
         },
@@ -6043,6 +6068,10 @@ export namespace machines {
       | {
           /** A transaction of the instance asks for the protocol nonce. */
           type: 'claim.start'
+        }
+      | {
+          /** A refusal ended the preparation of the transaction that holds the claim. */
+          type: 'fill.refused'
         }
       | {
           /** The lock ended, or the wait or the request for it failed. */
