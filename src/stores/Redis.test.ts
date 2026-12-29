@@ -928,7 +928,8 @@ describe('Store.redis', () => {
       const error = await store.lock!('key', () => Promise.resolve(), {
         signal: controller.signal,
       }).catch((error: Error) => error.message)
-      return { attempts, error, timers: timers() - before }
+      // Another timer of the process, such as the client's, can end in between, so the count can drop.
+      return { attempts, error, timers: Math.max(0, timers() - before) }
     }
 
     const aborted = await wait({ silenced: false })
