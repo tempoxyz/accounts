@@ -2654,6 +2654,8 @@ export function create<
           signOutListeners.delete(listener)
         }
       },
+      // A failed read answers no load, so the next load reads again.
+      preload: () => session.preload({ retry: true }),
       reads: session.reads,
       recover: (options) => recover(options),
       // A refresh after a refusal joins a refresh in progress, and `session.accessToken` joins it,

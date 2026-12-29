@@ -574,8 +574,24 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // The oldest account goes first, so a long-running backend holds a bounded map.
         if (!sending.has(address) && sending.size >= registeredLimit)
           sending.delete(sending.keys().next().value!)
-        sending.set(address, [...live, now + sendLimit])
-        return live.length > 0
+        const expiresAt = now + sendLimit
+        sending.set(address, [...live, expiresAt])
+        return { concurrent: live.length > 0, expiresAt }
+      }
+
+      /**
+       * Moves the expiry `from` of a transaction of the account `address` in `sending` to `to`,
+       * and returns `to`.
+       */
+      function restartSend(address: string, from: number, to: number) {
+        const entries = sending.get(address)
+        const index = entries?.indexOf(from) ?? -1
+        if (entries && index >= 0)
+          sending.set(
+            address,
+            entries.map((entry, i) => (i === index ? to : entry)),
+          )
+        return to
       }
 
       /** Removes the earliest transaction of the account `address` from `sending`. */
@@ -779,7 +795,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 return fn(prepared, args)
               const sender = account.address.toLowerCase()
               const chainId = prepared.chainId ?? prepared.chain?.id
-              const concurrent = startSend(sender)
+              const { concurrent, expiresAt } = startSend(sender)
               const expiring = await (async () => {
                 // An expiring nonce would end the transaction before its caller expects it to land.
                 if (outlasts(prepared)) return false
@@ -801,7 +817,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // Viem gives a transaction with a fee payer an expiring nonce of its own.
                 if (shared || prepared.feePayer) return fn(prepared, args)
                 const name = claimName(sender, chainId ?? chain.id)
+                // The wait for another instance's claim can outlast the send limit. So the
+                // transaction counts as in flight for the whole wait, and another transaction of the
+                // instance takes an expiring nonce in place of the same claim. Its send limit starts
+                // once it holds the claim.
+                const waiting = restartSend(
+                  sender,
+                  expiresAt,
+                  Date.now() + claimLimit + sendLimit,
+                )
                 await claim(name)
+                restartSend(sender, waiting, Date.now() + sendLimit)
                 return fn({ ...prepared, [claimOf]: name }, args)
               }
               const filled = (await fn(

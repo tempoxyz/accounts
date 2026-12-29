@@ -756,8 +756,8 @@ async function authorize<
   const unblock = popup
     ? Sheet.waiting({ onCancel: () => close?.(), popup })
     : undefined
-  // A function `challenge` and `settle` stop their own requests once the call ends, such as when a
-  // later sign-in replaced it, so an ended call's request changes no state of the active one.
+  // A function `challenge`, `settle`, and the requests to the backend stop once the call ends, such as
+  // when a later sign-in replaced it, so an ended call's request changes no state of the active one.
   const ending = new AbortController()
   // Each step that waits takes the rejections, unless the call fails before it waits.
   aborted.catch(() => {})
@@ -852,7 +852,7 @@ async function authorize<
       url: popupUrl,
     } = await prepare(
       backend
-        ? login(auth, backend)
+        ? login(auth, { ...backend, signal: ending.signal })
         : (async () =>
             authorizeUrl(auth, {
               ...rest,
@@ -1059,7 +1059,13 @@ async function authorize<
           }),
         )
     const authorization = (await Promise.race([
-      redemption ?? complete(auth, { ...backend!, url: callbackUrl }),
+      redemption ??
+        // The end of the call cancels the request, so the backend's late response sets no cookie.
+        complete(auth, {
+          ...backend!,
+          signal: ending.signal,
+          url: callbackUrl,
+        }),
       aborted,
       closed,
       replaced,
@@ -1351,7 +1357,10 @@ declare namespace authorize {
  * its cookie. Returns the request's URL and `state`. The page keeps no pending state.
  * Throws `Accounts.RequestError` with status 0 without a response.
  */
-async function login(auth: Config, options: { basePath: string }) {
+async function login(
+  auth: Config,
+  options: { basePath: string; signal: AbortSignal },
+) {
   // A request without a response, such as offline, throws `server_error` with status 0, as the
   // sign-in without a backend does, so the app tells it from a refusal and retries.
   const response = await Api.answered(auth, {
@@ -1361,6 +1370,7 @@ async function login(auth: Config, options: { basePath: string }) {
     credentials: 'same-origin',
     method: 'POST',
     redirect: 'manual',
+    signal: options.signal,
   })
   const { url } = await Api.json<{ url: string }>(response)
   // The backend never pushes the dialog's request, so its URL holds `state`.
@@ -1374,7 +1384,10 @@ async function login(auth: Config, options: { basePath: string }) {
  * refusal, such as a callback of another sign-in, with `signedIn` when the backend's code exchange
  * failed after the user signed in, and with status 0 and `signedIn` without a response.
  */
-async function complete(auth: Config, options: { basePath: string; url: URL }) {
+async function complete(
+  auth: Config,
+  options: { basePath: string; signal: AbortSignal; url: URL },
+) {
   // The user signed in on Tempo ID, so a callback without a response, or without its body, has
   // `signedIn`.
   try {
@@ -1386,6 +1399,7 @@ async function complete(auth: Config, options: { basePath: string; url: URL }) {
         headers: { 'content-type': 'application/json' },
         method: 'POST',
         redirect: 'manual',
+        signal: options.signal,
       },
     )
     const { session } = await Api.json<{ session: PageSession.TempoId }>(

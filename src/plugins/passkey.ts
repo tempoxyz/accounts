@@ -677,21 +677,23 @@ export function passkey(options: passkey.Options = {}) {
          * Prepares a passkey sign-in ahead of the user's gesture, such as when the form shows, as
          * `Actions.passkey.prepare` does, and returns its handle. Its options name the chain that
          * `switchChain` selected, also in another instance on the same store, once that selection
-         * loads. The handle's `signIn` starts the
-         * ceremony without a request, except as below, and sets the instance's session as
-         * `passkey.signIn` does. Never throws. If Tempo ID refuses the options request, each `signIn`
-         * of the handle within 4 minutes, on the same chain, throws that refusal without a request.
-         * Create a new handle when `accessKey` changes. If the signed-in user changes, or a
-         * `signOut` completes here or in another tab, after the options request, the handle's next
-         * `signIn` requests options of its own before the ceremony. Their `select` defaults as
-         * `passkey.signIn` defaults it, so after a `signOut` without `everywhere` they offer
-         * every passkey. If `switchChain` selects another chain after the options request, the
-         * handle's next `signIn` also requests options on that chain. Prepare a new handle after a
-         * `signOut` or `switchChain` to keep that request out of the gesture. A `signIn` during
-         * the passkey prompt of the handle's sign-in, such as at a double click, returns that
-         * sign-in's promise, with no request or prompt of its own. If the read of the store fails,
-         * such as for a `Store.file` file that holds no valid JSON, the handle's `signIn` throws
-         * the store's error before any request or prompt, as `passkey.signIn` does.
+         * loads. The handle's `signIn` starts the ceremony without a request, except as below, and
+         * sets the instance's session as `passkey.signIn` does. Never throws. If Tempo ID refuses
+         * the options request, each `signIn` of the handle within 4 minutes, on the same chain,
+         * throws that refusal without a request. Create a new handle when `accessKey` changes. If
+         * the signed-in user changes, or a `signOut` completes here or in another tab, after the
+         * options request, the handle's next `signIn` requests options of its own before the
+         * ceremony. Their `select` defaults as `passkey.signIn` defaults it, so after a `signOut`
+         * without `everywhere` they offer every passkey. The load of the stored session after the
+         * options request changes no user, and neither does a read that empties an expired one. A
+         * form can thus prepare the handle at its mount, beside `session.get`. If `switchChain`
+         * selects another chain after the options request, the handle's next `signIn` also
+         * requests options on that chain. Prepare a new handle after a `signOut` or `switchChain`
+         * to keep that request out of the gesture. A `signIn` during the passkey prompt of the
+         * handle's sign-in, such as at a double click, returns that sign-in's promise, with no
+         * request or prompt of its own. If the read of the store fails, such as for a `Store.file`
+         * file that holds no valid JSON, the handle's `signIn` throws the store's error before any
+         * request or prompt, as `passkey.signIn` does.
          *
          * @example
          * ```ts
@@ -744,8 +746,10 @@ export function passkey(options: passkey.Options = {}) {
           // `credentialId` name the passkeys alone.
           const fixed =
             parameters.select === true || parameters.credentialId !== undefined
+          // A session whose access key expired stays the user's once a read empties it, so an expiry
+          // changes no user.
           const subject = () => {
-            const session = context.session.get()
+            const session = context.session.get() ?? context.session.renewing()
             return session ? Session.subject(session) : undefined
           }
           const request = (
@@ -755,7 +759,14 @@ export function passkey(options: passkey.Options = {}) {
             // The options request names the Tempo ID and the app of the call, as its realms read
             // does, so a change during the wait for the chain pairs no answer with another app.
             const { clientId, url } = config
-            const requested = subject()
+            let requested = subject()
+            // The stored session can load after the request, such as for a form that mounts with the
+            // page. Its user signed in before the request, so the options stay. An update yields to
+            // any change of the session but that load, so a sign-in before it still counts.
+            const loading = context.session.change({ update: true })
+            void context.session.preload().then(() => {
+              if (!loading.overtaken()) requested = subject()
+            })
             // The change commits nothing. It reports a sign-out since the request, here or in
             // another tab, also one between a sign-in and now, whose user before and after is none.
             const { overtaken } = context.session.change()
