@@ -16,10 +16,12 @@ import type * as Funding from '../internal/Funding.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
+import * as Bounds from '../internal/Bounds.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import { authorizeUrl } from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as SiteStorage from '../internal/SiteStorage.js'
 import * as User from '../internal/User.js'
 import * as Verifier from '../internal/Verifier.js'
 import type * as Pending from '../internal/Pending.js'
@@ -373,7 +375,8 @@ export async function createUrl<
 > {
   // Tempo ID's page refuses an access key without bounds, and its callback names no `reason`, so
   // the request is refused before any navigation, with the reason of Tempo ID's refusal.
-  if (options.accessKey) bounded(options.accessKey)
+  const refusal = options.accessKey && Bounds.refusal(options.accessKey)
+  if (refusal) throw refusal
   // `accessKey` decides both the type and the runtime value of `pending`.
   return (await authorizeUrl(auth, options)) as createUrl.ReturnType<
     HasAccessKey<accessKey>,
@@ -549,7 +552,10 @@ export function handleResult<
   // here, as the page's own redemption would. The user signed in on Tempo ID's pages either way.
   if (typeof authorization.error === 'string')
     throw signedIn(
-      Api.error(authorization as Partial<Api.ErrorBody>, { status: 400 }),
+      Api.error(authorization as Partial<Api.ErrorBody>, {
+        status: 400,
+        tokenEndpoint: true,
+      }),
     )
   if (
     typeof authorization.access_token !== 'string' ||
@@ -646,38 +652,6 @@ export declare namespace handleCallback {
 
   /** A sign-in without an access key: the tokens and the user. */
   type WithoutAccessKey = Omit<Authorization, 'accessKey' | 'signer'>
-}
-
-/**
- * Throws a `RequestError` with status 0 for an access key without bounds, which every page of Tempo
- * ID refuses: `missing_permissions` without `limits`, or with `scopes: 'any'`, and `invalid_expiry`
- * for an access key that never expires. Only a headless sign-in requests such an access key.
- */
-function bounded(accessKey: WithAccount | WithAddress) {
-  // Absent scopes fill from the limits, so only `'any'`, or absent limits, leaves the scopes out.
-  const missing = [
-    ...(accessKey.limits === undefined ? (['limits'] as const) : []),
-    ...(accessKey.limits === undefined || accessKey.scopes === 'any'
-      ? (['scopes'] as const)
-      : []),
-  ]
-  if (missing[0])
-    throw new RequestError({
-      code: 'invalid_authorization_details',
-      field: `accessKey.${missing[0]}`,
-      message: `Missing ${missing.map((field) => `\`${field}\``).join(' and ')}: an access key that spends any amount or makes any call needs a headless sign-in. Name \`limits\`, and leave out \`scopes\` to fill them from \`limits\`.`,
-      reason: 'missing_permissions',
-      status: 0,
-    })
-  if (accessKey.expiry === false || accessKey.expiry === 0)
-    throw new RequestError({
-      code: 'invalid_authorization_details',
-      field: 'accessKey.expiry',
-      message:
-        "Invalid `expiry`: an access key that never expires needs a headless sign-in. Use a duration, such as `'1d'`, or a future Unix time in seconds.",
-      reason: 'invalid_expiry',
-      status: 0,
-    })
 }
 
 /**
@@ -1184,8 +1158,7 @@ function exclusive<value>(
   auth: Config,
   fn: () => Promise<value>,
 ): Promise<value> {
-  const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
-    ?.locks
+  const locks = SiteStorage.locks()
   if (auth.store || !locks) return fn()
   return locks.request(`${indexKey}:exclusive`, fn)
 }
