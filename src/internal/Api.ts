@@ -21,10 +21,21 @@ import * as Callback from './Callback.js'
 import * as Claim from './Claim.js'
 import * as ClientId from './ClientId.js'
 import * as Dpop from './Dpop.js'
+import * as Signal from './Signal.js'
 import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
 import type { User } from './User.js'
 import * as User_ from './User.js'
+
+const missingBody =
+  'The response ended before its body arrived. Check the connection, then retry the request.'
+
+function redirect(response: Response) {
+  return (
+    response.type === 'opaqueredirect' ||
+    Math.trunc(response.status / 100) === 3
+  )
+}
 
 /**
  * Returns the account's signature of the request's challenge from Tempo ID's response, as
@@ -100,12 +111,10 @@ export async function json<value = unknown>(
 ): Promise<value> {
   // A request to the issuer sets `redirect: 'manual'`, so a redirect ends it here. React
   // Native's `fetch` ignores the option and follows the redirect, so this check never runs there.
-  if (
-    response.type === 'opaqueredirect' ||
-    Math.trunc(response.status / 100) === 3
-  ) {
-    // A body that errors before the cancel changes nothing, so the refusal always throws.
-    await response.body?.cancel().catch(() => undefined)
+  if (redirect(response)) {
+    // The refusal needs only the headers, so it waits for no cancel, which can last as long as the
+    // body of a copied response. A cancel that fails changes nothing.
+    void response.body?.cancel().catch(() => undefined)
     throw new RequestError({
       code: 'redirect_refused',
       message:
@@ -122,8 +131,7 @@ export async function json<value = unknown>(
   if (text === undefined && response.ok)
     throw new RequestError({
       code: 'server_error',
-      message:
-        'The response ended before its body arrived. Check the connection, then retry the request.',
+      message: missingBody,
       status: 0,
     })
 
@@ -278,8 +286,9 @@ export function post(
 
 /**
  * Returns `auth` with a `fetch` that throws {@link RequestError} with status 0 and `message`
- * when `fetch` throws synchronously or rejects. The original error is its `cause`. A caller after
- * the user signs in, such as the code exchange, marks the error `signedIn` itself.
+ * when `fetch` throws synchronously or rejects, or when `timeout` ends before the response. The
+ * original error is its `cause`. A caller after the user signs in, such as the code exchange, marks
+ * the error `signedIn` itself.
  */
 export function answered(
   auth: Accounts.Config,
@@ -288,15 +297,74 @@ export function answered(
   return {
     ...auth,
     fetch: (async (input, init) => {
+      const { timeout } = options
+      // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller.
+      const controller =
+        timeout === undefined ? undefined : new AbortController()
+      const timer = controller && setTimeout(() => controller.abort(), timeout)
+      let message = options.message
       try {
-        return await (auth.fetch ?? globalThis.fetch)(input, init)
+        const request = (auth.fetch ?? globalThis.fetch)(
+          input,
+          controller ? { ...init, signal: controller.signal } : init,
+        )
+        if (!controller) return await request
+
+        // A custom fetch may not forward the signal. Bound both waits independently of it.
+        const { signal } = controller
+        const response = await Signal.abortable(request, { signal })
+        // Only json cancels a redirect body. A clone would keep the stream open.
+        if (redirect(response)) return response
+
+        // The timer covers the body too. A body that fails here fails again at the caller's read,
+        // whose error describes it.
+        message = missingBody
+        // A fetch without streams, such as React Native's, already holds the whole body.
+        if (!response.body) return response
+        // A custom fetch can return a body that is no web stream, such as Node's. Its clone stops at
+        // the buffer of the unread branch, so the body moves to a new response.
+        if (typeof response.body.getReader !== 'function') {
+          const text = await Signal.abortable(response.text(), {
+            signal,
+          }).catch(() => undefined)
+          if (text !== undefined)
+            return new Response(text || null, {
+              headers: [...response.headers],
+              status: response.status,
+            })
+          // The read used the body, so the caller's read fails at once.
+          return response
+        }
+        const reader = response.clone().body!.getReader()
+        const cancel = () => {
+          // Each branch waits for the other. Neither cancel may delay the deadline.
+          void reader.cancel().catch(() => undefined)
+          void response.body?.cancel().catch(() => undefined)
+        }
+        // A fetch can resolve as the signal aborts, after which no listener runs.
+        if (signal.aborted) cancel()
+        else signal.addEventListener('abort', cancel, { once: true })
+        try {
+          while (!signal.aborted) {
+            const chunk = await reader.read().catch(() => undefined)
+            if (!chunk || chunk.done) break
+          }
+        } finally {
+          signal.removeEventListener('abort', cancel)
+          reader.releaseLock()
+        }
+        // The caller's read of a canceled body fails at once. json then reports a success with status 0
+        // and a refusal with its HTTP status, and the caller still reads the sign-in header.
+        return response
       } catch (error) {
         throw new RequestError({
           cause: error,
           code: 'server_error',
-          message: options.message,
+          message,
           status: 0,
         })
+      } finally {
+        clearTimeout(timer)
       }
     }) satisfies typeof globalThis.fetch,
   }
@@ -306,6 +374,11 @@ export declare namespace answered {
   type Options = {
     /** The message of the error for a request without a response: the fault, then the fix. */
     message: string
+    /**
+     * Milliseconds that each request waits for its response and body. Absent, a stalled request
+     * waits as long as the runtime does.
+     */
+    timeout?: number | undefined
   }
 }
 
@@ -346,6 +419,13 @@ export async function clientAuthentication(
  * answer still arrives.
  */
 export const authorizeTimeout = 25_000
+
+/**
+ * Milliseconds that each request of an emailed-code sign-in waits for its response and body, so a
+ * stalled request settles, and the app's form accepts another try. The request can issue tokens, so
+ * the deadline is as long as {@link exchangeTimeout}, and a slow answer still arrives.
+ */
+export const emailTimeout = 25_000
 
 /**
  * Milliseconds after its fetch that a code exchange waits for its response and body, so a stalled

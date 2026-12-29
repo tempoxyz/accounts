@@ -238,6 +238,54 @@ test.describe('custom', () => {
     })
   })
 
+  test('rejects a code request and a sign-in without a response after 25 seconds, then signs in with the same form', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await page.getByLabel('Email').fill(email)
+    await page.clock.install()
+
+    for (const { name, path } of [
+      { name: 'Send code', path: '/v1/auth/code' },
+      { name: 'Sign in', path: '/v1/auth/code/verify' },
+    ])
+      await test.step(`rejects "${name}" once its request times out`, async () => {
+        // Tempo ID accepts the request, and never answers it, as over a stalled connection.
+        await page.route(`${TempoId.url}${path}`, () => {})
+        const request = page.waitForRequest(`${TempoId.url}${path}`)
+        await Playwright.start(page, { name })
+        await request
+        await page.clock.runFor(25_000)
+
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'server_error',
+            name: 'Accounts.RequestError',
+            status: 0,
+          },
+        })
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await capture(`${name} timed out`)
+
+        await page.unroute(`${TempoId.url}${path}`)
+        if (name === 'Sign in') return
+        expect((await Playwright.run(page, { name })).state).toBe('fulfilled')
+        await page.getByLabel('Code', { exact: true }).fill(await code(email))
+      })
+
+    await test.step('signs in with the code, which no request spent', async () => {
+      const session = await Playwright.run(page, { name: 'Sign in' })
+
+      expect(session).toMatchObject({ state: 'fulfilled', value: { email } })
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('signed in')
+    })
+  })
+
   test.describe('passkeys', () => {
     test('registers a passkey account for a new user, then signs in with it, and sends OUSD', async ({
       authenticator,
