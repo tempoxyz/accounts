@@ -153,8 +153,8 @@ export function redirect(options: redirect.Options = {}) {
   // The flag of each instance whose write to the store succeeded last. A sign-in that reads the
   // store after the write reads that flag, or the removal of it by another instance's sign-in.
   const written = new WeakMap<Plugin.Context['config'], string>()
-  // The write of each instance's last flag, which never rejects. A sign-in waits for it, so its
-  // removal of the flag follows the write.
+  // The writes of each instance's flags, which never reject. A sign-in waits for them, so its
+  // removal of the flag follows each write.
   const flagWrites = new WeakMap<Plugin.Context['config'], Promise<void>>()
   // The number of sign-outs of each instance, so a sign-in removes the flag only when no sign-out
   // started since it read the flag.
@@ -166,7 +166,7 @@ export function redirect(options: redirect.Options = {}) {
   const hintWrites = new WeakMap<Plugin.Context['config'], Promise<void>>()
   // The instances whose last removal of the email failed. They send no stored email until a write.
   const unhinted = new WeakSet<Plugin.Context['config']>()
-  // The removal of the email that each instance's own sign-out started, so its `afterSignOut` sends
+  // The removals of the email that each instance's own sign-outs started, so its `afterSignOut` sends
   // no second removal.
   const removals = new WeakMap<Plugin.Context['config'], Promise<void>>()
   // The read of each instance's asset list, and the Tempo ID URL that it read, so the calls of a page
@@ -468,6 +468,9 @@ export function redirect(options: redirect.Options = {}) {
          *     carried no key authorization. Only the first redemption, within 10 minutes of the
          *     approval, returns the access key. Start the sign-in again.
          *     For a refused code, the error keeps the issuer's `field`, `meta`, and `uri`.
+         *     With the `reason` `organization_app_access_required`,
+         *     `organization_membership_required`, or `sso_required`, Tempo ID refused the user's
+         *     organization, and a new sign-in meets the same refusal.
          *   - With `open`, with `invalid_client`, when the code exchange's client authentication
          *     fails, such as for a rotated `clientSecret`. Check `clientSecret` or
          *     `clientAssertion`.
@@ -1208,7 +1211,12 @@ export function redirect(options: redirect.Options = {}) {
         // A sign-out removes the stored email, so the next sign-in page holds no address. A failed
         // removal never fails the sign-out, and the instance then sends no stored email.
         hintOuts.set(context.config, (hintOuts.get(context.config) ?? 0) + 1)
-        removals.set(context.config, unhint(context))
+        const removal = removals.get(context.config)
+        const removed = unhint(context)
+        removals.set(
+          context.config,
+          Promise.all([removal, removed]).then(() => undefined),
+        )
         // A system browser's Tempo ID session outlives the app's sign-out, also one with
         // `everywhere`, since its logout sends the app's cookies, not the browser's. The flag is set
         // before the sign-out starts, so a sign-in that overlaps the sign-out, or follows a sign-out
@@ -1218,9 +1226,13 @@ export function redirect(options: redirect.Options = {}) {
         const flag = Hex.fromBytes(Bytes.random(16))
         signingOut.set(context.config, flag)
         signOuts.set(context.config, (signOuts.get(context.config) ?? 0) + 1)
+        // The writes of overlapping sign-outs land in the order of the calls, so the store ends with
+        // the last flag.
+        const earlier = flagWrites.get(context.config)
         flagWrites.set(
           context.config,
           (async () => {
+            if (earlier) await earlier
             const store = DefaultStore.get(context.config.store)
             if (!store) return
             await store.setItem(signedOutKey(context.config), flag)

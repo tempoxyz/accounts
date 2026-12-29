@@ -3440,6 +3440,37 @@ describe('redirect', () => {
     )
   })
 
+  test('overlapping signOuts keep the flag of the last one when the store delays the first write', async () => {
+    const memory = Store.memory()
+    const key = 'tempo-id:signed-out:["http://127.0.0.1:9","example-mobile"]'
+    const flags: unknown[] = []
+    const held = Promise.withResolvers<void>()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [redirect({ open: () => Promise.resolve(undefined) })],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.from({
+        ...memory,
+        async setItem(item, value) {
+          if (item === key && flags.push(value) === 1) await held.promise
+          return memory.setItem(item, value)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const signedOut = Promise.all([accounts.signOut(), accounts.signOut()])
+    await expect.poll(() => flags.length).toBeGreaterThan(0)
+    held.resolve()
+    await signedOut
+
+    expect(flags.length).toMatchInlineSnapshot(`2`)
+    expect((await memory.getItem(key)) === flags[1]).toMatchInlineSnapshot(
+      `true`,
+    )
+  })
+
   test('redeems no code of a sign-in that a sign-out overtook while open was pending, and logs out again after one with everywhere only for a code', async () => {
     // Port 9 refuses each connection, so the sign-out completes offline, and a redemption fails.
     const url = 'http://127.0.0.1:9'
