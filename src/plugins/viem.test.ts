@@ -291,6 +291,137 @@ describe('viem', () => {
     `)
   })
 
+  test('fills the first transaction of a second instance without the authorization once another instance on the store registered the access key', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const store = Store.memory()
+    const a = sharedInstance({ log, name: 'a', owner, store })
+    await a.dialog.signIn()
+    const b = sharedInstance({ log, name: 'b', owner, store })
+    // The second instance reads the store before the chain registers the access key.
+    await b.session.get()
+
+    await a.viem.sendTransactionSync(transaction)
+    await b.viem.sendTransactionSync(transaction)
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "a:lock",
+        "a:locked",
+        "a:fill:authorization",
+        "a:send",
+        "a:receipt",
+        "b:fill:none",
+        "b:send",
+        "b:receipt",
+      ]
+    `)
+  })
+
+  test('keeps the authorization of the first transaction after a message without an expiry at the topic of its registration', async () => {
+    const log: string[] = []
+    const store = Store.memory()
+    const topics: string[] = []
+    const accounts = sharedInstance({
+      log,
+      name: 'a',
+      owner: Secp256k1.randomPrivateKey(),
+      store: Store.from({
+        ...store,
+        connect: (key, listener) => {
+          topics.push(key)
+          return store.connect!(key, listener)
+        },
+      }),
+    })
+    await accounts.dialog.signIn()
+    const topic = topics.find((key) => key.startsWith('tempo-id:registered:'))!
+    const received: unknown[] = []
+    const observer = store.connect!(topic, (message) => received.push(message))
+    const post = store.connect!(topic, () => {})
+
+    for (const message of [null, undefined, 'registered', {}]) post(message)
+    // The observer connected last, so the instance received each message once the observer did.
+    await expect.poll(() => received.length).toBe(4)
+    await accounts.viem.sendTransactionSync(transaction)
+
+    expect(typeof observer).toMatchInlineSnapshot(`"function"`)
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "a:lock",
+        "a:locked",
+        "a:fill:authorization",
+        "a:send",
+        "a:receipt",
+      ]
+    `)
+  })
+
+  test('resolves a landed transaction, and marks its registration, on a store whose post of the registration throws', async () => {
+    const log: string[] = []
+    const store = Store.memory()
+    const accounts = sharedInstance({
+      log,
+      name: 'a',
+      owner: Secp256k1.randomPrivateKey(),
+      store: Store.from({
+        ...store,
+        connect: (key, listener) =>
+          key.startsWith('tempo-id:registered:')
+            ? () => {
+                throw new Error('The channel closed.')
+              }
+            : store.connect!(key, listener),
+      }),
+    })
+    await accounts.dialog.signIn()
+
+    const { status } = await accounts.viem.sendTransactionSync(transaction)
+    await accounts.viem.sendTransactionSync(transaction)
+
+    expect({ log, status }).toMatchInlineSnapshot(`
+      {
+        "log": [
+          "a:lock",
+          "a:locked",
+          "a:fill:authorization",
+          "a:send",
+          "a:receipt",
+          "a:fill:none",
+          "a:send",
+          "a:receipt",
+        ],
+        "status": "success",
+      }
+    `)
+  })
+
+  test("attaches a new access key's authorization in a second instance after another instance registered the earlier access key", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const store = Store.memory()
+    const a = sharedInstance({ log, name: 'a', owner, store })
+    const b = sharedInstance({ log, name: 'b', owner, store })
+    await a.dialog.signIn()
+    await b.session.get()
+    await a.viem.sendTransactionSync(transaction)
+    log.length = 0
+
+    // The sign-in replaces the access key, which the chain does not hold yet.
+    await b.dialog.signIn()
+    await b.viem.sendTransactionSync(transaction)
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "b:lock",
+        "b:locked",
+        "b:fill:authorization",
+        "b:send",
+        "b:receipt",
+      ]
+    `)
+  })
+
   test('waits for the lock of a registration that another process holds, and fills only once it ends the lock', async () => {
     const { accounts, hold } = await stalled()
     const release = await hold()
@@ -5754,6 +5885,72 @@ describe('viem', () => {
 })
 
 describe('viem on a Worker', () => {
+  test('opens no per-registration topic without FinalizationRegistry', async () => {
+    const bundle = await Esbuild.build({
+      bundle: true,
+      conditions: ['workerd', 'worker', 'browser'],
+      external: ['cloudflare:workers'],
+      format: 'esm',
+      platform: 'browser',
+      stdin: {
+        contents: `
+          import { Secp256k1 } from 'ox'
+          import * as Accounts from '../Accounts.ts'
+          import * as Store from '../Store.ts'
+          import { dialog } from '../test/dialog.ts'
+          import { viem } from './viem.ts'
+
+          export default {
+            async fetch() {
+              const topics = new Map()
+              const store = Store.from({
+                ...Store.memory(),
+                connect(key, listener) {
+                  const peers = topics.get(key) ?? new Set()
+                  topics.set(key, peers)
+                  peers.add(listener)
+                  return message => {
+                    for (const peer of peers)
+                      if (peer !== listener) queueMicrotask(() => peer(message))
+                  }
+                },
+              })
+              const accounts = Accounts.create({
+                chain: 42431,
+                clientId: 'https://app.example.com',
+                plugins: [dialog({ privateKey: Secp256k1.randomPrivateKey() }), viem()],
+                store,
+              })
+              await accounts.dialog.signIn()
+              const registrations = [...topics.keys()].filter(key => key.startsWith('tempo-id:registered:'))
+              return Response.json([typeof FinalizationRegistry, registrations.length])
+            },
+          }
+        `,
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const worker = new Miniflare(
+      convertV4MiniflareOptions({
+        compatibilityDate: '2025-01-01',
+        compatibilityFlags: ['nodejs_compat'],
+        modules: true,
+        script: bundle.outputFiles[0]!.text,
+      }),
+    )
+    onTestFinished(() => worker.dispose())
+
+    const response = await worker.dispatchFetch('http://localhost/')
+    if (!response.ok) throw new Error(await response.text())
+    expect(await response.json()).toMatchInlineSnapshot(`
+      [
+        "undefined",
+        0,
+      ]
+    `)
+  })
+
   test('recovers a local registration hold after its owner and queued Worker requests end', async () => {
     const bundle = await Esbuild.build({
       bundle: true,
@@ -6463,19 +6660,21 @@ const transaction = {
 } as const
 
 /**
- * Returns an instance of one process on the `Store.file` at `path`, with its own handle on the
- * file, signed in by `owner`. Its transport records each fill, send, and receipt in `log`, and
- * holds the receipt until `landed` resolves. Its store records each lock of a registration's hold.
+ * Returns an instance of one process on `store`, or on the `Store.file` at `path`, with its own
+ * handle on the file, signed in by `owner`. Its transport records each fill, send, and receipt in
+ * `log`, and holds the receipt until `landed` resolves. Its store records each lock of a
+ * registration's hold.
  */
-function sharedInstance(options: {
-  landed?: Promise<void> | undefined
-  log: string[]
-  name: string
-  owner: `0x${string}`
-  path: string
-}) {
-  const { landed, log, name, owner, path } = options
-  const store = File.create(path)
+function sharedInstance(
+  options: {
+    landed?: Promise<void> | undefined
+    log: string[]
+    name: string
+    owner: `0x${string}`
+  } & ({ path: string } | { store: Store.Store }),
+) {
+  const { landed, log, name, owner } = options
+  const store = 'store' in options ? options.store : File.create(options.path)
   return Accounts.create({
     chain: 42431,
     clientId: 'https://app.example.com',
