@@ -4,6 +4,7 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
+import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -1398,6 +1399,129 @@ describe('BackendSessions.create', () => {
     `)
   })
 
+  test("returns the refreshed session to each Worker request that waits for another request's refresh on one Store.memory", async () => {
+    const worker = await refreshing()
+
+    const first = worker.read()
+    await worker.received
+    const waiting = Array.from({ length: 2 }, () => worker.read())
+    await expect.poll(() => worker.attempts()).toBe(3)
+    worker.answer()
+    const reads = await Promise.all([first, ...waiting])
+
+    expect({ reads, sent: worker.sent }).toMatchInlineSnapshot(`
+      {
+        "reads": [
+          {
+            "body": "access-token-2",
+            "status": 200,
+          },
+          {
+            "body": "access-token-2",
+            "status": 200,
+          },
+          {
+            "body": "access-token-2",
+            "status": 200,
+          },
+        ],
+        "sent": [
+          "refresh-token",
+        ],
+      }
+    `)
+  }, 60_000)
+
+  test('answers a Worker request whose wait for a stalled refresh reaches its limit, sends no second refresh, and keeps the session', async () => {
+    const worker = await refreshing({ stalled: true })
+
+    const first = worker.read()
+    await worker.received
+    const waiting = await worker.read()
+    const sent = [...worker.sent]
+    worker.answer()
+    await first
+    const next = await worker.read()
+
+    expect({ next, sent, waiting }).toMatchInlineSnapshot(`
+      {
+        "next": {
+          "body": "access-token-2",
+          "status": 200,
+        },
+        "sent": [],
+        "waiting": {
+          "body": "temporarily_unavailable",
+          "status": 408,
+        },
+      }
+    `)
+  }, 60_000)
+
+  test('takes no expiring lease that lets another instance resend a refresh token after a stalled request', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    const signed: string[] = []
+    const release = Promise.withResolvers<void>()
+    const leases: (number | undefined)[] = []
+    const memory = Store.memory()
+    const store = Store.from({
+      ...memory,
+      lock(key, fn, options) {
+        if (key.startsWith('tempo-id:refresh:')) leases.push(options?.lease)
+        return memory.lock!(key, fn, options)
+      },
+    })
+    const instance = (name: string) =>
+      BackendSessions.create(
+        Accounts.create({
+          async clientAssertion() {
+            signed.push(name)
+            await release.promise
+            return 'assertion'
+          },
+          clientId: 'app',
+          url: issuer.auth.url,
+        }).config,
+        { store },
+      )
+    const [slow, waiting] = [instance('slow'), instance('waiting')]
+    const { id } = await expired(slow)
+
+    const reading = slow.get({ id })
+    await expect.poll(() => signed.length).toBe(1)
+    const second = waiting.get({ id })
+    await expect.poll(() => leases.length).toBe(2)
+    release.resolve()
+    const sessions = await Promise.all([reading, second])
+
+    expect(leases).toMatchInlineSnapshot(`
+      [
+        undefined,
+        undefined,
+      ]
+    `)
+    expect({
+      accessTokens: sessions.map(
+        (session) => session && 'accessToken' in session && session.accessToken,
+      ),
+      sent: issuer.sent,
+      signed,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessTokens": [
+          "access-token-2",
+          "access-token-2",
+        ],
+        "sent": [
+          "refresh-token",
+        ],
+        "signed": [
+          "slow",
+        ],
+      }
+    `)
+  }, 60_000)
+
   test('refreshes a session that replaced another during an unanswered refresh, once its access token expired', async () => {
     const issuer = await rotating({ unanswered: ['503'] })
     const store = Store.memory()
@@ -1647,6 +1771,134 @@ function replica(store: Store.Store) {
     url: 'http://127.0.0.1:9',
   })
   return BackendSessions.create(accounts.config, { shared: true, store })
+}
+
+/**
+ * Runs a Worker that reads one expired session, with an instance for each request on one
+ * `Store.memory`, against a token endpoint that holds its first answer until `answer`. `received`
+ * resolves once the endpoint receives the first refresh. With `stalled`, the client assertion of the
+ * first refresh waits for `answer` instead, which no request deadline ends.
+ */
+async function refreshing(options: { stalled?: boolean | undefined } = {}) {
+  const { stalled = false } = options
+  const answered = Promise.withResolvers<void>()
+  const received = Promise.withResolvers<void>()
+  const sent: string[] = []
+  const server = Http.createServer((request, response) => {
+    void Consumers.text(request).then(async (body) => {
+      if (request.url === '/sign') {
+        received.resolve()
+        await answered.promise
+        response.end('assertion')
+        return
+      }
+      sent.push(String(new URLSearchParams(body).get('refresh_token')))
+      received.resolve()
+      if (sent.length === 1) await answered.promise
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token-2',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-2',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections()
+        server.close(() => resolve())
+      }),
+  )
+  const { port } = server.address() as AddressInfo
+  const output = await Esbuild.build({
+    bundle: true,
+    conditions: ['workerd', 'worker', 'browser'],
+    external: ['cloudflare:workers'],
+    format: 'esm',
+    logLevel: 'silent',
+    platform: 'browser',
+    stdin: {
+      contents: `
+        import * as Accounts from '../Accounts.ts'
+        import * as Store from '../Store.ts'
+        import { backend } from '../plugins/backend.ts'
+        const id = 'a'.repeat(43)
+        let attempts = 0
+        const memory = Store.memory()
+        const store = Store.from({
+          ...memory,
+          lock(key, fn, options) {
+            if (key.startsWith('tempo-id:refresh:')) attempts++
+            return memory.lock(key, fn, options)
+          },
+        })
+        let saved = false
+        export default {
+          async fetch(request) {
+            if (new URL(request.url).pathname === '/attempts') return Response.json(attempts)
+            const accounts = Accounts.create({
+              ${stalled ? `async clientAssertion() { return await (await fetch('http://127.0.0.1:${port}/sign')).text() },` : ''}
+              clientId: 'https://app.example.com',
+              plugins: [backend({ store })],
+              url: 'http://127.0.0.1:${port}',
+            })
+            if (!saved) {
+              saved = true
+              await accounts.backend.save({
+                id,
+                session: {
+                  accessToken: 'access-token',
+                  expiresAt: Date.now(),
+                  refreshToken: 'refresh-token',
+                  user: { email: 'user@example.com', id: 'user_1' },
+                },
+              })
+            }
+            const session = await accounts.backend.get({ id }).catch((error) => {
+              if (error instanceof Accounts.RequestError) return error
+              throw error
+            })
+            if (session instanceof Accounts.RequestError)
+              return new Response(session.code, { status: session.status })
+            return new Response(session?.accessToken ?? 'signed out')
+          },
+        }
+      `,
+      loader: 'ts',
+      resolveDir: import.meta.dirname,
+    },
+    write: false,
+  })
+  const miniflare = new Miniflare(
+    convertV4MiniflareOptions({
+      compatibilityDate: '2026-10-01',
+      compatibilityFlags: ['nodejs_compat'],
+      modules: true,
+      script: output.outputFiles[0]!.text,
+    }),
+  )
+  onTestFinished(() => miniflare.dispose())
+  const url = await miniflare.ready
+
+  return {
+    answer: () => answered.resolve(),
+    async attempts() {
+      return Number(await (await fetch(new URL('/attempts', url))).text())
+    },
+    async read() {
+      const response = await fetch(url)
+      const body = await response.text()
+      // The runtime's error page names the cause on its first line.
+      return { body: body.split('\n')[0], status: response.status }
+    },
+    received: received.promise,
+    sent,
+  }
 }
 
 /**
