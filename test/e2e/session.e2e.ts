@@ -16,6 +16,7 @@ import * as Chain from '../Chain.js'
 import * as Playwright from '../Playwright.js'
 import { expect, test } from '../Playwright.js'
 import * as TempoId from '../TempoId.js'
+import * as Web from '../Web.js'
 
 /** The URL of the dialog page. */
 const url = `${Apps.web.url}${Apps.web.paths.dialog}`
@@ -179,9 +180,14 @@ test.describe('session', () => {
     email,
     page,
   }) => {
+    // Only a saved session that holds an account loads the module at a restore. A sign-in through the
+    // app's own form saves one, and a sign-in through the dialog saves none.
+    const url = Web.url({ clientId: Apps.web.clientIdSign })
     await page.goto(url)
-    const before = await enter(page, { code, email })
-    // Only a saved session that holds an account loads the module at a restore.
+    expect((await Playwright.signIn_custom(page, { code, email })).state).toBe(
+      'fulfilled',
+    )
+    const before = (await Playwright.run(page, { name: 'Session' })).value
     expect(before.account).toMatch(/^0x[0-9a-fA-F]{40}$/)
     // The app imports a part of the module statically, whose file the page preloads. The build gives
     // the import on demand a file of its own.
