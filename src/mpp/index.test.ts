@@ -292,6 +292,104 @@ describe('mpp', () => {
     `)
   })
 
+  test.each([
+    [
+      'charge',
+      'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+    ],
+    [
+      'session',
+      'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+    ],
+    ['charge', 'KeyAlreadyRevoked'],
+    [
+      'session',
+      'keychain precompile error: Account keychain error: KeyAlreadyRevoked()',
+    ],
+  ] as const)(
+    'sends two fills for a %s of a fixed session without a store and skips fallback reads after %s',
+    async (intent, refusal) => {
+      const sent: string[] = []
+      // The node refuses the key authorization of a registered access key first, then the revoked
+      // access key.
+      const transport = custom(
+        {
+          request(request: {
+            method: string
+            params?: readonly { keyAuthorization?: unknown }[]
+          }) {
+            sent.push(request.method)
+            if (request.method === 'eth_getBlockByNumber')
+              return Promise.resolve({ baseFeePerGas: '0x1', number: '0x1' })
+            if (request.method === 'eth_maxPriorityFeePerGas')
+              return Promise.resolve('0x1')
+            return Promise.reject(
+              Object.assign(
+                new Error(
+                  request.params?.[0]?.keyAuthorization
+                    ? 'keychain precompile error: Account keychain error: KeyAlreadyExists(KeyAlreadyExists)'
+                    : refusal,
+                ),
+                { code: -32003 },
+              ),
+            )
+          },
+        },
+        { retryCount: 0 },
+      )
+      const request = {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      } as const
+      const challenge =
+        intent === 'charge'
+          ? Challenge.fromMethod(Methods.charge, {
+              id: 'revoked',
+              realm: 'mpp.test',
+              request,
+            })
+          : Challenge.fromMethod(Methods.session, {
+              id: 'revoked',
+              realm: 'mpp.test',
+              request: {
+                ...request,
+                sessionProtocol: 'v2',
+                suggestedDeposit: '0.05',
+                unitType: 'request',
+              },
+            })
+      const accounts = instance({
+        fetch: () =>
+          Promise.resolve(
+            new Response(null, {
+              headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+              status: 402,
+            }),
+          ),
+        transport,
+      })
+      const payer = accounts.mpp({ session: session({ expiry: 3600 }) })
+
+      const error = await (intent === 'charge' ? payer : payer.session())
+        .fetch('https://mpp.test/paid')
+        .then(
+          () => undefined,
+          (error: Error) => error.name,
+        )
+
+      expect(error).toMatchInlineSnapshot(`"Accounts.AccessKeyRequiredError"`)
+      expect(sent).toMatchInlineSnapshot(`
+        [
+          "eth_fillTransaction",
+          "eth_fillTransaction",
+        ]
+      `)
+    },
+  )
+
   test.each(['fixed', 'instance'] as const)(
     'rejects a proof of the %s session with Accounts.AccessKeyRequiredError once the endpoint refuses it and the chain holds the access key revoked',
     async (kind) => {
