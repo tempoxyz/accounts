@@ -20715,6 +20715,50 @@ describe('Plugin.Context.session.refresh', () => {
   })
 })
 
+describe('Plugin.Context.session.exclusive', () => {
+  test('orders a Web Lock holder with a caller that has only the memory store lock', async () => {
+    const store = Store.memory()
+    const order: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            run: () =>
+              context.session.exclusive(async () => {
+                const next = store.lock!(
+                  'tempo-id:session:["http://127.0.0.1:9","client_test",42431]:store',
+                  () => {
+                    order.push('store')
+                    return Promise.resolve()
+                  },
+                )
+                // A free lock starts its callback in the next microtask.
+                await Promise.resolve()
+                order.push('exclusive')
+                return { next }
+              }),
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const { next } = await accounts.test.run()
+    await next
+
+    expect(order).toMatchInlineSnapshot(`
+      [
+        "exclusive",
+        "store",
+      ]
+    `)
+  })
+})
+
 describe('Plugin.Context.session.reload', () => {
   test('adopts no session that a refusal ended, while its end waits for the lock, and runs no hook', async () => {
     const name =
@@ -20841,6 +20885,7 @@ describe('Plugin.Context.session.reload', () => {
       {
         "calls": [
           "getItem ",
+          "lock :store",
         ],
         "reloaded": undefined,
       }
