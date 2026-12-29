@@ -1508,6 +1508,65 @@ describe('fetch', () => {
     `)
   })
 
+  test('GET /session keeps the cookie of an ended session while a sign-in that replaces it is in progress', async () => {
+    const accounts = instance()
+    const { id } = await accounts.backend.save({ session: session() })
+    const login = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login`),
+    )
+    await accounts.backend.end({ id, revoke: false })
+    const sid = `__Host-tempo-id.sid=${id}`
+    const read = async (cookie: string) => {
+      const response = await accounts.handler.fetch(
+        new Request(`${origin}/accounts/auth/session`, {
+          headers: { cookie },
+        }),
+      )
+      return {
+        body: await response.json(),
+        cookies: response.headers.getSetCookie(),
+      }
+    }
+
+    // The callback of another tab can set the new session's cookie before the read's response
+    // arrives, and a deletion would then delete the new cookie.
+    expect({
+      ended: await read(sid),
+      grant: await read(`${sid}; __Secure-tempo-id-grant=grant`),
+      redirect: await read(`${sid}; ${cookies(login)}`),
+      siwe: await read(`${sid}; __Host-tempo-id.siwe=pending`),
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": {
+          "body": {
+            "session": null,
+          },
+          "cookies": [
+            "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+          ],
+        },
+        "grant": {
+          "body": {
+            "session": null,
+          },
+          "cookies": [],
+        },
+        "redirect": {
+          "body": {
+            "session": null,
+          },
+          "cookies": [],
+        },
+        "siwe": {
+          "body": {
+            "session": null,
+          },
+          "cookies": [],
+        },
+      }
+    `)
+  })
+
   test("GET /session and POST /logout keep the entries of an instance that shares the store, for a cookie that holds the instance's session name", async () => {
     const store = Store.memory()
     const options = {
@@ -1641,6 +1700,32 @@ describe('fetch', () => {
         "status": 503,
       }
     `)
+  })
+
+  test('authenticate propagates a failed client assertion on required and silent pages', async () => {
+    const fault = new Error('The client assertion failed.')
+    const accounts = instance({
+      clientAssertion: () => Promise.reject(fault),
+      store: Store.memory(),
+    })
+    const { id } = await accounts.backend.save({
+      session: Session.from({
+        ...session(),
+        expiresAt: 0,
+        refreshToken: 'refresh-token',
+      }),
+    })
+    const request = new Request(`${origin}/notes`, {
+      headers: { cookie: `__Host-tempo-id.sid=${id}` },
+    })
+
+    for (const mode of ['required', 'silent'] as const) {
+      const result = await accounts.handler
+        .authenticate(request, { mode })
+        .catch((error: unknown) => error)
+
+      expect(result === fault).toMatchInlineSnapshot(`true`)
+    }
   })
 
   test('authenticate answers 503 for a required page, and signed out for a silent one, when the client assertion of a refresh is rate-limited', async () => {
@@ -2146,6 +2231,103 @@ describe('fetch', () => {
           "no-store",
           "access_denied",
           4,
+        ],
+      ]
+    `)
+  })
+
+  test('GET and POST /login, and POST /siwe/challenge, answer 503 temporarily_unavailable, and set no cookie, when the store fails, so a retry starts the sign-in', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    await database.exec(
+      'create table tempo_id_store (key text primary key, value text not null, expires_at bigint);',
+    )
+    const accounts = siweInstance({
+      store: Store.postgres({
+        query: (text, values) => database.query(text, [...values]),
+      }),
+    })
+    const starts = () =>
+      Promise.all(
+        [
+          new Request(`${origin}/accounts/auth/login`),
+          new Request(`${origin}/accounts/auth/login`, {
+            headers: { origin },
+            method: 'POST',
+          }),
+          new Request(`${origin}/accounts/auth/siwe/challenge`, {
+            headers: { origin },
+            method: 'POST',
+          }),
+        ].map((request) =>
+          accounts.handler.fetch(request).then(
+            async (response) => [
+              response.status,
+              response.headers.get('cache-control'),
+              response.status === 503 ? await response.json() : undefined,
+              response.headers.getSetCookie().length,
+            ],
+            (error: Error) => `throws ${error.name}`,
+          ),
+        ),
+      )
+
+    await database.exec(
+      'alter table tempo_id_store rename column value to unavailable',
+    )
+    const failed = await starts()
+    await database.exec(
+      'alter table tempo_id_store rename column unavailable to value',
+    )
+    const retried = await starts()
+
+    expect(failed).toMatchInlineSnapshot(`
+      [
+        [
+          503,
+          "no-store",
+          {
+            "error": "temporarily_unavailable",
+          },
+          0,
+        ],
+        [
+          503,
+          "no-store",
+          {
+            "error": "temporarily_unavailable",
+          },
+          0,
+        ],
+        [
+          503,
+          "no-store",
+          {
+            "error": "temporarily_unavailable",
+          },
+          0,
+        ],
+      ]
+    `)
+    expect(retried).toMatchInlineSnapshot(`
+      [
+        [
+          302,
+          "no-store",
+          undefined,
+          4,
+        ],
+        [
+          200,
+          "no-store",
+          undefined,
+          4,
+        ],
+        [
+          200,
+          "no-store",
+          undefined,
+          1,
         ],
       ]
     `)
@@ -3571,6 +3753,277 @@ describe('authenticate', () => {
     `)
   })
 
+  test('deletes the cookie of an ended session on a silent page, so the next load reads no session', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      ...memory,
+      getItem: (key) => (reads.push(key), memory.getItem(key)),
+    })
+    const accounts = instance({ store })
+    const { id } = await accounts.backend.save({ session: session() })
+    await accounts.backend.end({ id, revoke: false })
+    reads.length = 0
+    const cookie = `__Host-tempo-id.sid=${id}`
+    const load = (cookie: string) =>
+      accounts.handler.authenticate(
+        new Request(page, { headers: { ...navigate, cookie } }),
+        { mode: 'silent' },
+      )
+
+    const first = await load(cookie)
+    const headers = first.type === 'signedOut' ? first.headers : undefined
+    // The browser keeps the cookie, unless the first response deletes it.
+    const jar = cookies(
+      new Response(null, { headers: { 'set-cookie': cookie } }),
+      new Response(null, { headers: headers ?? {} }),
+    )
+    const second = await load(jar)
+
+    expect({
+      cacheControl: headers?.get('cache-control'),
+      first: first.type,
+      reads: reads.filter((key) => key.startsWith('tempo-id:session:')).length,
+      second: second.type,
+      setCookie: headers?.getSetCookie(),
+    }).toMatchInlineSnapshot(`
+      {
+        "cacheControl": "private, no-store",
+        "first": "signedOut",
+        "reads": 1,
+        "second": "signedOut",
+        "setCookie": [
+          "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        ],
+      }
+    `)
+  })
+
+  test('answers a fetch with the cookie of an ended session with 401, and deletes the cookie', async () => {
+    const accounts = instance()
+    const { id } = await accounts.backend.save({ session: session() })
+    await accounts.backend.end({ id, revoke: false })
+
+    const result = await accounts.handler.authenticate(
+      new Request(page, { headers: { cookie: `__Host-tempo-id.sid=${id}` } }),
+    )
+    const response = result.type === 'response' ? result.response : undefined
+
+    expect({
+      setCookie: response?.headers.getSetCookie(),
+      status: response?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "setCookie": [
+          "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        ],
+        "status": 401,
+      }
+    `)
+  })
+
+  test('keeps the cookie of an ended session while a sign-in that replaces it is in progress', async () => {
+    const accounts = instance()
+    const { id } = await accounts.backend.save({ session: session() })
+    const login = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login`),
+    )
+    await accounts.backend.end({ id, revoke: false })
+    const sid = `__Host-tempo-id.sid=${id}`
+    const authenticate = async (
+      cookie: string,
+      options: { silent: boolean },
+    ) => {
+      const { silent } = options
+      const result = await accounts.handler.authenticate(
+        new Request(page, {
+          headers: { ...(silent ? navigate : {}), cookie },
+        }),
+        silent ? { mode: 'silent' } : {},
+      )
+      const headers =
+        result.type === 'response' ? result.response.headers : result.headers
+      return headers?.getSetCookie() ?? []
+    }
+
+    const redirect = `${sid}; ${cookies(login)}`
+    const siwe = `${sid}; __Host-tempo-id.siwe=pending`
+    const grant = `${sid}; __Secure-tempo-id-grant=grant`
+
+    expect({
+      grantFetch: await authenticate(grant, { silent: false }),
+      redirectFetch: await authenticate(redirect, { silent: false }),
+      redirectPage: await authenticate(redirect, { silent: true }),
+      siweFetch: await authenticate(siwe, { silent: false }),
+      siwePage: await authenticate(siwe, { silent: true }),
+    }).toMatchInlineSnapshot(`
+      {
+        "grantFetch": [],
+        "redirectFetch": [],
+        "redirectPage": [],
+        "siweFetch": [],
+        "siwePage": [],
+      }
+    `)
+  })
+
+  test('answers 503 for a required page, and signed out for a silent one, when the store fails, and keeps the session', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    await database.exec(
+      'create table tempo_id_store (key text primary key, value text not null, expires_at bigint);',
+    )
+    const accounts = instance({
+      store: Store.postgres({
+        query: (text, values) => database.query(text, [...values]),
+      }),
+    })
+    const { id } = await accounts.backend.save({ session: session() })
+    const held = `__Host-tempo-id.sid=${id}`
+    const read = (
+      cookie: string,
+      options: Parameters<typeof accounts.handler.authenticate>[1],
+    ) =>
+      accounts.handler
+        .authenticate(
+          new Request(page, { headers: { ...navigate, cookie } }),
+          options,
+        )
+        .then(
+          async (result) =>
+            result.type === 'response'
+              ? [
+                  result.response.status,
+                  await result.response.json(),
+                  result.response.headers.getSetCookie().length,
+                ]
+              : [result.type, result.headers?.getSetCookie().length ?? 0],
+          (error: Error) => `throws ${error.name}`,
+        )
+
+    await database.exec(
+      'alter table tempo_id_store rename column value to unavailable',
+    )
+    const failed = {
+      required: await read(held, {}),
+      requiredWithoutSession: await read('', {}),
+      silent: await read(held, { mode: 'silent' }),
+      silentForOrganization: await read(held, {
+        mode: 'silent',
+        organization: 'org_0123456789abcdefghijklmn',
+      }),
+      silentWithoutSession: await read('tempo-id-signed-in=1', {
+        mode: 'silent',
+      }),
+    }
+    await database.exec(
+      'alter table tempo_id_store rename column unavailable to value',
+    )
+    const restored = await read(held, {})
+
+    expect(failed).toMatchInlineSnapshot(`
+      {
+        "required": [
+          503,
+          {
+            "error": "temporarily_unavailable",
+          },
+          0,
+        ],
+        "requiredWithoutSession": [
+          503,
+          {
+            "error": "temporarily_unavailable",
+          },
+          0,
+        ],
+        "silent": [
+          "signedOut",
+          0,
+        ],
+        "silentForOrganization": [
+          503,
+          {
+            "error": "temporarily_unavailable",
+          },
+          0,
+        ],
+        "silentWithoutSession": [
+          "signedOut",
+          0,
+        ],
+      }
+    `)
+    expect(restored).toMatchInlineSnapshot(`
+      [
+        "session",
+        0,
+      ]
+    `)
+  })
+
+  test('keeps a session whose read is refused, and its cookie', async () => {
+    const accounts = instance()
+    // Another DPoP key binds the access token, so each read throws `invalid_dpop_proof`.
+    const accessToken = [
+      { alg: 'ES256', typ: 'at+jwt' },
+      { cnf: { jkt: 'thumbprint' } },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const load = async (options: { silent: boolean }) => {
+      const { silent } = options
+      const { id } = await accounts.backend.save({
+        session: Session.from({
+          ...session(),
+          accessToken,
+          expiresAt: 0,
+          refreshToken: 'refresh-token',
+        }),
+      })
+      const result = await accounts.handler.authenticate(
+        new Request(page, {
+          headers: {
+            ...(silent ? navigate : {}),
+            cookie: `__Host-tempo-id.sid=${id}`,
+          },
+        }),
+        silent ? { mode: 'silent' } : {},
+      )
+      const headers =
+        result.type === 'response' ? result.response.headers : result.headers
+      return {
+        // A read of an ended session returns `undefined` instead.
+        read: await accounts.backend
+          .get({ id })
+          .catch((error: Accounts.RequestError) => error.reason),
+        setCookie: headers?.getSetCookie() ?? [],
+        type: result.type,
+      }
+    }
+
+    expect({
+      fetch: await load({ silent: false }),
+      page: await load({ silent: true }),
+    }).toMatchInlineSnapshot(`
+      {
+        "fetch": {
+          "read": "invalid_dpop_proof",
+          "setCookie": [],
+          "type": "response",
+        },
+        "page": {
+          "read": "invalid_dpop_proof",
+          "setCookie": [],
+          "type": "signedOut",
+        },
+      }
+    `)
+  })
+
   test('redirects a navigation without a session to Tempo ID, with no access key and no prompt, back to the page', async () => {
     const accounts = instance({ accessKey: { expiry: 3600 } })
 
@@ -3680,6 +4133,98 @@ describe('authenticate', () => {
         "org_0123456789abcdefghijklmn",
         "none",
       ]
+    `)
+  })
+
+  test('signs in again on a page with accessKey for a session without an access key, such as of a silent sign-in', async () => {
+    const accounts = instance()
+    const accessKey = { expiry: '1d' } as const
+    const { id } = await accounts.backend.save({ session: session() })
+    const sid = `__Host-tempo-id.sid=${id}`
+    const authenticate = async (
+      headers: Record<string, string>,
+      options: Parameters<typeof accounts.handler.authenticate>[1],
+    ) => {
+      const result = await accounts.handler.authenticate(
+        new Request(headers.cookie ? `${page}&error=access_denied` : page, {
+          headers: { cookie: sid, ...headers },
+        }),
+        options,
+      )
+      if (result.type !== 'response') return result.type
+      const location = result.response.headers.get('location')
+      if (!location) return `${result.response.status}`
+      const requested = new URL(location).searchParams.has('key_authorization')
+      return `${result.response.status} ${requested ? 'with' : 'without'} an access key`
+    }
+
+    expect({
+      bearer: await authenticate(
+        { authorization: 'Bearer token' },
+        { accessKey },
+      ),
+      fetch: await authenticate({}, { accessKey }),
+      page: await authenticate(navigate, { accessKey }),
+      pageOfRefusal: await authenticate(
+        { ...navigate, cookie: `${sid}; __Host-tempo-id.failed=1` },
+        { accessKey },
+      ),
+      pageWithoutAccessKey: await authenticate(navigate, {}),
+      silentPage: await authenticate(navigate, { accessKey, mode: 'silent' }),
+    }).toMatchInlineSnapshot(`
+      {
+        "bearer": "signedOut",
+        "fetch": "401",
+        "page": "302 with an access key",
+        "pageOfRefusal": "401",
+        "pageWithoutAccessKey": "session",
+        "silentPage": "session",
+      }
+    `)
+    // The session stays until the callback of the new sign-in replaces it.
+    expect((await accounts.backend.get({ id }))?.method).toMatchInlineSnapshot(
+      `"tempo-id"`,
+    )
+  })
+
+  test('keeps a session without an access key on a page whose accessKey function returns none, and signs in again for the organization of the session', async () => {
+    const accounts = instance()
+    const plain = await accounts.backend.save({ session: session() })
+    const scoped = await accounts.backend.save({
+      session: Session.from({
+        ...session(),
+        user: {
+          email: 'user@example.com',
+          id: 'user_1',
+          organization: { id: 'org_aaaaaaaaaaaaaaaaaaaaaaaa', role: 'admin' },
+        },
+      }),
+    })
+    const authenticate = async (
+      id: string,
+      options: Parameters<typeof accounts.handler.authenticate>[1],
+    ) => {
+      const result = await accounts.handler.authenticate(
+        new Request(page, {
+          headers: { ...navigate, cookie: `__Host-tempo-id.sid=${id}` },
+        }),
+        options,
+      )
+      if (result.type !== 'response') return result.type
+      const location = new URL(result.response.headers.get('location') ?? '')
+      return `${result.response.status} for ${location.searchParams.get('organization')}`
+    }
+
+    expect({
+      none: await authenticate(plain.id, { accessKey: () => undefined }),
+      organization: await authenticate(scoped.id, {
+        accessKey: () => ({ expiry: '1d' }),
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "none": "session",
+        "organization": "302 for org_aaaaaaaaaaaaaaaaaaaaaaaa",
+      }
     `)
   })
 

@@ -37,6 +37,7 @@ import * as FrameTrust from '../internal/FrameTrust.js'
 import * as Payment from '../internal/PaymentFields.js'
 import * as Popup from '../internal/Popup.js'
 import * as PopupWindow from '../internal/PopupWindow.js'
+import { assertChallenge, issueChallenge } from '../internal/Request.js'
 import type * as Sheet from '../internal/Sheet.js'
 import type { Permissions } from '../Permissions.js'
 import type * as Session from '../Session.js'
@@ -567,7 +568,8 @@ export declare namespace get {
  * @throws {RequestError} Before any page opens, `invalid_request` with the reason `invalid_field`
  * names the first invalid field. The `amount` must be a decimal above 0 with at most 6 decimal
  * places. The recipient `to` must be an address. The optional `memo` must be a string that encodes
- * 1 to 32 bytes. The call also throws `invalid_request` for a `challenge`
+ * 1 to 32 bytes. A `challenge` without a message throws it too, also from its function, which
+ * then closes the page before any transfer. The call also throws `invalid_request` for a `challenge`
  * that is no Sign-In with Ethereum message for the redirect URI's origin and the payment's chain
  * without resources, and for a return without a transaction hash, an account, or the challenge's
  * signature. `access_denied` when the user rejects the payment. `server_error` with status 0 in a
@@ -605,6 +607,8 @@ export async function pay<const options extends pay.Options>(
   let handed = false
   try {
     const { account, attempt, challenge, note, to, token } = options
+    if (challenge !== undefined && typeof challenge !== 'function')
+      assertChallenge(challenge)
     const amount = Payment.amount(options.amount)
     Payment.to(to)
     // Text goes on the chain as its UTF-8 bytes, and hex as its own bytes.
@@ -623,7 +627,9 @@ export async function pay<const options extends pay.Options>(
     // slower of the two only. Its signal aborts once the call ends.
     const ending = new AbortController()
     const issued =
-      typeof challenge === 'function' ? challenge(ending.signal) : undefined
+      typeof challenge === 'function'
+        ? issueChallenge(challenge, { signal: ending.signal })
+        : undefined
     // A page that fails first leaves the function's rejection unread.
     issued?.catch(() => {})
 
@@ -2338,6 +2344,10 @@ declare namespace approve {
  * stays its only owner. Call it when a sign-in or `Actions.authorize` returns
  * `upgradeAvailable: true`. An account that is configurable already throws `owner_exists`.
  *
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when a request of the upgrade
+ *   receives no response, such as offline. `cause` holds the platform's error. Upgrade the account
+ *   again.
+ *
  * @example
  * ```ts
  * const authorization = await Actions.passkey.signIn(auth)
@@ -2363,6 +2373,11 @@ export async function upgrade(
     ...(accessKey ? { key_authorization: accessKey.keyAuthorization } : {}),
     target: { account, type: 'account' },
   }
+  // A request without a response, such as offline, throws `server_error` with status 0.
+  const offline = Api.answered(auth, {
+    message:
+      'The upgrade received no response. Check the connection, and upgrade the account again.',
+  })
   const first = await Api.json<
     | { account: Api.TempoAccountResponse }
     | {
@@ -2371,7 +2386,7 @@ export async function upgrade(
           options: Types.CredentialRequestOptions<true>
         }
       }
-  >(await Api.post(auth, '/v1/account/upgrade', { json }))
+  >(await Api.post(offline, '/v1/account/upgrade', { json }))
   // An upgrade that the chain holds already returns the account without a step.
   if ('account' in first)
     return ApiAccount.tempoAccount(first.account, { getFn })
@@ -2391,7 +2406,7 @@ export async function upgrade(
       ? await signer.sign({ hash: next.accessKey.digest, raw: true })
       : undefined
   const upgraded = await Api.json<{ account: Api.TempoAccountResponse }>(
-    await Api.post(auth, '/v1/account/upgrade', {
+    await Api.post(offline, '/v1/account/upgrade', {
       json: {
         ...json,
         ...(signature ? { accessKey: { signature } } : {}),

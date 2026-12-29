@@ -12,6 +12,7 @@ import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
 import type { Permissions, WithAccount } from '../Permissions.js'
 import type * as Session from '../Session.js'
+import type { Store } from '../Store.js'
 
 /**
  * The plugin has no `onCode`, so the device grant cannot show its user code. `device.request` and
@@ -75,7 +76,8 @@ export class OnCodeRequiredError extends Error {
 export function device(options: device.Options = {}) {
   const { device: name, onCode } = options
   // The sign-ins in progress of each instance, with whether a completed change overtook each. An
-  // instance without a session serves many users, so its sign-outs overtake none.
+  // instance without a session serves many users, and saves none, so no change of one user's ends
+  // another's sign-in.
   const pending = new WeakMap<Config, Set<Entry>>()
 
   /** Aborts each sign-in of the instance that a completed sign-out overtook. */
@@ -340,10 +342,14 @@ export function device(options: device.Options = {}) {
          *   - `expired_token`: The code expired.
          *   - `invalid_grant`: The code was already collected, is unknown, or belongs to another
          *     client ID. A poll whose approval received no response collected it, and its tokens
-         *     stay live until they expire. Request a new code.
+         *     stay live until they expire. Request a new code. With the `reason`
+         *     `organization_app_access_required`, `organization_membership_required`, or
+         *     `sso_required`, Tempo ID refused the user's organization, and a new code meets the same
+         *     refusal.
          * @throws {Accounts.RequestError} For a poll without a decision, after which the code stays
-         *   valid. A poll without a response, such as offline, has `server_error` and status 0, and
-         *   `cause` holds the platform's error. Poll again.
+         *   valid. A poll without a response, such as offline, or without its response and body for 25
+         *   seconds, has `server_error` and status 0, and `cause` holds the platform's error. Poll
+         *   again.
          * @throws {Accounts.RequestError} With `server_error` and status 200, after the approval, when
          *   the token response holds a key authorization that does not parse, such as of a newer
          *   signature type. The approval redeemed the code, so a later poll fails with
@@ -404,10 +410,13 @@ export function device(options: device.Options = {}) {
          * only signs the user in. Tempo ID creates a Tempo Account for a user without one, unless the
          * app's first account is `none`.
          *
-         * If a poll fails with a network error, a rate limit, or a server error, the wait doubles
-         * until a poll is answered, and the poll continues until the code expires. The code expires
-         * after 10 minutes, including the time in `onCode`. The first poll follows the code response
-         * by the grant's interval, so the time in `onCode` counts toward the interval.
+         * If a poll fails with a network error, a rate limit, or a server error, the wait doubles,
+         * up to 8 intervals, until a poll is answered. The poll continues until the code expires. A
+         * poll without its response and body for 25 seconds fails with a network error.
+         *
+         * The code expires after 10 minutes, or after 5 minutes with an access key or a `challenge`,
+         * including the time in `onCode`. The first poll follows the code response by the grant's
+         * interval, so the time in `onCode` counts toward the interval.
          *
          * If the instance signs out first, the sign-in sends no further poll. A poll in flight
          * finishes, and the sign-out revokes the tokens of an approval that it carries.
@@ -454,7 +463,8 @@ export function device(options: device.Options = {}) {
          *   - `invalid_field`, `rate_limited`, `upstream_unavailable`, `unexpected`: A field is
          *     missing or malformed, or a retry later may succeed.
          * @throws {Accounts.RequestError} With `server_error` and status 0, when the code request
-         *   receives no response, such as offline. `cause` holds the platform's error.
+         *   receives no response, such as offline, or no response and body within 25 seconds. `cause`
+         *   holds the platform's error.
          * @throws {Accounts.RequestError} With `redirect_refused` and status 0, before `onCode`, when
          *   `url` answers the code request with a redirect. Set `url` to the origin of Tempo ID.
          * @throws {Accounts.RequestError} With `server_error` and the HTTP response status, before `onCode`, when the
@@ -470,9 +480,12 @@ export function device(options: device.Options = {}) {
          *   first poll. A poll without a response by then ends at the expiry. If the last
          *   poll failed with a network error, a rate limit, or a server error, `cause` holds that
          *   error. Request a new code.
-         * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while this
-         *   sign-in was pending. A sign-out of the instance throws it once the sign-out completes,
-         *   also while the code request or `onCode` is pending, and no poll follows. A sign-in that
+         * @throws {Accounts.SupersededError} When another `device.signIn` of the instance or a sign-out
+         *   completed while this sign-in was pending. The other sign-in throws it once the store holds
+         *   its session, so one whose save fails ends no other. A sign-out of the instance throws it once the sign-out completes. Both also
+         *   apply while the code request or `onCode` is pending, and no poll follows. The call
+         *   revokes the tokens of an approval that a poll in flight carries, and a revocation
+         *   without an answer stays for the next sign-out. A sign-in that
          *   starts while a sign-out runs requests no code until the sign-out settles. It then throws
          *   for a sign-out with `everywhere`, and continues after one without, unless another
          *   sign-out started here, or another tab signed in or out, while it ran.
@@ -485,6 +498,8 @@ export function device(options: device.Options = {}) {
          *   fails, such as for a database that does not respond. The store also holds the session,
          *   so its save would fail after the user approves the code. A stored chain selection that
          *   throws `Store.InvalidValueError` keeps the configured chain instead.
+         * @throws {Error} Before the code request, with the file system's error, such as `EACCES`, when
+         *   the program cannot write to the folder of the `Store.file` file.
          * @throws {Plugins.device.OnCodeRequiredError} Without the plugin's `onCode`, since the user
          *   then never sees the code.
          *
@@ -505,6 +520,14 @@ export function device(options: device.Options = {}) {
           const change = context.session.change({
             followsSignOut: true,
             loading: loading.catch(() => undefined),
+            // The instance holds one session, so the user completed one sign-in of several. The polls
+            // of the others would otherwise run until their codes expire. A failed save leaves no
+            // session, so the others continue. A sign-in that an `afterSignIn` hook starts follows
+            // this one, and those hooks run later.
+            onSaved() {
+              for (const other of entries)
+                if (other !== entry) other.controller.abort()
+            },
             signIn: true,
           })
           // The sign-in registers before its first await, so a sign-out at any later point ends it.
@@ -569,11 +592,17 @@ export function device(options: device.Options = {}) {
             // that the user approves in vain. Without a sign-out, the wait ends at once.
             const [, signingOut] = await until(
               Promise.all([
-                loading.catch((error: unknown) => {
-                  // A store that parses each entry alone, such as `Store.postgres`, saves the session
-                  // under its own entry, so an invalid selection keeps the configured chain.
-                  if (error instanceof StoreValue.InvalidValueError)
-                    return undefined
+                Promise.all([
+                  loading.catch((error: unknown) => {
+                    // A store that parses each entry alone, such as `Store.postgres`, saves the
+                    // session under its own entry, so an invalid selection keeps the configured
+                    // chain.
+                    if (error instanceof StoreValue.InvalidValueError)
+                      return undefined
+                    throw error
+                  }),
+                  writable(context.config.store, { signal: stop.signal }),
+                ]).catch((error: unknown) => {
                   // The sign-out that aborted the sign-in ended the session already, so the change
                   // runs no cleanup of its own.
                   if (controller.signal.aborted) throw new SupersededError()
@@ -604,7 +633,23 @@ export function device(options: device.Options = {}) {
               if (SignIn.guestSelected(context, error)) return undefined
               return fail(error)
             })
-            if (!result) return await SignIn.guest(context, { change, signal })
+            // Another sign-in completed while the poll that carried this approval was in flight. The
+            // instance keeps that session, so no one uses these tokens. The session revokes them
+            // beside the call, and keeps a token without an answer for the next sign-out. A sign-out
+            // also aborts the sign-in, and the commit below then revokes them.
+            if (controller.signal.aborted && !change.overtaken()) {
+              if (result) context.session.discard(SignIn.toSession(result))
+              throw new SupersededError()
+            }
+            if (!result)
+              return await SignIn.guest(context, {
+                change,
+                signal: stop.signal,
+              }).catch((error: unknown) => {
+                // Another sign-in completed while the guest session loaded.
+                if (controller.signal.aborted) throw new SupersededError()
+                throw error
+              })
             const session = SignIn.toSession(result)
             await change.commit(session)
             return session
@@ -637,6 +682,25 @@ export function device(options: device.Options = {}) {
     },
     id: 'device',
   })
+}
+
+/**
+ * Rejects with the store's error when the program cannot write to the file of a `private` store,
+ * such as in a folder that another user owns. The store's `lock` writes and removes a file beside
+ * it, as each save does. Every sign-in takes one key, so the next one removes the lock file of a
+ * process that ended during the check. A `local` store, such as the `expo` preset's, holds no file.
+ * Any other store resolves at once, since a write to a database costs the sign-in a round trip.
+ */
+async function writable(
+  store: Store | undefined,
+  options: { signal: AbortSignal },
+) {
+  if (!store?.private || store.local) return
+  await store.lock?.(
+    'tempo-id:device:writable',
+    () => Promise.resolve(),
+    options,
+  )
 }
 
 /** A sign-in in progress of the device plugin. */

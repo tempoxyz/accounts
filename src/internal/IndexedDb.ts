@@ -81,6 +81,24 @@ export function create(): create.ReturnType {
     async removeItem(key) {
       await run('readwrite', (objectStore) => objectStore.delete(key))
     },
+    async setExpiring(key, options) {
+      const { expiresAt, prefix } = options
+      await run('readwrite', (objectStore) => {
+        const now = Date.now()
+        const sweep = objectStore.openCursor(
+          IDBKeyRange.bound(prefix, `${prefix}\uffff`),
+        )
+        sweep.onsuccess = () => {
+          const cursor = sweep.result
+          if (!cursor) return
+          // An entry of an earlier version holds no expiry, and its writer can still wait on it.
+          if (typeof cursor.value !== 'number') cursor.update(expiresAt)
+          else if (cursor.value <= now) cursor.delete()
+          cursor.continue()
+        }
+        return objectStore.put(expiresAt, key)
+      })
+    },
     async setItem(key, value) {
       await run('readwrite', (objectStore) => objectStore.put(value, key))
     },
@@ -94,6 +112,19 @@ export declare namespace create {
      * so a write of another tab lands before the read or after the deletion.
      */
     removeIf: (key: string, fn: (value: unknown) => boolean) => Promise<void>
+    /**
+     * Writes `options.expiresAt` at `key`, and deletes each entry under `options.prefix` whose expiry
+     * passed, in one transaction. An entry under the prefix without an expiry takes `expiresAt`.
+     */
+    setExpiring: (
+      key: string,
+      options: {
+        /** When a later write under the prefix deletes the entry, in milliseconds. */
+        expiresAt: number
+        /** The start of the key of each entry that the write sweeps, which starts `key` too. */
+        prefix: string
+      },
+    ) => Promise<void>
   }
 }
 

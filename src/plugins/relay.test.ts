@@ -12,6 +12,7 @@ import { Base64, Bytes, Hash, Secp256k1 } from 'ox'
 import { KeyAuthorization, SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
 import { createClient, custom, http } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
+import { tempo } from 'viem/chains'
 import { Account, Relay } from 'viem/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as AccessToken from '../AccessToken.js'
@@ -231,6 +232,169 @@ describe('relay', () => {
     `)
   })
 
+  test('returns 503 with temporarily_unavailable for the error page of a gateway in front of the Tempo API, so Viem shows the fault in place of a parser error', async () => {
+    const accounts = await forwarding((_, response) =>
+      response
+        .writeHead(502, {
+          'content-type': 'text/html; label=json',
+          'retry-after': '3600',
+        })
+        .end('<html><title>502 Bad Gateway</title></html>'),
+    )
+    const client = createClient({
+      transport: http('https://app.example/api/relay', {
+        fetchFn: (input, init) =>
+          accounts.relay.fetch(new Request(input, init)),
+        retryCount: 0,
+      }),
+    })
+
+    const details = await client
+      .request({ method: 'eth_fillTransaction', params: [{}] } as never)
+      .catch((error: { details?: string }) => error.details)
+    const response = await accounts.relay.fetch(request())
+
+    expect(details).toMatchInlineSnapshot(
+      `"Sponsor unavailable: the API at \`apiUrl\` answered 502 with no JSON. Retry later, or set \`apiUrl\` to the URL that serves the API itself."`,
+    )
+    expect(response.headers.get('retry-after')).toMatchInlineSnapshot(`null`)
+    expect(await summary(response)).toMatchInlineSnapshot(`
+      {
+        "message": "Sponsor unavailable: the API at \`apiUrl\` answered 502 with no JSON. Retry later, or set \`apiUrl\` to the URL that serves the API itself.",
+        "reason": "temporarily_unavailable",
+        "status": 503,
+      }
+    `)
+  })
+
+  test('returns 503 for an endless body without JSON of the Tempo API, and reads no more than 1 MiB of it', async () => {
+    let closed = false
+    const accounts = await forwarding((_, response) => {
+      const chunk = ' '.repeat(64 * 1024)
+      const write = () => {
+        while (!response.destroyed && response.write(chunk));
+      }
+      response.on('close', () => (closed = true)).on('drain', write)
+      response.writeHead(200, { 'content-type': 'text/plain' })
+      write()
+    })
+
+    const response = await accounts.relay.fetch(request())
+
+    expect(response.status).toMatchInlineSnapshot(`503`)
+    await expect.poll(() => closed).toBe(true)
+  })
+
+  test('keeps the status of a 4xx of the Tempo API without JSON, and the wait of a 429', async () => {
+    const statuses = [429, 403]
+    const accounts = await forwarding((_, response) =>
+      response
+        .writeHead(statuses.shift()!, {
+          'content-type': 'text/plain',
+          'retry-after': '30',
+        })
+        .end('Refused'),
+    )
+
+    const limited = await accounts.relay.fetch(request())
+    const refused = await accounts.relay.fetch(request())
+
+    expect(limited.headers.get('retry-after')).toMatchInlineSnapshot(`"30"`)
+    expect(refused.headers.get('retry-after')).toMatchInlineSnapshot(`null`)
+    expect(await summary(limited)).toMatchInlineSnapshot(`
+      {
+        "message": "Too many requests: the API at \`apiUrl\` answered 429 with no JSON. Retry later.",
+        "reason": "rate_limited",
+        "status": 429,
+      }
+    `)
+    expect(await summary(refused)).toMatchInlineSnapshot(`
+      {
+        "message": "Sponsor refused the request: the API at \`apiUrl\` answered 403 with no JSON. Set \`apiUrl\` to the URL that serves the API itself, or allow the request at the gateway in front of it.",
+        "reason": "unexpected",
+        "status": 403,
+      }
+    `)
+  })
+
+  test('returns 503 for an error page of a gateway that names the content type of JSON', async () => {
+    const accounts = await forwarding((_, response) =>
+      response
+        .writeHead(502, { 'content-type': 'application/json' })
+        .end('<html></html>'),
+    )
+
+    const response = await accounts.relay.fetch(request())
+
+    expect((await summary(response)).reason).toMatchInlineSnapshot(
+      `"temporarily_unavailable"`,
+    )
+    expect(response.status).toMatchInlineSnapshot(`503`)
+  })
+
+  test('forwards a JSON response of the Tempo API above 1 MiB without a content type', async () => {
+    const result = `0x${'0'.repeat(1_024 * 1_024)}`
+    const accounts = await forwarding((_, response) =>
+      response
+        .writeHead(200)
+        .end(`\n${JSON.stringify({ id: 1, jsonrpc: '2.0', result })}`),
+    )
+
+    const response = await accounts.relay.fetch(request())
+    const body = (await response.json()) as { result: string }
+
+    expect(response.status).toMatchInlineSnapshot(`200`)
+    expect(body.result === result).toMatchInlineSnapshot(`true`)
+  })
+
+  test.each(['', '<html>'])(
+    'ends the request to a Tempo API that stops sending after %j, once the caller leaves',
+    async (start) => {
+      const sent = Promise.withResolvers<void>()
+      let closed = false
+      const accounts = await forwarding((_, response) => {
+        response.on('close', () => (closed = true))
+        response.writeHead(502, { 'content-type': 'text/html' })
+        response.flushHeaders()
+        if (start) response.write(start)
+        sent.resolve()
+      })
+      const controller = new AbortController()
+
+      const pending = accounts.relay.fetch(
+        new Request(request(), { signal: controller.signal }),
+      )
+      await sent.promise
+      controller.abort()
+
+      expect((await pending).status).toMatchInlineSnapshot(`503`)
+      await expect.poll(() => closed).toBe(true)
+    },
+  )
+
+  test('forwards a JSON response of the Tempo API without a content type, and a 204', async () => {
+    const bodies = ['{"id":1,"jsonrpc":"2.0","result":"0x1"}', undefined]
+    const accounts = await forwarding((_, response) => {
+      const body = bodies.shift()
+      response.writeHead(body ? 200 : 204).end(body)
+    })
+
+    const first = await accounts.relay.fetch(request())
+    const second = await accounts.relay.fetch(request())
+
+    expect(first.headers.get('content-type')).toMatchInlineSnapshot(
+      `"application/json"`,
+    )
+    expect(await first.json()).toMatchInlineSnapshot(`
+      {
+        "id": 1,
+        "jsonrpc": "2.0",
+        "result": "0x1",
+      }
+    `)
+    expect(second.status).toMatchInlineSnapshot(`204`)
+  })
+
   test('passes the instance through when extending the default viem plugin, so a payment above the access key limit is sent with `device`', async () => {
     const root = Account.fromSecp256k1(generatePrivateKey())
     const privateKey = generatePrivateKey()
@@ -353,6 +517,50 @@ describe('relay fee payer', () => {
 
     expect(response.status).toMatchInlineSnapshot(`200`)
     expect(fees.signed.length).toMatchInlineSnapshot(`1`)
+  })
+
+  test('answers a preflight without a chain definition or an access token', async () => {
+    const accounts = sponsor(await issuer(), { chainId: 999999, plugins: [] })
+
+    const response = await accounts.relay.fetch(
+      new Request(url, { method: 'OPTIONS' }),
+    )
+
+    expect(response.status).toMatchInlineSnapshot(`405`)
+    expect(response.headers.get('allow')).toMatchInlineSnapshot(`"POST"`)
+  })
+
+  test('refuses a raw transaction on another supported chain before the fee payer signs', async () => {
+    const keys = await issuer()
+    const fees = feePayer()
+    const accounts = sponsor(keys, { account: fees.account })
+
+    const response = await accounts.relay.fetch(
+      rpc(await keys.sign(), 'eth_signRawTransaction', raw(tempo.id)),
+    )
+
+    expect(await failure(response)).toMatchInlineSnapshot(`
+      {
+        "code": -32602,
+        "message": "Conflicting chain ids.",
+      }
+    `)
+    expect(fees.signed.length).toMatchInlineSnapshot(`0`)
+  })
+
+  test('rejects with the fix for a `chainId` that the `viem` plugin does not define, and signs nothing', async () => {
+    const keys = await issuer()
+    const fees = feePayer()
+    const accounts = sponsor(keys, { account: fees.account, chainId: 999999 })
+
+    const result = await accounts.relay
+      .fetch(rpc(await keys.sign(), 'eth_fillTransaction', prepared()))
+      .then(failure, (error: Error) => error.message)
+
+    expect(result).toMatchInlineSnapshot(
+      `"Invalid chain: 999999 is not a chain of the viem plugin. Return its definition as \`chain\`."`,
+    )
+    expect(fees.signed.length).toMatchInlineSnapshot(`0`)
   })
 
   test('sends a prepared fill to a plugin before `Relay.feePayer`, which then signs nothing', async () => {
@@ -1567,10 +1775,34 @@ function rpc(token: string, method: string, parameter: unknown) {
   })
 }
 
+/** Returns an instance whose relay route forwards each request, unverified, to a Tempo API that `listener` serves. */
+async function forwarding(listener: Http.RequestListener) {
+  const server = Http.createServer(listener)
+  await new Promise<void>((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve()),
+  )
+  onTestFinished(
+    () => new Promise<void>((resolve) => server.close(() => resolve())),
+  )
+  return Accounts.create({
+    chain: 'testnet',
+    clientId: 'https://app.example',
+    plugins: [
+      relay({
+        apiKey: 'test',
+        apiUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        verify: false,
+      }),
+    ],
+    url,
+  })
+}
+
 /** Returns an instance on Tempo testnet whose relay route runs Viem's relay over a node that nothing serves. */
 function sponsor(
   keys: { fetch: typeof globalThis.fetch },
-  options: relay.Options.Viem.Account | relay.Options.Viem.Plugins,
+  options: (relay.Options.Viem.Account | relay.Options.Viem.Plugins) &
+    Pick<relay.Options.Viem, 'chainId'>,
 ) {
   return Accounts.create({
     clientId: 'https://app.example',

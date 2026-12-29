@@ -17,6 +17,8 @@ export async function start() {
     ...options,
     plugins: [email(), passkey(), ...App.plugins()],
   })
+  /** The autofill sign-in that "Start an autofill sign-in" started, which waits for the user. */
+  let autofill: Promise<unknown> | undefined
   /** The passkey sign-in that "Prepare a passkey sign-in" requested, which the next control runs. */
   let prepared: ReturnType<typeof accounts.passkey.prepare> | undefined
   /** The registration options of "Sign in for a passkey registration", which one registration uses. */
@@ -26,6 +28,7 @@ export async function start() {
 
   App.mount(accounts, {
     actions: {
+      'Autofill sign-in': async () => (await autofill) ?? null,
       Authorize: async () =>
         App.describe(await accounts.authorize(App.request())),
       // A click runs the ceremony of the passkey that owns the account, on this page.
@@ -98,6 +101,16 @@ export async function start() {
             email: fields.Email ?? '',
           }),
         ),
+      // A prepared sign-in takes no signal, so only another prompt or the user ends its autofill.
+      'Start an autofill sign-in': () => {
+        autofill = accounts.passkey
+          .prepare({ ...App.request(), mediation: 'conditional' })
+          .signIn()
+          .then(signedIn)
+        // "Autofill sign-in" shows the outcome, so an early rejection is no unhandled one.
+        autofill.catch(() => undefined)
+        return Promise.resolve(null)
+      },
       // Tempo ID upgrades only a passkey's own account, on a chain whose accounts are configurable.
       'Upgrade the account': async () => {
         const account = await accounts.account.upgrade()

@@ -295,6 +295,8 @@ export default app
 
 A backend shows no screen, so a refused charge rejects with its error. If the balance does not cover a charge, the charge rejects with <SourceLink name="BalanceError" path="src/mpp/index.ts">`mpp.BalanceError`</SourceLink>, whose `amount` and `token` name what the Tempo Account lacks.
 
+If the chain holds the access key revoked or expired, or does not hold it, the charge rejects with <SourceLink name="AccessKeyRequiredError" path="src/Accounts.ts">`Accounts.AccessKeyRequiredError`</SourceLink>, whose `cause` is the refusal. The server then signs the user in again. A server whose clock runs behind the chain's can send such a charge before it reads the access key as expired.
+
 A 402 response whose every Tempo charge names another chain than the access key's rejects with <SourceLink name="ChainError" path="src/mpp/index.ts">`mpp.ChainError`</SourceLink> before the access key signs, on a page as on a backend.
 
 ### Prove who pays
@@ -345,7 +347,7 @@ export const accounts = Accounts.create({
 
 The endpoint takes the payment credential in `Payment-Authorization` with mppx's `requiresAuth: true`, so the paid request carries both. An endpoint without it takes the credential in `Authorization`, so its paid request carries no identity.
 
-For a DPoP token, each request carries a new proof of the instance's <SourceLink name="Config.dpop" path="src/Accounts.ts">`dpop`</SourceLink> key. A Bearer token, such as one that the store saved before the app set its <SourceLink name="Config.dpop" path="src/Accounts.ts">`dpop`</SourceLink> key, goes with the Bearer scheme and no proof. If a `DPoP` challenge names `use_dpop_nonce`, the request goes again once with the nonce of the refusal (RFC 9449 §9). Each later DPoP request to that origin signs one proof with the nonce of its last `DPoP-Nonce` header.
+For a DPoP token, each request carries a new proof of the instance's <SourceLink name="Config.dpop" path="src/Accounts.ts">`dpop`</SourceLink> key. A Bearer token, such as one that the store saved before the app set its <SourceLink name="Config.dpop" path="src/Accounts.ts">`dpop`</SourceLink> key, goes with the Bearer scheme and no proof. If a `DPoP` challenge names `use_dpop_nonce`, an unpaid request goes again once with the nonce of the refusal (RFC 9449 §9). This also applies to a session manager. A request with a streamed body goes out once. Each later DPoP request to that origin signs one proof with the nonce of its last `DPoP-Nonce` header.
 
 The ID token carries the user's email address when the sign-in requests the email scope. The payer sends it only until it expires, after 10 hours, unless a refresh returns a new one. A payer of a fixed <SourceLink name="mpp.session" path="src/mpp/index.ts">`session`</SourceLink> sends no identity.
 
@@ -395,6 +397,47 @@ export const accounts = Accounts.create({
   ],
 })
 ```
+
+### Upload a file
+
+Pass a `Blob`, such as the `File` of an input, as the body, since <SourceLink name="mpp.fetch" path="src/mpp/index.ts">`accounts.fetch`</SourceLink> sends it again with the credential.
+
+:::code-group
+
+```tsx [Upload.tsx]
+import { accounts } from './tempo.config.js'
+
+export function Upload() {
+  return (
+    <input
+      onChange={async (event) => {
+        const file = event.target.files?.[0]
+        if (!file) return
+        await accounts.fetch('/api/upload', { body: file, method: 'POST' }) // [!code hl]
+      }}
+      type="file"
+    />
+  )
+}
+```
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { mpp } from 'accounts/mpp'
+import { react } from 'accounts/react'
+
+export const accounts = Accounts.create({
+  // Each sign-in requests an access key that spends up to 1 OUSD for a day.
+  accessKey: () => ({
+    expiry: '1d',
+    limits: [{ limit: '1', token: 'ousd' }],
+  }),
+  chain: 'testnet',
+  plugins: [mpp(), react()],
+})
+```
+
+:::
 
 ### Broadcast each charge
 

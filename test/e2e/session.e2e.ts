@@ -5,7 +5,10 @@
  * returns the session that a page without `react` shows.
  * @module
  */
-import type { BrowserContext, Page } from '@playwright/test'
+import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { type BrowserContext, chromium, type Page } from '@playwright/test'
 import { Hint } from 'accounts/hint'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
@@ -170,6 +173,48 @@ test.describe('session', () => {
     })
   })
 
+  test('reports to the error boundary a module of the saved account that does not load, and restores the session at the next page load', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    const before = await enter(page, { code, email })
+    // Only a saved session that holds an account loads the module at a restore.
+    expect(before.account).toMatch(/^0x[0-9a-fA-F]{40}$/)
+    // The app imports a part of the module statically, whose file the page preloads. The build gives
+    // the import on demand a file of its own.
+    const html = await (await page.request.get(url)).text()
+    const files = (file: URL) =>
+      file.pathname.startsWith('/assets/TempoAccount-') &&
+      !html.includes(file.pathname)
+
+    await test.step('shows the failed import, not the sign-in, while the file does not load', async () => {
+      const aborted: string[] = []
+      await page.route(files, (route) => {
+        aborted.push(new URL(route.request().url()).pathname)
+        return route.abort()
+      })
+      await page.reload()
+
+      await expect.poll(() => aborted.length).toBeGreaterThan(0)
+      await expect(page.locator('#failure')).toContainText('TypeError')
+      await capture('import failed')
+    })
+
+    await test.step('shows the saved session after a reload once the file loads', async () => {
+      await page.unroute(files)
+      await page.reload()
+
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
+      expect((await Playwright.run(page, { name: 'Session' })).value).toEqual(
+        before,
+      )
+      await capture('restored')
+    })
+  })
+
   test('sets the session hint at a sign-in and a restore, and expires it at a sign-out and at a load without a session', async ({
     capture,
     code,
@@ -311,6 +356,89 @@ test.describe('session', () => {
         },
       )
       await capture('user info')
+    })
+  })
+
+  test('rejects a refresh in a browser without a connection at once, and refreshes once the connection returns', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+    const requests = grants(page)
+
+    await test.step('rejects with server_error and status 0, and sends no request', async () => {
+      await context.setOffline(true)
+      await Playwright.start(page, { name: 'Refresh' })
+
+      expect(
+        await Playwright.outcome(page, { name: 'Refresh', timeout: 2_000 }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: {
+          code: 'server_error',
+          name: 'Accounts.RequestError',
+          status: 0,
+        },
+      })
+      expect(requests).toEqual([])
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('offline')
+    })
+
+    await test.step('rotates the tokens with one request after the connection returns', async () => {
+      await context.setOffline(false)
+
+      expect((await Playwright.run(page, { name: 'Refresh' })).state).toBe(
+        'fulfilled',
+      )
+      expect(requests).toEqual(['refresh_token'])
+      await capture('refreshed')
+    })
+  })
+
+  test('retries a refresh in a browser without a connection while an earlier send of the token has no answer', async ({
+    capture,
+    code,
+    context,
+    email,
+    errors,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+
+    await test.step('leaves a refresh without an answer at a reload', async () => {
+      const requests = grants(page)
+      // Tempo ID can have rotated the token of a request whose answer never arrives.
+      await page.route(tokenUrl, () => {})
+      await Playwright.start(page, { name: 'Refresh' })
+      await expect.poll(() => requests).toEqual(['refresh_token'])
+      await page.reload()
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await page.unroute(tokenUrl)
+      await capture('reloaded')
+    })
+
+    await test.step('refreshes once the connection returns between two attempts', async () => {
+      const requests = grants(page)
+      await context.setOffline(true)
+      await Playwright.start(page, { name: 'Refresh' })
+      await expect.poll(() => requests).toEqual(['refresh_token'])
+      await context.setOffline(false)
+
+      expect(
+        (await Playwright.outcome(page, { name: 'Refresh', timeout: 10_000 }))
+          .state,
+      ).toBe('fulfilled')
+      // The browser logs each attempt that failed offline.
+      expect(new Set(errors.splice(0))).toEqual(
+        new Set(['Failed to load resource: net::ERR_INTERNET_DISCONNECTED']),
+      )
+      await capture('recovered')
     })
   })
 
@@ -513,6 +641,45 @@ test.describe('session', () => {
     })
   })
 
+  test('keeps `signedOut` in each tab at a mount during the logout of a sign-out with `everywhere`', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+    const tab = await context.newPage()
+    await tab.goto(url)
+    await expect(tab.locator('#status')).toHaveText('signedIn')
+
+    await test.step('signs both tabs out while the logout has no answer', async () => {
+      // The logout stays without an answer, as on a slow network, so the Tempo ID session holds.
+      await page.route(`${TempoId.url}/v1/auth/logout`, () => undefined)
+      await Playwright.start(page, { name: 'Sign out everywhere' })
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(tab.locator('#status')).toHaveText('signedOut')
+      await capture('signed out')
+    })
+
+    await test.step('keeps `signedOut` at a mount of `useSession` in each tab, with no `pending`', async () => {
+      for (const target of [page, tab])
+        expect(
+          await Playwright.run(target, { name: 'Mount a session reader' }),
+        ).toMatchObject({ state: 'fulfilled', value: null })
+
+      await expect(page.locator('#history')).toHaveText(
+        'pending signedOut signedIn signedOut',
+      )
+      await expect(tab.locator('#history')).toHaveText(
+        'pending signedIn signedOut',
+      )
+      await capture('reader mounted', tab)
+    })
+  })
+
   test('keeps the page signed out at a reload during the logout of a sign-out with `everywhere`', async ({
     capture,
     code,
@@ -562,6 +729,57 @@ test.describe('session', () => {
       )
       expect(requests).toEqual([])
       await capture('user info')
+    })
+  })
+
+  test('sends a relative request to the base URL of the document, and to no other origin', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+    const requests: string[] = []
+    await page.route('**/notes', (route) => {
+      requests.push(route.request().url())
+      return route.fulfill({ status: 204 })
+    })
+    /** Sends the request of a page whose `<base>` names `href`. */
+    const send = async (href: string) => {
+      await page.evaluate((href) => {
+        document.querySelector('base')?.remove()
+        const base = document.createElement('base')
+        base.href = href
+        document.head.append(base)
+      }, href)
+      return await Playwright.run(page, { name: 'Send a relative request' })
+    }
+
+    await test.step('resolves the URL against a base URL of the page’s origin', async () => {
+      expect((await send('/nested/')).state).toBe('fulfilled')
+      expect(requests.splice(0)).toEqual([`${Apps.web.url}/nested/notes`])
+      await capture('own origin')
+    })
+
+    await test.step('resolves the URL against the page for a base URL of another origin', async () => {
+      expect((await send('https://cdn.example.com/assets/')).state).toBe(
+        'fulfilled',
+      )
+      expect(requests.splice(0)).toEqual([new URL('notes', url).href])
+      await capture('another origin')
+    })
+
+    await test.step('resolves the URL against the page beside an element named `baseURI`', async () => {
+      await page.evaluate(() => {
+        const image = document.createElement('img')
+        image.name = 'baseURI'
+        document.body.append(image)
+      })
+
+      expect((await send('/nested/')).state).toBe('fulfilled')
+      expect(requests).toEqual([new URL('notes', url).href])
+      await capture('named element')
     })
   })
 
@@ -1316,4 +1534,255 @@ test.describe('dialog.session', () => {
         await capture('renewed')
       })
     })
+})
+
+test.describe('a browser that blocks the storage of the app', () => {
+  const blocked = test.extend({
+    // Chromium reads the site settings of a profile at its launch, so the test launches its own
+    // browser. The setting is the one that a user saves with "On-device site data" set to "Don't
+    // allow" for the app's origin.
+    context: async ({ channel, headless, launchOptions }, use, info) => {
+      const folder = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'accounts-e2e-blocked-'),
+      )
+      await fs.mkdir(path.join(folder, 'Default'))
+      await fs.writeFile(
+        path.join(folder, 'Default', 'Preferences'),
+        JSON.stringify({
+          profile: {
+            content_settings: {
+              exceptions: {
+                cookies: {
+                  [`${Apps.thirdParty.url},*`]: { setting: 2 },
+                  [`${Apps.web.url},*`]: { setting: 2 },
+                },
+              },
+            },
+          },
+        }),
+      )
+      const context = await chromium.launchPersistentContext(folder, {
+        ...launchOptions,
+        ...(channel ? { channel } : {}),
+        headless,
+        // Playwright records only the contexts that it creates, and the proof needs a video.
+        recordVideo: { dir: info.outputPath('videos') },
+      })
+      // The profile opens a blank page of its own, so the videos start at the test's page.
+      const pages: Page[] = []
+      context.on('page', (page) => pages.push(page))
+      await use(context)
+      await context.close()
+      for (const page of pages) {
+        const file = await page.video()?.path()
+        if (file)
+          await info.attach('video', { contentType: 'video/webm', path: file })
+      }
+      await fs.rm(folder, { force: true, recursive: true })
+    },
+  })
+
+  for (const [variant, app] of [
+    ['a first-party app', Apps.web],
+    ['a third-party app', Apps.thirdParty],
+  ] as const)
+    blocked(
+      `shows the sign-in at load, and holds a session until the page unloads, for ${variant}`,
+      async ({ capture, code, email, page }) => {
+        await page.goto(`${app.url}${app.paths.dialog}`)
+
+        await test.step('shows the signed-out page in place of a failure', async () => {
+          await expect(page.locator('#history')).toHaveText('pending signedOut')
+          expect(
+            await page.evaluate(() => {
+              try {
+                return typeof window.sessionStorage
+              } catch (error) {
+                return (error as Error).name
+              }
+            }),
+          ).toBe('SecurityError')
+          await capture('signed-out')
+        })
+
+        await test.step('signs in, and sends a transfer', async () => {
+          const session = await enter(page, { code, email })
+          expect(session).toMatchObject({ email })
+          await Chain.fund({ address: session.key.account })
+          const sent = await Playwright.send(page, {
+            amount: '1',
+            to: privateKeyToAddress(generatePrivateKey()),
+          })
+          expect(sent.state).toBe('fulfilled')
+          await capture('signed-in')
+        })
+
+        await test.step('shows the sign-in again after a reload', async () => {
+          await page.reload()
+          await expect(page.locator('#status')).toHaveText('signedOut')
+          await capture('reloaded')
+        })
+      },
+    )
+
+  blocked('signs in with a popup', async ({ capture, code, email, page }) => {
+    await page.goto(`${Apps.web.url}${Apps.web.paths.popup}`)
+
+    await test.step('shows the signed-out page', async () => {
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await capture('signed-out')
+    })
+
+    await test.step('signs in on the page of the popup', async () => {
+      const window = await Playwright.popup(page, {
+        open: () => Playwright.start(page, { name: 'Sign in' }),
+      })
+      await Playwright.signIn(window, { code, email })
+
+      const session = await Playwright.outcome(page, { name: 'Sign in' })
+      expect(session).toMatchObject({ state: 'fulfilled', value: { email } })
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('signed-in')
+    })
+  })
+
+  // The callback page is another window, which reads no item of the sign-in here.
+  blocked(
+    'signs in with a popup that returns to an isolated page',
+    async ({ capture, code, email, page }) => {
+      await page.goto(`${Apps.web.url}${Apps.web.paths.isolated}`)
+
+      await test.step('signs in, and closes the popup', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in' }),
+        })
+        const closing = window.waitForEvent('close')
+        await Playwright.signIn(window, { code, email })
+        await closing
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in' }),
+        ).toMatchObject({ state: 'fulfilled', value: { email } })
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await capture('signed-in')
+      })
+    },
+  )
+
+  blocked(
+    'signs in with a second popup on an isolated page that names no policy',
+    async ({ capture, code, email, page }) => {
+      await page.goto(`${Apps.web.url}${Apps.web.paths.severed}`)
+
+      await test.step('receives no response of the first popup, and offers a second', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in' }),
+        })
+        await Playwright.idle(page)
+        const closing = window.waitForEvent('close')
+        await Playwright.signIn(window, { code, email })
+        await closing
+
+        await expect(Playwright.prompt(page)).toContainText(
+          'Continue in a Tempo ID window to finish signing in.',
+        )
+        await capture('offer')
+      })
+
+      await test.step('signs in with the code of the second popup', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.choose(page, { name: 'Continue' }),
+        })
+        await Playwright.approve(window)
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in' }),
+        ).toMatchObject({ state: 'fulfilled', value: { email } })
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await capture('signed-in')
+      })
+    },
+  )
+
+  blocked(
+    'renders a callback URL that no sign-in waits for',
+    async ({ capture, page }) => {
+      await page.goto(
+        `${Apps.web.url}${Apps.web.paths.isolated}?code=code&state=unknown`,
+      )
+
+      await test.step('shows the signed-out page, and stays open', async () => {
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await capture('signed-out')
+      })
+    },
+  )
+
+  // Each page posts the callback on the same channel, and only the opening page answers it.
+  blocked(
+    'renders a callback URL that two pages load at once',
+    async ({ capture, context, page }) => {
+      const pages = [page, await context.newPage()]
+
+      await test.step('shows the signed-out page on both', async () => {
+        await Promise.all(
+          pages.map((page) =>
+            page.goto(
+              `${Apps.web.url}${Apps.web.paths.isolated}?code=code&state=unknown`,
+            ),
+          ),
+        )
+        for (const page of pages)
+          await expect(page.locator('#status')).toHaveText('signedOut')
+        await capture('signed-out')
+      })
+    },
+  )
+
+  blocked(
+    'rejects a redirect before it leaves the page',
+    async ({ capture, page }) => {
+      const redirect = `${Apps.web.url}${Apps.web.paths.redirect}`
+      await page.goto(redirect)
+
+      await test.step('rejects the sign-in, and stays on the page', async () => {
+        expect(await Playwright.run(page, { name: 'Sign in' })).toMatchObject({
+          state: 'rejected',
+          value: { code: 'invalid_request', name: 'Accounts.RequestError' },
+        })
+        expect(page.url()).toBe(redirect)
+        await capture('rejected')
+      })
+    },
+  )
+
+  // A page load would lose the owner key, and the account's funds with it.
+  blocked('creates no local account', async ({ capture, page }) => {
+    await page.goto(url)
+
+    await test.step('rejects the account before it creates an owner key', async () => {
+      expect(
+        await Playwright.run(page, { name: 'Create a local account' }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: { name: 'Plugins.local.StoreRequiredError' },
+      })
+      await capture('rejected')
+    })
+  })
+
+  // A guest account from before the block stays in IndexedDB, which the page cannot reach.
+  blocked('disconnects no guest account', async ({ capture, page }) => {
+    await page.goto(url)
+
+    await test.step('rejects the removal of the key pair', async () => {
+      expect(
+        await Playwright.run(page, { name: 'Disconnect the guest account' }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: { message: expect.stringContaining('denies the page storage') },
+      })
+      await capture('rejected')
+    })
+  })
 })

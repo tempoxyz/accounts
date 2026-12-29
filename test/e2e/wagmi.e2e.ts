@@ -2,7 +2,7 @@
  * Tests the wagmi page of the web test app: a wagmi app whose wallet is Tempo ID. The cases cover
  * the `tempoId` connector, which signs in through the dialog at wagmi's `connect`, the reads of the
  * chain before the deposit page of an unfunded transfer, a transfer with the hook of `wagmi/tempo`, a batch of transfers above the limit, a message that the access key signs, the connection after a reload, the
- * disconnection, a dialog that the user closes, a switch to a second chain of the config, and the
+ * disconnection, also while the dialog of a higher limit shows, a renewal without a response, a dialog that the user closes, a switch to a second chain of the config, and the
  * config of the `wagmi` plugin over the app's own instance, also its stored connection after a reload.
  * @module
  */
@@ -457,6 +457,55 @@ test.describe('wagmi', () => {
       })
     })
 
+    test('closes the dialog of a transfer above the limit at a disconnection, and rejects the transfer with no approval', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      await connect(page, { capture, code, email })
+
+      await test.step('opens the dialog of a higher limit for a transfer above the limit', async () => {
+        await Playwright.submit(page, {
+          amount: '150',
+          to: privateKeyToAddress(generatePrivateKey()),
+        })
+        await Playwright.dialog(page)
+        await capture('dialog')
+      })
+
+      await test.step('disconnects, which closes the dialog and rejects the transfer', async () => {
+        const requests: string[] = []
+        page.on('request', (request) => {
+          const url = new URL(request.url())
+          if (
+            url.origin === new URL(TempoId.url).origin &&
+            request.method() === 'POST'
+          )
+            requests.push(`POST ${url.pathname}`)
+        })
+        // The open dialog makes the page inert, so the page's own script clicks the control.
+        await page
+          .getByRole('button', { exact: true, name: 'Disconnect' })
+          .evaluate((button: HTMLButtonElement) => button.click())
+
+        expect(
+          await Playwright.outcome(page, { name: 'Send OUSD' }),
+        ).toMatchObject({
+          state: 'rejected',
+          value: { name: 'Accounts.SignedOutError' },
+        })
+        await Playwright.uncovered(page)
+        await expect(status(page)).toHaveText('disconnected')
+        expect(await Playwright.run(page, { name: 'Session' })).toEqual({
+          state: 'fulfilled',
+          value: null,
+        })
+        expect(requests).toEqual(['POST /oauth2/revoke'])
+        await capture('disconnected')
+      })
+    })
+
     test('ends a stored session whose access key expired at a return to the page, since only the passkey renews it', async ({
       capture,
       code,
@@ -503,6 +552,48 @@ test.describe('wagmi', () => {
         expect(requests).toContain('POST /v1/authorize')
         // Tempo ID refuses the renewal with `webauthn_required`, which the browser logs.
         expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
+        await capture('disconnected')
+      })
+    })
+
+    test('disconnects at a return after the expiry of the access key when the renewal receives no response', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
+      await connect(page, { capture, code, email, expiry: '15s', fund: false })
+      const before = (await Playwright.run(page, { name: 'Session' })).value
+      const url = page.url()
+
+      await test.step('leaves the page, and waits for the expiry of the access key', async () => {
+        await page.goto('about:blank')
+        await expect
+          .poll(() => Date.now() / 1000 > before.key.expiry, {
+            timeout: 30_000,
+          })
+          .toBe(true)
+        await capture('expired')
+      })
+
+      await test.step('reconnects while the renewal waits', async () => {
+        // Tempo ID accepts the renewal, and never answers it, as over a stalled connection.
+        await page.route(`${TempoId.url}/v1/authorize`, () => {})
+        await page.clock.install()
+        const renewal = page.waitForRequest(`${TempoId.url}/v1/authorize`)
+        await page.goto(url)
+        await renewal
+
+        await expect(status(page)).toHaveText('reconnecting')
+        await capture('reconnecting')
+      })
+
+      await test.step('disconnects once the renewal times out, with no dialog', async () => {
+        await page.clock.runFor(25_000)
+
+        await expect(status(page)).toHaveText('disconnected')
+        await Playwright.uncovered(page)
         await capture('disconnected')
       })
     })

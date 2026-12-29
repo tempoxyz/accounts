@@ -8,7 +8,7 @@ import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Base64, Bytes, Hash, WebCryptoP256 } from 'ox'
-import { KeyAuthorization } from 'ox/tempo'
+import { KeyAuthorization, SignatureEnvelope } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, onTestFinished, test, vi } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
@@ -641,6 +641,123 @@ describe('getSession', () => {
     `)
   })
 
+  test('ends the restore of an expired access key that only a passkey signed with no authorization request, also through `authorize` with `skip` as in React, and requests the renewal of one that another owner signed for its lifetime', async () => {
+    const saved = await expired({ accessToken: 'a', expiresIn: -1000 })
+    const accessKey = saved.accessKey as AccessKey.AccessKey
+    /**
+     * Restores a session whose expired access key holds `signature`, with `restores`. Returns the
+     * lifetime that each authorization requested, in minutes.
+     */
+    async function restore(options: {
+      restores?:
+        | ((
+            accounts: Pick<Accounts.Accounts<[]>, 'authorize' | 'session'>,
+          ) => Promise<unknown>)
+        | undefined
+      signature: AccessKey.AccessKey['keyAuthorization']['signature']
+    }) {
+      const {
+        restores = (accounts) => accounts.session.get({ reauthorize: true }),
+        signature,
+      } = options
+      const lifetimes: number[] = []
+      const store = Store.memory()
+      await store.setItem(
+        'tempo-id:session:["https://id.invalid","tempo-example-web",42431]',
+        {
+          state: {
+            session: Session.from({
+              ...saved,
+              accessKey: {
+                ...accessKey,
+                keyAuthorization: { ...accessKey.keyAuthorization, signature },
+                lifetime: 3600,
+              },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        fetch: (input, init) => {
+          const { pathname } = new URL(String(input))
+          if (pathname === '/v1/authorize') {
+            const body = JSON.parse(String(init?.body)) as {
+              key_authorization: { expiry: number }
+            }
+            lifetimes.push(
+              // The clock can tick between the request and this read.
+              Math.round(
+                (body.key_authorization.expiry - Date.now() / 1000) / 60,
+              ),
+            )
+          }
+          return Promise.resolve(
+            Response.json(
+              {
+                error: 'interaction_required',
+                error_description: 'Sign in again.',
+                reason: 'webauthn_required',
+              },
+              { status: 403 },
+            ),
+          )
+        },
+        redirectUri: 'https://app.example/',
+        store,
+        url: 'https://id.invalid',
+      })
+      const result = await restores(accounts).catch(
+        (error: Accounts.RequestError) => error.reason,
+      )
+      const { status } = accounts.session.status.get()
+      return { lifetimes, result, status }
+    }
+
+    const signature = SignatureEnvelope.toRpc({
+      metadata: {
+        // The relying party's hash, the flags, and the counter.
+        authenticatorData: `0x${'00'.repeat(32)}0500000000`,
+        clientDataJSON: '{"type":"webauthn.get"}',
+      },
+      publicKey: { prefix: 4, x: 1n, y: 1n },
+      signature: { r: 1n, s: 1n },
+      type: 'webAuthn',
+    })
+    expect({
+      another: await restore({
+        signature: accessKey.keyAuthorization.signature,
+      }),
+      passkey: await restore({ signature }),
+      react: await restore({
+        restores: (accounts) => accounts.authorize({ passkey: 'skip' }),
+        signature,
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "another": {
+          "lifetimes": [
+            60,
+          ],
+          "result": undefined,
+          "status": "signedOut",
+        },
+        "passkey": {
+          "lifetimes": [],
+          "result": undefined,
+          "status": "signedOut",
+        },
+        "react": {
+          "lifetimes": [],
+          "result": "webauthn_required",
+          "status": "signedOut",
+        },
+      }
+    `)
+  })
+
   test('sends its own authorization for an overlapping call with `reauthorize` parameters', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({
@@ -665,6 +782,112 @@ describe('getSession', () => {
       [
         "GET /v1/auth/session",
         "GET /v1/auth/session",
+      ]
+    `)
+  })
+
+  test('waits for renewal in a fetch that starts at `reauthorizing` unless the callback awaits the fetch first', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url ?? '/', 'http://127.0.0.1')
+      if (pathname === '/me' || pathname === '/v1/authorize')
+        requests.push(
+          `${request.method} ${pathname} ${request.headers.authorization}`,
+        )
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify(
+          pathname === '/v1/authorize'
+            ? {
+                tokens: {
+                  access_token: 'access-new',
+                  expires_in: 3600,
+                  id_token: `e30.${Base64.fromString(
+                    JSON.stringify({
+                      aud: 'tempo-example-web',
+                      email: 'user@example.com',
+                      exp: Math.floor(Date.now() / 1000) + 600,
+                      iss: url,
+                      sub: 'user_1',
+                    }),
+                    { pad: false, url: true },
+                  )}.sig`,
+                  refresh_token: 'refresh-new',
+                },
+                type: 'tokens',
+              }
+            : {},
+        ),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.closeAllConnections()
+      return new Promise<void>((resolve) => server.close(() => resolve()))
+    })
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+
+    /** Fetches at `reauthorizing`, as a component that renders the expired session does. */
+    async function restore(reauthorize: 'awaitFetch' | 'function' | true) {
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify([url, 'tempo-example-web', 42431])}`,
+        {
+          state: {
+            session: await expired({ accessToken: 'old', expiresIn: 60_000 }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        redirectUri: 'https://app.example/',
+        store,
+        url,
+      })
+      const fetched = new Promise<number | string>((resolve) => {
+        accounts.session.status.subscribe((status) => {
+          if (status.status !== 'reauthorizing') return
+          accounts.session.fetch({ url: `${url}/me` }).then(
+            (response) => resolve(response.status),
+            (error: Error) => resolve(error.name),
+          )
+        })
+      })
+      await accounts.session.get({
+        reauthorize:
+          reauthorize === true
+            ? true
+            : async () => {
+                // The callback can depend on the same read that began before it ran.
+                if (reauthorize === 'awaitFetch') await fetched
+                const { upgradeAvailable: _, ...session } =
+                  (await accounts.authorize({ passkey: 'skip' }))!
+                return session
+              },
+      })
+      return await fetched
+    }
+
+    expect({
+      awaitFetch: await restore('awaitFetch'),
+      function: await restore('function'),
+      true: await restore(true),
+    }).toMatchInlineSnapshot(`
+      {
+        "awaitFetch": "Accounts.SignedOutError",
+        "function": 200,
+        "true": 200,
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /v1/authorize undefined",
+        "POST /v1/authorize undefined",
+        "GET /me Bearer access-new",
+        "POST /v1/authorize undefined",
+        "GET /me Bearer access-new",
       ]
     `)
   })
@@ -800,6 +1023,90 @@ describe('getSession', () => {
       ]
     `)
   })
+  test('reads the store no more in a reload with `since` after the first load since, and again in one with a later `since`', async () => {
+    const memory = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    await memory.setItem(name, {
+      state: {
+        session: await expired({
+          accessToken: 'a',
+          expiresIn: 60_000,
+          valid: true,
+        }),
+      },
+      version: 0,
+    })
+    let reads = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [lock()],
+      store: Store.from({
+        getItem(key) {
+          if (key === name) reads += 1
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const since = performance.now()
+    await accounts.session_.load()
+    await accounts.session_.reload({ since })
+    const covered = reads
+    await accounts.session_.reload({ since: performance.now() })
+
+    expect(covered).toMatchInlineSnapshot(`1`)
+    expect(reads).toMatchInlineSnapshot(`2`)
+  })
+
+  test('reads the store in a reload with `since` after only a revocation read it since, and takes in the sign-in of another context', async () => {
+    const memory = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    await memory.setItem(name, {
+      state: { session: await expired({ accessToken: 'a', expiresIn: -1000 }) },
+      version: 0,
+    })
+    let since: number | undefined
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [lock()],
+      store: Store.from({
+        getItem(key) {
+          // The revocation of the emptied session only compares the stored session.
+          if (key === name && new Error().stack?.includes('revokeExpired'))
+            since = performance.now()
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    await settled(accounts)
+    await memory.setItem(name, {
+      state: {
+        session: await expired({
+          accessToken: 'b',
+          expiresIn: 60_000,
+          valid: true,
+        }),
+      },
+      version: 0,
+    })
+
+    const session = await accounts.session_.reload({ since })
+
+    expect(since === undefined).toMatchInlineSnapshot(`false`)
+    expect(session?.accessToken).toMatchInlineSnapshot(`"b"`)
+  })
+
   test("renews another context's later expired session in an authorization that starts after an earlier one read the store", async () => {
     const memory = Store.memory()
     const name =
