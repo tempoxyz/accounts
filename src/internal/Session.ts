@@ -1630,11 +1630,17 @@ export function create(options: create.Options): create.ReturnType {
    * context revoked it or rotated it. It saves no session, so another tab's sign-out applies at
    * once beside it. It ends no Tempo ID session. A revocation without an answer enters the
    * unanswered entry, or the instance's retained tokens when the store refuses the entry, so the
-   * next sign-out sends it again.
+   * next sign-out sends it again. With `options.recorded`, the entry holds the token already, and
+   * every other outcome removes it.
    */
   async function revokeExpired(
     session: Session.Any,
-    options: { unsaved?: boolean | undefined } = {},
+    options: {
+      /** Whether the unanswered entry took the token before the call. Defaults to `false`. */
+      recorded?: boolean | undefined
+      /** Whether no store ever held the session. Defaults to `false`. */
+      unsaved?: boolean | undefined
+    } = {},
   ) {
     const { refreshToken } = session
     if (!refreshToken) return
@@ -1645,19 +1651,25 @@ export function create(options: create.Options): create.ReturnType {
         // tokens on the user's other devices, so a later `load` ends the successor instead. No
         // store ever held an unsaved session, so no refresh rotated its token.
         const [stored, digests] = await Promise.all([read(), revoked.read()])
-        if (
+        const replaced =
           !options.unsaved &&
-          stored?.refreshToken &&
+          !!stored?.refreshToken &&
           stored.refreshToken !== refreshToken
-        )
+        if (replaced || revoked.has(digests, session)) {
+          if (options.recorded) await dropUnanswered(refreshToken)
           return
-        if (revoked.has(digests, session)) return
+        }
         // The store no longer holds the session, so only the unanswered entry keeps a token whose
         // revocation received no answer, such as on a device that is offline. The next sign-out
         // sends it again.
         const failed = await signOut(session, {
           logout: false,
-          onRevoked: () => revoked.write(digests, [refreshToken]),
+          onRevoked: async () => {
+            await Promise.all([
+              revoked.write(digests, [refreshToken]),
+              options.recorded ? dropUnanswered(refreshToken) : undefined,
+            ])
+          },
         }).then(
           () => false,
           () => true,
@@ -2617,19 +2629,37 @@ export function create(options: create.Options): create.ReturnType {
     }
     // The read and the empty write run under the lock, so a refresh in another tab never saves a
     // successor between them, which the write would erase.
-    const empty = async () => {
-      // Another tab can hold a newer session than this instance's expired copy, which stays.
-      const latest = await reload()
+    const empty = async (hold?: Hold) => {
+      // Another tab can hold a newer session than this instance's expired copy, which stays. Outside
+      // a page, the revocation's entry reads beside the session.
+      const page = !!Api.page()
+      const [latest, entry] = await Promise.all([
+        reload(),
+        !page && session.refreshToken ? unanswered.read() : undefined,
+      ])
       if (!latest || !Session.expired(latest)) {
         actor.send(loadedEvent())
         return { latest }
       }
+      // Outside a page, a process can exit once the load returns no session, such as a CLI that
+      // prints that the user is signed out, before the revocation starts. The entry thus takes the
+      // token beside the empty write, so the next sign-out sends it.
+      const { refreshToken } = latest
+      const ahead = machines.ahead({
+        entry,
+        erased: true,
+        page,
+        pending: entry?.filter((token) => token !== refreshToken) ?? [],
+        serialized: hold?.store === true || store?.local === true,
+        token: refreshToken,
+      })
+      const recorded = ahead && unanswered.write(ahead)
       // The next authorization renews the expired session, and the status shows it while one runs.
       set(undefined, { renewing: latest })
       // The read covers the authorizations in progress, so their later loads read the store no more.
       actor.send({ type: 'lapsed.checked' })
-      await writes?.flush()
-      return { expired: latest }
+      const [held] = await Promise.all([recorded, writes?.flush()])
+      return { expired: latest, recorded: held !== undefined }
     }
     const run = options.locked ? empty() : exclusive(empty)
     if (!options.locked) emptying = { run, session }
@@ -2639,7 +2669,7 @@ export function create(options: create.Options): create.ReturnType {
     if (!result.expired) return result.latest
     // The store no longer holds the refresh token, so no sign-out revokes it. The revocation runs
     // beside a renewal, so the renewal waits for no round trip, and it rejects nothing.
-    void revokeExpired(result.expired)
+    void revokeExpired(result.expired, { recorded: result.recorded })
     return undefined
   }
 
@@ -6653,7 +6683,8 @@ export namespace machines {
 
   /**
    * Returns the tokens that the unanswered entry holds while a sign-out's revocations run, or
-   * `undefined` for a sign-out that leaves the entry as it is until their answers.
+   * `undefined` for a sign-out that leaves the entry as it is until their answers. The load that
+   * empties an expired session decides the same way for the revocation that follows it.
    *
    * | The sign-out                                                        | Entry                 |
    * | ------------------------------------------------------------------- | --------------------- |
