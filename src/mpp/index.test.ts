@@ -3753,6 +3753,7 @@ describe('mpp', () => {
 
     expect({
       amounts: endpoint.amounts,
+      distinctNonces: endpoint.nonces.size,
       status: response.status,
     }).toMatchInlineSnapshot(`
       {
@@ -3760,6 +3761,7 @@ describe('mpp', () => {
           "10000000000",
           "20000000000",
         ],
+        "distinctNonces": 2,
         "status": 200,
       }
     `)
@@ -8929,6 +8931,7 @@ function repriced(options: {
   paid?: (() => void) | undefined
 }) {
   const amounts: string[] = []
+  const nonces = new Set<bigint>()
   const challenge = (amount: string) =>
     Challenge.fromMethod(Methods.charge, {
       id: 'same',
@@ -8945,7 +8948,13 @@ function repriced(options: {
   const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const header = new Request(input, init).headers.get('authorization')
     if (header) {
-      const credential = Credential.deserialize(header)
+      const credential = Credential.deserialize<{
+        signature: TxEnvelopeTempo.Serialized
+      }>(header)
+      const transaction = TxEnvelopeTempo.deserialize(
+        credential.payload.signature,
+      )
+      nonces.add(transaction.nonce ?? 0n)
       amounts.push(String(credential.challenge.request.amount))
       options.paid?.()
     }
@@ -8956,7 +8965,7 @@ function repriced(options: {
       status: 402,
     })
   }) as typeof globalThis.fetch
-  return { amounts, fetch }
+  return { amounts, fetch, nonces }
 }
 
 /** Returns a plugin whose `commit` commits a session, as the `viem` plugin's limit renewal does. */
