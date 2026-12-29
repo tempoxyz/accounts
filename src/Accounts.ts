@@ -2673,6 +2673,7 @@ export function create<
       signOutVersion: signOuts.version,
       status: session.status,
       stored: session.stored,
+      successor: session.successor,
       unmark: session.unmark,
       unread: session.unread,
     },

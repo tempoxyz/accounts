@@ -34,6 +34,7 @@ import { KeyAuthorization } from 'ox/tempo'
 import * as Accounts from './Accounts.js'
 import * as ClientAssertion from './internal/ClientAssertion.js'
 import * as DefaultAccounts from './internal/DefaultAccounts.js'
+import * as DeviceStore from './internal/DeviceStore.js'
 import * as Dpop from './internal/Dpop.js'
 import * as Refresh from './internal/Refresh.js'
 import * as SignIn from './internal/SignIn.js'
@@ -14737,6 +14738,230 @@ describe('session.refresh', () => {
       }
     `)
   }, 30_000)
+
+  test('refreshes with the refresh token of the recorded rotation when the app stopped before the save of its session', async () => {
+    // Each refresh token rotates once. A rotated one is refused, as after its reuse interval.
+    const requests: string[] = []
+    let live = 0
+    const server = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const body = new URLSearchParams(Buffer.concat(chunks).toString())
+        const token = body.get('refresh_token') ?? body.get('token')
+        requests.push(`${request.url} ${token}`)
+        const granted = token === `refresh-token-${live}`
+        if (granted) live += 1
+        response.writeHead(granted ? 200 : 400, {
+          'content-type': 'application/json',
+        })
+        response.end(
+          JSON.stringify(
+            granted
+              ? {
+                  access_token: `access-token-${live}`,
+                  expires_in: 3600,
+                  refresh_token: `refresh-token-${live}`,
+                  token_type: 'Bearer',
+                }
+              : { error: 'invalid_grant' },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    // The secure store of the device, which outlives each launch of the app.
+    const values = new Map<string, string>()
+    /** Returns an instance of a new launch. With `stops`, no write of a refreshed session lands. */
+    const launch = (options: { stops?: boolean } = {}) =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        store: DeviceStore.create({
+          deleteItemAsync(key) {
+            values.delete(key)
+            return Promise.resolve()
+          },
+          getItemAsync: (key) => Promise.resolve(values.get(key) ?? null),
+          setItemAsync(key, value) {
+            if (!options.stops || !value.includes('"access-token-1"'))
+              values.set(key, value)
+            return Promise.resolve()
+          },
+        }),
+        url,
+      })
+    const stopped = launch({ stops: true })
+    await stopped.config.store!.setItem(
+      `tempo-id:session:["${url}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token-0',
+            expiresAt: Date.now() - 1_000,
+            refreshToken: 'refresh-token-0',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+
+    await stopped.session.refresh()
+    const accounts = launch()
+    const restored = await accounts.session.get()
+    const refreshed = await accounts.session
+      .refresh()
+      .finally(() => server.close())
+      .catch((error: unknown) => error)
+    const relaunched = await launch().session.get()
+
+    expect({
+      refreshed:
+        refreshed instanceof Error
+          ? refreshed.message
+          : (refreshed as Session.Session | undefined)?.accessToken,
+      relaunched: relaunched?.refreshToken,
+      requests,
+      restored: restored?.accessToken,
+      status: accounts.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "refreshed": "access-token-2",
+        "relaunched": "refresh-token-2",
+        "requests": [
+          "/oauth2/token refresh-token-0",
+          "/oauth2/token refresh-token-1",
+        ],
+        "restored": "access-token-0",
+        "status": "signedIn",
+      }
+    `)
+  })
+
+  test("sends the saved refresh token, and no recorded successor, when the store's lock rejects", async () => {
+    // The program runs without Web Locks, as in React Native, so only the store's lock serializes the
+    // refreshes. A lock that rejects can belong to a refresh that still saves the successor's session.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "import { Bytes, Hash } from 'ox'",
+          'const relaunch = async (lock) => {',
+          '  const tokens = []',
+          '  const memory = Store.memory()',
+          '  const store = Store.from({ ...memory, ...(lock ? { lock } : {}) })',
+          '  const accounts = Accounts.create({',
+          '    chain: 1337,',
+          "    clientId: 'https://app.example.com',",
+          '    async fetch(_, init) {',
+          "      tokens.push(new URLSearchParams(String(init?.body)).get('refresh_token'))",
+          "      return Response.json({ access_token: 'access-token-2', expires_in: 3600, refresh_token: 'refresh-token-2', token_type: 'Bearer' })",
+          '    },',
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  const name = \'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\'',
+          "  const from = Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' })",
+          "  await store.setItem(name + ':rotated', [{ at: Date.now(), from, to: 'refresh-token-1' }])",
+          '  await store.setItem(name, {',
+          "    state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() - 1000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '    version: 0,',
+          '  })',
+          '  await accounts.session.refresh()',
+          '  return tokens',
+          '}',
+          'const held = await relaunch()',
+          "const rejected = await relaunch(() => Promise.reject(new Error('The lock is busy.')))",
+          'console.log(JSON.stringify({ held, rejected }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module', '--no-experimental-global-navigator'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text },
+    )
+
+    expect(result.stderr).toMatchInlineSnapshot(`""`)
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "held": [
+          "refresh-token-1",
+        ],
+        "rejected": [
+          "refresh-token",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('sends no recorded successor that a failed sign-out queued for its revocation', async () => {
+    const requests: string[] = []
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch(input, init) {
+        const token = new URLSearchParams(String(init?.body)).get(
+          'refresh_token',
+        )
+        requests.push(`${new URL(String(input)).pathname} ${token}`)
+        return Promise.resolve(
+          Response.json({ error: 'invalid_grant' }, { status: 400 }),
+        )
+      },
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    // The sign-out could neither empty the stored session nor revoke its successor.
+    await Promise.all([
+      store.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() - 1_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      }),
+      store.setItem(`${name}:rotated`, [
+        {
+          at: Date.now() - 1_000,
+          from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }),
+          to: 'refresh-token-1',
+        },
+      ]),
+      store.setItem(`${name}:unanswered`, ['refresh-token-1']),
+    ])
+
+    await accounts.session.refresh().catch(() => undefined)
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "/oauth2/token refresh-token",
+      ]
+    `)
+    expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+      `"signedOut"`,
+    )
+  })
 
   test("keeps the session of an instance whose resend of a refused refresh token the replay window of another instance's unanswered sends blocks", async () => {
     // Tempo ID answers none of the first instance's four sends, as during an outage. It refuses the

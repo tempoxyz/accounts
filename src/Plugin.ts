@@ -407,6 +407,17 @@ export type Context = {
      */
     stored: () => Promise<Session.Any | undefined>
     /**
+     * Returns the last refresh token that `entries` record for the lineage of `refreshToken`.
+     * Resolves `refreshToken` itself without a completed rotation. So it does when the store queues
+     * the last one for the next sign-out, or fails to show its queue. Never rejects.
+     */
+    successor: (options: {
+      /** The store's refresh token rotations, or `undefined` after a failed read. */
+      entries: readonly Rotation[] | undefined
+      /** The refresh token of the stored session. */
+      refreshToken: string
+    }) => Promise<string>
+    /**
      * Reads the store's refresh token rotations, which a change with `sent` takes as its
      * `rotations`, so the read runs beside the read of the token. Resolves `undefined` when the
      * read fails. Never rejects.

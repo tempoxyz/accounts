@@ -1510,6 +1510,20 @@ export function create(options: create.Options): create.ReturnType {
       return token
     },
     /**
+     * Returns the last refresh token that `entries` record for the lineage of `refreshToken`, also
+     * when its own rotation is pending or ended, or `refreshToken` itself without a completed one.
+     */
+    last(entries: readonly Rotation[], refreshToken: string) {
+      let token = refreshToken
+      for (const _ of entries) {
+        const from = digest(token)
+        const next = entries.find((entry) => entry.from === from)?.to
+        if (next === undefined) break
+        token = next
+      }
+      return token
+    },
+    /**
      * Reads the rotations in a conditional write of the list that it read, so the read returns the
      * list that the latest write left, also from a client that reads from a standby. Returns
      * `undefined` for a store without `update`, and when the read or the write fails.
@@ -3633,6 +3647,17 @@ export function create(options: create.Options): create.ReturnType {
       const decoded = await writes.storage.decode(value).catch(() => undefined)
       return decoded?.session
     },
+    async successor(options) {
+      const { entries, refreshToken } = options
+      const last = entries
+        ? rotations.last(entries, refreshToken)
+        : refreshToken
+      if (last === refreshToken) return refreshToken
+      // A sign-out that failed to empty the store can still queue the token for its revocation, so a
+      // refresh with it would sign the user in again.
+      const queued = await unanswered.read()
+      return !queued || queued.includes(last) ? refreshToken : last
+    },
     renewing: () => actor?.getSnapshot().context.renewing,
     rotations: (options = {}) =>
       options.latest ? rotations.latest() : rotations.read(),
@@ -4511,6 +4536,17 @@ export declare namespace create {
      * a record that the library cannot decode. Rejects only when the store's read fails.
      */
     stored: () => Promise<Session.Any | undefined>
+    /**
+     * Returns the last refresh token that `entries` record for the lineage of `refreshToken`.
+     * Resolves `refreshToken` itself without a completed rotation. So it does when the store queues
+     * the last one for the next sign-out, or fails to show its queue. Never rejects.
+     */
+    successor: (options: {
+      /** The store's refresh token rotations, or `undefined` after a failed read. */
+      entries: readonly Rotation[] | undefined
+      /** The refresh token of the stored session. */
+      refreshToken: string
+    }) => Promise<string>
     /**
      * Reads the stored session again, and returns the session. Sets the stored session when it is
      * the same user's with other tokens, such as after another tab's refresh. With `hooks`, an
