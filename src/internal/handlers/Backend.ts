@@ -163,7 +163,7 @@ const relayScript = `(() => {
  * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo`. A silent sign-in of the user of the cookie's session keeps that session, and ends the new one. Answers 503 `temporarily_unavailable`, and keeps the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
  * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB, and 503 `temporarily_unavailable`, keeping the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
  * | `POST /logout` | Ends the session and each sign-in in progress, also a SIWE sign-in, deletes their cookies, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
- * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended. If the session store fails, answers 503 `temporarily_unavailable` and keeps the cookie |
+ * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended, except while a sign-in is in progress, which replaces the cookie. If the session store fails, answers 503 `temporarily_unavailable` and keeps the cookie |
  * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` for 10 minutes, and returns `{ message }`. Answers 503 `temporarily_unavailable`, and sets no cookie, when the store fails |
  * | `POST /siwe`, `POST /siwe/verify` | With `siwe`, verifies `{ address, message, signature }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method } }` |
  *
@@ -228,6 +228,20 @@ export function create(options: create.Options): create.ReturnType {
   /** Returns the session ID in the request's bearer token, in the `siwe` plugin's token mode. */
   function bearer(request: Request) {
     return token ? BackendCookie.bearer(request) : undefined
+  }
+
+  /**
+   * Returns whether `request` shows a sign-in in progress, whose response sets a new session cookie. A
+   * deletion of the session cookie names no value, so a late one would delete the new cookie. A
+   * fetch with a session grant can run beside a page that exchanges it.
+   */
+  function signingIn(request: Request) {
+    return (
+      pendings(request, { scope }).length > 0 ||
+      BackendCookie.get(request, { name: BackendCookie.names.siwe, scope }) !==
+        undefined ||
+      (!navigation(request) && grantOf(request) !== undefined)
+    )
   }
 
   /** Returns the redirect URI of the sign-in that `request` starts. */
@@ -396,16 +410,9 @@ export function create(options: create.Options): create.ReturnType {
     /** Returns the `Set-Cookie` value that deletes the session cookie. */
     const deletion = () =>
       BackendCookie.serialize({ name: BackendCookie.names.session, scope })
-    // A sign-in in progress sets a new session cookie, and a deletion names no value, so a late one
-    // would delete the new cookie. A fetch with a session grant can run beside a page that exchanges it.
-    const signingIn = () =>
-      pendings(request, { scope }).length > 0 ||
-      BackendCookie.get(request, { name: BackendCookie.names.siwe, scope }) !==
-        undefined ||
-      (!navigation(request) && grantOf(request) !== undefined)
     // Only a cookie that names no session goes. A refused read, such as one with `invalid_dpop_proof`,
     // can come from the configuration of the app, so its session and cookie stay for a later read.
-    const ended = id !== undefined && read === undefined && !signingIn()
+    const ended = id !== undefined && read === undefined && !signingIn(request)
     // A session of another organization, or of none, is no member's session, so the request signs in
     // for `organization` as a browser without a session does, and the new session replaces it.
     const member =
@@ -1484,7 +1491,8 @@ export function create(options: create.Options): create.ReturnType {
    * without a response, or with a 5xx status, goes again after one and three more seconds. If none is
    * answered, the session ends, so the route returns `null` and deletes the cookie. Any other
    * refusal, such as `invalid_dpop_proof`, repeats at each read, so the route ends the session as
-   * `POST /logout` does, returns `null`, and deletes the cookie.
+   * `POST /logout` does, returns `null`, and deletes the cookie. While a sign-in is in progress, such as
+   * in another tab, the route keeps the cookie, which that sign-in replaces.
    */
   async function session(request: Request) {
     const cookie = BackendCookie.get(request, {
@@ -1516,9 +1524,13 @@ export function create(options: create.Options): create.ReturnType {
     if (kept && BackendSessions.transient(current)) return unavailable()
     // The store keeps a session that Tempo ID refused, so the route ends it, which revokes its refresh
     // token. The cookie goes either way, so the page signs in again. A failed end leaves a session
-    // that no cookie names, as `/logout` does.
+    // that no cookie names, as `/logout` does. A sign-in in progress replaces the cookie instead.
     if (cookie && kept) await backend.end({ id: cookie }).catch(() => undefined)
-    if (cookie && (!current || current instanceof RequestError))
+    if (
+      cookie &&
+      (!current || current instanceof RequestError) &&
+      !signingIn(request)
+    )
       headers.set(
         'set-cookie',
         BackendCookie.serialize({ name: BackendCookie.names.session, scope }),

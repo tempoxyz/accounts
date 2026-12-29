@@ -1508,6 +1508,65 @@ describe('fetch', () => {
     `)
   })
 
+  test('GET /session keeps the cookie of an ended session while a sign-in that replaces it is in progress', async () => {
+    const accounts = instance()
+    const { id } = await accounts.backend.save({ session: session() })
+    const login = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login`),
+    )
+    await accounts.backend.end({ id, revoke: false })
+    const sid = `__Host-tempo-id.sid=${id}`
+    const read = async (cookie: string) => {
+      const response = await accounts.handler.fetch(
+        new Request(`${origin}/accounts/auth/session`, {
+          headers: { cookie },
+        }),
+      )
+      return {
+        body: await response.json(),
+        cookies: response.headers.getSetCookie(),
+      }
+    }
+
+    // The callback of another tab can set the new session's cookie before the read's response
+    // arrives, and a deletion would then delete the new cookie.
+    expect({
+      ended: await read(sid),
+      grant: await read(`${sid}; __Secure-tempo-id-grant=grant`),
+      redirect: await read(`${sid}; ${cookies(login)}`),
+      siwe: await read(`${sid}; __Host-tempo-id.siwe=pending`),
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": {
+          "body": {
+            "session": null,
+          },
+          "cookies": [
+            "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+          ],
+        },
+        "grant": {
+          "body": {
+            "session": null,
+          },
+          "cookies": [],
+        },
+        "redirect": {
+          "body": {
+            "session": null,
+          },
+          "cookies": [],
+        },
+        "siwe": {
+          "body": {
+            "session": null,
+          },
+          "cookies": [],
+        },
+      }
+    `)
+  })
+
   test("GET /session and POST /logout keep the entries of an instance that shares the store, for a cookie that holds the instance's session name", async () => {
     const store = Store.memory()
     const options = {
