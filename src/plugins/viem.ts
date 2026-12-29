@@ -65,6 +65,7 @@ import * as Clock from '../internal/Clock.js'
 import * as InternalSession from '../internal/Session.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as GuestKey from '../internal/GuestKey.js'
+import * as Renewal from '../internal/Renewal.js'
 import * as Signal from '../internal/Signal.js'
 import * as SignIn from '../internal/SignIn.js'
 import type { Payment } from '../internal/Payment.js'
@@ -231,7 +232,9 @@ export declare namespace RetryClosedError {
  * or typed data reads nothing from the chain. If no owner signs alone, such as passkeys below the threshold, the
  * signature throws `Accounts.AccessKeyRequiredError`. A transaction of such a session throws it
  * before the node receives a fill, also through a standalone action, such as
- * `Actions.token.transferSync`. A prepare or an estimate of it still fills.
+ * `Actions.token.transferSync`. A prepare or an estimate of it still fills. A session of a user
+ * without a Tempo Account, such as a new user's sign-in with `accessKey: false`, throws it at each
+ * read of the client's account.
  *
  * A session without its account, such as after a dialog's sign-in, reads the account at the owner's
  * first signature, with the access token that `session.accessToken` returns. A token that holds for
@@ -320,7 +323,8 @@ export declare namespace RetryClosedError {
  * limit of the fee token must also hold 0.1 for the fee: `feeToken` or the chain's, else the payment's token if
  * it is a `USD` stablecoin other than MACH. A sponsoring `transport` counts as
  * no relay. Outside a page, the access key sends any amount below the whole limit, also up to it
- * with `relay`, a `transport`, or a fee token of another limit. With the `device` plugin, it also sends an amount
+ * with `relay`, a `transport`, or a fee token of another limit. If the `relay` route refuses to pay
+ * the fee, a payment of the whole limit sends no transaction. With the `device` plugin, it also sends an amount
  * above the limit, and the retry of the spent limit raises it. A transfer that the chain reverts
  * since its fee spent the rest of the limit, such as one of the whole limit, retries in the same way.
  *
@@ -2706,7 +2710,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const headlessly =
             renewal &&
             onChain &&
-            Retry.headless({ accessKey: onChain, session: before })
+            Renewal.headless({ accessKey: onChain, session: before })
           const request = headlessly
             ? import('../internal/Actions.js')
                 .then((Actions) =>
@@ -3894,6 +3898,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 const { status } = context.session.status.get()
                 return status === 'pending' || status === 'reauthorizing'
               },
+              // A new user's session can hold no Tempo Account, which a sign-in with an access key
+              // creates.
+              signedIn: () =>
+                context.session.status.get().status === 'signedIn',
               stateless: DefaultStore.none(context.config.store),
             })
 
@@ -4224,7 +4232,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
            * the transfer sends once again. Defaults to `false`.
            */
           raises?: boolean | undefined
-          /** Whether a fee payer must sign the fill before the transfer sends. Defaults to `false`. */
+          /**
+           * Whether a fee payer must sign the fill before the transfer sends. On a page, a fill that
+           * none signs returns `undefined`. Defaults to `false`.
+           */
           sponsored?: boolean | undefined
           /** The transfer of `payment` that `Token.payable` returned. */
           transfer: Token.payable.ReturnType
@@ -4279,6 +4290,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   suffix.length % 2 ? `0x0${suffix.slice(2)}` : suffix,
                 ])
               : call.data
+            // On a page, the payment page takes a payment that the preparation refuses for a low
+            // balance. A deposit and a second send would need another check of the fee payer.
             const prepared = await client.prepareTransactionRequest({
               calls: [{ ...call, data }],
             } as never)
@@ -4295,6 +4308,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 relayed: false,
               })
             ) {
+              // On a page, the payment page takes a payment that no fee payer signs.
+              if (page) return undefined
               const AccountActions = await import('../actions/account.js')
               throw new AccountActions.PageRequiredError({ payment: true })
             }
@@ -4504,7 +4519,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             ? Token.payable(session, { ...options, relayed: true })
             : undefined
         if (!chainOf(payment.chainId)) return undefined
-        if (transfer) return send(payment, { raises: options.raises, transfer })
+        // The relay route can refuse to pay the fee, such as above the limit of its `authorize`, and
+        // the sender then pays it. An amount that leaves the limit less than its fee allowance, 0.1
+        // on a page, thus sends only after a fill that a fee payer signs. With `raises`, the retry
+        // of the reverted transfer raises the limit, which it does only for a session of Tempo ID.
+        const held = context.session.get()
+        const raised = options.raises && !!held && Session.tempoId(held)
+        const sponsored =
+          relayed &&
+          !raised &&
+          !Token.payable(session, {
+            ...options,
+            raises: false,
+            relayed: false,
+          })
+        if (transfer)
+          return send(payment, {
+            raises: options.raises,
+            sponsored,
+            transfer,
+          })
         if (sponsors)
           return send(payment, { sponsored: true, transfer: sponsors })
         return undefined
