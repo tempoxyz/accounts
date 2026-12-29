@@ -2115,6 +2115,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // later change.
       getInstance()
       const current = options.current || context!.session.unread()
+      const reads = context!.session.storeReads()
       const session = await restored(options)
       if (typeof document !== 'undefined') return session
       if (current) return session
@@ -2122,8 +2123,11 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       if (store?.local && store.connect) return session
       // A held session can be stale: another context can end it, or save one that replaces it.
       // A failed read keeps the held session, or leaves none. No commit follows the adoption, so the
-      // reload runs the plugins' hooks.
-      return await context!.session.reload({ hooks: true }).catch(() => session)
+      // reload runs the plugins' hooks. After an expiry, `restored` read the store itself, so the
+      // reload reads nothing more.
+      return await context!.session
+        .reload({ hooks: true, since: reads })
+        .catch(() => session)
     }
 
     /**

@@ -688,6 +688,9 @@ export function create(options: create.Options): create.ReturnType {
   // The read of `replaceLapsed` in progress, and the version it started at, which a load at the same
   // version shares.
   let lapsed: { run: Promise<void>; version: number } | undefined
+  // The reads of the stored session that started, and the number of the latest one that succeeded,
+  // so a `reload` after a read of the same call reads nothing more.
+  const storeReads = { latest: 0, started: 0 }
   // The run of `load` in progress that empties an expired session under the lock, and that session,
   // which an overlapping load of the same session shares.
   let emptying: { run: Promise<unknown>; session: Session.Any } | undefined
@@ -1106,15 +1109,19 @@ export function create(options: create.Options): create.ReturnType {
    * sign-out, another user's sign-in, or the same user's later tokens. An earlier copy, such as one
    * that a failed save left behind, never replaces the session. It writes nothing to the store.
    * With `options.hooks`, an adoption that `machines.signsIn` counts runs the plugins' hooks. An
-   * adoption revokes the refresh token that it drops, as {@link revokeDropped} describes.
+   * adoption revokes the refresh token that it drops, as {@link revokeDropped} describes. A read that
+   * started after `options.since` and succeeded covers the reload.
    */
   async function reload(
     options: {
       hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
+      since?: number | undefined
     } = {},
   ) {
     if (!actor) return undefined
+    if (options.since !== undefined && storeReads.latest > options.since)
+      return context().session
     // The first read of the store, such as a page's preload beside its restore, holds the store's
     // latest copy, so the reload reads nothing more. A change before it keeps the second read.
     if ((await hydrate().catch(() => undefined)) && context().version === 0)
@@ -1126,7 +1133,7 @@ export function create(options: create.Options): create.ReturnType {
     // so the reload waits for that write too. The read then never returns the ended session.
     const started = await flushed()
     const [read, loaded] = await Promise.all([
-      writes.storage.getItem(name),
+      counted(writes.storage.getItem(name)),
       chainLoaded(),
     ])
     const stored = read?.session
@@ -2426,6 +2433,14 @@ export function create(options: create.Options): create.ReturnType {
     })().catch(() => undefined)
   }
 
+  /** Counts `read`, a read of the stored session that starts now, and resolves its value. */
+  async function counted<value>(read: Promise<value> | value) {
+    const index = ++storeReads.started
+    const value = await read
+    storeReads.latest = Math.max(storeReads.latest, index)
+    return value
+  }
+
   /** Reads the stored session, or `undefined` when the read fails. */
   async function read(options: { onError?: () => void } = {}) {
     return (await readRecord(options))?.session
@@ -2435,7 +2450,7 @@ export function create(options: create.Options): create.ReturnType {
   async function readRecord(options: { onError?: () => void } = {}) {
     if (!writes) return undefined
     try {
-      return await writes.storage.getItem(name)
+      return await counted(writes.storage.getItem(name))
     } catch {
       options.onError?.()
       return undefined
@@ -3721,6 +3736,7 @@ export function create(options: create.Options): create.ReturnType {
       const decoded = await writes.storage.decode(value).catch(() => undefined)
       return decoded?.session
     },
+    storeReads: () => storeReads.started,
     async successor(options) {
       const { entries, refreshToken } = options
       const last = entries
@@ -4660,6 +4676,8 @@ export declare namespace create {
      * a record that the library cannot decode. Rejects only when the store's read fails.
      */
     stored: () => Promise<Session.Any | undefined>
+    /** Returns how many reads of the stored session started, for the `since` of `reload`. */
+    storeReads: () => number
     /**
      * Returns the last refresh token that `entries` record for the lineage of `refreshToken`.
      * Resolves `refreshToken` itself without a completed rotation. So it does when the store queues
@@ -4690,6 +4708,11 @@ export declare namespace create {
        * revokes nothing, and takes no lock. Absent, the adoption reads them under the lock.
        */
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
+      /**
+       * The count of `storeReads` before a call that read the session. If a read of the store that
+       * started since then succeeded, the reload reads nothing more. Absent, the reload reads.
+       */
+      since?: number | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * Moves the access keys of the kept session whose access key expired to `chainId`, as a switch of

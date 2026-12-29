@@ -398,6 +398,11 @@ export type Context = {
        * revokes nothing, and takes no lock. Absent, the adoption reads them under the lock.
        */
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
+      /**
+       * The count of `storeReads` before a call that read the session. If a read of the store that
+       * started since then succeeded, the reload reads nothing more. Absent, the reload reads.
+       */
+      since?: number | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * Returns the saved session whose access key expired, which the next authorization in this
@@ -412,6 +417,8 @@ export type Context = {
      * a record that the library cannot decode. Rejects only when the store's read fails.
      */
     stored: () => Promise<Session.Any | undefined>
+    /** Returns how many reads of the stored session started, for the `since` of `reload`. */
+    storeReads: () => number
     /**
      * Returns the last refresh token that `entries` record for the lineage of `refreshToken`.
      * Resolves `refreshToken` itself without a completed rotation. So it does when the store queues
