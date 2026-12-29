@@ -692,7 +692,23 @@ export function create(
       if (!refreshToken) return undefined
       const sent = unknown.has(refreshToken) || revoked.has(refreshToken)
       revoked.delete(refreshToken)
-      if (!sent) await Api.revoke(auth, { refreshToken }).catch(() => undefined)
+      if (!sent) {
+        const revoking = Api.revoke(auth, { refreshToken }).catch(
+          () => undefined,
+        )
+        // The store holds no session any more, so with `defer`, neither the read nor the refresh lock
+        // waits for the answer. Without it, a runtime that stops at the response, such as a Worker,
+        // would cancel the revocation, so the read waits.
+        const defer = auth.keySet?.defer
+        if (!defer) {
+          await revoking
+          return undefined
+        }
+        // An app's `defer` can throw, such as outside a request, and the revocation still runs.
+        try {
+          defer(revoking)
+        } catch {}
+      }
       return undefined
     }
     const rejected = stored.accessToken === refused && !stored.renewed
@@ -1530,7 +1546,8 @@ export declare namespace create {
      * `temporarily_unavailable` with status 408, and keeps the session. With
      * `shared`, a refresh that Tempo ID refuses with `invalid_grant` goes once more after one second,
      * since another process can refresh the same token at once. A session whose access key
-     * expired ends without a refresh, and returns `undefined`. If `clientAssertion`
+     * expired ends without a refresh, and returns `undefined`. With `keySet.defer`, it
+     * returns before Tempo ID answers the revocation of its refresh token. If `clientAssertion`
      * or the DPoP proof fails before Tempo ID may have rotated the token, the call rejects with its
      * error and keeps the session. An `Accounts.RequestError` of it becomes the `cause` of a plain
      * error, except one with status 408 or 429. A refresh
