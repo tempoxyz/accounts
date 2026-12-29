@@ -1572,6 +1572,40 @@ test.describe('redirect', () => {
     })
   })
 
+  test('throws the reason of a challenge and of a resource that Tempo ID refuses', async ({
+    capture,
+    page,
+  }) => {
+    const refused = [
+      {
+        code: 'invalid_request',
+        name: 'challenge',
+        query: { challenge: 'x'.repeat(1025) },
+        reason: 'invalid_field',
+      },
+      {
+        code: 'invalid_target',
+        name: 'resource',
+        query: { resource: 'https://api.accounts-e2e.example/unregistered' },
+        reason: 'invalid_target',
+      },
+    ]
+    for (const { code, name, query, reason } of refused)
+      await test.step(`throws ${reason} for the ${name}`, async () => {
+        await page.goto(`${url}?${new URLSearchParams(query)}`)
+        await Playwright.start(page, { name: 'Sign in' })
+
+        expect(await Playwright.failure(page)).toMatchObject({
+          code,
+          name: 'Accounts.RequestError',
+          reason,
+          status: 0,
+        })
+        expect(page.url()).toBe(url)
+        await capture(name)
+      })
+  })
+
   test('requests the code of the redirect at the click, beside the reads of a store over a network', async ({
     capture,
     page,

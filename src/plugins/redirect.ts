@@ -483,7 +483,11 @@ export function redirect(options: redirect.Options = {}) {
          *     an access key that breaks a
          *     [rule](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#rules). Its
          *     `message` is the `error_description`, or without one, a message that states the fault
-         *     and the fix. Its `uri` is the `error_uri`.
+         *     and the fix. Its `uri` is the `error_uri`. A refused `resource` has the `reason`
+         *     [`invalid_target`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_target),
+         *     and another refused field, such as a `challenge` above 1,024 characters,
+         *     [`invalid_field`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_field),
+         *     both with the `field`.
          *   - With `open`, with `server_error`, status 0, and `signedIn`, when the code exchange
          *     receives no response and body within 25 seconds, such as offline. Start the sign-in again.
          *   - With `open`, with `invalid_grant`, when the code was already redeemed, expired, or
@@ -1741,7 +1745,8 @@ export declare namespace redirect {
       /**
        * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
        * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
-       * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+       * `openid` scope. A user who is not a member returns with `access_denied` and the reason
+       * `organization_membership_required`.
        *
        * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
        * `organization_membership_required`.
