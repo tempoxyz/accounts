@@ -726,6 +726,49 @@ test.describe('access keys', () => {
         })
       })
 
+    test('requests a higher limit for a first transfer of the whole limit before a send, since the limit pays its fee too', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const key = await Web.enter_dialog(page, {
+        capture,
+        code,
+        email,
+        name: 'Sign in with a limit of 5',
+      })
+      // The transactions that the page sends to the node.
+      const sends: string[] = []
+      page.on('request', (request) => {
+        const method = /"method":"(eth_sendRawTransaction\w*)"/.exec(
+          request.postData() ?? '',
+        )?.[1]
+        if (method) sends.push(method)
+      })
+
+      // The node fills a transfer of 5, but the fee spends part of the limit first, so the chain
+      // would revert the transfer and keep the fee.
+      await test.step('shows the request for a limit of 5.1 with no transaction sent', async () => {
+        await Playwright.submit(page, { amount: '5', to: recipient })
+        await Playwright.approve(await Playwright.dialog(page))
+
+        const transfer = await Playwright.outcome(page, { name: 'Send OUSD' })
+        expect(transfer.state).toBe('fulfilled')
+        expect(sends).toEqual(['eth_sendRawTransactionSync'])
+        const session = await Playwright.run(page, { name: 'Session' })
+        expect(session.value.key.id).not.toBe(key.id)
+        expect(
+          await Chain.balance({ address: recipient, token: Chain.ousd }),
+        ).toBe(5_000_000n)
+        const left = await remaining(session.value.key)
+        expect(left).toBeLessThan(100_000n)
+        expect(left).toBeGreaterThan(100_000n - fee)
+        await capture('sent the whole limit first')
+      })
+    })
+
     test('requests a higher limit for a transfer of the whole limit after a spend, since the limit pays its fee too', async ({
       capture,
       code,

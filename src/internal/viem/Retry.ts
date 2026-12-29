@@ -12,9 +12,11 @@ import { SignatureEnvelope, TokenId } from 'ox/tempo'
 import {
   type BaseError,
   decodeFunctionData,
+  encodeErrorResult,
   ExecutionRevertedError,
   formatUnits,
   type Hex,
+  RpcRequestError,
   type Transport,
 } from 'viem'
 import { Abis, ExecutionError } from 'viem/tempo'
@@ -52,6 +54,8 @@ export type Failure =
   | {
       /** The access key's spending limit is below the transaction's amount. */
       kind: 'limit'
+      /** The transfer that also pays its fee, when the prepared transaction exhausted its limit. */
+      preflight?: Spend | undefined
       /**
        * The address of the access key that a read of the refusal found on the chain with part of a
        * limit spent, so the retry reads the chain no more for that access key. Absent before a read.
@@ -166,26 +170,28 @@ const messages = /^sign(Message|TypedData)$/
  * clients retry.
  */
 export function create(): create.ReturnType {
-  // The errors of refused sends, which each transport marks.
-  const refused = new WeakSet<object>()
+  // A transport marks a node refusal with true. A local refusal records the actual fee-paying spend.
+  const refused = new WeakMap<object, true | Spend>()
   // The transactions that each transport sent, by the transport that `transport` returned.
   const transports = new WeakMap<Transport, Sent>()
 
-  /** Returns whether `error`, or an error in its causes, is a refusal that the transport marked. */
-  function marked(error: unknown): boolean {
+  /** Returns the mark of the refusal in the cause chain of `error`. */
+  function marked(error: unknown) {
     const seen = new Set<unknown>()
     let current = error
     while (current && typeof current === 'object' && !seen.has(current)) {
-      if (refused.has(current)) return true
+      const mark = refused.get(current)
+      if (mark) return mark
       seen.add(current)
       current = (current as { cause?: unknown }).cause
     }
-    return false
+    return undefined
   }
 
-  /** Returns the node's error of a refusal that the transport marked, or `undefined` without one. */
-  function refusal(error: unknown) {
-    if (!marked(error)) return undefined
+  /** Returns the error of a marked refusal, or `undefined` without one. */
+  function refusal(error: unknown, mark = marked(error)) {
+    if (!mark) return undefined
+    if (mark !== true) return { errorName: 'SpendingLimitExceeded' }
     const name = bare(error)
     if (name) return { errorName: name }
     return ExecutionError.from(error as Error)
@@ -198,7 +204,10 @@ export function create(): create.ReturnType {
     // The page refuses a transaction of an expired access key before the request, so no node answered.
     if (named(error, { name: 'Plugins.viem.AccessKeyExpiredError' }))
       return { kind: 'accessKey' }
-    const decoded = refusal(error)
+    const mark = marked(error)
+    if (!mark) return undefined
+    if (mark !== true) return { kind: 'limit', preflight: mark }
+    const decoded = refusal(error, mark)
     if (!decoded || !(decoded.errorName in kinds)) return undefined
     const kind = kinds[decoded.errorName as keyof typeof kinds]
     if (kind !== 'balance') return { kind }
@@ -255,7 +264,7 @@ export function create(): create.ReturnType {
             sends.has(args.method) &&
             typeof (error as { code?: unknown } | null)?.code === 'number' &&
             !(args.method === 'eth_sendRawTransactionSync' && timeout(error))
-          if (refusal) refused.add(error as object)
+          if (refusal) refused.set(error as object, true)
           // Viem skips the error hook when it fills again without the authorization. A revert
           // ends that fill before the fallback estimate. Keep the marked refusal in its own cause
           // chain, not on the account that concurrent payments share.
@@ -409,6 +418,25 @@ export function create(): create.ReturnType {
   return {
     classify,
     errorName: (error) => refusal(error)?.errorName,
+    async limit(request, options) {
+      const spend = await exhausts(request, options)
+      if (!spend) return undefined
+      const error = new RpcRequestError({
+        body: { method: 'eth_fillTransaction' },
+        error: {
+          code: 3,
+          data: encodeErrorResult({
+            abi: Abis.accountKeychain,
+            errorName: 'SpendingLimitExceeded',
+          }),
+          message:
+            'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+        },
+        url: '',
+      })
+      refused.set(error, spend)
+      return error
+    },
     transport,
     wrap,
   }
@@ -427,6 +455,14 @@ export declare namespace create {
      * taken its transaction.
      */
     errorName: (error: unknown) => string | undefined
+    /**
+     * Resolves a marked refusal if the transfers of a prepared transaction spend the whole limit that
+     * also pays its fee. Runs `options.payer` only if several limits can pay the fee.
+     */
+    limit: (
+      request: unknown,
+      options: exhausts.Options,
+    ) => Promise<RpcRequestError | undefined>
     /**
      * Returns `transport`, whose refusals of a send carry a mark that `classify` reads. A refusal is
      * an error response of the node, with a JSON-RPC `code`. A failure to reach the node carries no
@@ -723,6 +759,88 @@ export declare namespace refused {
      * request, or its `calls`. Absent, only Viem's error names the spend.
      */
     parameters?: unknown
+  }
+}
+
+/**
+ * Returns the spend of a token that exhausts a new limit before its fee: the sum of the transaction's
+ * transfers of the token. Viem resolves the fee token, fee cap and sponsorship before this check.
+ */
+async function exhausts(
+  request: unknown,
+  options: exhausts.Options,
+): Promise<Spend | undefined> {
+  if (!request || typeof request !== 'object') return undefined
+  const {
+    account,
+    feePayer,
+    feePayerSignature,
+    gas,
+    keyAuthorization,
+    maxFeePerGas,
+  } = request as {
+    account?: { accessKeyAddress?: Hex; source?: string } | null | undefined
+    feePayer?: unknown
+    feePayerSignature?: unknown
+    gas?: bigint
+    keyAuthorization?:
+      | {
+          address: Hex
+          limits?: readonly { limit: bigint; token: Hex }[] | null | undefined
+        }
+      | null
+      | undefined
+    maxFeePerGas?: bigint
+  }
+  const limits = keyAuthorization?.limits
+  if (!limits || feePayer || feePayerSignature || !gas || !maxFeePerGas)
+    return undefined
+  // A transaction can register an access key that does not sign it, whose limits then hold no spend.
+  if (
+    account?.source !== 'accessKey' ||
+    !account.accessKeyAddress ||
+    !Address.isEqual(account.accessKeyAddress, keyAuthorization.address)
+  )
+    return undefined
+
+  const { calls = [request] } = request as { calls?: readonly Call[] }
+  const spends = calls.map((call) => transferred_call(call))
+  const sums = new Map<string, Spend>()
+  for (const spend of spends) {
+    if (!spend) continue
+    const key = spend.token.toLowerCase()
+    const amount = (sums.get(key)?.amount ?? 0n) + spend.amount
+    sums.set(key, { amount, token: spend.token })
+  }
+  const exhausted = [...sums.values()].filter((spend) =>
+    limits.some(
+      (entry) =>
+        Address.isEqual(entry.token, spend.token) &&
+        spend.amount >= entry.limit,
+    ),
+  )
+  const [first] = exhausted
+  if (!first) return undefined
+
+  const named = feeToken(request)
+  if (!named && limits.length === 1) return first
+  const payer =
+    named ??
+    (await options.payer(
+      spends.every((spend) => spend !== undefined)
+        ? [...sums.values()].map((spend) => spend.token)
+        : [],
+    ))
+  return payer && exhausted.find((spend) => Address.isEqual(spend.token, payer))
+}
+
+declare namespace exhausts {
+  type Options = {
+    /**
+     * Reads the token that pays the fee of a transaction that names none. `tokens` are those that the
+     * transaction transfers, empty if it has another call. Resolves `undefined` if unknown.
+     */
+    payer: (tokens: readonly Hex[]) => Promise<Hex | undefined>
   }
 }
 
