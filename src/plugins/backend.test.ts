@@ -2112,6 +2112,69 @@ describe('backend', () => {
     `)
   })
 
+  test('sends no completed POST again when the API refuses the GET after its redirect to the same origin', async () => {
+    const dpop = await Dpop.create()
+    const requests: string[] = []
+    // The API completes the `POST`, and then refuses the first `GET` of the new note.
+    const api = await listen((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      if (request.method === 'POST')
+        return response.writeHead(303, { location: '/notes/1' }).end()
+      response
+        .writeHead(401, {
+          'dpop-nonce': 'nonce-1',
+          'www-authenticate': request.headers.dpop
+            ? 'DPoP error="use_dpop_nonce"'
+            : 'Bearer error="invalid_token"',
+        })
+        .end()
+    })
+
+    const statuses: (number | undefined)[] = []
+    for (const bound of [true, false]) {
+      const auth = Accounts.from({ clientId: 'https://app.example.com', dpop })
+      let reads = 0
+      const accounts = Accounts.create({
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({
+            sessions: () => ({
+              ...BackendSessions.create(auth, { store: Store.memory() }),
+              // Each read of the Bearer session returns a new access token, as a refresh does.
+              headers: (options) =>
+                Api.tokenHeaders(auth, {
+                  ...options,
+                  accessToken: bound ? boundToken(dpop) : `token-${reads++}`,
+                }),
+            }),
+          }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+      const response = await accounts.backend.fetch({
+        id: 'session_1',
+        init: { body: 'note', method: 'POST' },
+        url: `${api}/notes`,
+      })
+      statuses.push(response?.status)
+    }
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /notes",
+          "GET /notes/1",
+          "POST /notes",
+          "GET /notes/1",
+        ],
+        "statuses": [
+          401,
+          401,
+        ],
+      }
+    `)
+  })
+
   test('keeps the nonce of the API, and sends no request again, when a redirect to another origin names a nonce', async () => {
     const dpop = await Dpop.create()
     const requests: string[] = []

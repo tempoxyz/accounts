@@ -371,7 +371,8 @@ export function backend(options: backend.Options) {
          * names `invalid_token`, such as after Tempo ID ended the user's session, the call refreshes
          * the session once. Without a challenge that holds an `error`, a JSON body whose `error` is
          * `invalid_token` refreshes it too. New tokens send the request again, if its body reads
-         * twice, such as a string or a `Blob`. A stream body, a refresh that fails or that Tempo ID
+         * twice, such as a string or a `Blob`. A stream body, a refusal after a redirect that changed the
+         * method, such as a 303 to a `POST`, a refresh that fails or that Tempo ID
          * refuses, and a second refusal of the token that such a refresh issued return the first
          * response. A refused refresh token ends the session. An abort of `init.signal` rejects at
          * once with its reason, also during a refresh, which continues for the session's other reads.
@@ -433,49 +434,50 @@ export function backend(options: backend.Options) {
             let sent = tokenHeaders
             // A redirect can name a new nonce (RFC 9449 §8.2), which only an API that requires one gets.
             let current = tokenHeaders.dpop && nonceOf(tokenHeaders.dpop)
-            const { answered, response } = await Api.tokenFetch(
-              config.fetch ?? globalThis.fetch,
-              {
-                init: {
-                  ...init,
-                  headers: Api.requestHeaders(init.headers, { tokenHeaders }),
-                  method,
-                },
-                // A proof names one method and URL, so a redirect to the same origin needs a new one.
-                async sign(next) {
-                  if (current !== undefined && next.nonce !== undefined) {
-                    current = next.nonce
-                    nonces.set(next.url.origin, next.nonce)
-                  }
-                  const accessToken = accessTokenOf(sent)
-                  // The DPoP key of the instance signs without another read of the session.
-                  if (accessToken && !Api.unbound(config, { accessToken })) {
-                    sent = await Api.tokenHeaders(config, {
-                      accessToken,
+            const {
+              answered,
+              method: last,
+              response,
+            } = await Api.tokenFetch(config.fetch ?? globalThis.fetch, {
+              init: {
+                ...init,
+                headers: Api.requestHeaders(init.headers, { tokenHeaders }),
+                method,
+              },
+              // A proof names one method and URL, so a redirect to the same origin needs a new one.
+              async sign(next) {
+                if (current !== undefined && next.nonce !== undefined) {
+                  current = next.nonce
+                  nonces.set(next.url.origin, next.nonce)
+                }
+                const accessToken = accessTokenOf(sent)
+                // The DPoP key of the instance signs without another read of the session.
+                if (accessToken && !Api.unbound(config, { accessToken })) {
+                  sent = await Api.tokenHeaders(config, {
+                    accessToken,
+                    method: next.method,
+                    nonce: current,
+                    url: next.url,
+                  })
+                  return sent
+                }
+                // Only the sessions hold the DPoP key, such as in a Durable Object. If the session
+                // ended or its read fails, the request keeps the last headers, which the API refuses.
+                const signed = await abortable(
+                  () =>
+                    headers({
                       method: next.method,
                       nonce: current,
                       url: next.url,
-                    })
-                    return sent
-                  }
-                  // Only the sessions hold the DPoP key, such as in a Durable Object. If the session
-                  // ended or its read fails, the request keeps the last headers, which the API refuses.
-                  const signed = await abortable(
-                    () =>
-                      headers({
-                        method: next.method,
-                        nonce: current,
-                        url: next.url,
-                      }).catch(() => undefined),
-                    signal,
-                  )
-                  if (signed?.dpop && sameAudience(signed, { other: sent }))
-                    sent = signed
-                  return sent
-                },
-                url,
+                    }).catch(() => undefined),
+                  signal,
+                )
+                if (signed?.dpop && sameAudience(signed, { other: sent }))
+                  sent = signed
+                return sent
               },
-            )
+              url,
+            })
             // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. After the
             // refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2). After a
             // redirect to another origin, the header names no nonce of the API.
@@ -485,6 +487,9 @@ export function backend(options: backend.Options) {
               nonces.set(url.origin, next)
             return {
               nonce: names ? Api.dpopNonce(response) : undefined,
+              // A redirect that changes the method, such as a 303 to a `POST`, follows a request that
+              // the API completed, so a refusal after it never sends that request again.
+              resendable: last === method && Api.resendable(init.body),
               response,
               sent,
             }
@@ -502,7 +507,7 @@ export function backend(options: backend.Options) {
             // replace the last nonce of its origin first.
             const first = await send(tokenHeaders)
             const { nonce, response } = first
-            if (nonce === undefined || !Api.resendable(init.body)) return first
+            if (nonce === undefined || !first.resendable) return first
             // The request reached the API, so a failed read of the session returns its refusal.
             const proved = await abortable(
               () => headers({ nonce }).catch(() => undefined),
@@ -521,7 +526,7 @@ export function backend(options: backend.Options) {
           }
           const tokenHeaders = await abortable(() => headers(), signal)
           if (!tokenHeaders) return undefined
-          const { response, sent } = await attempt(tokenHeaders)
+          const { resendable, response, sent } = await attempt(tokenHeaders)
           const refuses = await abortable(
             () => Api.refusesToken(response),
             signal,
@@ -542,7 +547,7 @@ export function backend(options: backend.Options) {
             !renewed ||
             accessTokenOf(renewed) === refused ||
             !sameAudience(renewed, { other: sent }) ||
-            !Api.resendable(init.body)
+            !resendable
           )
             return response
           void response.body?.cancel().catch(() => undefined)
