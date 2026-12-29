@@ -8,8 +8,8 @@ import type { Store } from '../Store.js'
 /** Opens a store in the page's IndexedDB. */
 export function create(): create.ReturnType {
   // The browser can close the connection, such as when it deletes the site's data, and a closed
-  // connection refuses every transaction. A closed or failed connection opens again at the next
-  // request.
+  // connection refuses every transaction. The store also closes it for another page that deletes the
+  // database. A closed or failed connection opens again at the next request.
   let database: Promise<IDBDatabase> | undefined
 
   /** Returns the open connection, or opens one. */
@@ -19,10 +19,45 @@ export function create(): create.ReturnType {
       const request = indexedDB.open('tempo-id')
       request.onupgradeneeded = () => request.result.createObjectStore(store)
       request.onsuccess = () => {
-        request.result.onclose = () => {
+        const connection = request.result
+        const release = () => {
           if (database === opened) database = undefined
         }
-        resolve(request.result)
+        connection.onclose = release
+        // A deletion waits until every connection closes, and each later `open`, such as a new
+        // tab's, waits for the deletion. The transactions that started still complete. An open page
+        // can hold the stored DPoP key, and a new database would keep its next tokens without the
+        // key that binds them. The owner key of the `local` plugin has no other copy, and its account
+        // can hold funds. Every page then keeps its connection: one that closed its own would wait for
+        // the deletion, which the others block. So every page takes the decision that the first one
+        // records. The browser runs readwrite transactions of one store one at a time, also those of
+        // other tabs, so a key write lands before the decision, which then keeps it, or after it.
+        connection.onversionchange = () => {
+          let keep = true
+          const transaction = connection.transaction(store, 'readwrite')
+          const objectStore = transaction.objectStore(store)
+          const recorded = objectStore.get(deletionKey)
+          const keys = objectStore.getAllKeys()
+          const values = objectStore.getAll()
+          values.onsuccess = () => {
+            const decision = current(recorded.result)
+            keep =
+              decision?.keep ??
+              keys.result.some((key, index) => isKey(key, values.result[index]))
+            if (!decision)
+              objectStore.put(
+                { at: Date.now(), keep } satisfies Decision,
+                deletionKey,
+              )
+          }
+          // A failed decision keeps the connection, as every page did before a decision existed.
+          transaction.oncomplete = () => {
+            if (keep) return
+            release()
+            connection.close()
+          }
+        }
+        resolve(connection)
       }
       request.onerror = () => reject(request.error)
     })
@@ -100,6 +135,25 @@ export function create(): create.ReturnType {
       })
     },
     async setItem(key, value) {
+      if (!isKey(key, value)) {
+        await run('readwrite', (objectStore) => objectStore.put(value, key))
+        return
+      }
+      // The write reads the decision of a deletion in its own transaction. After a decision to
+      // let the deletion through, the database ends, so the key goes to the next one.
+      const recorded = await run('readwrite', (objectStore) => {
+        const request = objectStore.get(deletionKey)
+        request.onsuccess = () => {
+          if (current(request.result)?.keep !== false)
+            objectStore.put(value, key)
+        }
+        return request
+      })
+      if (current(recorded)?.keep !== false) return
+      // The next connection opens once the deletion completes, so it holds a new database.
+      const closing = database
+      database = undefined
+      await closing?.then((connection) => connection.close()).catch(() => {})
       await run('readwrite', (objectStore) => objectStore.put(value, key))
     },
   }
@@ -126,6 +180,48 @@ export declare namespace create {
       },
     ) => Promise<void>
   }
+}
+
+/** The entry that holds the DPoP key of the `dpop` plugin. */
+export const dpopKey = 'tempo-id:dpop'
+
+/** The start of each entry that holds an owner key of the `local` plugin. The app's client ID follows. */
+export const ownerKeyPrefix = 'tempo-id:local:'
+
+/** The decision of the pages on a deletion of the database, which the first page records. */
+type Decision = {
+  /** When the page recorded it, in milliseconds since the epoch. */
+  at: number
+  /** Whether every page keeps its connection, which holds the deletion off. */
+  keep: boolean
+}
+
+/** The entry that holds the decision of the pages on a deletion of the database. */
+const deletionKey = 'tempo-id:deletion'
+
+/**
+ * The milliseconds that a recorded decision applies. Every page receives the deletion's event at
+ * once, so only a decision whose deletion never ran, such as before a crash, is older.
+ */
+const decisionLifetime = 60_000
+
+/** Returns the decision that `value` holds, or `undefined` without a current one. */
+function current(value: unknown): Decision | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const { at, keep } = value as Partial<Decision>
+  if (typeof at !== 'number' || typeof keep !== 'boolean') return undefined
+  if (Date.now() - at > decisionLifetime) return undefined
+  return { at, keep }
+}
+
+/**
+ * Returns whether the entry `key` holds a key that no new database could replace: the DPoP key, or
+ * an owner key, but not the mark of a removed owner key.
+ */
+function isKey(key: IDBValidKey, value: unknown) {
+  if (key === dpopKey) return true
+  if (!String(key).startsWith(ownerKeyPrefix)) return false
+  return !(typeof value === 'object' && value !== null && 'removed' in value)
 }
 
 /** The object store that holds every value. */

@@ -1109,6 +1109,12 @@ describe('resendable', () => {
 
     expect(Api.resendable(body)).toMatchInlineSnapshot(`false`)
   })
+
+  test('rejects a `Response`, whose `arrayBuffer` reads once', () => {
+    const body = new Response('note') as unknown as BodyInit
+
+    expect(Api.resendable(body)).toMatchInlineSnapshot(`false`)
+  })
 })
 
 describe('refusesToken', () => {

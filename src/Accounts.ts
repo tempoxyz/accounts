@@ -703,13 +703,17 @@ export type Config = {
    * alone. A popup's item, which its callback page reads, also stays in IndexedDB, which every
    * window of the origin shares, as `dialog.callback` describes. If the browser closes the default
    * store's IndexedDB connection, such as when it deletes the site's data, the next read or write
-   * opens a new one. Where the browser denies the page storage, such as for a user who blocks the
-   * site's data, the default is a `Store.memory()` of the instance, so the user can sign in, and a
-   * page load ends the session. The `local` plugin refuses that store, which would lose the owner
-   * key. If the store refuses a sign-in's save, the sign-in rejects with the store's error, holds no
-   * session, and revokes its refresh token at `POST /oauth2/revoke`. In a browser, a store with
-   * `json`, such as `Store.redis`, cannot hold the access key that a sign-in generates, so that
-   * sign-in throws a `TypeError` before any request.
+   * opens a new one. If another page deletes the `tempo-id` database, the instance closes its
+   * connection for the deletion, and also opens a new one. The deletion signs no open page out, so
+   * the next save of such a page writes its session again. If the database holds the DPoP key of the
+   * `dpop` plugin or an owner key of the `local` plugin, the deletion waits until every page of the origin closes. Where the browser denies
+   * the page storage, such as for a user who blocks the site's data, the default is a
+   * `Store.memory()` of the instance, so the user can sign in, and a page load ends the session. The
+   * `local` plugin refuses that store, which would lose the owner key. If the store refuses a sign-in's
+   * save, the sign-in rejects with the store's error, holds no session, and revokes its refresh token
+   * at `POST /oauth2/revoke`. In a browser, a store with `json`, such as `Store.redis`, cannot hold
+   * the access key that a sign-in generates, so that sign-in throws a `TypeError` before any
+   * request.
    */
   store?: Store | undefined
   /**
@@ -1533,8 +1537,11 @@ export type Accounts<
        * another tab does not end that time.
        *
        * A readable challenge still applies if the response body fails to decode.
+       *
        * New tokens send the request again if its body reads twice. Examples include a string,
        * a `Blob`, and an `ArrayBuffer`. Both a `Blob` and an `ArrayBuffer` can come from an iframe.
+       * A `File` of `expo-file-system` reads as a `Blob`.
+       *
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *
@@ -1577,13 +1584,15 @@ export type Accounts<
        * `POST /oauth2/revoke`, when the saved access key expired. The revocation runs beside a
        * renewal, and a failed one rejects nothing. If that revocation receives no response, such
        * as offline, the store keeps the refresh token, or the instance when the store refuses it,
-       * and the next `signOut` revokes it. A call that finds no session while an authorization
-       * runs, such as `authorize` beside a sign-in, waits for it and returns its session. So does a
-       * call that finds no session while another instance on the store authorizes, such as another
-       * tab that renews the expired session both tabs read. That wait keeps `session.status`, such
-       * as `signedOut`. Makes no other request unless a hook does. If a hook throws, such as for a
-       * refused redirect callback, the call reads the saved session before it rethrows, so
-       * `session.status` is `signedIn` or `signedOut`, not `pending`.
+       * and the next `signOut` revokes it. Outside a page, a persistent store that sets `local` or
+       * holds its `lock` also holds the token before the call returns. The next `signOut` then revokes the
+       * token of a process that exited before the answer. A call that finds no session while an
+       * authorization runs, such as `authorize` beside a sign-in, waits for it and returns its
+       * session. So does a call that finds no session while another instance on the store
+       * authorizes, such as another tab that renews the expired session both tabs read. That wait
+       * keeps `session.status`, such as `signedOut`. Makes no other request unless a hook does. If a
+       * hook throws, such as for a refused redirect callback, the call reads the saved session before
+       * it rethrows, so `session.status` is `signedIn` or `signedOut`, not `pending`.
        *
        * With `reauthorize`, a call that finds no session, or an expired one, authorizes the
        * browser's Tempo ID session, as `authorize` does, unless a sign-out without `everywhere`
@@ -4559,8 +4568,16 @@ export function create<
             // One authorization spans the restore, so the status shows no sign-out between the two.
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {
-              if (!declined)
+              if (!declined) {
+                // An expired saved session leads to the authorization, so its module loads beside
+                // the one that rebuilds the session's account. The authorization reports a failed
+                // load.
+                void session
+                  .expiring()
+                  .then((expired) => (expired ? loadCore() : undefined))
+                  .catch(() => undefined)
                 await restore((end) => session.delegate(() => runRestore(end)))
+              }
               // A page that returns from Tempo ID's sign-in holds the state of its handoff, and only
               // the authorization takes that sign-in's session. So it runs over a saved session and
               // the sign-out mark, or each load of the page would start the sign-in again.

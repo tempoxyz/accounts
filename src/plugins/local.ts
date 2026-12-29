@@ -10,6 +10,7 @@ import { Address, Hex, PersonalMessage, Secp256k1, Signature } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
+import * as IndexedDb from '../internal/IndexedDb.js'
 import * as Lock from '../internal/Lock.js'
 import * as Node from '../internal/Node.js'
 import * as Request from '../internal/Request.js'
@@ -150,7 +151,7 @@ export function local(options: local.Options = {}) {
 
   return Plugin.from({
     actions: (context) => {
-      const key = `tempo-id:local:${JSON.stringify(context.config.clientId ?? null)}`
+      const key = `${IndexedDb.ownerKeyPrefix}${JSON.stringify(context.config.clientId ?? null)}`
       // Orders the reads and writes of the owner key, also of other instances on a store with a
       // `lock`, so two calls of `create` never both find no key and each write one.
       const fallback = Lock.create()

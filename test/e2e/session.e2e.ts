@@ -570,6 +570,127 @@ test.describe('session', () => {
     })
   })
 
+  test('lets one tab delete the default store while another holds a session, and a new tab load', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    await page.goto(passive)
+    await enter(page, { code, email })
+    const tab = await context.newPage()
+    await tab.goto(passive)
+    await expect(tab.locator('#status')).toHaveText('signedIn')
+
+    await test.step('deletes the database while the tabs stay open', async () => {
+      const outcome = await tab.evaluate(
+        () =>
+          new Promise<string>((resolve) => {
+            const request = indexedDB.deleteDatabase('tempo-id')
+            request.onsuccess = () => resolve('deleted')
+          }),
+      )
+
+      expect.soft(outcome).toBe('deleted')
+      await capture('deleted', tab)
+    })
+
+    await test.step('shows a new tab signed out, since the store holds no session', async () => {
+      const next = await context.newPage()
+      await next.goto(passive)
+
+      await expect(next.locator('#status')).toHaveText('signedOut')
+      await capture('new tab', next)
+    })
+
+    await test.step('saves the next sign-in of an open tab, which a reload restores', async () => {
+      await Playwright.run(page, { name: 'Sign out' })
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await page.bringToFront()
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.approve(await Playwright.dialog(page))
+      expect((await Playwright.outcome(page, { name: 'Sign in' })).state).toBe(
+        'fulfilled',
+      )
+      await page.reload()
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      await capture('restored')
+    })
+  })
+
+  test('keeps the default store of every tab while it holds the DPoP key of the `dpop` plugin', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    const tab = await context.newPage()
+    await tab.goto(`${passive}&dpop=plugin`)
+    await expect(tab.locator('#status')).toHaveText('signedOut')
+    await page.bringToFront()
+    await page.goto(passive)
+    await enter(page, { code, email })
+
+    await test.step('waits for the open tabs', async () => {
+      const outcome = await page.evaluate(
+        () =>
+          new Promise<string>((resolve) => {
+            const request = indexedDB.deleteDatabase('tempo-id')
+            request.onblocked = () => resolve('blocked')
+            request.onsuccess = () => resolve('deleted')
+          }),
+      )
+
+      expect(outcome).toBe('blocked')
+      await capture('blocked')
+    })
+
+    await test.step('signs a tab without the plugin out meanwhile', async () => {
+      await Playwright.run(page, { name: 'Sign out' })
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await capture('signed out')
+    })
+  })
+
+  test('keeps the default store while it holds an owner key of the `local` plugin', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(passive)
+    await enter(page, { code, email })
+
+    const outcome = await page.evaluate(async () => {
+      // The page has no `local` plugin, so the test writes the entry that the plugin keeps.
+      const database = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('tempo-id')
+        request.onerror = () => reject(request.error)
+        request.onsuccess = () => resolve(request.result)
+      })
+      await new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction('store', 'readwrite')
+        transaction.objectStore('store').put({}, 'tempo-id:local:"app"')
+        transaction.oncomplete = () => resolve()
+        transaction.onabort = () => reject(transaction.error)
+      })
+      database.close()
+      return await new Promise<string>((resolve) => {
+        const request = indexedDB.deleteDatabase('tempo-id')
+        request.onblocked = () => resolve('blocked')
+        request.onsuccess = () => resolve('deleted')
+      })
+    })
+
+    expect(outcome).toBe('blocked')
+    await capture('blocked')
+  })
+
   test('ends the browser’s Tempo ID session with `everywhere`, and the session of another app with it', async ({
     capture,
     code,
