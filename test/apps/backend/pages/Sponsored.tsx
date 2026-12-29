@@ -60,6 +60,15 @@ export function start() {
         })
         return { transaction }
       },
+      // An amount whose rest of the limit is less than the fee.
+      'Pay 99.999 OUSD': async () => {
+        const { transaction } = await accounts.pay({
+          amount: '99.999',
+          to: '0x000000000000000000000000000000000000dEaD',
+          token: 'ousd',
+        })
+        return { transaction }
+      },
       // The page's transport sends one request at a time. A batch holds many for one decision.
       'Relay a batch': async () => {
         const response = await accounts.session.fetch({

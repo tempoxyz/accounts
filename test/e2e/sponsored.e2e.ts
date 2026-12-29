@@ -347,6 +347,36 @@ test.describe('sponsored', () => {
       })
     })
 
+    test('opens the payment page for an amount whose rest of the limit is less than the fee when the relay’s `authorize` refuses the caller, and charges no fee', async ({
+      capture,
+      code,
+      email,
+      errors,
+      page,
+    }) => {
+      const { account } = await enter(page, {
+        capture,
+        code,
+        email,
+        relay: Apps.backend.paths.relayDenied,
+      })
+      const before = await balance(account)
+
+      await test.step('shows the payment page, and sends nothing with the access key', async () => {
+        await Playwright.start(page, { name: 'Pay 99.999 OUSD' })
+        const payment = await Playwright.payment(await Playwright.dialog(page))
+
+        await expect(payment.pay).toBeVisible()
+        // A reverted transfer would charge its fee to the account.
+        expect(await balance(account)).toBe(before)
+        // The transport sends a request that a 403 refuses three more times.
+        expect(errors.splice(0)).toEqual(
+          Array.from({ length: 4 }, () => Web.consoleErrors[403]),
+        )
+        await capture('payment page')
+      })
+    })
+
     test('refuses a relay request with no access token', async ({
       request,
     }) => {

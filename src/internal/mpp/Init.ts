@@ -29,16 +29,22 @@ const requestMembers = [
   'window',
 ] as const
 
+/** The other members that a session manager reads, in alphabetical order. */
+const sessionMembers = ['context', 'onReceipt', 'orderChallenges'] as const
+
 /**
  * Returns the members of `init` for a copy of it. A spread drops inherited and non-enumerable
  * members, such as the `method` and `body` of the request, or a refusal of a payment method in
  * `Accept-Payment`. The copy reads each member that `Request` reads once, as `fetch` does, so a
  * getter that answers differently on each read gives the copy one value. It also takes each other
  * member that a spread takes, and each other data member of `init` and its prototypes, such as the
- * `cf` option of the runtime's `fetch`. It calls no inherited getter outside
- * them, since `fetch` reads none, and a getter of a `Request` subclass can throw.
+ * `cf` option of the runtime's `fetch`. For a session manager, it also reads
+ * {@link sessionMembers}. It skips unrelated inherited getters, since a getter of a `Request` subclass can throw.
  */
-export function membersOf(init: RequestInit | undefined): RequestInit {
+export function membersOf(
+  init: RequestInit | undefined,
+  options: membersOf.Options = {},
+): RequestInit {
   const members: Record<PropertyKey, unknown> = {}
   if (!init) return members
 
@@ -61,6 +67,8 @@ export function membersOf(init: RequestInit | undefined): RequestInit {
   for (const key of requestMembers)
     // A getter reads with `init` as its receiver, as `Request` reads it.
     copy(key, (init as Record<PropertyKey, unknown>)[key])
+  if (options.session)
+    for (const key of sessionMembers) copy(key, Reflect.get(init, key))
   // A proxy can give a cycle of prototypes, so the walk visits each object once.
   const visited = new Set<object>()
   for (
@@ -104,6 +112,13 @@ export function membersOf(init: RequestInit | undefined): RequestInit {
     }
   }
   return members
+}
+
+export declare namespace membersOf {
+  type Options = {
+    /** Whether a session manager reads `init`, with its own members such as `onReceipt`. */
+    session?: boolean | undefined
+  }
 }
 
 /** Returns the prototype of `object`, or `null` when a proxy refuses to give it. */

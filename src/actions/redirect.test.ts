@@ -785,6 +785,26 @@ describe('handleResult', () => {
     `)
   })
 
+  test('names the reason of a posted refusal for an organization, which holds only its description', () => {
+    expect(
+      refusal({
+        authorization: {
+          error: 'invalid_grant',
+          error_description:
+            'SSO required: org_7Hq2LmN9pR4sT6vW8xY0zA1b requires sign-in through its SSO provider. Sign in through the organization SSO provider.',
+        },
+        state: pending.state,
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "code": "invalid_grant",
+        "field": "organization",
+        "reason": "sso_required",
+        "signedIn": true,
+      }
+    `)
+  })
+
   test('refuses a body without a token response, as a refusal after the sign-in', () => {
     expect(
       refusal({ authorization: { access_token: 'a' }, state: pending.state }),
