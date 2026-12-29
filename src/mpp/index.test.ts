@@ -292,6 +292,104 @@ describe('mpp', () => {
     `)
   })
 
+  test.each([
+    [
+      'charge',
+      'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+    ],
+    [
+      'session',
+      'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))',
+    ],
+    ['charge', 'KeyAlreadyRevoked'],
+    [
+      'session',
+      'keychain precompile error: Account keychain error: KeyAlreadyRevoked()',
+    ],
+  ] as const)(
+    'sends two fills for a %s of a fixed session without a store and skips fallback reads after %s',
+    async (intent, refusal) => {
+      const sent: string[] = []
+      // The node refuses the key authorization of a registered access key first, then the revoked
+      // access key.
+      const transport = custom(
+        {
+          request(request: {
+            method: string
+            params?: readonly { keyAuthorization?: unknown }[]
+          }) {
+            sent.push(request.method)
+            if (request.method === 'eth_getBlockByNumber')
+              return Promise.resolve({ baseFeePerGas: '0x1', number: '0x1' })
+            if (request.method === 'eth_maxPriorityFeePerGas')
+              return Promise.resolve('0x1')
+            return Promise.reject(
+              Object.assign(
+                new Error(
+                  request.params?.[0]?.keyAuthorization
+                    ? 'keychain precompile error: Account keychain error: KeyAlreadyExists(KeyAlreadyExists)'
+                    : refusal,
+                ),
+                { code: -32003 },
+              ),
+            )
+          },
+        },
+        { retryCount: 0 },
+      )
+      const request = {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      } as const
+      const challenge =
+        intent === 'charge'
+          ? Challenge.fromMethod(Methods.charge, {
+              id: 'revoked',
+              realm: 'mpp.test',
+              request,
+            })
+          : Challenge.fromMethod(Methods.session, {
+              id: 'revoked',
+              realm: 'mpp.test',
+              request: {
+                ...request,
+                sessionProtocol: 'v2',
+                suggestedDeposit: '0.05',
+                unitType: 'request',
+              },
+            })
+      const accounts = instance({
+        fetch: () =>
+          Promise.resolve(
+            new Response(null, {
+              headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+              status: 402,
+            }),
+          ),
+        transport,
+      })
+      const payer = accounts.mpp({ session: session({ expiry: 3600 }) })
+
+      const error = await (intent === 'charge' ? payer : payer.session())
+        .fetch('https://mpp.test/paid')
+        .then(
+          () => undefined,
+          (error: Error) => error.name,
+        )
+
+      expect(error).toMatchInlineSnapshot(`"Accounts.AccessKeyRequiredError"`)
+      expect(sent).toMatchInlineSnapshot(`
+        [
+          "eth_fillTransaction",
+          "eth_fillTransaction",
+        ]
+      `)
+    },
+  )
+
   test.each(['fixed', 'instance'] as const)(
     'rejects a proof of the %s session with Accounts.AccessKeyRequiredError once the endpoint refuses it and the chain holds the access key revoked',
     async (kind) => {
@@ -336,6 +434,37 @@ describe('mpp', () => {
     expect((credential?.length ?? 0) > 65_536).toMatchInlineSnapshot(`true`)
     expect(response.status).toMatchInlineSnapshot(`402`)
     expect(response.bodyUsed).toMatchInlineSnapshot(`false`)
+  })
+
+  test('keeps the outcome of a failed request whose credential exceeds the decoder limit', async () => {
+    const send = async (outcome: 'lost' | 'refused') => {
+      const endpoint = server({ description: 'x'.repeat(50_000) })
+      const fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers)
+        if (!headers.has('authorization')) return endpoint.fetch(input, init)
+        if (outcome === 'lost')
+          return Promise.reject(new TypeError('fetch failed'))
+        return Promise.resolve(new Response('failed', { status: 500 }))
+      }) as typeof globalThis.fetch
+      // A stream cannot send again, so the payer checks its failure as it checks a lost response.
+      const init = {
+        body: new Blob(['hello']).stream(),
+        duplex: 'half',
+        method: 'POST',
+      }
+      return await instance({ fetch })
+        .mpp({ session: session({ expiry: 3600 }) })
+        .fetch('https://mpp.test/proof', init)
+        .then(
+          (response) => response.text(),
+          (error: unknown) => error,
+        )
+    }
+
+    expect(await send('lost')).toMatchInlineSnapshot(
+      `[TypeError: fetch failed]`,
+    )
+    expect(await send('refused')).toMatchInlineSnapshot(`"failed"`)
   })
 
   test('returns the refusal of a proof whose access key the chain does not hold revoked', async () => {
@@ -1258,7 +1387,11 @@ describe('mpp', () => {
     // Registers the access key between the read of its limit and the read of the access key.
     let register: (() => void) | undefined
     let registering = Promise.resolve()
-    const remaining = 20_000n
+    // How many reads of the limit the node answers.
+    let answers = Number.POSITIVE_INFINITY
+    // Whether the access key registers right after the read of it.
+    let registers = false
+    let remaining = 20_000n
     const transport = custom(
       {
         // oxlint-disable-next-line typescript/require-await
@@ -1277,18 +1410,21 @@ describe('mpp', () => {
             if (functionName === 'getKey') {
               if (unread) throw new Error('The node answers no read.')
               await registering
+              const held = registered
+              if (registers) registered = true
               return encodeFunctionResult({
                 abi: Abis.accountKeychain,
                 functionName,
                 result: {
-                  enforceLimits: registered,
+                  enforceLimits: held,
                   expiry: 0n,
                   isRevoked: false,
-                  keyId: registered ? args[1] : zeroAddress,
+                  keyId: held ? args[1] : zeroAddress,
                   signatureType: 0,
                 },
               })
             }
+            if (answers-- <= 0) throw new Error('The node answers no read.')
             const left = registered ? remaining : 0n
             register?.()
             return encodeFunctionResult({
@@ -1406,19 +1542,49 @@ describe('mpp', () => {
     // An earlier run registered the access key, and spent its limit down to 0.02.
     registered = true
     const spent = await refusal(token)
+    // The node answers the first read of the spent limit only.
+    remaining = 0n
+    answers = 1
+    const once = await refusal(token)
+    answers = Number.POSITIVE_INFINITY
+    // The access key registers and spends its limit after the read of it, before the one of its limit.
+    registered = false
+    registers = true
+    const late = await refusal(token)
+    registers = false
+    // Another spend than the deposit exceeds the signed limit of an access key that the chain does not
+    // hold, such as network fees.
+    registered = false
+    const covered = await refusal(token)
+    registered = true
     leaving = true
     const aborted = await refusal(token, undefined, controller.signal)
 
     expect(aborted.message).toMatchInlineSnapshot(`"The user left the page."`)
     expect(unknown.name).toMatchInlineSnapshot(`"TransactionExecutionError"`)
     expect({
+      covered: [covered.name, covered.limit],
       estimated: [estimated.name, estimated.limit],
+      late: [late.name, late.limit],
+      once: [once.name, once.limit],
       raced: [raced.name, raced.limit],
     }).toMatchInlineSnapshot(`
       {
+        "covered": [
+          "TransactionExecutionError",
+          undefined,
+        ],
         "estimated": [
           "mpp.LimitError",
           "0.04",
+        ],
+        "late": [
+          "mpp.LimitError",
+          "0",
+        ],
+        "once": [
+          "mpp.LimitError",
+          "0",
         ],
         "raced": [
           "mpp.LimitError",
@@ -8203,6 +8369,42 @@ describe('mpp', () => {
     `)
   })
 
+  test.each([
+    { limited: true, lost: true },
+    { limited: false, lost: true },
+    { limited: false, lost: false },
+    { concurrent: true, limited: false, lost: true },
+    { concurrent: true, limited: false, lost: false },
+    { limited: false, lost: false, stream: true },
+  ])(
+    'sends the next charge at once, without the key authorization, after a charge that registered the access key and whose response failed: %j',
+    async (options) => {
+      const result = await registration({
+        ...options,
+        next: true,
+        other: false,
+      })
+      const next = 'next' in result ? result.next : undefined
+
+      // The turn of the failed charge lasts 5 seconds, which the next charge must not wait for.
+      expect({
+        credentials: result.credentials,
+        prompt: !!next && next.duration < 2_500,
+        status: next?.status,
+      }).toMatchInlineSnapshot(`
+        {
+          "credentials": [
+            true,
+            false,
+          ],
+          "prompt": true,
+          "status": 200,
+        }
+      `)
+    },
+    15_000,
+  )
+
   test("returns the endpoint's failure once the node answers a registration log whose transaction hash is no string", async () => {
     const result = await registration({ malformed: true, other: true })
 
@@ -8993,6 +9195,8 @@ async function collision(options: {
  * one call of an MCP tool of the endpoint replaces the `fetch`.
  */
 async function registration(options: {
+  /** Whether the next `fetch` starts beside the first one, and waits for its turn. */
+  concurrent?: boolean | undefined
   /**
    * What happens during the log read: an abort of the tool call, after which the node never answers,
    * or a sign-in of another user on the store of the payer's instance.
@@ -9000,11 +9204,19 @@ async function registration(options: {
   during?: 'abort' | 'sign-in' | undefined
   /** Whether the height read reaches a node behind the block of the registration. */
   lag?: boolean | undefined
+  /** Whether the access key holds a limit of the token. Defaults to `true`. */
+  limited?: boolean | undefined
+  /** Whether the first paid request rejects, as for a lost connection, in place of a status 500. */
+  lost?: boolean | undefined
   /** Whether each registration log names a number as its transaction hash. */
   malformed?: boolean | undefined
+  /** Whether the payer sends another `fetch` once the first one settled. */
+  next?: boolean | undefined
   other: boolean
   /** Whether the `_meta` of the tool call holds a credential of the app. */
   own?: boolean | undefined
+  /** Whether the body of the first request is a stream, which cannot send again. */
+  stream?: boolean | undefined
   /** How the MCP tool answers a failure of the endpoint. Absent, the payer sends a `fetch`. */
   tool?: 'error' | 'result' | undefined
 }) {
@@ -9012,7 +9224,9 @@ async function registration(options: {
   const owner = Secp256k1.randomPrivateKey()
   const fixed = session({
     expiry: 3600,
-    limits: [{ limit: 5_000_000n, token }],
+    ...(options.limited === false
+      ? {}
+      : { limits: [{ limit: 5_000_000n, token }] }),
     owner,
   })
   const account = fixed.accessKey!.account
@@ -9140,6 +9354,8 @@ async function registration(options: {
     // The chain refuses a key authorization of an access key that it holds.
     if (authorizes && registrations.length === 0)
       registrations.push(Hash.keccak256(signed))
+    if (credentials.length === 1 && options.lost)
+      throw new TypeError('fetch failed')
     if (credentials.length === 1)
       return new Response('The handler failed.', { status: 500 })
     return new Response('paid')
@@ -9210,12 +9426,35 @@ async function registration(options: {
       )
     return { calls, credentials, ranges, status }
   }
-  const response = await payer
-    .fetch('http://mpp.test/paid')
+  const first = payer
+    .fetch(
+      'http://mpp.test/paid',
+      options.stream
+        ? ({
+            body: new Blob(['hello']).stream(),
+            duplex: 'half',
+            method: 'POST',
+          } as RequestInit)
+        : undefined,
+    )
     .catch((error: unknown) => error)
+  const beside = options.concurrent
+    ? payer.fetch('http://mpp.test/paid')
+    : undefined
+  const response = await first
+  const started = performance.now()
+  const next = options.next
+    ? await (beside ?? payer.fetch('http://mpp.test/paid')).then(
+        (response) => ({
+          duration: performance.now() - started,
+          status: response.status,
+        }),
+      )
+    : undefined
 
   return {
     credentials,
+    ...(next ? { next } : {}),
     ranges,
     status: response instanceof Response ? response.status : response,
   }

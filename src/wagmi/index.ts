@@ -56,6 +56,7 @@ import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
 import * as Signer from '../internal/Signer.js'
 import type * as SignIn from '../internal/SignIn.js'
+import * as SiteStorage from '../internal/SiteStorage.js'
 import { pluginOptions, settings } from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
 import { viem } from '../plugins/viem.js'
@@ -439,9 +440,9 @@ export declare namespace tempoId {
      *   as wagmi's other connectors throw it. Its `cause` holds the sign-in's `AbortError`, or the
      *   denial's `Accounts.RequestError` with `access_denied` and no `reason`. wagmi stays
      *   disconnected. A failed `connect` with `chainId` selects the earlier chain again, also in
-     *   the store, unless the session changed during it. If the switch of an earlier `connect`
-     *   still waits, an explicit `chainId` selects its chain after that switch, even for the current
-     *   chain.
+     *   the store, unless another session replaced the held one, or it ended, during the call. A
+     *   token refresh replaces no session. If the switch of an earlier `connect` still waits, an
+     *   explicit `chainId` selects its chain after that switch, even for the current chain.
      *   A sign-in that set no session, such as a redirect, keeps the selected chain.
      *
      * @example
@@ -1295,10 +1296,16 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         config.emitter.emit('change', { chainId })
         emitter.emit('chainChanged', Hex.fromNumber(chainId))
       })
+      // The grant at the last change of the session, which tells a refresh from a sign-in.
+      let grant = instance.session.actor?.getSnapshot().context.grant
       instance.session.subscribe((session, previous) => {
-        // A switch moves the session to its chain with the same tokens, so only another session,
-        // such as a sign-in or a sign-out, ends the switch of a `connect`.
-        if (session?.accessToken !== previous?.accessToken)
+        const latest = instance!.session.actor!.getSnapshot()
+        const refreshed = InternalSession.machines.updated(latest, grant)
+        grant = latest.context.grant
+        // A switch moves the session to its chain with the same tokens, and a refresh keeps its
+        // grant, so only another session, such as a sign-in or a sign-out, ends the switch of a
+        // `connect`.
+        if (session?.accessToken !== previous?.accessToken && !refreshed)
           connects.send({ type: 'session.change' })
         // An authorization empties a saved session whose access key expired, and renews it. wagmi
         // stays connected, or reconnecting, until the authorization returns.
@@ -2181,9 +2188,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       fn: (waited: boolean) => Promise<value>,
     ): Promise<value> {
       const key = `${context!.session.name}:account:${Hash.sha256(Hex.fromString(accessToken))}`
-      const locks = (
-        globalThis.navigator as { locks?: LockManager } | undefined
-      )?.locks
+      const locks = SiteStorage.locks()
       // A wait that ends, such as behind a stalled response, reads on its own, as without the lock.
       let started = false
       const waited = <result>(wait: Promise<result>) =>
@@ -2760,7 +2765,7 @@ export namespace machines {
           type: 'connect.start'
         }
       | {
-          /** The instance's session changed. */
+          /** Another session replaced the instance's, or it ended. A token refresh sends none. */
           type: 'session.change'
         }
 

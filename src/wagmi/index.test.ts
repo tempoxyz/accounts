@@ -582,6 +582,159 @@ describe('tempoId', () => {
     `)
   })
 
+  test('keeps the earlier chain after a `connect` with `chainId` that the user closes once the tokens refreshed', async () => {
+    const store = await sessionStore()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const saved = (await store.getItem(name)) as {
+      state: { session: Session.Session }
+      version: number
+    }
+    await store.setItem(name, {
+      ...saved,
+      state: {
+        session: { ...saved.state.session, refreshToken: 'refresh-token' },
+      },
+    })
+    const requests: string[] = []
+    const config = createConfig({
+      chains: [tempo, tempoModerato],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          fetch: (input) => {
+            requests.push(new URL(String(input)).pathname)
+            return Promise.resolve(
+              Response.json({
+                access_token: 'access-token-1',
+                expires_in: 3600,
+                refresh_token: 'refresh-token-1',
+                token_type: 'Bearer',
+              }),
+            )
+          },
+          plugins: [email()],
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: {
+        [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+        [tempoModerato.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+      },
+    })
+    await reconnect(config)
+    const connector = config.connectors[0]!
+
+    // The app refreshes the tokens, such as at a request to its API, while the sign-in shows.
+    const closed = await connector
+      .connect({
+        accessKey: { expiry: Math.floor(Date.now() / 1000) + 86400 },
+        chainId: tempoModerato.id,
+        signIn: async (instance: tempoId.Instance) => {
+          await instance.session.refresh()
+          throw new DOMException('The user closed the sign-in.', 'AbortError')
+        },
+      } as never)
+      .catch((error: Error) => error.name)
+    const session = await (await connector.getInstance()).session.get()
+
+    expect({
+      accessKey: Number(session?.accessKey?.chainId),
+      accessToken: session?.accessToken,
+      chainId: await connector.getChainId(),
+      closed,
+      requests,
+      selection: await store.getItem(`${name}:chain`),
+      wagmi: getConnection(config).chainId,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessKey": 4217,
+        "accessToken": "access-token-1",
+        "chainId": 4217,
+        "closed": "UserRejectedRequestError",
+        "requests": [
+          "/oauth2/token",
+        ],
+        "selection": 4217,
+        "wagmi": 4217,
+      }
+    `)
+  })
+
+  test('keeps the requested chain after a closed `connect` during which another instance saves a session without a grant identifier', async () => {
+    const store = await sessionStore()
+    const options = {
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    }
+    let writer!: Plugin.Context
+    const other = Accounts.create({
+      ...options,
+      chain: tempo.id,
+      plugins: [
+        Plugin.from({
+          id: 'capture',
+          setup(context) {
+            writer = context
+          },
+        }),
+      ],
+      // The records of an earlier release hold no grant identifier.
+      store: Store.from({
+        ...store,
+        setItem(name, value, settings) {
+          if (name !== writer.session.name)
+            return store.setItem(name, value, settings)
+          const { state, version } = value as {
+            state: { session: unknown }
+            version: number
+          }
+          return store.setItem(
+            name,
+            { state: { session: state.session }, version },
+            settings,
+          )
+        },
+      }),
+    })
+    const held = (await other.session.get()) as Session.Session
+    const config = createConfig({
+      chains: [tempo, tempoModerato],
+      connectors: [tempoId({ ...options, plugins: [email()], store })],
+      transports: {
+        [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+        [tempoModerato.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+      },
+    })
+    await reconnect(config)
+    const connector = config.connectors[0]!
+
+    // The record can hold a sign-in of the same account, so the connector keeps its chain.
+    const closed = await connector
+      .connect({
+        accessKey: { expiry: Math.floor(Date.now() / 1000) + 86400 },
+        chainId: tempoModerato.id,
+        signIn: async (instance: tempoId.Instance) => {
+          await writer.session.change().commit(
+            Session.from({
+              ...held,
+              accessToken: 'access-token-1',
+              expiresAt: held.expiresAt! + 60_000,
+            }),
+          )
+          await expect
+            .poll(async () => (await instance.session.get())?.accessToken)
+            .toBe('access-token-1')
+          throw new DOMException('The user closed the sign-in.', 'AbortError')
+        },
+      } as never)
+      .catch((error: Error) => error.name)
+
+    expect(closed).toMatchInlineSnapshot(`"UserRejectedRequestError"`)
+    expect(await connector.getChainId()).toMatchInlineSnapshot(`42431`)
+  })
+
   test('keeps the earlier chain, also in the store, after a `connect` with `chainId` that the user closes', async () => {
     const store = Store.memory()
     const create = () =>
