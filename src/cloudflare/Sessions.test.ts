@@ -981,7 +981,10 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
   test('behavior: reads the session again after its object resets during the read, such as at a deployment', async () => {
     const sent: string[] = []
     const received = new Map(
-      ['fetch', 'get'].map((token) => [token, Promise.withResolvers<void>()]),
+      ['fetch', 'get', 'overlap'].map((token) => [
+        token,
+        Promise.withResolvers<void>(),
+      ]),
     )
     const server = Http.createServer((request, response) => {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1')
@@ -1033,17 +1036,20 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
       '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
       '  url,',
       '})',
-      'const read = async (refreshToken, fn) => {',
+      'const read = async (refreshToken, fn, during) => {',
       '  const session = { accessToken: "access-token", expiresAt: Date.now(), refreshToken, user: { email: "user@example.com", id: "user_1" } }',
       '  const { id } = await worker.backend.save({ session })',
       '  const result = fn(id).catch((e) => `${e.name}: ${e.message}`)',
       '  await fetch(`${url}/received?token=${refreshToken}`)',
       "  await env.SESSIONS.getByName(JSON.stringify(['app', id])).reset().catch(() => undefined)",
-      '  return result',
+      '  return during ? Promise.all([result, during(id)]) : result',
       '}',
+      'const get = async (id) => (await worker.session.get(new Request("https://app.example.com/", { headers: { cookie: `__Host-tempo-id.sid=${id}` } }))).accessToken',
       'return Response.json({',
       "  fetch: await read('fetch', async (id) => (await worker.backend.fetch({ id, url: `${url}/me` })).text()),",
-      "  get: await read('get', async (id) => (await worker.session.get(new Request('https://app.example.com/', { headers: { cookie: `__Host-tempo-id.sid=${id}` } }))).accessToken),",
+      "  get: await read('get', get),",
+      // Another request reads the session before the interrupted read calls the object again.
+      "  overlap: await read('overlap', get, get),",
       '})',
     ])
 
@@ -1052,6 +1058,10 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
         "result": {
           "fetch": "Bearer fetch-renewed",
           "get": "get-renewed",
+          "overlap": [
+            "overlap-renewed",
+            "overlap-renewed",
+          ],
         },
         "sent": [
           "fetch",
@@ -1060,6 +1070,9 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
           "get",
           "get",
           "get",
+          "overlap",
+          "overlap",
+          "overlap",
         ],
       }
     `)

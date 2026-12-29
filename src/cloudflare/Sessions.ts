@@ -185,19 +185,16 @@ export function durableObject(
       async get(options) {
         if (!named(options.id)) return undefined
         const wire = Rpc.unwrap(
-          await reread((read) =>
-            stub(options.id).get({ ...options, ...read, ...settings }),
-          ),
+          await reread(() => stub(options.id).get({ ...options, ...settings })),
         )
         return wire && current(Rpc.fromWire(wire), options.id)
       },
       async headers(options) {
         if (!named(options.id)) return undefined
         return Rpc.unwrap(
-          await reread((read) =>
+          await reread(() =>
             stub(options.id).headers({
               ...options,
-              ...read,
               ...settings,
             }),
           ),
@@ -339,20 +336,18 @@ export declare namespace durableObject {
 
 /**
  * Returns the result of `fn`, a read of an object, and calls `fn` once more after
- * {@link resetDelay} if the object reset during the first call. The second call passes `interrupted`,
- * since the object that restarted does not know of the refresh that the reset ended. A stub that
- * threw can stay broken, so `fn` takes a new stub at each call. An overloaded object receives no
- * second call.
+ * {@link resetDelay} if the object reset during the first call. The object's storage records the
+ * send of a refresh that the reset ended, so each read after the reset sends a refused token again.
+ * A stub that threw can stay broken, so `fn` takes a new stub at each call. An overloaded object
+ * receives no second call.
  */
-async function reread<value>(
-  fn: (read: { interrupted?: true }) => Promise<value>,
-): Promise<value> {
+async function reread<value>(fn: () => Promise<value>): Promise<value> {
   try {
-    return await fn({})
+    return await fn()
   } catch (error) {
     if (!reset(error)) throw error
     await new Promise((resolve) => setTimeout(resolve, resetDelay))
-    return fn({ interrupted: true })
+    return fn()
   }
 }
 
