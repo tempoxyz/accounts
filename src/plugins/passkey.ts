@@ -409,7 +409,11 @@ export function passkey(options: passkey.Options = {}) {
          * Registers a new passkey for the signed-in user, with the plugin's `createFn` and `getFn`, and returns
          * its `address` and `id`. The new passkey owns an account of its own. Leaves the session as
          * it is. Call it from a click, since the user approves two prompts.
-         * Without `accessKey`, the call uses the optional `chain` and does not wait for the stored chain.
+         *
+         * Without `accessKey`, the new passkey owns its account on `chain`, which defaults to the
+         * instance's chain, also one that `switchChain` selected in another instance on the same
+         * store. The `address` is that account's, which a sign-in with the passkey on that chain then
+         * holds with no upgrade.
          *
          * `registration` saves the options request while the user of its sign-in stays signed in. If
          * the instance's session is another user's, such as after a sign-in in another tab, or
@@ -460,6 +464,8 @@ export function passkey(options: passkey.Options = {}) {
          *   - `webauthn_rejected`: The credential or the proof does not verify, its step expired,
          *     or Tempo ID or wallet.tempo stores the credential ID. Run the action again.
          *   - `configurable_accounts_disabled`: The chain's accounts are not configurable.
+         *   - `invalid_field`, with the field `chain`: Tempo ID does not list the `chain` of the call.
+         *     The call throws before any prompt.
          *   - `rate_limited`: The user exceeded the limit of account changes. Retry after
          *     `Retry-After` seconds.
          *   - `upstream_unavailable`: wallet.tempo or the chain failed. Retry later.
@@ -537,9 +543,10 @@ export function passkey(options: passkey.Options = {}) {
               status: 0,
             })
           assertUnprompted()
-          // Only an access key needs the stored chain. Load it beside the sign-out mark.
+          // The passkey owns its account on the stored chain, unless `chain` names another. The read
+          // runs beside the sign-out mark's, and the read of the session shares it.
           const reading =
-            parameters.accessKey === undefined
+            'chain' in parameters && parameters.chain !== undefined
               ? Promise.resolve(undefined)
               : context.chain.load().then(
                   () => undefined,
@@ -606,11 +613,21 @@ export function passkey(options: passkey.Options = {}) {
             if (change.overtaken()) throw new Accounts.SupersededError()
             throw error
           }
+          // The store also holds the session, so after a failed read its save fails too, and the
+          // registration rejects before the creation prompt. An entry that holds no valid value
+          // fails its own read only, and keeps the chain. The registration sent nothing, so the error
+          // ends no session, whatever it is.
+          const checkChain = () => {
+            if (!read || read.error instanceof StoreValue.InvalidValueError)
+              return
+            superseded(read.error)
+          }
           const loadRegistration = () =>
             import('../actions/passkey.js').catch((error: unknown) =>
               Api.unloaded(error, { noun: 'registration' }),
             )
           if (input.accessKey === undefined) {
+            checkChain()
             const PasskeyActions = await loadRegistration()
             return (await PasskeyActions.register(config, {
               ...input,
@@ -621,6 +638,7 @@ export function passkey(options: passkey.Options = {}) {
 
           const { accessKey: requested, ...rest } = input
           const accessKey = SignIn.accessKey(context, requested)
+          checkChain()
           const PasskeyActions = await loadRegistration()
           // A function that returns no access key registers without one, as the action checks.
           if (!accessKey)
@@ -632,14 +650,6 @@ export function passkey(options: passkey.Options = {}) {
               superseded,
             )) as passkey.register.ReturnType<parameters>
 
-          // The store also holds the session, so after a failed read its save fails too, and the
-          // registration rejects before the creation prompt. An entry that holds no valid value
-          // fails its own read only, and keeps the chain. The registration sent nothing, so the error
-          // ends no session, whatever it is.
-          if (read && !(read.error instanceof StoreValue.InvalidValueError)) {
-            if (change.overtaken()) throw new Accounts.SupersededError()
-            throw read.error
-          }
           const result = await PasskeyActions.register(config, {
             ...rest,
             accessKey,

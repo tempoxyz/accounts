@@ -1465,12 +1465,15 @@ describe('passkey', () => {
     expect(bodies).toMatchInlineSnapshot(`
       [
         {
+          "chain": 42431,
           "session_id": "session_1",
         },
         {
+          "chain": 42431,
           "session_id": "session_2",
         },
         {
+          "chain": 42431,
           "session_id": "session_2",
         },
       ]
@@ -1507,8 +1510,8 @@ describe('passkey', () => {
     )
     expect(reads).toMatchInlineSnapshot(`
       [
-        "//app.example.com",42431]",
         "chain",
+        "//app.example.com",42431]",
         "signed-out",
         "logout",
       ]

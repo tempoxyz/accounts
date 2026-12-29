@@ -151,18 +151,20 @@ export function usable(registration: Registration | undefined) {
  * Requests the options of a registration from `POST /v1/account/passkey/options`. With `authorize`,
  * the proof challenge is the digest of its access key, so the proof signs the access key too. With
  * `sessionId`, Tempo ID refuses the options with `session_changed` if the browser's Tempo ID session
- * is another.
+ * is another. With `chain`, it refuses the options of a chain that it does not list, before any
+ * ceremony.
  */
 export async function request(
   auth: Config,
   options: request.Options = {},
 ): Promise<Registration> {
-  const { authorize, sessionId } = options
+  const { authorize, chain, sessionId } = options
   const requestedAt = Date.now()
   const requested = await Api.json<Omit<Registration, 'expiresAt'>>(
     await Headless.send(auth, {
       json: {
         ...(authorize ? { authorize } : {}),
+        ...(chain === undefined ? {} : { chain }),
         ...(sessionId ? { session_id: sessionId } : {}),
       },
       path: '/v1/account/passkey/options',
@@ -175,6 +177,11 @@ export declare namespace request {
   type Options = {
     /** The headless authorization request that the registration runs. Absent for a registration alone. */
     authorize?: unknown
+    /**
+     * The chain that registers the passkey, by its name or its ID, which the verify request names
+     * too. Absent with `authorize`, whose access key names it.
+     */
+    chain?: number | string | undefined
     /** The ID of the Tempo ID session that the registration expects. Absent to accept any session. */
     sessionId?: string | undefined
   }

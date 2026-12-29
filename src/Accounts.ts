@@ -5405,21 +5405,13 @@ function apiOf(url: string | URL): string {
   const text = String(url).replace(/[\t\n\r]/g, '')
   let index = 0
   while (text.charCodeAt(index) <= 0x20) index++
-  const page = () => {
-    try {
-      // The getter of `location` throws in Deno without `--location`.
-      return globalThis.location?.href
-    } catch {
-      return undefined
-    }
-  }
   try {
     if (/^[a-z][a-z\d+.-]*:/i.test(text.slice(index))) return key(new URL(url))
   } catch {
     // A malformed URL with a scheme resolves against the page, as the fetch action resolves it.
   }
   try {
-    return key(new URL(url, page()))
+    return key(new URL(url, Fetch.baseUrl()))
   } catch {
     return ''
   }
@@ -5437,8 +5429,8 @@ function reached(response: Response, key: string): boolean {
 
 /**
  * Returns `url` resolved as the fetch action resolves it: a URL with a scheme alone, and a relative
- * URL against the page. Outside a page, or when it does not resolve, returns `url` for the fetch
- * action to read.
+ * URL against the document's base URL. Outside a page, or when it does not resolve, returns `url`
+ * for the fetch action to read.
  */
 function pinned(url: string | URL): string | URL {
   const text = String(url).replace(/[\t\n\r]/g, '')
@@ -5450,8 +5442,7 @@ function pinned(url: string | URL): string | URL {
     // A malformed URL with a scheme resolves against the page, as the fetch action resolves it.
   }
   try {
-    // The getter of `location` throws in Deno without `--location`.
-    const base = globalThis.location?.href
+    const base = Fetch.baseUrl()
     return base === undefined ? url : new URL(url, base).href
   } catch {
     return url

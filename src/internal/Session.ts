@@ -2698,9 +2698,9 @@ export function create(options: create.Options): create.ReturnType {
         async (error) => {
           // The store still holds the session, which the next sign-out ends. A refresh can rotate its
           // token before then, and a revocation of a rotated token counts as a reuse, so the entry
-          // gives the token up.
+          // gives the token up. A token that an earlier revocation left there stays.
           const tokens = await recorded
-          if (tokens)
+          if (tokens && !entry?.some((token) => token === refreshToken))
             await unanswered.write(
               tokens.filter((token) => token !== refreshToken),
             )

@@ -1653,6 +1653,47 @@ test.describe('redirect', () => {
     })
   })
 
+  test('requests the code of the redirect at the return, beside the reads of a store over a network', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    // Each command of the page's Redis reaches it after 200 ms, as on a network, and takes its lock.
+    await page.addInitScript(() => {
+      sessionStorage.setItem('tempo-id-test:store', 'redis')
+      const request = navigator.locks.request.bind(navigator.locks)
+      navigator.locks.request = ((...args: Parameters<typeof request>) => {
+        if (args[0] === 'tempo-id-test:redis')
+          (globalThis as { reached?: number }).reached ??= performance.now()
+        return request(...args)
+      }) as typeof request
+    })
+    await page.goto(`${url}?accessKey=false`)
+    await expect(page.locator('#status')).toHaveText('signedOut')
+
+    await test.step('leaves the page for Tempo ID’s sign-in', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await page.waitForURL(`${TempoId.url}/**`)
+      await capture('Tempo ID')
+    })
+
+    await test.step('requests the code before the first read reaches the store', async () => {
+      await Playwright.signIn(page, { code, email })
+      await expect(page.locator('#status')).toHaveText('signedIn')
+
+      const { reached, requested } = await page.evaluate(() => ({
+        reached: (globalThis as { reached?: number }).reached,
+        requested: performance
+          .getEntriesByType('resource')
+          .find((entry) => /\/redirect-[\w-]+\.js$/.test(entry.name))
+          ?.startTime,
+      }))
+      expect(requested).toBeLessThan(reached!)
+      await capture('signed in')
+    })
+  })
+
   test('prefetches the assets of Tempo ID’s sign-in page once', async ({
     capture,
     page,
