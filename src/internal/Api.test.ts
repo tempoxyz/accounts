@@ -278,6 +278,226 @@ describe('challengeSignature', () => {
   })
 })
 
+describe('answered', () => {
+  test('refuses a redirect without waiting for its body and bounds requests even when fetch drops the signal', async () => {
+    const closed: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/stall') return
+      if (request.url === '/redirect')
+        response.writeHead(302, { location: '/stall' })
+      if (request.url === '/body')
+        response.on('close', () => closed.push('body'))
+      response.write('{')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const auth = Accounts.from({
+      clientId: 'client_1',
+      fetch: (input, init) => fetch(input, { ...init, signal: null }),
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    })
+    const timed = Api.answered(auth, { message: 'No response.', timeout: 1000 })
+
+    try {
+      const errors = await Promise.all(
+        ['/redirect', '/stall', '/body'].map((path) =>
+          Api.post(timed, path, { json: {} })
+            .then(Api.json)
+            .catch((error: RequestError) => [error.code, error.status]),
+        ),
+      )
+
+      // Check the connection before teardown, which closes every request.
+      await expect.poll(() => closed, { timeout: 2000 }).toContain('body')
+      expect(errors).toMatchInlineSnapshot(`
+        [
+          [
+            "redirect_refused",
+            0,
+          ],
+          [
+            "server_error",
+            0,
+          ],
+          [
+            "server_error",
+            0,
+          ],
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  test('returns a response whose body is a Node stream, and bounds the wait for it', async () => {
+    const body = { text: 'a'.repeat(100_000) }
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      response.writeHead(200, { 'tempo-id-signed-in': 'true' })
+      if (request.url === '/stall') response.write('{')
+      else response.end(JSON.stringify(body))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    // Returns the shape of a fetch on Node streams, whose body has no `getReader`.
+    const nodeFetch = async (input: string | URL | Request) => {
+      const message = await new Promise<Http.IncomingMessage>((resolve) =>
+        Http.get(String(input), resolve),
+      )
+      let used = false
+      return {
+        body: message,
+        headers: new Headers(message.headers as Record<string, string>),
+        ok: true,
+        status: message.statusCode,
+        async text() {
+          if (used) throw new TypeError('body used already')
+          used = true
+          let text = ''
+          for await (const chunk of message) text += chunk
+          return text
+        },
+        type: 'default',
+      } as unknown as Response
+    }
+    const auth = Accounts.from({
+      clientId: 'client_1',
+      fetch: nodeFetch,
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    })
+    const timed = Api.answered(auth, { message: 'No response.', timeout: 1000 })
+
+    try {
+      const answered = await Api.post(timed, '/', { json: {} })
+      expect(answered.headers.get('Tempo-Id-Signed-In')).toMatchInlineSnapshot(
+        `"true"`,
+      )
+      expect(
+        (await Api.json<typeof body>(answered)).text.length,
+      ).toMatchInlineSnapshot(`100000`)
+
+      const stalled = await Api.post(timed, '/stall', { json: {} })
+      expect(stalled.headers.get('Tempo-Id-Signed-In')).toMatchInlineSnapshot(
+        `"true"`,
+      )
+      const error = await Api.json(stalled).catch((error: unknown) => error)
+      if (!(error instanceof Accounts.RequestError)) throw error
+      expect([error.code, error.status]).toMatchInlineSnapshot(`
+        [
+          "server_error",
+          0,
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  test('keeps the status and the headers of a refusal whose body does not arrive, for a web stream and a Node stream', async () => {
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      response.writeHead(429, { 'tempo-id-signed-in': 'true' })
+      response.write('{', () => {
+        if (request.url === '/drop') response.socket?.destroy()
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    // Returns the shape of a fetch on Node streams, whose body has no `getReader`.
+    const nodeFetch = async (input: string | URL | Request) => {
+      const response = await fetch(input)
+      return {
+        body: {},
+        headers: response.headers,
+        ok: response.ok,
+        status: response.status,
+        text: () => response.text(),
+        type: 'default',
+      } as unknown as Response
+    }
+    const read = async (fetch: typeof globalThis.fetch, path: string) => {
+      const auth = Accounts.from({ clientId: 'client_1', fetch, url })
+      const timed = Api.answered(auth, {
+        message: 'No response.',
+        timeout: 500,
+      })
+      const response = await Api.post(timed, path, { json: {} })
+      const error = await Api.json(response).catch((error: unknown) => error)
+      if (!(error instanceof Accounts.RequestError)) throw error
+      return [error.status, response.headers.get('Tempo-Id-Signed-In')]
+    }
+
+    try {
+      expect({
+        node: await read(nodeFetch, '/drop'),
+        nodeStalled: await read(nodeFetch, '/stall'),
+        web: await read(fetch, '/drop'),
+        webStalled: await read(fetch, '/stall'),
+      }).toMatchInlineSnapshot(`
+        {
+          "node": [
+            429,
+            "true",
+          ],
+          "nodeStalled": [
+            429,
+            "true",
+          ],
+          "web": [
+            429,
+            "true",
+          ],
+          "webStalled": [
+            429,
+            "true",
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  test('ends the body of a response that arrives as the timeout aborts the request', async () => {
+    let canceled = 0
+    const auth = Accounts.from({
+      clientId: 'client_1',
+      fetch: (_, init) =>
+        new Promise((resolve) => {
+          init!.signal!.addEventListener('abort', () =>
+            resolve(
+              new Response(
+                new ReadableStream({
+                  cancel() {
+                    canceled++
+                  },
+                }),
+              ),
+            ),
+          )
+        }),
+      url: 'http://127.0.0.1:1',
+    })
+    const timed = Api.answered(auth, { message: 'No response.', timeout: 50 })
+
+    const error = await Api.post(timed, '/', { json: {} })
+      .then(Api.json)
+      .catch((error: unknown) => error)
+
+    if (!(error instanceof Accounts.RequestError)) throw error
+    expect([error.code, error.status]).toMatchInlineSnapshot(`
+      [
+        "server_error",
+        0,
+      ]
+    `)
+    expect(canceled).toMatchInlineSnapshot(`1`)
+  })
+})
+
 describe('formHeaders', () => {
   test('names the media type of each form request and isolates in-place header edits', async () => {
     const leaks: string[] = []
@@ -348,6 +568,17 @@ describe('formHeaders', () => {
 })
 
 describe('json', () => {
+  test('refuses a copied redirect response while its body has not ended', async () => {
+    // The other branch stays unread, so the cancel of this one never settles.
+    const response = new Response(new ReadableStream(), { status: 302 })
+    response.clone()
+
+    const error = await Api.json(response).catch((error: unknown) => error)
+
+    if (!(error instanceof Accounts.RequestError)) throw error
+    expect(error.code).toMatchInlineSnapshot(`"redirect_refused"`)
+  })
+
   test('throws server_error for a success response without JSON, and quotes none of the body', async () => {
     const response = new Response('<!doctype html><title>Gateway</title>', {
       headers: { 'content-type': 'text/html' },

@@ -276,6 +276,13 @@ export type Context = {
     /** Returns the session, without reading the store. */
     get: () => Session.Any | undefined
     /**
+     * Marks a sign-in that leaves the page in the session hint of the instance's `hint` option. A
+     * plugin that leaves the page for a sign-in calls it, so a page that needs the hint loads the
+     * instance at the return, which removes the mark. Never throws. Absent, the instance keeps no
+     * hint, such as without `hint`, or outside a page.
+     */
+    hint?: (() => void) | undefined
+    /**
      * Runs `fn` while no other run of the same session's `exclusive` does, also in another tab of
      * a browser. `fn` receives the locks that the run holds, such as the store's own `lock`.
      */
