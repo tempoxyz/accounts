@@ -8,6 +8,7 @@ import type * as Plugin from '../Plugin.js'
 import type * as Session from '../Session.js'
 import * as Api from './Api.js'
 import * as InternalSession from './Session.js'
+import * as SiteStorage from './SiteStorage.js'
 /**
  * Refreshes the session's tokens with its refresh token, saves them, and returns the session.
  * Returns `undefined` without a session or without a refresh token. With `margin`, returns the
@@ -49,14 +50,23 @@ export async function refresh(
     // only the refresh's read of the store sets it, which the refresh's own change yields to.
     // This change commits nothing.
     const signedOut = context.session.change().overtaken
-    await context.session.load({ locked: true })
+    // A new instance, such as each run of a CLI, reads the store first here under the lock. That
+    // read holds the store's latest session. The rotations then read beside it, and the refresh
+    // reads the session no second time.
+    let first: ReturnType<typeof context.session.rotations> | undefined
+    await context.session.load({
+      locked: true,
+      onRead() {
+        first = context.session.rotations()
+      },
+    })
     const loaded = context.session.get()
     // The rotations read beside the session, so the refresh waits for one round trip of the store
     // before its record of the pending rotation. A refresh that sends no request ignores them. The
     // reload reads them too, so an adoption of another context's refresh takes no lock again.
-    const read = context.session.rotations()
+    const read = first ?? context.session.rotations()
     const [current, rotations] = await Promise.all([
-      context.session.reload({ rotations: read }),
+      first ? loaded : context.session.reload({ rotations: read }),
       read,
     ])
     // A sign-out in this instance can empty the session after the read returned it. The refresh
@@ -158,8 +168,7 @@ export async function refresh(
       update: true,
     })
     const latest = await reread
-    const locks = !!(globalThis.navigator as { locks?: unknown } | undefined)
-      ?.locks
+    const locks = !!SiteStorage.locks()
     // Only a browser's Web Locks span every context on the store: its pages and workers, which
     // also hold IndexedDB. Node's span the threads of one process only.
     const spansContexts = typeof indexedDB !== 'undefined' && locks

@@ -164,8 +164,9 @@ export function react(options: react.Options = {}) {
          * passkey-owned account restores without an access key, with no prompt. After an
          * `accounts.signOut` without `everywhere`, in this
          * tab or another, it authorizes nothing until the next sign-in, and a component that mounts
-         * then keeps the status `signedOut`. After one with `everywhere`, it authorizes nothing until the logout's
-         * answer. After a reload during that logout, it authorizes nothing until the next sign-in.
+         * then keeps the status `signedOut`. After one with `everywhere`, it authorizes nothing and
+         * keeps `signedOut` until the logout's answer. After a reload during that logout, it
+         * authorizes nothing until the next sign-in.
          * Every component's first render shares one restore. A failed restore,
          * even one that rejects without a reason, throws to the nearest error boundary. The status shows
          * the saved session, or `signedOut` without one. On a server render, the
@@ -224,10 +225,10 @@ export declare namespace react {
      * the signed-out mark of `accounts.signOut`, so an authorization would sign the user in again.
      *
      * A failure of the default authorization, such as an unreachable Tempo ID, a check of the
-     * Tempo ID session without a response within 10 seconds, or a page origin without a CORS
-     * grant, leaves the status `signedOut`. A missing response, HTTP 408, a server error, or
-     * a rate limit allows a retry. A component that mounts at least 30 seconds later retries
-     * the authorization. After any other refusal, such as `webauthn_required` for a passkey prompt
+     * Tempo ID session without a response within 10 seconds, an authorization request without one
+     * within 25 seconds, or a page origin without a CORS grant, leaves the status `signedOut`. A
+     * missing response, HTTP 408, a server error, or a rate limit allows a retry. A component that
+     * mounts at least 30 seconds later retries the authorization. After any other refusal, such as `webauthn_required` for a passkey prompt
      * that the user dismissed, `redirect_refused` for a `url` that redirects, or
      * `interaction_required` for an instance with `resource`, it authorizes
      * nothing until the status changes. A failure of an authorization that the app sets throws to
