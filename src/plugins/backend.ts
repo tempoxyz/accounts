@@ -522,11 +522,11 @@ export function backend(options: backend.Options) {
          * keeps any other entry. A session
          * without a refresh token, from a sign-in without `offline_access`, lasts until its access
          * token expires. A session whose access key expired ends without a refresh: the store
-         * deletes it, and `get` returns `undefined`. The revocation of its refresh token runs beside
-         * the read, in the `defer` of the instance's `keySet` if it has one. A runtime that stops
-         * at the response, such as a Worker with `store`, needs that `defer`, such as
-         * `KeySet.cacheApi` sets, or it can cancel the revocation. A Durable Object of
-         * `Sessions.durableObject` needs none. A store
+         * deletes it, and `get` returns `undefined`. If the instance's `keySet` has a
+         * `defer`, such as `KeySet.cacheApi` sets, the revocation of its refresh token runs there,
+         * beside the read. Without one, the read waits for the revocation, since a runtime that
+         * stops at the response would cancel it. A Durable Object of `Sessions.durableObject`
+         * defers it without one. A store
          * that expires entries deletes the session one day after the access key's expiry. A `get`
          * within that day still revokes the refresh token, and a later one returns `undefined`
          * without a revocation. A SIWE session returns until its `expiresAt`, without a refresh,
@@ -684,8 +684,8 @@ export function backend(options: backend.Options) {
          *   a decimal string above 0 with at most 18 digits and 18 decimals, a currency that is not three capital letters, or an empty
          *   token.
          * @throws {Accounts.RequestError} With `server_error` and status 0, when the instance
-         *   pushes its requests and `POST /oauth2/par` receives no response, such as offline. With
-         *   `invalid_request` and the `field` `id`, before any request, for an `id` that is not 1
+         *   pushes its requests and `POST /oauth2/par` receives no response and body within 25
+         *   seconds, such as offline. With `invalid_request` and the `field` `id`, before any request, for an `id` that is not 1
          *   to 128 characters of `A-Z`, `a-z`, `0-9`, `-`, and `_`.
          *
          * @example

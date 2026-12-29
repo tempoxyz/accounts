@@ -1780,6 +1780,35 @@ describe('backend', () => {
     `)
   })
 
+  test('waits for the revocation of a session whose access key expired without keySet.defer, so a runtime that stops at the response cancels none', async () => {
+    const events: string[] = []
+    const url = await listen((request, response) => {
+      request.resume()
+      setImmediate(() => {
+        events.push(`answer ${request.url}`)
+        response.end()
+      })
+    })
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store: Store.memory() })],
+      url,
+    })
+    const { id } = await accounts.backend.save({
+      session: session({ expiry: -60, refreshToken: 'refresh-token' }),
+    })
+
+    const read = await accounts.backend.get({ id })
+    events.push(`read ${read}`)
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "answer /oauth2/revoke",
+        "read undefined",
+      ]
+    `)
+  })
+
   test('drops the access token at a redirect to another origin in a runtime whose fetch keeps it', async () => {
     const requests: string[] = []
     const record = (request: Http.IncomingMessage) =>

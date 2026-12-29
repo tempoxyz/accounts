@@ -8,6 +8,8 @@ import type { AddressInfo } from 'node:net'
 import * as Consumers from 'node:stream/consumers'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
+import { Address, Secp256k1 } from 'ox'
+import { KeyAuthorization } from 'ox/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 
 /**
@@ -347,6 +349,82 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
           "name": "Accounts.RequestError",
           "objects": 0,
         },
+      ]
+    `)
+  })
+
+  test('behavior: returns undefined for a session whose access key expired before Tempo ID answers the revocation, which the object finishes', async () => {
+    const events: string[] = []
+    const read = Promise.withResolvers<void>()
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/oauth2/revoke') {
+        events.push('revoke')
+        // The answer waits until the Worker has the result of the read.
+        void read.promise.then(() => {
+          response.end()
+          events.push('answered')
+        })
+        return
+      }
+      events.push(String(request.url).slice(1))
+      read.resolve()
+      response.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const owner = Secp256k1.randomPrivateKey()
+    const privateKey = Secp256k1.randomPrivateKey()
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
+      chainId: 42431n,
+      expiry: Math.floor(Date.now() / 1000) - 60,
+      type: 'secp256k1',
+    })
+    const session = {
+      accessKey: {
+        account: Address.fromPublicKey(
+          Secp256k1.getPublicKey({ privateKey: owner }),
+        ),
+        chainId: 42431,
+        keyAuthorization: KeyAuthorization.toRpc(
+          KeyAuthorization.from(authorization, {
+            signature: Secp256k1.sign({
+              payload: KeyAuthorization.getSignPayload(authorization),
+              privateKey: owner,
+            }),
+          }),
+        ),
+        privateKey,
+      },
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-token',
+      user: { email: 'user@example.com', id: 'user_1' },
+    }
+
+    await run([
+      'const worker = Accounts.create({',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      `  url: 'http://127.0.0.1:${port}',`,
+      '})',
+      `const { id } = await worker.backend.save({ session: ${JSON.stringify(session)} })`,
+      'const read = await worker.backend.get({ id })',
+      `await fetch(\`http://127.0.0.1:${port}/read-\${read}\`)`,
+      'return Response.json(null)',
+    ])
+    await expect.poll(() => events.length).toBe(3)
+
+    // The read returns first, so the answer never precedes it.
+    expect(events.filter((event) => event !== 'revoke')).toMatchInlineSnapshot(`
+      [
+        "read-undefined",
+        "answered",
       ]
     `)
   })
