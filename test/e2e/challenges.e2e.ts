@@ -446,6 +446,25 @@ test.describe('challenges', () => {
       })
     })
 
+    test('closes the dialog, and rejects, for a function that returns no text', async ({
+      capture,
+      page,
+    }) => {
+      const name = 'Sign a message that is no text'
+      await page.goto(Web.url({ path: Apps.web.paths.dialog }))
+
+      await test.step('rejects with the error of the value', async () => {
+        await Playwright.start(page, { name })
+
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: { name: 'TypeError' },
+        })
+        await Playwright.uncovered(page)
+        await capture('rejected')
+      })
+    })
+
     test('ends the wait for the message once the user closes the dialog', async ({
       capture,
       page,

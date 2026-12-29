@@ -143,6 +143,11 @@ export async function start() {
         accounts.dialog.signMessage({ message: App.message() }),
       'Sign a message from a function': () =>
         accounts.dialog.signMessage({ message: App.issue }),
+      // A backend's JSON can hold a value that no request parameter takes.
+      'Sign a message that is no text': () =>
+        accounts.dialog.signMessage({
+          message: () => Promise.resolve(Object.create(null) as string),
+        }),
       'Sign a message in a popup': () =>
         accounts.dialog.signMessage({ message: App.message(), mode: 'popup' }),
       'Sign in': async () =>

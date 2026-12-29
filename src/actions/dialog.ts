@@ -889,7 +889,7 @@ async function authorize<
           request,
           timeout,
         })
-        Promise.all([message, writing]).then(([value]) => {
+        const armed = Promise.all([message, writing]).then(([value]) => {
           const url = new URL(popupUrl)
           for (const [name, parameter] of Object.entries(
             challengeParameters(auth, {
@@ -903,7 +903,9 @@ async function authorize<
             popupUrl: url.href,
             request: toRequest(url.href),
           })
-        }, reject)
+        })
+        // The challenge can also fail as the request takes it, such as a value that is no text.
+        armed.catch(reject)
       })
     })()
     early?.catch(() => {})
