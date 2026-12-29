@@ -23,6 +23,7 @@ import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Claim from '../internal/Claim.js'
 import * as DeviceCode from '../internal/DeviceCode.js'
 import * as DeviceResponse from '../internal/DeviceResponse.js'
+import * as Node from '../internal/Node.js'
 import * as AccountActions from './account.js'
 import {
   fundingParameters,
@@ -164,6 +165,7 @@ export async function authorize<
     new URL('/device/code', auth.url),
     {
       body,
+      headers: { ...Api.formHeaders },
       method: 'POST',
       // A redirect would post the request to another origin, and each poll refuses it.
       redirect: 'manual',
@@ -645,6 +647,7 @@ export async function fund(
     new URL('/device/code', auth.url),
     {
       body,
+      headers: { ...Api.formHeaders },
       method: 'POST',
       // A redirect would post the request to another origin.
       redirect: 'manual',
@@ -1105,6 +1108,8 @@ type Process = {
  * an import of `node:os`, which browser and React Native bundlers fail to resolve.
  */
 function hostname() {
+  // With `nodejs_compat`, each Worker's `node:os` returns `localhost`, which names no device.
+  if (Node.worker()) return 'Unknown device'
   const process = Reflect.get(globalThis, 'process') as Process | undefined
   const name = process?.getBuiltinModule?.('node:os')?.hostname().trim()
   return name ? name.slice(0, 64) : 'Unknown device'
