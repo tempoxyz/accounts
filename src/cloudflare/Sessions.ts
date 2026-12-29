@@ -17,10 +17,10 @@ import * as Rpc from './Rpc.js'
 const maxNameSize = 1024
 
 /**
- * How long a read waits before it calls an object that reset again, in milliseconds. The object can
- * reset while Tempo ID rotates its refresh token, and Tempo ID refuses that token until the rotation
- * ends. The wait is as long as the one before the first resend of a refresh, so most rotations end
- * within it.
+ * How long a read or an end waits before it calls an object that reset again, in milliseconds. The
+ * object can reset while Tempo ID rotates its refresh token, and Tempo ID refuses that token until
+ * the rotation ends. The wait is as long as the one before the first resend of a refresh, so most
+ * rotations end within it.
  */
 const resetDelay = 1_000
 
@@ -62,8 +62,10 @@ const resetDelay = 1_000
  * refuse such an `id` before they call an object.
  *
  * A deployment or a fault of the runtime resets an object, which rejects its calls in progress.
- * `get` and `headers` then call the object once more after one second. No other operation repeats
- * its call, since the first call can have changed the session.
+ * `get`, `headers`, and `end` then call the object once more after one second. A repeated `end`
+ * finds the session ended, or ends it. It can revoke one refresh token twice, which ends no other
+ * session at Tempo ID. No other operation repeats its call, since the first call can have changed
+ * the session.
  *
  * @throws {Accounts.PendingNotFoundError} From a returned operation, when an object returns it.
  * @throws {Accounts.RedirectUriRequiredError} From `start`, when neither the call nor the instance
@@ -147,22 +149,26 @@ export function durableObject(
         // and a logout token's retry ends the session.
         if (sid !== undefined)
           Rpc.unwrap(
-            await stub(id).endSid({
-              id,
-              issuedAt,
-              ...settings,
-              revoke,
-              sid,
-            }),
+            await recall(() =>
+              stub(id).endSid({
+                id,
+                issuedAt,
+                ...settings,
+                revoke,
+                sid,
+              }),
+            ),
           )
         else {
           // An object of an earlier release reads only `id` from `end`, and would revoke. It has no
           // `discard`, so the call throws instead. An object that reads no `issuedAt` from `discard`
           // or `end` ends the session of any issue.
           const ended = Rpc.unwrap(
-            revoke === false
-              ? await stub(id).discard({ id, issuedAt, ...settings })
-              : await stub(id).end({ id, issuedAt, ...settings }),
+            await recall(() =>
+              revoke === false
+                ? stub(id).discard({ id, issuedAt, ...settings })
+                : stub(id).end({ id, issuedAt, ...settings }),
+            ),
           )
           // The object of the `sid` drops the entry of the tag, so each sign-in again of the `sid`
           // leaves no entry. An entry that a sign-in links again under the ID holds another tag, and
@@ -185,14 +191,14 @@ export function durableObject(
       async get(options) {
         if (!named(options.id)) return undefined
         const wire = Rpc.unwrap(
-          await reread(() => stub(options.id).get({ ...options, ...settings })),
+          await recall(() => stub(options.id).get({ ...options, ...settings })),
         )
         return wire && current(Rpc.fromWire(wire), options.id)
       },
       async headers(options) {
         if (!named(options.id)) return undefined
         return Rpc.unwrap(
-          await reread(() =>
+          await recall(() =>
             stub(options.id).headers({
               ...options,
               ...settings,
@@ -335,13 +341,13 @@ export declare namespace durableObject {
 }
 
 /**
- * Returns the result of `fn`, a read of an object, and calls `fn` once more after
- * {@link resetDelay} if the object reset during the first call. The object's storage records the
- * send of a refresh that the reset ended, so each read after the reset sends a refused token again.
- * A stub that threw can stay broken, so `fn` takes a new stub at each call. An overloaded object
- * receives no second call.
+ * Returns the result of `fn`, a read or an end of an object's session, and calls `fn` once more
+ * after {@link resetDelay} if the object reset during the first call. The object's storage records
+ * the send of a refresh that the reset ended, so each read after the reset sends a refused token
+ * again. A stub that threw can stay broken, so `fn` takes a new stub at each call. An overloaded
+ * object receives no second call.
  */
-async function reread<value>(fn: () => Promise<value>): Promise<value> {
+async function recall<value>(fn: () => Promise<value>): Promise<value> {
   try {
     return await fn()
   } catch (error) {
