@@ -586,6 +586,8 @@ export function sessions<env>(
         ...configured,
         clientId,
         issuer,
+        // The object outlives the call, so the revocation of an expired session delays no read.
+        keySet: { defer: (promise) => this.ctx.waitUntil(promise) },
         scope: configured.scope ?? scope,
         url,
       }).config
