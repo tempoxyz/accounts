@@ -1,5 +1,5 @@
 /**
- * Clocks of XState actors.
+ * The clocks of XState actors, and the monotonic time of a read.
  * @module
  */
 
@@ -15,4 +15,19 @@ export const unref = {
     ;(timer as { unref?: () => void }).unref?.()
     return timer
   },
+}
+
+/**
+ * Returns `performance.now()`, or `-Infinity` in a runtime without `performance`, so a comparison
+ * with a later time never holds.
+ *
+ * @example
+ * ```ts
+ * import * as Clock from './Clock.js'
+ *
+ * const at = Clock.now()
+ * ```
+ */
+export function now() {
+  return globalThis.performance?.now() ?? Number.NEGATIVE_INFINITY
 }

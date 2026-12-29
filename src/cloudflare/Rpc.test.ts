@@ -5,6 +5,7 @@
  */
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Permissions from '../Permissions.js'
 import * as Rpc from './Rpc.js'
 
@@ -26,6 +27,34 @@ describe('Rpc', () => {
     })()
 
     expect(error).toBeInstanceOf(Accounts.RedirectUriRequiredError)
+  })
+
+  test('carries a failed read of the storage across RPC as its class, without the error of the storage', async () => {
+    const result = structuredClone(
+      await Rpc.wrap(() =>
+        Promise.reject(
+          new BackendSessions.StoreReadError(new Error('storage detail')),
+        ),
+      ),
+    )
+
+    const error = (() => {
+      try {
+        return Rpc.unwrap(result as Rpc.Result<never>)
+      } catch (error) {
+        return error
+      }
+    })()
+
+    expect(error).toBeInstanceOf(BackendSessions.StoreReadError)
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "error": {
+          "name": "BackendSessions.StoreReadError",
+        },
+        "ok": false,
+      }
+    `)
   })
 
   test('carries an error of Permissions across RPC as its class, with `permissionsErrors`', async () => {

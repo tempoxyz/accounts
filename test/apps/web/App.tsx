@@ -185,8 +185,9 @@ export function loginHint() {
 /**
  * Returns the message of the page's query once the window receives the event
  * `test-app-web:message`, and rejects at the event `test-app-web:refusal`, as a request to an app's
- * backend does. The dialog covers the page while it waits, so a spec dispatches the event. Once
- * `signal` aborts, the document holds `data-message-signal="aborted"`.
+ * backend does. At the event `test-app-web:absent`, it resolves without a message, as an app that reads
+ * the message of a failed response does. The dialog covers the page while it waits, so a spec
+ * dispatches the event. Once `signal` aborts, the document holds `data-message-signal="aborted"`.
  */
 export function issue(signal: AbortSignal) {
   signal.addEventListener(
@@ -200,6 +201,11 @@ export function issue(signal: AbortSignal) {
     window.addEventListener('test-app-web:message', () => resolve(message()), {
       once: true,
     })
+    window.addEventListener(
+      'test-app-web:absent',
+      () => resolve(JSON.parse('{}').message),
+      { once: true },
+    )
     window.addEventListener(
       'test-app-web:refusal',
       () => reject(new Error('The page issued no message.')),
