@@ -345,8 +345,9 @@ export function device(options: device.Options = {}) {
          *     `sso_required`, Tempo ID refused the user's organization, and a new code meets the same
          *     refusal.
          * @throws {Accounts.RequestError} For a poll without a decision, after which the code stays
-         *   valid. A poll without a response, such as offline, has `server_error` and status 0, and
-         *   `cause` holds the platform's error. Poll again.
+         *   valid. A poll without a response, such as offline, or without its response and body for 25
+         *   seconds, has `server_error` and status 0, and `cause` holds the platform's error. Poll
+         *   again.
          * @throws {Accounts.RequestError} With `server_error` and status 200, after the approval, when
          *   the token response holds a key authorization that does not parse, such as of a newer
          *   signature type. The approval redeemed the code, so a later poll fails with
@@ -408,9 +409,12 @@ export function device(options: device.Options = {}) {
          * app's first account is `none`.
          *
          * If a poll fails with a network error, a rate limit, or a server error, the wait doubles,
-         * up to 8 intervals, until a poll is answered. The poll continues until the code expires. The
-         * code expires after 10 minutes, including the time in `onCode`. The first poll follows the code
-         * response by the grant's interval, so the time in `onCode` counts toward the interval.
+         * up to 8 intervals, until a poll is answered. The poll continues until the code expires. A
+         * poll without its response and body for 25 seconds fails with a network error.
+         *
+         * The code expires after 10 minutes, or after 5 minutes with an access key or a `challenge`,
+         * including the time in `onCode`. The first poll follows the code response by the grant's
+         * interval, so the time in `onCode` counts toward the interval.
          *
          * If the instance signs out first, the sign-in sends no further poll. A poll in flight
          * finishes, and the sign-out revokes the tokens of an approval that it carries.

@@ -453,6 +453,13 @@ export const logoutTimeout = 10_000
 export const parTimeout = 25_000
 
 /**
+ * Milliseconds after its fetch that a poll of a device code waits for its response and body, so a poll
+ * on a connection that died settles, and the next poll redeems the code. An approval redeems the code
+ * once, so the deadline is as long as {@link exchangeTimeout}, and a slow answer still arrives.
+ */
+export const pollTimeout = 25_000
+
+/**
  * Milliseconds after the first attempt's fetch until which each attempt of the session's refresh
  * waits for its response, so a stalled request settles, and the refresh releases the session's lock,
  * which a sign-out waits for. Within the 30 seconds in which a rotated token returns the same tokens,
