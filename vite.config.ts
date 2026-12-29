@@ -61,5 +61,7 @@ export default defineConfig({
     process.env.ACCOUNTS_WATERFALL === 'true' ? [Transform.plugin()] : [],
   test: {
     include: ['scripts/**/*.test.ts', 'src/**/*.test.ts', 'test/**/*.test.ts'],
+    // The start of a database such as PGlite alone can take 5 seconds, the default, on a busy machine.
+    testTimeout: 30_000,
   },
 })
