@@ -5,8 +5,9 @@
 import { RequestError } from '../Accounts.js'
 
 /**
- * The reason of each refusal for an organization that Tempo ID returns to a callback as
- * `access_denied` without a `reason`, by the start of its `error_description`.
+ * The reason of each refusal for an organization that Tempo ID returns without a `reason`, to a
+ * callback as `access_denied` and from the token endpoint as `invalid_grant`, by the start of its
+ * `error_description`.
  */
 const organizationRefusals = [
   ['Organization app access required: ', 'organization_app_access_required'],
@@ -338,9 +339,12 @@ export function error(url: URL, options: error.Options) {
 
 /**
  * Returns the `field`, `meta`, and `reason` of a refusal of Tempo ID for an organization from the
- * `error_description` of a callback's `access_denied`, or nothing for any other description.
+ * `error_description` of a callback's `access_denied` or of the token endpoint's `invalid_grant`, or
+ * nothing for any other description.
  */
-function organizationRefusal(description: string | undefined) {
+export function organizationRefusal(
+  description: string | undefined,
+): Pick<RequestError.Options, 'field' | 'meta' | 'reason'> {
   const refusal = organizationRefusals.find(([prefix]) =>
     description?.startsWith(prefix),
   )

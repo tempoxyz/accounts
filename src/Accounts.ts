@@ -62,6 +62,7 @@ import type * as React from './react/index.js'
 import * as Session from './Session.js'
 import * as SignIn from './internal/SignIn.js'
 import * as SignOut from './internal/SignOut.js'
+import * as SiteStorage from './internal/SiteStorage.js'
 import type { Store } from './Store.js'
 import type * as TempoAccount from './internal/TempoAccount.js'
 
@@ -695,10 +696,13 @@ export type Config = {
    * alone. A popup's item, which its callback page reads, also stays in IndexedDB, which every
    * window of the origin shares, as `dialog.callback` describes. If the browser closes the default
    * store's IndexedDB connection, such as when it deletes the site's data, the next read or write
-   * opens a new one. If the store refuses a sign-in's save, the sign-in rejects with the store's
-   * error, holds no session, and revokes its refresh token at `POST /oauth2/revoke`. In a browser, a
-   * store with `json`, such as `Store.redis`, cannot hold the access key that a sign-in generates,
-   * so that sign-in throws a `TypeError` before any request.
+   * opens a new one. Where the browser denies the page storage, such as for a user who blocks the
+   * site's data, the default is a `Store.memory()` of the instance, so the user can sign in, and a
+   * page load ends the session. The `local` plugin refuses that store, which would lose the owner
+   * key. If the store refuses a sign-in's save, the sign-in rejects with the store's error, holds no
+   * session, and revokes its refresh token at `POST /oauth2/revoke`. In a browser, a store with
+   * `json`, such as `Store.redis`, cannot hold the access key that a sign-in generates, so that
+   * sign-in throws a `TypeError` before any request.
    */
   store?: Store | undefined
   /**
@@ -1562,10 +1566,10 @@ export type Accounts<
        *
        * With `reauthorize`, a call that finds no session, or an expired one, authorizes the
        * browser's Tempo ID session, as `authorize` does, unless a sign-out without `everywhere`
-       * followed the last sign-in, since the Tempo ID session stays. A `signedOut` status then
-       * stays `signedOut` through the call. An authorization that runs already returns its session
-       * first, so the call sends no second one. Overlapping calls with `reauthorize: true` share
-       * one call, so they send one authorization, and each returns its session. A call with an
+       * followed the last sign-in, since the Tempo ID session stays, or the logout of one with
+       * `everywhere` runs. A `signedOut` status then stays `signedOut` through the call. An
+       * authorization that runs already returns its session first, so the call sends no second one.
+       * Overlapping calls with `reauthorize: true` share one call, so they send one authorization, and each returns its session. A call with an
        * object or a function runs its own authorization. `true` uses the instance's `accessKey`.
        * An object passes the parameters of `authorize`, and a function runs as the authorization.
        * The instance's own authorization runs no passkey prompt: it passes `passkey: 'skip'` unless
@@ -1636,7 +1640,9 @@ export type Accounts<
        *
        * @throws {RequestError} When the token endpoint refuses the request:
        *   - `invalid_grant`: The refresh token was revoked, expired, or used more than 30 seconds
-       *     earlier. Sign in again. This code carries no `reason`. In a browser, the lock
+       *     earlier. Sign in again. This code carries a `reason` only for a refusal of the session's
+       *     organization: `organization_app_access_required`, `organization_membership_required`,
+       *     or `sso_required`. In a browser, the lock
        *     serializes the refreshes of the store across every tab, so the first refusal throws.
        *     So does a lock in a process on a store of that process alone, such as `Store.memory`,
        *     also without Web Locks, as in React Native. So do the lock file of `Store.file` and
@@ -2134,6 +2140,9 @@ export function create<
   if (store_option === false) delete merged.store
   else if (store_option) merged.store = store_option
   else merged.store ??= CliStore.get(merged.clientId)
+  // Where the browser denies the page storage, the session lasts until the page unloads. Every
+  // reader of `config.store` then reads a store that sets `local`, as with `Store.memory`.
+  merged.store ??= SiteStorage.create()
   // A `private` store, such as `Store.file` or the `expo` preset's, keeps the session across runs,
   // and the tokens refresh only with the DPoP key that bound them. A DPoP key of the process, such as
   // the `dpop` plugin's without a store outside a browser, would leave the next run a session that
@@ -4359,15 +4368,18 @@ export function create<
                 ? () => session.delegate(reauthorize)
                 : authorizeWith(false)
 
-            // A sign-out without `everywhere`, in this instance or in another tab, stops the
-            // authorization, so a signed-out instance holds no authorization, and its status stays
-            // `signedOut`. The check reads no store.
-            if (
-              session.actor !== undefined &&
-              InternalSession.machines.declined(session.actor.getSnapshot())
-            ) {
+            // A sign-out without `everywhere`, or one with it until its logout ends, stops the
+            // authorization, in this instance or in another tab. A signed-out instance then holds no
+            // authorization, and its status stays `signedOut`.
+            const declined = await session.declined()
+            if (declined) {
               await restore()
-              return await context.session.load()
+              // A logout can finish during a restore hook. Recheck before skipping the callback.
+              if (
+                typeof reauthorize !== 'function' ||
+                (await session.declined())
+              )
+                return await context.session.load()
             }
 
             // A session that an authorization in flight sets needs no second authorization.
@@ -4375,7 +4387,7 @@ export function create<
             // One authorization spans the restore, so the status shows no sign-out between the two.
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {
-              await restore(() => session.delegate(runRestore))
+              if (!declined) await restore(() => session.delegate(runRestore))
               // A page that returns from Tempo ID's sign-in holds the state of its handoff, and only
               // the authorization takes that sign-in's session. So it runs over a saved session and
               // the sign-out mark, or each load of the page would start the sign-in again.
@@ -4935,7 +4947,7 @@ export declare namespace create {
        * IndexedDB has no synchronous read. In a browser, the instance sets the cookie for 30 days at
        * each sign-in or restore, and removes it at each sign-out, and when it reads no saved session.
        * `redirect.signIn` without `open`, and `redirect.login` on a page, set a second cookie as they
-       * leave, whose name ends with `_pending`, and which `Hint.has` reads too. The page that Tempo ID
+       * leave, whose name adds `_pending.` and an ID of the tab, and which `Hint.has` reads too. The page that Tempo ID
        * returns to then loads the instance, and its `session.get` completes `redirect.signIn`. A return
        * from `redirect.login` holds no code, so only `session.get({ reauthorize: true })` completes it.
        * The return removes that cookie, and it lasts an hour at most.

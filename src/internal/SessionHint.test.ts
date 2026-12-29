@@ -48,6 +48,26 @@ describe('SessionHint.create', () => {
     `)
   })
 
+  test('keeps the hint of a sign-in that left one tab at the return of another tab without a session', () => {
+    const { has, load } = browser()
+    const first = new Map<string, string>()
+    const second = new Map<string, string>()
+
+    load(first).leave()
+    load(first).leave()
+    load(second).leave()
+    load(first).remove()
+    const pending = has()
+    load(second).remove()
+
+    expect({ pending, settled: has() }).toMatchInlineSnapshot(`
+      {
+        "pending": true,
+        "settled": false,
+      }
+    `)
+  })
+
   test('never throws on a page that refuses its cookies and its storage', () => {
     const refuse = () => {
       throw new DOMException('The operation is insecure.', 'SecurityError')

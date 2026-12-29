@@ -23,13 +23,19 @@ describe('Hint.has', () => {
     ['the value as a prefix', 'tempo_session=12', undefined, false],
     [
       'a sign-in that left the page',
-      'theme=dark; tempo_session_pending=1',
+      'theme=dark; tempo_session_pending.a=1',
       undefined,
       true,
     ],
     [
       'the default sign-in that left for a named one',
-      'tempo_session_pending=1',
+      'tempo_session_pending.a=1',
+      'app_hint',
+      false,
+    ],
+    [
+      'the hint of an instance whose name ends with `_pending`',
+      'app_hint_pending=1',
       'app_hint',
       false,
     ],
@@ -63,9 +69,9 @@ describe('Hint.serialize', () => {
 describe('Hint.serialize with pending', () => {
   test('sets the cookie of a sign-in that left the page for an hour', () => {
     expect(
-      Hint.serialize({ cookie: 'app_hint', pending: true }),
+      Hint.serialize({ cookie: 'app_hint', pending: 'a' }),
     ).toMatchInlineSnapshot(
-      `"app_hint_pending=1; Max-Age=3600; Path=/; SameSite=Lax"`,
+      `"app_hint_pending.a=1; Max-Age=3600; Path=/; SameSite=Lax"`,
     )
   })
 })

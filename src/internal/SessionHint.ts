@@ -1,9 +1,11 @@
 /**
  * Keeps the cookies of the session hint for one instance on a page. The hint itself marks a browser
  * whose instance holds a session. A second cookie marks a sign-in that left the page, so the read of
- * another tab, which finds no session, never removes the hint that the return needs.
+ * another tab, which finds no session, never removes the hint that the return needs. Each tab names its
+ * own second cookie, so the return of one tab keeps the mark of another.
  * @module
  */
+import { Hex } from 'ox'
 import * as Hint from './Hint.js'
 
 /**
@@ -23,27 +25,40 @@ export function create(options: create.Options): create.ReturnType {
     }
   }
 
+  /** Returns the ID of the sign-in that left this tab, and the load that it left. */
+  function departure() {
+    const [id, load] = page.storage().getItem(key)?.split(' ') ?? []
+    return id ? { id, load } : undefined
+  }
+
   // The tab keeps the load that left, so only a later load of the same tab counts as the return. A
   // read that settles while the page leaves, and a load of another tab, leave the cookie in place.
   function settle() {
     try {
-      const left = page.storage().getItem(key)
-      if (left === null || left === page.load) return
+      const left = departure()
+      if (!left || left.load === page.load) return
       page.storage().removeItem(key)
+      write(Hint.expire({ cookie, pending: left.id }))
     } catch {
-      return
+      // Without the tab's entry, the cookie lapses on its own.
     }
-    write(Hint.expire({ cookie, pending: true }))
   }
 
   return {
     leave() {
-      try {
-        page.storage().setItem(key, page.load)
-      } catch {
-        // Without the tab's entry, the cookie lapses on its own.
-      }
-      write(Hint.serialize({ cookie, pending: true }))
+      const id = (() => {
+        const created = Hex.random(8)
+        try {
+          // A tab that leaves again keeps its cookie, so it never holds two.
+          const id = departure()?.id ?? created
+          page.storage().setItem(key, `${id} ${page.load}`)
+          return id
+        } catch {
+          // Without the tab's entry, the cookie lapses on its own.
+          return created
+        }
+      })()
+      write(Hint.serialize({ cookie, pending: id }))
     },
     remove() {
       write(Hint.expire({ cookie }))

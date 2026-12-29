@@ -18,7 +18,17 @@ const pendingMaxAge = 60 * 60
 /** Returns the name of the cookie that {@link serialize} sets. */
 function nameOf(options: serialize.Options) {
   const name = options.cookie ?? cookie
-  return options.pending ? `${name}_pending` : name
+  return options.pending === undefined
+    ? name
+    : `${pendingPrefix(name)}${options.pending}`
+}
+
+/**
+ * Returns the start of the name of each cookie that marks a sign-in that left the page. Its dot keeps
+ * it apart from the hint of another instance, such as one named `app_pending` beside `app`.
+ */
+function pendingPrefix(name: string) {
+  return `${name}_pending.`
 }
 
 /**
@@ -40,10 +50,11 @@ export declare namespace expire {
     /** The cookie's name, as `hint.cookie` of `Accounts.create` names it. Defaults to `tempo_session`. */
     cookie?: string | undefined
     /**
-     * Whether the cookie marks a sign-in that left the page, in place of a session. Its name ends
-     * with `_pending`, and `has` reads it too. Defaults to `false`.
+     * The ID of a sign-in that left the page, which the cookie marks in place of a session. The
+     * cookie's name ends with `_pending.` and the ID, so each sign-in has a cookie of its own, and
+     * `has` reads each. Absent, the cookie marks a session.
      */
-    pending?: boolean | undefined
+    pending?: string | undefined
   }
 }
 
@@ -65,10 +76,14 @@ export declare namespace expire {
  * ```
  */
 export function has(value: string, options: has.Options = {}) {
-  const cookies = value.split(/;\s*/)
-  return [false, true].some((pending) =>
-    cookies.includes(`${nameOf({ ...options, pending })}=1`),
-  )
+  const name = options.cookie ?? cookie
+  return value
+    .split(/;\s*/)
+    .some(
+      (entry) =>
+        entry === `${name}=1` ||
+        (entry.startsWith(pendingPrefix(name)) && entry.endsWith('=1')),
+    )
 }
 
 export declare namespace has {
@@ -87,7 +102,7 @@ export declare namespace has {
  * ```
  */
 export function serialize(options: serialize.Options = {}) {
-  return `${nameOf(options)}=1; Max-Age=${options.pending ? pendingMaxAge : maxAge}; Path=/; SameSite=Lax`
+  return `${nameOf(options)}=1; Max-Age=${options.pending === undefined ? maxAge : pendingMaxAge}; Path=/; SameSite=Lax`
 }
 
 export declare namespace serialize {
