@@ -399,8 +399,8 @@ export type Context = {
        */
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
       /**
-       * The count of `storeReads` before a call that read the session. If a read of the store that
-       * started since then succeeded, the reload reads nothing more. Absent, the reload reads.
+       * The `performance.now()` at the start of the caller's call. If the instance took in a read of
+       * the store that started since then, the reload reads nothing more. Absent, the reload reads.
        */
       since?: number | undefined
     }) => Promise<Session.Any | undefined>
@@ -417,8 +417,6 @@ export type Context = {
      * a record that the library cannot decode. Rejects only when the store's read fails.
      */
     stored: () => Promise<Session.Any | undefined>
-    /** Returns how many reads of the stored session started, for the `since` of `reload`. */
-    storeReads: () => number
     /**
      * Returns the last refresh token that `entries` record for the lineage of `refreshToken`.
      * Resolves `refreshToken` itself without a completed rotation. So it does when the store queues
