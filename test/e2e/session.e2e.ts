@@ -513,6 +513,45 @@ test.describe('session', () => {
     })
   })
 
+  test('keeps `signedOut` in each tab at a mount during the logout of a sign-out with `everywhere`', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+    const tab = await context.newPage()
+    await tab.goto(url)
+    await expect(tab.locator('#status')).toHaveText('signedIn')
+
+    await test.step('signs both tabs out while the logout has no answer', async () => {
+      // The logout stays without an answer, as on a slow network, so the Tempo ID session holds.
+      await page.route(`${TempoId.url}/v1/auth/logout`, () => undefined)
+      await Playwright.start(page, { name: 'Sign out everywhere' })
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(tab.locator('#status')).toHaveText('signedOut')
+      await capture('signed out')
+    })
+
+    await test.step('keeps `signedOut` at a mount of `useSession` in each tab, with no `pending`', async () => {
+      for (const target of [page, tab])
+        expect(
+          await Playwright.run(target, { name: 'Mount a session reader' }),
+        ).toMatchObject({ state: 'fulfilled', value: null })
+
+      await expect(page.locator('#history')).toHaveText(
+        'pending signedOut signedIn signedOut',
+      )
+      await expect(tab.locator('#history')).toHaveText(
+        'pending signedIn signedOut',
+      )
+      await capture('reader mounted', tab)
+    })
+  })
+
   test('keeps the page signed out at a reload during the logout of a sign-out with `everywhere`', async ({
     capture,
     code,

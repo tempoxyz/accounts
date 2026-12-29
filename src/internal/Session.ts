@@ -417,9 +417,12 @@ export function create(options: create.Options): create.ReturnType {
     typeof BroadcastChannel !== 'undefined'
       ? new BroadcastChannel(`${name}:session`)
       : undefined
-  // The other tabs' logouts that counted, by ID: whether their refusal counted, and the count of
-  // other tabs' logouts once each started.
-  const remotes = new Map<string, { refused: boolean; remote: number }>()
+  // The other tabs' logouts that counted, by ID: whether their end arrived, whether their refusal
+  // counted, and the count of other tabs' logouts once each started.
+  const remotes = new Map<
+    string,
+    { ended: boolean; refused: boolean; remote: number }
+  >()
   // The IDs of the messages that the store's `connect` delivered on a page, whose copies the page's
   // channel delivers in a later task. Each copy drops its ID.
   const heard = new Set<string>()
@@ -433,6 +436,9 @@ export function create(options: create.Options): create.ReturnType {
     const nonce = message?.nonce
     if (connected && nonce !== undefined) heard.add(nonce)
     else if (nonce !== undefined && heard.delete(nonce)) return
+    // An end whose start never arrived, such as before this instance existed, ends no other logout.
+    const ending = message?.logout ? remotes.get(message.id ?? '') : undefined
+    if (ending) ending.ended = true
     /** Returns whether the start or the refusal of the message's logout counts, and records it. */
     const tally = (refused: boolean) => {
       const id = message?.id
@@ -441,7 +447,11 @@ export function create(options: create.Options): create.ReturnType {
       // A start counts as the next logout of other tabs, which the event after the call counts.
       const remote = (actor?.getSnapshot().context.logouts.remote ?? 0) + 1
       if (counts && id !== undefined)
-        remotes.set(id, { refused, remote: entry?.remote ?? remote })
+        remotes.set(id, {
+          ended: entry?.ended ?? false,
+          refused,
+          remote: entry?.remote ?? remote,
+        })
       return counts
     }
     // A refusal changes no session, so it needs no read of the store.
@@ -2498,6 +2508,43 @@ export function create(options: create.Options): create.ReturnType {
     return undefined
   }
 
+  /** Resolves whether the instance or its store holds a signed-out mark. Never rejects. */
+  async function signedOut() {
+    if (!actor && markedLocal) return true
+    // Another context on the store can sign in after the sign-out here, and its message can come
+    // late, or never outside a page. An adopted session clears the instance's copy of the mark.
+    if (actor && context().marked) {
+      // A sign-out here ends the stored session, and its end can need the lock that the caller
+      // holds, so the call waits for no sign-out.
+      if (context().signingOut) return true
+      // Overlapping calls share one read, so the hooks run once for the session that it adopts.
+      marking ??= (async () => {
+        // The read adopts the stored session as another tab's message does. A sign-out that starts
+        // during the read overtakes it, and a failed read keeps the mark, so the call never rejects.
+        const hooks = await adopt({ marked: true, signOut: false }).catch(
+          () => undefined,
+        )
+        // The plugins' hooks run beside the call, since a caller can hold the lock that a hook takes.
+        void (async () => hooks?.())().catch(() => undefined)
+      })().finally(() => {
+        marking = undefined
+      })
+      await marking
+      return context().marked
+    }
+    const marks = await Promise.all(
+      [`${name}:signed-out`, `${name}:signed-out:logout`].map((key) =>
+        (async () => store?.getItem(key))().then(
+          (value) => value === true || typeof value === 'string',
+          () => false,
+        ),
+      ),
+    )
+    // A logout in progress marks the store with its ID, as does a logout outside a browser after
+    // its end.
+    return marks.includes(true)
+  }
+
   return {
     actor,
     async authorize(fn, options = {}) {
@@ -3438,6 +3485,13 @@ export function create(options: create.Options): create.ReturnType {
         },
       }
     },
+    async declined() {
+      if (!actor) return false
+      const snapshot = actor.getSnapshot()
+      if (machines.declined(snapshot)) return true
+      const starts = [...remotes.values()]
+      return machines.departing(snapshot, { starts }) && (await signedOut())
+    },
     async delegate(fn) {
       if (!actor) return await fn()
       actor.send({ type: 'delegate.start' })
@@ -3550,41 +3604,7 @@ export function create(options: create.Options): create.ReturnType {
       await Promise.all(authorizations)
       return true
     },
-    async signedOut() {
-      if (!actor && markedLocal) return true
-      // Another context on the store can sign in after the sign-out here, and its message can come
-      // late, or never outside a page. An adopted session clears the instance's copy of the mark.
-      if (actor && context().marked) {
-        // A sign-out here ends the stored session, and its end can need the lock that the caller
-        // holds, so the call waits for no sign-out.
-        if (context().signingOut) return true
-        // Overlapping calls share one read, so the hooks run once for the session that it adopts.
-        marking ??= (async () => {
-          // The read adopts the stored session as another tab's message does. A sign-out that starts
-          // during the read overtakes it, and a failed read keeps the mark, so the call never rejects.
-          const hooks = await adopt({ marked: true, signOut: false }).catch(
-            () => undefined,
-          )
-          // The plugins' hooks run beside the call, since a caller can hold the lock that a hook takes.
-          void (async () => hooks?.())().catch(() => undefined)
-        })().finally(() => {
-          marking = undefined
-        })
-        await marking
-        return context().marked
-      }
-      const marks = await Promise.all(
-        [`${name}:signed-out`, `${name}:signed-out:logout`].map((key) =>
-          (async () => store?.getItem(key))().then(
-            (value) => value === true || typeof value === 'string',
-            () => false,
-          ),
-        ),
-      )
-      // A logout in progress marks the store with its ID, as does a logout outside a browser after
-      // its end.
-      return marks.includes(true)
-    },
+    signedOut,
     signOut(options = {}) {
       // A sign-out in progress ends the session that this call ends too, unless a change followed
       // it, such as a sign-in. That session then ends in a sign-out of its own, after the first.
@@ -4345,6 +4365,13 @@ export declare namespace create {
      * instance authorizes. Never rejects.
      */
     contended: () => Promise<boolean>
+    /**
+     * Resolves whether a sign-out stops an authorization of the instance, so a call with
+     * `reauthorize` holds no status. It reads the store only while the logout of another tab that
+     * signed the instance out can still run, since only the store holds the mark of that logout.
+     * Never rejects.
+     */
+    declined: () => Promise<boolean>
     /**
      * Runs `fn`, a callback inside an authorization, such as a function `reauthorize` or a plugin's
      * `restore` hook. While it runs, `idle` excludes that authorization because `fn` can await
@@ -7624,12 +7651,39 @@ export namespace machines {
   }
 
   /**
-   * Returns whether `snapshot` is `signedOut` after a sign-out without `everywhere` in this
-   * instance or in another tab, so a call with `reauthorize` authorizes nothing and holds no
-   * status. It reads no store, so another tab's mark still applies inside the authorization.
+   * Returns whether `snapshot` is `signedOut` during a sign-out of this instance, or after one
+   * without `everywhere` in this instance or in another tab, so a call with `reauthorize`
+   * authorizes nothing and holds no status. It reads no store, so the mark of another tab's logout
+   * applies through {@link departing}.
    */
   export function declined(snapshot: machines.session.Snapshot) {
-    return snapshot.matches('signedOut') && snapshot.context.marked
+    const { marked, signingOut } = snapshot.context
+    return snapshot.matches('signedOut') && (marked || signingOut !== undefined)
+  }
+
+  /**
+   * Returns whether `snapshot` is `signedOut` since a sign-out whose logout another tab can still
+   * run, so the store can hold the mark of that logout. A tab that closes during its logout reports
+   * no end, so only the store's mark decides. A tab of an earlier version names no ID, so its logout
+   * never counts.
+   */
+  export function departing(
+    snapshot: machines.session.Snapshot,
+    options: machines.departing.Options,
+  ) {
+    const { signedOut, version } = snapshot.context
+    if (!snapshot.matches('signedOut') || signedOut !== version) return false
+    return options.starts.some((start) => !start.ended && !start.refused)
+  }
+
+  export declare namespace departing {
+    type Options = {
+      /**
+       * The other tabs' logouts whose start arrived with an ID: whether their end arrived, and
+       * whether their refusal counted.
+       */
+      starts: readonly { ended: boolean; refused: boolean }[]
+    }
   }
 
   /**
