@@ -54,6 +54,7 @@ export async function introspect(
         token,
         ...(tokenTypeHint ? { token_type_hint: tokenTypeHint } : {}),
       }),
+      headers: { ...Api.formHeaders },
       method: 'POST',
       // A redirect would send the client authentication to another origin.
       redirect: 'manual',
