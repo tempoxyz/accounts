@@ -12869,100 +12869,106 @@ describe('session.get', () => {
       .toEqual(['refresh-token'])
   })
 
-  test('sends the revocation of an expired session at the next sign-out, after a process exits once `session.get` returns no session', async () => {
-    const owner = Account.fromSecp256k1(
-      '0x0123456789012345678901234567890123456789012345678901234567890123',
-    )
-    const accessKey = Account.fromSecp256k1(
-      '0x0123456789012345678901234567890123456789012345678901234567890124',
-    )
-    const directory = await Fs.promises.mkdtemp(
-      Path.join(Os.tmpdir(), 'accounts-'),
-    )
-    const path = Path.join(directory, 'store.json')
-    const revoked: (string | null)[] = []
-    const server = Http.createServer((request, response) => {
-      const chunks: Buffer[] = []
-      request.on('data', (chunk: Buffer) => chunks.push(chunk))
-      request.on('end', () => {
-        const body = new URLSearchParams(Buffer.concat(chunks).toString())
-        revoked.push(body.get('token'))
-        response.end()
+  test.each([
+    ['session.get', 'await accounts.session.get()'],
+    ['session.refresh', 'await accounts.session.refresh()'],
+  ])(
+    'sends the revocation of an expired session at the next sign-out, after a process exits once `%s` empties it',
+    async (_, call) => {
+      const owner = Account.fromSecp256k1(
+        '0x0123456789012345678901234567890123456789012345678901234567890123',
+      )
+      const accessKey = Account.fromSecp256k1(
+        '0x0123456789012345678901234567890123456789012345678901234567890124',
+      )
+      const directory = await Fs.promises.mkdtemp(
+        Path.join(Os.tmpdir(), 'accounts-'),
+      )
+      const path = Path.join(directory, 'store.json')
+      const revoked: (string | null)[] = []
+      const server = Http.createServer((request, response) => {
+        const chunks: Buffer[] = []
+        request.on('data', (chunk: Buffer) => chunks.push(chunk))
+        request.on('end', () => {
+          const body = new URLSearchParams(Buffer.concat(chunks).toString())
+          revoked.push(body.get('token'))
+          response.end()
+        })
       })
-    })
-    await new Promise<void>((resolve) =>
-      server.listen(0, '127.0.0.1', () => resolve()),
-    )
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-    const name = `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`
-    const store = Store.file(path)
-    // The access key expired a minute ago, as when a user runs the CLI again after its expiry.
-    const keyAuthorization = await owner.signKeyAuthorization(
-      { address: accessKey.address, type: 'secp256k1' },
-      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
-    )
-    await store.setItem(name, {
-      state: {
-        session: Session.from({
-          accessKey: {
-            account: owner.address,
-            chainId: 42431,
-            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
-          },
-          accessToken: 'access-token',
-          expiresAt: Date.now() + 60 * 60 * 1000,
-          refreshToken: 'refresh-token',
-          user: { email: 'user@example.com', id: 'user_1' },
-        }),
-      },
-      version: 0,
-    })
-    const output = await Esbuild.build({
-      bundle: true,
-      format: 'esm',
-      logLevel: 'silent',
-      platform: 'node',
-      stdin: {
-        contents: [
-          "import * as Accounts from './Accounts.ts'",
-          "import * as Store from './Store.ts'",
-          'const accounts = Accounts.create({',
-          '  chain: 42431,',
-          "  clientId: 'cli:acme-example',",
-          `  store: Store.file(${JSON.stringify(path)}),`,
-          `  url: ${JSON.stringify(url)},`,
-          '})',
-          'if (!(await accounts.session.get())) process.exit(3)',
-        ].join('\n'),
-        loader: 'ts',
-        resolveDir: import.meta.dirname,
-      },
-      write: false,
-    })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', () => resolve()),
+      )
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+      const name = `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`
+      const store = Store.file(path)
+      // The access key expired a minute ago, as when a user runs the CLI again after its expiry.
+      const keyAuthorization = await owner.signKeyAuthorization(
+        { address: accessKey.address, type: 'secp256k1' },
+        { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+      )
+      await store.setItem(name, {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: owner.address,
+              chainId: 42431,
+              keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+            },
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      const output = await Esbuild.build({
+        bundle: true,
+        format: 'esm',
+        logLevel: 'silent',
+        platform: 'node',
+        stdin: {
+          contents: [
+            "import * as Accounts from './Accounts.ts'",
+            "import * as Store from './Store.ts'",
+            'const accounts = Accounts.create({',
+            '  chain: 42431,',
+            "  clientId: 'cli:acme-example',",
+            `  store: Store.file(${JSON.stringify(path)}),`,
+            `  url: ${JSON.stringify(url)},`,
+            '})',
+            `${call}.catch(() => undefined)`,
+            'process.exit(3)',
+          ].join('\n'),
+          loader: 'ts',
+          resolveDir: import.meta.dirname,
+        },
+        write: false,
+      })
 
-    const { status } = await new Promise<{ status: number | null }>(
-      (resolve) => {
-        const child = ChildProcess.spawn(process.execPath, [
-          '--input-type=module',
-        ])
-        child.on('close', (status) => resolve({ status }))
-        child.stdin.end(output.outputFiles[0]!.text)
-      },
-    )
-    const beforeSignOut = [...revoked]
-    await Accounts.create({
-      chain: 42431,
-      clientId: 'cli:acme-example',
-      store,
-      url,
-    }).signOut()
-    const unanswered = await store.getItem(`${name}:unanswered`)
-    server.closeAllConnections()
-    server.close()
-    await Fs.promises.rm(directory, { force: true, recursive: true })
+      const { status } = await new Promise<{ status: number | null }>(
+        (resolve) => {
+          const child = ChildProcess.spawn(process.execPath, [
+            '--input-type=module',
+          ])
+          child.on('close', (status) => resolve({ status }))
+          child.stdin.end(output.outputFiles[0]!.text)
+        },
+      )
+      const beforeSignOut = [...revoked]
+      await Accounts.create({
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        store,
+        url,
+      }).signOut()
+      const unanswered = await store.getItem(`${name}:unanswered`)
+      server.closeAllConnections()
+      server.close()
+      await Fs.promises.rm(directory, { force: true, recursive: true })
 
-    expect({ beforeSignOut, revoked, status, unanswered })
-      .toMatchInlineSnapshot(`
+      expect({ beforeSignOut, revoked, status, unanswered })
+        .toMatchInlineSnapshot(`
       {
         "beforeSignOut": [],
         "revoked": [
@@ -12972,7 +12978,9 @@ describe('session.get', () => {
         "unanswered": undefined,
       }
     `)
-  }, 30_000)
+    },
+    30_000,
+  )
 
   test('revokes the refresh token of an expired session once, and leaves no token for the next sign-out, when the revocation is answered', async () => {
     const owner = Account.fromSecp256k1(

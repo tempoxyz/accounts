@@ -1565,15 +1565,14 @@ export type Accounts<
        * renewal, and a failed one rejects nothing. If that revocation receives no response, such
        * as offline, the store keeps the refresh token, or the instance when the store refuses it,
        * and the next `signOut` revokes it. Outside a page, a store that sets `local` or holds its
-       * `lock` also holds the token before the call returns, so the next `signOut` revokes the
-       * token of a process that exits before the answer. A call that finds no session while an
+       * `lock` also holds the token before the call returns. The next `signOut` then revokes the
+       * token of a process that exited before the answer. A call that finds no session while an
        * authorization runs, such as `authorize` beside a sign-in, waits for it and returns its
-       * session. So does a
-       * call that finds no session while another instance on the store authorizes, such as another
-       * tab that renews the expired session both tabs read. That wait keeps `session.status`, such
-       * as `signedOut`. Makes no other request unless a hook does. If a hook throws, such as for a
-       * refused redirect callback, the call reads the saved session before it rethrows, so
-       * `session.status` is `signedIn` or `signedOut`, not `pending`.
+       * session. So does a call that finds no session while another instance on the store
+       * authorizes, such as another tab that renews the expired session both tabs read. That wait
+       * keeps `session.status`, such as `signedOut`. Makes no other request unless a hook does. If a
+       * hook throws, such as for a refused redirect callback, the call reads the saved session before
+       * it rethrows, so `session.status` is `signedIn` or `signedOut`, not `pending`.
        *
        * With `reauthorize`, a call that finds no session, or an expired one, authorizes the
        * browser's Tempo ID session, as `authorize` does, unless a sign-out without `everywhere`

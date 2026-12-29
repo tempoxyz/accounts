@@ -1645,7 +1645,11 @@ export function create(options: create.Options): create.ReturnType {
     const { refreshToken } = session
     if (!refreshToken) return
     await exclusive(
-      async () => {
+      async (hold) => {
+        // A run whose store lock rejected runs beside other processes, and a write of the entry can
+        // then erase their tokens. The digest alone keeps the next sign-out from sending this one.
+        const removes =
+          options.recorded && (hold.store || store?.local === true)
         // A refresh that took the lock after the empty write rotated the token, and saved its
         // successor. A revocation of a rotated token counts as a reuse, which revokes the app's
         // tokens on the user's other devices, so a later `load` ends the successor instead. No
@@ -1656,7 +1660,9 @@ export function create(options: create.Options): create.ReturnType {
           !!stored?.refreshToken &&
           stored.refreshToken !== refreshToken
         if (replaced || revoked.has(digests, session)) {
-          if (options.recorded) await dropUnanswered(refreshToken)
+          if (removes) await dropUnanswered(refreshToken)
+          else if (options.recorded)
+            await revoked.write(digests, [refreshToken])
           return
         }
         // The store no longer holds the session, so only the unanswered entry keeps a token whose
@@ -1667,7 +1673,7 @@ export function create(options: create.Options): create.ReturnType {
           onRevoked: async () => {
             await Promise.all([
               revoked.write(digests, [refreshToken]),
-              options.recorded ? dropUnanswered(refreshToken) : undefined,
+              removes ? dropUnanswered(refreshToken) : undefined,
             ])
           },
         }).then(
@@ -2633,9 +2639,13 @@ export function create(options: create.Options): create.ReturnType {
       // Another tab can hold a newer session than this instance's expired copy, which stays. Outside
       // a page, the revocation's entry reads beside the session.
       const page = !!Api.page()
+      // Without a lock that serializes the store's sign-outs, no entry takes the token.
+      const serialized = hold?.store === true || store?.local === true
       const [latest, entry] = await Promise.all([
         reload(),
-        !page && session.refreshToken ? unanswered.read() : undefined,
+        !page && serialized && session.refreshToken
+          ? unanswered.read()
+          : undefined,
       ])
       if (!latest || !Session.expired(latest)) {
         actor.send(loadedEvent())
@@ -2650,7 +2660,7 @@ export function create(options: create.Options): create.ReturnType {
         erased: true,
         page,
         pending: entry?.filter((token) => token !== refreshToken) ?? [],
-        serialized: hold?.store === true || store?.local === true,
+        serialized,
         token: refreshToken,
       })
       const recorded = ahead && unanswered.write(ahead)
@@ -2661,7 +2671,7 @@ export function create(options: create.Options): create.ReturnType {
       const [held] = await Promise.all([recorded, writes?.flush()])
       return { expired: latest, recorded: held !== undefined }
     }
-    const run = options.locked ? empty() : exclusive(empty)
+    const run = options.locked ? empty(options.hold) : exclusive(empty)
     if (!options.locked) emptying = { run, session }
     const result = await run.finally(() => {
       if (emptying?.run === run) emptying = undefined
@@ -4648,6 +4658,11 @@ export declare namespace create {
        * the status `signedOut`. Defaults to `'empty'`.
        */
       expired?: 'empty' | 'keep' | 'show' | undefined
+      /**
+       * The lock hold of the caller's `exclusive` run, beside `locked`. Absent, a store that sets no
+       * `local` keeps no refresh token of the expired session until its revocation fails.
+       */
+      hold?: Hold | undefined
       locked?: boolean | undefined
       /** Runs only when this load starts the initial store read. */
       onRead?: (() => void) | undefined
