@@ -36,7 +36,8 @@ async function run(
         "import { backend } from '../plugins/backend.ts'",
         "import { DurableObject, Sessions } from './index.ts'",
         'const dpop = async (jwk) => ({ jwk: { crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y }, privateKey: await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]) })',
-        `export const SESSIONS = DurableObject.sessions(${config})`,
+        // `reset` ends the object's memory and its calls in progress, as a deployment does.
+        `export class SESSIONS extends DurableObject.sessions(${config}) { reset() { this.ctx.abort('reset') } }`,
         'export default {',
         '  async fetch(request, env) {',
         '    const names = []',
@@ -1170,6 +1171,106 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
         "sent": [
           "refresh-token",
           "refresh-token",
+        ],
+      }
+    `)
+  })
+
+  test('behavior: reads the session again after its object resets during the read, such as at a deployment', async () => {
+    const sent: string[] = []
+    const received = new Map(
+      ['fetch', 'get', 'overlap'].map((token) => [
+        token,
+        Promise.withResolvers<void>(),
+      ]),
+    )
+    const server = Http.createServer((request, response) => {
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+      if (url.pathname === '/me') {
+        response.end(request.headers.authorization)
+        return
+      }
+      if (url.pathname === '/received') {
+        void received
+          .get(String(url.searchParams.get('token')))
+          ?.promise.then(() => response.end())
+        return
+      }
+      void Consumers.text(request).then((body) => {
+        const token = String(new URLSearchParams(body).get('refresh_token'))
+        sent.push(token)
+        const sends = sent.filter((entry) => entry === token)
+        received.get(token)?.resolve()
+        // The first refresh of each session stays unanswered, so the reset ends it.
+        if (sends.length === 1) return
+        response.setHeader('content-type', 'application/json')
+        // The rotation of the first refresh still runs, which refuses the token.
+        if (sends.length === 2) {
+          response.statusCode = 400
+          response.end(JSON.stringify({ error: 'invalid_grant' }))
+          return
+        }
+        response.end(
+          JSON.stringify({
+            access_token: `${token}-renewed`,
+            expires_in: 3600,
+            refresh_token: `${token}-rotated`,
+            token_type: 'Bearer',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.closeAllConnections()
+      return new Promise<void>((resolve) => server.close(() => resolve()))
+    })
+    const { port } = server.address() as AddressInfo
+    const result = await run([
+      `const url = 'http://127.0.0.1:${port}'`,
+      'const worker = Accounts.create({',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      '  url,',
+      '})',
+      'const read = async (refreshToken, fn, during) => {',
+      '  const session = { accessToken: "access-token", expiresAt: Date.now(), refreshToken, user: { email: "user@example.com", id: "user_1" } }',
+      '  const { id } = await worker.backend.save({ session })',
+      '  const result = fn(id).catch((e) => `${e.name}: ${e.message}`)',
+      '  await fetch(`${url}/received?token=${refreshToken}`)',
+      "  await env.SESSIONS.getByName(JSON.stringify(['app', id])).reset().catch(() => undefined)",
+      '  return during ? Promise.all([result, during(id)]) : result',
+      '}',
+      'const get = async (id) => (await worker.session.get(new Request("https://app.example.com/", { headers: { cookie: `__Host-tempo-id.sid=${id}` } }))).accessToken',
+      'return Response.json({',
+      "  fetch: await read('fetch', async (id) => (await worker.backend.fetch({ id, url: `${url}/me` })).text()),",
+      "  get: await read('get', get),",
+      // Another request reads the session before the interrupted read calls the object again.
+      "  overlap: await read('overlap', get, get),",
+      '})',
+    ])
+
+    expect({ result, sent }).toMatchInlineSnapshot(`
+      {
+        "result": {
+          "fetch": "Bearer fetch-renewed",
+          "get": "get-renewed",
+          "overlap": [
+            "overlap-renewed",
+            "overlap-renewed",
+          ],
+        },
+        "sent": [
+          "fetch",
+          "fetch",
+          "fetch",
+          "get",
+          "get",
+          "get",
+          "overlap",
+          "overlap",
+          "overlap",
         ],
       }
     `)

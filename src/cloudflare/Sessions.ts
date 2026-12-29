@@ -17,6 +17,14 @@ import * as Rpc from './Rpc.js'
 const maxNameSize = 1024
 
 /**
+ * How long a read waits before it calls an object that reset again, in milliseconds. The object can
+ * reset while Tempo ID rotates its refresh token, and Tempo ID refuses that token until the rotation
+ * ends. The wait is as long as the one before the first resend of a refresh, so most rotations end
+ * within it.
+ */
+const resetDelay = 1_000
+
+/**
  * Returns the `sessions` of the `backend` plugin, which reaches each session in the Durable Object of
  * `namespace` that its session ID names, whose class `DurableObject.sessions` returns. An object's
  * name holds the app's client ID beside the session ID, so one namespace serves several apps.
@@ -52,6 +60,10 @@ const maxNameSize = 1024
  * `end`, and `take` then return without a call, and `complete` throws
  * `Accounts.PendingNotFoundError`, as for any other unknown ID. The plugin's `start` and `save`
  * refuse such an `id` before they call an object.
+ *
+ * A deployment or a fault of the runtime resets an object, which rejects its calls in progress.
+ * `get` and `headers` then call the object once more after one second. No other operation repeats
+ * its call, since the first call can have changed the session.
  *
  * @throws {Accounts.PendingNotFoundError} From a returned operation, when an object returns it.
  * @throws {Accounts.RedirectUriRequiredError} From `start`, when neither the call nor the instance
@@ -173,17 +185,19 @@ export function durableObject(
       async get(options) {
         if (!named(options.id)) return undefined
         const wire = Rpc.unwrap(
-          await stub(options.id).get({ ...options, ...settings }),
+          await reread(() => stub(options.id).get({ ...options, ...settings })),
         )
         return wire && current(Rpc.fromWire(wire), options.id)
       },
       async headers(options) {
         if (!named(options.id)) return undefined
         return Rpc.unwrap(
-          await stub(options.id).headers({
-            ...options,
-            ...settings,
-          }),
+          await reread(() =>
+            stub(options.id).headers({
+              ...options,
+              ...settings,
+            }),
+          ),
         )
       },
       async issue(options) {
@@ -318,6 +332,37 @@ export declare namespace durableObject {
 
   /** The RPC methods of an object that the plugin calls. */
   type Stub = Omit<sessions.Instance, 'alarm'>
+}
+
+/**
+ * Returns the result of `fn`, a read of an object, and calls `fn` once more after
+ * {@link resetDelay} if the object reset during the first call. The object's storage records the
+ * send of a refresh that the reset ended, so each read after the reset sends a refused token again.
+ * A stub that threw can stay broken, so `fn` takes a new stub at each call. An overloaded object
+ * receives no second call.
+ */
+async function reread<value>(fn: () => Promise<value>): Promise<value> {
+  try {
+    return await fn()
+  } catch (error) {
+    if (!reset(error)) throw error
+    await new Promise((resolve) => setTimeout(resolve, resetDelay))
+    return fn()
+  }
+}
+
+/**
+ * Returns whether `error` is the runtime's error of a call that a reset of the object ended. The
+ * runtime marks it with `durableObjectReset`, or with `retryable` for a transient fault.
+ */
+function reset(error: unknown) {
+  if (typeof error !== 'object' || error === null) return false
+  const { durableObjectReset, overloaded, retryable } = error as Record<
+    string,
+    unknown
+  >
+  if (overloaded === true) return false
+  return durableObjectReset === true || retryable === true
 }
 
 /**

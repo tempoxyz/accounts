@@ -1654,6 +1654,106 @@ describe('BackendSessions.create', () => {
     `)
   }, 30_000)
 
+  test('sends a refused refresh again after a restart only within 20 seconds of the send that the restart ended', async () => {
+    const reads = await Promise.all(
+      [1_000, 17_500, 25_000].map(async (age) => {
+        const issuer = await rotating({
+          unanswered: ['invalid_grant', 'invalid_grant', 'invalid_grant'],
+        })
+        const store = Store.memory()
+        const sessions = BackendSessions.create(issuer.auth, { store })
+        const { id } = await expired(sessions)
+        // An earlier process sent the token, and stopped before the answer.
+        const key = `tempo-id:session:${id}`
+        const stored = (await store.getItem(key)) as Record<string, unknown>
+        await store.setItem(key, { ...stored, refreshSentAt: Date.now() - age })
+
+        const session = await sessions.get({ id })
+
+        return { sends: issuer.sent.length, session }
+      }),
+    )
+
+    expect(reads).toMatchInlineSnapshot(`
+      [
+        {
+          "sends": 3,
+          "session": undefined,
+        },
+        {
+          "sends": 2,
+          "session": undefined,
+        },
+        {
+          "sends": 1,
+          "session": undefined,
+        },
+      ]
+    `)
+  }, 30_000)
+
+  test('records the send of a refresh in a store of its own, and drops the record with the new tokens', async () => {
+    const issuer = await rotating({ unanswered: ['stall'] })
+    const store = Store.memory()
+    const sessions = BackendSessions.create(issuer.auth, { store })
+    const { id } = await expired(sessions)
+    const key = `tempo-id:session:${id}`
+    const recorded = async () =>
+      typeof ((await store.getItem(key)) as { refreshSentAt?: unknown })
+        .refreshSentAt
+
+    // The send stays unanswered, as for a process that stops.
+    void sessions.get({ id }).catch(() => undefined)
+    await issuer.received
+    const during = await recorded()
+    const next = BackendSessions.create(issuer.auth, { store: remote(store) })
+    const session = await next.get({ id })
+
+    expect({
+      after: await recorded(),
+      during,
+      read: Object.keys(session ?? {}).sort(),
+    }).toMatchInlineSnapshot(`
+      {
+        "after": "undefined",
+        "during": "number",
+        "read": [
+          "accessToken",
+          "expiresAt",
+          "id",
+          "method",
+          "receivedAt",
+          "user",
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('drops the record of a send that Tempo ID answered without new tokens, so the next refresh sends a refused token once', async () => {
+    const issuer = await rotating({ unanswered: ['429', 'invalid_grant'] })
+    const store = Store.memory()
+    const sessions = BackendSessions.create(issuer.auth, { store })
+    const { id } = await expired(sessions)
+
+    const limited = await sessions.get({ id }).catch((error) => error.status)
+    const stored = await store.getItem(`tempo-id:session:${id}`)
+    const session = await sessions.get({ id })
+
+    expect({
+      limited,
+      recorded: Object.hasOwn(stored as object, 'refreshSentAt'),
+      sends: issuer.sent.length,
+      session,
+    }).toMatchInlineSnapshot(`
+      {
+        "limited": 429,
+        "recorded": false,
+        "sends": 2,
+        "session": undefined,
+      }
+    `)
+  })
+
   test('counts the lifetime of the tokens of a resend from the first send', async () => {
     const issuer = await rotating({ unanswered: ['503'] })
     const sessions = BackendSessions.create(issuer.auth, {
@@ -2459,7 +2559,7 @@ async function refusing() {
  * `drop` with a closed connection, `invalid_grant` as during an overlap, and `stall` never.
  */
 async function rotating(options: {
-  unanswered: readonly ('503' | 'drop' | 'invalid_grant' | 'stall')[]
+  unanswered: readonly ('429' | '503' | 'drop' | 'invalid_grant' | 'stall')[]
 }) {
   const sent: string[] = []
   const received = Promise.withResolvers<void>()
@@ -2474,7 +2574,11 @@ async function rotating(options: {
         return
       }
       const status =
-        answer === '503' ? 503 : answer === 'invalid_grant' ? 400 : 200
+        answer === '429' || answer === '503'
+          ? Number(answer)
+          : answer === 'invalid_grant'
+            ? 400
+            : 200
       response.writeHead(status, { 'content-type': 'application/json' })
       response.end(
         JSON.stringify(
