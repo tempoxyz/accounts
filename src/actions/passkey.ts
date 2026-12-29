@@ -30,8 +30,9 @@ import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
  * is on one of the app's redirect URI origins, and a realm's passkeys cover the page and Tempo ID.
  * The handle of {@link prepare} requests options only where it returns `true`, so no options request
  * fails. Returns `false` from a server that does not report it, and where the browser cannot read
- * the response, such as on a page of no first-party app, which receives no CORS grant. Never
- * rejects, also for a `fetch` that throws before it returns a promise.
+ * the response, such as on a page of no first-party app, which receives no CORS grant. Also returns
+ * `false` when the response and its body do not arrive within 25 seconds. Never rejects, also for a
+ * `fetch` that throws before it returns a promise.
  *
  * @example
  * ```ts
@@ -39,23 +40,31 @@ import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
  * ```
  */
 export async function available(auth: Config): Promise<boolean> {
-  // A `fetch` can throw before it returns a promise, such as a wrapper that checks its input, so the
-  // call runs in an async function, whose rejection reads as no passkey.
-  const response = await (async () =>
-    (auth.fetch ?? fetch)(
-      new URL(
-        `/v1/realms?${new URLSearchParams({ client_id: auth.clientId })}`,
-        auth.url,
-      ),
-    ))().catch(() => undefined)
-  // The browser refuses a response without a CORS grant, as to a page of no first-party app, where
-  // the options request would fail too.
-  if (!response) return false
-  // A refusal or an unreadable body, such as during an outage, offers no passkey either.
-  const body = await Api.json<{ passkeys?: boolean | undefined }>(
-    response,
-  ).catch(() => undefined)
-  return body?.passkeys === true
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), Api.authorizeTimeout)
+  try {
+    // A `fetch` can throw before it returns a promise, such as a wrapper that checks its input, so
+    // the call runs in an async function, whose rejection reads as no passkey.
+    const response = await (async () =>
+      (auth.fetch ?? fetch)(
+        new URL(
+          `/v1/realms?${new URLSearchParams({ client_id: auth.clientId })}`,
+          auth.url,
+        ),
+        { signal: controller.signal },
+      ))().catch(() => undefined)
+    // The browser refuses a response without a CORS grant, as to a page of no first-party app, where
+    // the options request would fail too.
+    if (!response) return false
+    // A refusal or an unreadable body, such as during an outage, offers no passkey either.
+    const body = await Api.json<{ passkeys?: boolean | undefined }>(
+      response,
+    ).catch(() => undefined)
+    return body?.passkeys === true
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**
@@ -300,7 +309,7 @@ export async function register<
   auth: Config,
   options: register.Options<accessKey> = {},
 ): Promise<register.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>> {
-  const { createFn, getFn } = options
+  const { createFn, getFn, superseded } = options
   // Only the access key's registration selects the new passkey's account, which signs the challenge.
   if (options.challenge !== undefined && !options.accessKey)
     throw new RequestError({
@@ -334,6 +343,7 @@ export async function register<
   // A sign-in's registration options save the options request while their challenge lasts. Their
   // proof signs no access key, so a registration with `accessKey` requests its own, unless the
   // sign-in's options already sign that access key, as a new user's passkey account's do.
+  if (superseded?.()) throw new SupersededError()
   const prepared =
     options.registration &&
     RegistrationOptions.usable(options.registration) &&
@@ -346,15 +356,17 @@ export async function register<
             sessionId: options.sessionId,
           },
         )
+  if (superseded?.()) throw new SupersededError()
   const deserialized = Registration.deserializeOptions(prepared.options)
   const passkey = await Registration.create(
     // ox reads `createFn` beside creation options at runtime, which its types admit only beside flat options.
     createFn ? ({ ...deserialized, createFn } as never) : deserialized,
-  ).catch((error: unknown) =>
-    excluded(error, {
+  ).catch((error: unknown) => {
+    if (superseded?.()) throw new SupersededError()
+    return excluded(error, {
       excludes: (deserialized.publicKey?.excludeCredentials?.length ?? 0) > 0,
-    }),
-  )
+    })
+  })
   const credential = Credential.serialize(passkey)
 
   const created = {
@@ -371,8 +383,10 @@ export async function register<
   // that binds the account, which the new passkey's public key derives, so the page derives that
   // proof challenge. A server without either returns the proof step. A failure before the proof
   // leaves the passkey unstored, so the authenticator drops it.
-  const assertion = await (async () => {
+  const { assertion, headers } = await (async () => {
     try {
+      // A change during the creation prompt leaves the passkey unstored.
+      if (superseded?.()) throw new SupersededError()
       const proof = await (async () => {
         if (prepared.proof)
           return Authentication.deserializeOptions({
@@ -396,22 +410,27 @@ export async function register<
         const { next } = await Api.json<{
           next: { options: Types.CredentialRequestOptions<true> }
         }>(
-          await Api.post(
-            Api.answered(auth, unregistered),
-            '/v1/account/passkey',
-            {
-              json: { credential },
-            },
-          ),
+          await Headless.send(Api.answered(auth, unregistered), {
+            json: { credential },
+            path: '/v1/account/passkey',
+          }),
         )
         return Authentication.deserializeOptions(next.options)
       })()
-      return Authentication.serializeResponse(
-        await Authentication.sign(
-          // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.
-          getFn ? ({ ...proof, getFn } as never) : proof,
-        ).catch(Headless.closed),
-      )
+      if (superseded?.()) throw new SupersededError()
+      const signed = await Authentication.sign(
+        // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.
+        getFn ? ({ ...proof, getFn } as never) : proof,
+      ).catch((error: unknown) => {
+        if (superseded?.()) throw new SupersededError()
+        return Headless.closed(error)
+      })
+      // The authorization's code redeems in the verify request.
+      const headers = headless ? await Headless.redemption(auth) : undefined
+      // Tempo ID stores the passkey at the verify request, so a change during the prompt or the
+      // proof of the redemption leaves none stored.
+      if (superseded?.()) throw new SupersededError()
+      return { assertion: Authentication.serializeResponse(signed), headers }
     } catch (error) {
       forget(created)
       throw error
@@ -425,20 +444,19 @@ export async function register<
   const sentAt = Date.now()
   // A request that receives no response throws here, and the authenticator keeps the passkey,
   // since Tempo ID may have stored it.
-  const response = await Api.post(
+  const response = await Headless.send(
     Api.answered(auth, {
       message:
         'The registration received no response, and the passkey can be registered. Check the connection, then sign in with the passkey or register it again.',
     }),
-    '/v1/account/passkey/verify',
     {
-      // The authorization's code redeems in the same request.
-      ...(headless ? { headers: await Headless.redemption(auth) } : {}),
+      ...(headers ? { headers } : {}),
       json: {
         assertion,
         ...(chain !== undefined ? { chain } : {}),
         ...(single ? { credential } : {}),
       },
+      path: '/v1/account/passkey/verify',
     },
   )
   const registered = await (async () => {
@@ -522,6 +540,7 @@ export async function register<
             account: registered.address,
             challenge: options.challenge,
             getFn,
+            superseded,
             userId: authorization.user.id,
           },
         )
@@ -570,6 +589,7 @@ async function challenge(auth: Config, options: challenge.Options) {
         account: options.account,
         challenge: options.challenge,
       }),
+      superseded: options.superseded,
     })
     const body = await Api.json<Api.Headless>(response)
     // Refused tokens hold no session either, so their refresh token goes too.
@@ -593,6 +613,7 @@ async function challenge(auth: Config, options: challenge.Options) {
             "Account mismatch: Tempo ID signed the challenge as another account or user than the new passkey's. The passkey is registered, so sign in with it and the challenge.",
           status: 200,
         })
+      if (options.superseded?.()) throw new SupersededError()
       return signed
     } finally {
       // The registration's tokens hold the session, so this grant's refresh token goes.
@@ -625,6 +646,8 @@ declare namespace challenge {
     challenge: string
     /** Runs the passkey's ceremony. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
+    /** Returns whether a later change superseded the registration, as `register.Options` describes it. */
+    superseded?: Headless.complete.Options['superseded']
     /** The user that the registration signed in. */
     userId: string
   }
@@ -651,6 +674,14 @@ export declare namespace register {
      * session. Requested options only.
      */
     sessionId?: string | undefined
+    /**
+     * Returns whether a later change, such as a sign-out, superseded the registration. If it returns
+     * `true` before the request that stores the passkey, the call throws
+     * `Accounts.SupersededError`, and Tempo ID stores none. After that request, the call shows no
+     * prompt for `challenge`, and returns the authorization with `challengeError`, so the caller can
+     * revoke its tokens. Absent, nothing supersedes the registration.
+     */
+    superseded?: Headless.complete.Options['superseded']
   } & (Options.WithAccessKey<accessKey> | Options.WithoutAccessKey)
 
   namespace Options {
@@ -903,13 +934,14 @@ export async function signInNative(
   const prepared = await Api.json<{
     options: Types.CredentialRequestOptions<true>
   }>(
-    await Api.post(offline(auth), '/v1/auth/passkey/options', {
+    await Headless.send(offline(auth), {
       credentials: 'omit',
       headers: await headers(),
       json: {
         allow: { type: 'all' },
         continue: { authorize, type: 'authorize' },
       },
+      path: '/v1/auth/passkey/options',
     }),
   )
   const ceremony = Authentication.deserializeOptions(prepared.options)
@@ -932,10 +964,11 @@ export async function signInNative(
     | { result: Headless.Completion; user: { id: string } }
     | { next: signIn.EmailStep }
   >(
-    await Api.post(offline(auth), '/v1/auth/passkey/verify', {
+    await Headless.send(offline(auth), {
       credentials: 'omit',
       headers: { ...proof, ...redemption },
       json: { assertion, tempo: false },
+      path: '/v1/auth/passkey/verify',
     }),
   )
   if (
@@ -1169,13 +1202,14 @@ async function requestOptions(
   const requested = await Api.json<{
     options: Types.CredentialRequestOptions<true>
   }>(
-    await Api.post(unprepared(auth), '/v1/auth/passkey/options', {
+    await Headless.send(unprepared(auth), {
       json: {
         ...(allow ? { allow } : {}),
         // The realms of the request's app decide the relying party, which must cover the page's origin.
         continue: { authorize, type: 'authorize' },
         ...(mediation === undefined ? {} : { mediation }),
       },
+      path: '/v1/auth/passkey/options',
     }),
   )
   return {
@@ -1220,7 +1254,7 @@ async function verify(auth: Config, options: verify.Options) {
       }
     | { next: signIn.EmailStep }
   >(
-    await Api.post(offline(auth), '/v1/auth/passkey/verify', {
+    await Headless.send(offline(auth), {
       // The prepared authorization's code redeems in the same request.
       headers: await Headless.redemption(auth),
       json: {
@@ -1231,6 +1265,7 @@ async function verify(auth: Config, options: verify.Options) {
             ? { account: { chain } }
             : {}),
       },
+      path: '/v1/auth/passkey/verify',
     }),
   )
   if ('next' in body)
