@@ -762,7 +762,11 @@ export async function tokenFetch(
 ): Promise<tokenFetch.ReturnType> {
   const { init, url } = options
   if ((init.redirect ?? 'follow') !== 'follow' || page() !== undefined)
-    return { answered: true, response: await fn(url, init) }
+    return {
+      answered: true,
+      method: init.method,
+      response: await fn(url, init),
+    }
 
   // A redirect response never matches the metadata of the final response.
   const { integrity, ...rest } = init
@@ -800,6 +804,7 @@ export async function tokenFetch(
     )
       return {
         answered: same,
+        method,
         response: await final(response, {
           integrity,
           redirected: redirects > 0,
@@ -921,6 +926,11 @@ export declare namespace tokenFetch {
   type ReturnType = {
     /** Whether `tokenFetch` followed no redirect to another origin. */
     answered: boolean
+    /**
+     * The method of the last request, such as `GET` after a 303 to a `POST`. After redirects that
+     * `fn` follows itself, the method of the first request.
+     */
+    method: string
     /** The final response. */
     response: Response
   }
