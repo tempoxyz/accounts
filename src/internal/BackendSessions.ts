@@ -19,6 +19,7 @@ import * as TempoAccount from './TempoAccount.js'
 import * as Api from './Api.js'
 import * as Callback from './Callback.js'
 import * as InternalSession from './Session.js'
+import * as Lock from './Lock.js'
 import { authorizeUrl } from './Request.js'
 import * as Verifier from './Verifier.js'
 
@@ -351,20 +352,37 @@ export function create(
    * one `Store.file`, send one refresh: the later reads the tokens of the first, and sends none. If
    * the lock rejects before the refresh, such as a folder that refuses the lock file, the refresh
    * runs without it. An expired lease cannot prove that a refresh token remains unused. A later
-   * request could resend it outside the replay window, so the lock in memory has no lease.
+   * request could resend it outside the replay window, so the lock in memory has no lease. In
+   * workerd, the request of a hold can disappear, so a call waits at most {@link lockTimeout}, and
+   * then rejects without a refresh. The session stays for the next request.
    */
   async function exclusive(id: string, refused?: string) {
     // Without the lock, another process that shares the store can refresh the session meanwhile.
     const alone = !shared
     if (!store.lock) return refresh(id, { alone, refused })
     let started = false
+    const signal = Lock.workerd() ? AbortSignal.timeout(lockTimeout) : undefined
     return await store
-      .lock(refreshKey(id), () => {
-        started = true
-        return refresh(id, { alone: true, refused })
-      })
+      .lock(
+        refreshKey(id),
+        () => {
+          started = true
+          return refresh(id, { alone: true, refused })
+        },
+        { signal },
+      )
       .catch((error: unknown) => {
         if (started) throw error
+        // The holder can still send the refresh token, so this call sends none. The status keeps the
+        // session, and marks a failure that can pass at the next request.
+        if (signal?.aborted)
+          throw new RequestError({
+            cause: error,
+            code: 'temporarily_unavailable',
+            message:
+              'Session unavailable: another request did not finish its refresh. Send the request again.',
+            status: 408,
+          })
         return refresh(id, { alone, refused })
       })
   }
@@ -1407,7 +1425,8 @@ export declare namespace create {
     /**
      * Returns the session, after a refresh if its access token expires within 30 seconds. A SIWE
      * session returns until its expiry, without a refresh. Instances on a store with `lock` refresh
-     * one at a time through it, so they send one refresh. With
+     * one at a time through it, so they send one refresh. On Cloudflare Workers, a call that waits 40
+     * seconds for another refresh throws `temporarily_unavailable` with status 408, and keeps the session. With
      * `shared`, a refresh that Tempo ID refuses with `invalid_grant` goes once more after one second,
      * since another process can refresh the same token at once. A session whose access key
      * expired ends without a refresh, and returns `undefined`. If `clientAssertion`
@@ -1795,6 +1814,12 @@ export declare namespace start {
 
 /** Unpadded URL-safe Base64 for session IDs. */
 const base64url = { pad: false, url: true } as const
+
+/**
+ * How long a request in workerd waits for the refresh of another request, in milliseconds. It is
+ * longer than `refreshTimeout` in `Api.ts` and the lease of a crashed replica's lock in a database.
+ */
+const lockTimeout = 40_000
 
 /** Maximum comparisons before a session expiry defers to a later request. */
 const expiryAttempts = 3

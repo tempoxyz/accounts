@@ -1431,6 +1431,32 @@ describe('BackendSessions.create', () => {
     `)
   }, 60_000)
 
+  test('answers a Worker request whose wait for a stalled refresh reaches its limit, sends no second refresh, and keeps the session', async () => {
+    const worker = await refreshing({ stalled: true })
+
+    const first = worker.read()
+    await worker.received
+    const waiting = await worker.read()
+    const sent = [...worker.sent]
+    worker.answer()
+    await first
+    const next = await worker.read()
+
+    expect({ next, sent, waiting }).toMatchInlineSnapshot(`
+      {
+        "next": {
+          "body": "access-token-2",
+          "status": 200,
+        },
+        "sent": [],
+        "waiting": {
+          "body": "temporarily_unavailable",
+          "status": 408,
+        },
+      }
+    `)
+  }, 60_000)
+
   test('takes no expiring lease that lets another instance resend a refresh token after a stalled request', async () => {
     const issuer = await rotating({ unanswered: [] })
     const signed: string[] = []
@@ -1693,14 +1719,22 @@ function replica(store: Store.Store) {
 /**
  * Runs a Worker that reads one expired session, with an instance for each request on one
  * `Store.memory`, against a token endpoint that holds its first answer until `answer`. `received`
- * resolves once the endpoint receives the first refresh.
+ * resolves once the endpoint receives the first refresh. With `stalled`, the client assertion of the
+ * first refresh waits for `answer` instead, which no request deadline ends.
  */
-async function refreshing() {
+async function refreshing(options: { stalled?: boolean | undefined } = {}) {
+  const { stalled = false } = options
   const answered = Promise.withResolvers<void>()
   const received = Promise.withResolvers<void>()
   const sent: string[] = []
   const server = Http.createServer((request, response) => {
     void Consumers.text(request).then(async (body) => {
+      if (request.url === '/sign') {
+        received.resolve()
+        await answered.promise
+        response.end('assertion')
+        return
+      }
       sent.push(String(new URLSearchParams(body).get('refresh_token')))
       received.resolve()
       if (sent.length === 1) await answered.promise
@@ -1751,6 +1785,7 @@ async function refreshing() {
           async fetch(request) {
             if (new URL(request.url).pathname === '/attempts') return Response.json(attempts)
             const accounts = Accounts.create({
+              ${stalled ? `async clientAssertion() { return await (await fetch('http://127.0.0.1:${port}/sign')).text() },` : ''}
               clientId: 'https://app.example.com',
               plugins: [backend({ store })],
               url: 'http://127.0.0.1:${port}',
@@ -1767,7 +1802,12 @@ async function refreshing() {
                 },
               })
             }
-            const session = await accounts.backend.get({ id })
+            const session = await accounts.backend.get({ id }).catch((error) => {
+              if (error instanceof Accounts.RequestError) return error
+              throw error
+            })
+            if (session instanceof Accounts.RequestError)
+              return new Response(session.code, { status: session.status })
             return new Response(session?.accessToken ?? 'signed out')
           },
         }

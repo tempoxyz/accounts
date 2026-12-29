@@ -239,6 +239,19 @@ type Turn = {
   wake?: (() => void) | undefined
 }
 
+/**
+ * Returns whether the code runs in workerd, whose requests each end with their own work, so a
+ * request can disappear while it holds a lock in memory.
+ *
+ * @example
+ * ```ts
+ * const signal = Lock.workerd() ? AbortSignal.timeout(40_000) : undefined
+ * ```
+ */
+export function workerd(): boolean {
+  return typeof Reflect.get(globalThis, 'WebSocketPair') === 'function'
+}
+
 /** Waits for a grant, a cancellation, or the current owner's deadline in the waiter's request. */
 function wait(turn: Turn, options: wait.Options) {
   const { left, signal } = options
@@ -248,11 +261,7 @@ function wait(turn: Turn, options: wait.Options) {
   const wake = () => turn.wake?.()
   // Workerd ends a request that waits only on another request's promise. Give the waiter a
   // timer of its own without imposing a deadline on an owner that has no lease.
-  const delay =
-    left ??
-    (typeof Reflect.get(globalThis, 'WebSocketPair') === 'function'
-      ? 30_000
-      : undefined)
+  const delay = left ?? (workerd() ? 30_000 : undefined)
   const timer = delay === undefined ? undefined : setTimeout(wake, delay)
   signal?.addEventListener('abort', wake, { once: true })
   return {
