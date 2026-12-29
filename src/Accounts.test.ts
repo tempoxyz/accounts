@@ -5953,6 +5953,103 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('refreshes once per API and instance, when two instances on one store call two APIs in turn that refuse every access token', async () => {
+    const store = Store.memory()
+    let refreshes = 0
+    let accepts = false
+    /** Returns the access token of version `version` of one Tempo ID session. */
+    const jwt = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { sid: 'session_1', version },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname === '/oauth2/token') {
+            refreshes++
+            return Promise.resolve(
+              Response.json({
+                access_token: jwt(refreshes),
+                expires_in: 300,
+                refresh_token: `refresh-token-${refreshes}`,
+                token_type: 'Bearer',
+              }),
+            )
+          }
+          if (accepts) return Promise.resolve(Response.json({}))
+          // The API refuses each token of the app, such as an API that names another audience.
+          return Promise.resolve(
+            Response.json(
+              { error: 'invalid_token' },
+              {
+                headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+                status: 401,
+              },
+            ),
+          )
+        }) as typeof globalThis.fetch,
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: jwt(0),
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // The instances share the session through the store, as two tabs of an app do.
+    const instances = [create(), create()]
+    for (const accounts of instances) await accounts.session.get()
+    /** Calls each API at each instance in turn, and returns the refresh requests since the start. */
+    const round = async () => {
+      for (const accounts of instances)
+        for (const path of ['/notes', '/files'])
+          await accounts.session.fetch({
+            url: `https://api.example.com${path}`,
+          })
+      return refreshes
+    }
+
+    const refused = [await round(), await round(), await round()]
+    accepts = true
+    const accepted = await round()
+    accepts = false
+    const later = [await round(), await round()]
+
+    // Each API refreshes once at each instance, and once more after it accepted an access token.
+    expect({ accepted, later, refused }).toMatchInlineSnapshot(`
+      {
+        "accepted": 4,
+        "later": [
+          8,
+          8,
+        ],
+        "refused": [
+          4,
+          4,
+          4,
+        ],
+      }
+    `)
+  })
+
   test('refreshes again when the API refuses an access token that it accepted after its refusal', async () => {
     const store = Store.memory()
     const name =
