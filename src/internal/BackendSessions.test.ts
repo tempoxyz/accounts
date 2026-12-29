@@ -6,11 +6,22 @@
 import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
+import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Os from 'node:os'
+import * as Path from 'node:path'
 import * as Consumers from 'node:stream/consumers'
 import { Base64 } from 'ox'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
+import {
+  createActor,
+  fromPromise,
+  initialTransition,
+  transition,
+  waitFor,
+} from 'xstate'
+import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -1254,6 +1265,273 @@ describe('BackendSessions.create', () => {
     `)
   }, 60_000)
 
+  test('returns the refreshed session to each waiting replica while the refreshing replica still holds the lock', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const holds: string[] = []
+    // Each replica holds a client of its own, so no replica waits in the memory of another.
+    const connect = () => {
+      let open = 0
+      const store = Store.postgres({
+        async query(text, values) {
+          open += 1
+          return await database
+            .query(text, [...values])
+            .finally(() => (open -= 1))
+        },
+      })
+      return { open: () => open, store }
+    }
+    const { store: peer } = connect()
+    const { id } = await expired(replica(peer))
+    const waiting = Promise.withResolvers<void>()
+    const order: string[] = []
+    let reading: Promise<unknown> | undefined
+
+    await peer.lock!(`tempo-id:refresh:${id}`, async () => {
+      let asked = 0
+      reading = Promise.all(
+        Array.from({ length: 3 }, async () => {
+          const { open, store } = connect()
+          const session = await replica({
+            ...store,
+            lock(key, fn, options) {
+              asked += 1
+              if (asked === 3) waiting.resolve()
+              return store.lock!(
+                key,
+                (check) => {
+                  holds.push(key)
+                  return fn(check)
+                },
+                options,
+              )
+            },
+          }).get({ id })
+          // A query in flight could take the lock after the request that waited for it ended.
+          order.push(
+            `read ${session && 'accessToken' in session && session.accessToken}, ${open()} open queries`,
+          )
+        }),
+      )
+      await waiting.promise
+      const key = `tempo-id:session:${id}`
+      const stored = (await peer.getItem(key)) as Record<string, unknown>
+      await peer.setItem(key, {
+        ...stored,
+        accessToken: 'access-token-2',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-token-2',
+      })
+      // The hold ends without the reads after a bound, so a read that needs the lock still settles.
+      await expect
+        .poll(() => order.length, { timeout: 3_000 })
+        .toBe(3)
+        .catch(() => undefined)
+      order.push('release')
+    })
+    await reading
+
+    expect({ holds: holds.length, order }).toMatchInlineSnapshot(`
+      {
+        "holds": 0,
+        "order": [
+          "read access-token-2, 0 open queries",
+          "read access-token-2, 0 open queries",
+          "read access-token-2, 0 open queries",
+          "release",
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('reads the session file only once before the refresh lock opens', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const store = Store.file(Path.join(directory, 'sessions.json'))
+    const { id } = await expired(replica(store))
+    let reads = 0
+    const waiting = Promise.withResolvers<void>()
+    const waiter = replica({
+      ...store,
+      getItem(key) {
+        reads++
+        return store.getItem(key)
+      },
+      lock(name, fn, options) {
+        waiting.resolve()
+        return store.lock!(name, fn, options)
+      },
+    })
+    const key = `tempo-id:session:${id}`
+    let reading: Promise<unknown> | undefined
+
+    await store.lock!(`tempo-id:refresh:${id}`, async () => {
+      reading = waiter.get({ id })
+      await waiting.promise
+      const stored = (await store.getItem(key)) as Record<string, unknown>
+      await store.setItem(key, { ...stored, expiresAt: Date.now() + 3_600_000 })
+      // A waiter that polls the file would finish before the release.
+      await expect
+        .poll(() => reads, { timeout: 300 })
+        .toBeGreaterThan(1)
+        .catch(() => undefined)
+      expect(reads).toMatchInlineSnapshot(`1`)
+    })
+    await reading
+    expect(reads).toMatchInlineSnapshot(`2`)
+  })
+
+  test('returns after a read of the wait settles that the lock overtook', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    const store = Store.memory()
+    const { id } = await expired(
+      BackendSessions.create(issuer.auth, { shared: true, store }),
+    )
+    const key = `tempo-id:session:${id}`
+    const polling = Promise.withResolvers<void>()
+    const answered = Promise.withResolvers<void>()
+    const events: string[] = []
+    let reads = 0
+    const waiter = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store: {
+        ...store,
+        async getItem(name) {
+          const value = await store.getItem(name)
+          // The first read precedes the wait, and the second one runs during it.
+          if (name !== key || ++reads !== 2) return value
+          polling.resolve()
+          await answered.promise
+          events.push('read settled')
+          return value
+        },
+      },
+    })
+    let reading: Promise<unknown> | undefined
+
+    await store.lock!(`tempo-id:refresh:${id}`, async () => {
+      reading = waiter.get({ id }).then(() => events.push('returned'))
+      await polling.promise
+    })
+    await expect
+      .poll(async () => {
+        const stored = (await store.getItem(key)) as { accessToken: string }
+        return stored.accessToken
+      })
+      .toBe('access-token-2')
+    answered.resolve()
+    await reading
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "read settled",
+        "returned",
+      ]
+    `)
+  })
+
+  test('rejects a refused token that replaces a stale first read during the lock wait', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    const store = Store.memory()
+    const sessions = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store,
+    })
+    const { id } = await expired(sessions)
+    const key = `tempo-id:session:${id}`
+    const waiter = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store: {
+        ...store,
+        async lock(name, fn, options) {
+          const stored = (await store.getItem(key)) as Record<string, unknown>
+          await store.setItem(key, {
+            ...stored,
+            accessToken: 'refused',
+            expiresAt: Date.now() + 3_600_000,
+          })
+          return store.lock!(name, fn, options)
+        },
+      },
+    })
+    let reading: Promise<unknown> | undefined
+    const events: string[] = []
+
+    await store.lock!(`tempo-id:refresh:${id}`, async () => {
+      reading = waiter.get({ id, refused: 'refused' }).then((session) => {
+        if (session?.method === 'tempo-id') events.push(session.accessToken)
+      })
+      await expect
+        .poll(() => events.length, { timeout: 300 })
+        .toBeGreaterThan(0)
+        .catch(() => undefined)
+      events.push('release')
+    })
+    await reading
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "release",
+        "access-token-2",
+      ]
+    `)
+  })
+
+  test('waits for the lock while the store holds the access token that an API refused', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    const store = Store.memory()
+    const sessions = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store,
+    })
+    const { id } = await sessions.save({
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+    const key = `tempo-id:session:${id}`
+    const reread = Promise.withResolvers<void>()
+    let reads = 0
+    const waiter = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store: {
+        ...store,
+        getItem(name) {
+          // The first read precedes the wait, and the later ones run during it.
+          if (name === key && ++reads === 3) reread.resolve()
+          return store.getItem(name)
+        },
+      },
+    })
+    let reading: Promise<Record<string, string> | undefined> | undefined
+
+    await store.lock!(`tempo-id:refresh:${id}`, async () => {
+      reading = waiter.headers({
+        id,
+        method: 'GET',
+        refused: 'access-token',
+        url: 'https://api.example.com',
+      }) as typeof reading
+      await reread.promise
+    })
+
+    expect({ headers: await reading, sent: issuer.sent })
+      .toMatchInlineSnapshot(`
+      {
+        "headers": {
+          "authorization": "Bearer access-token-2",
+        },
+        "sent": [
+          "refresh-token",
+        ],
+      }
+    `)
+  }, 30_000)
+
   test('sends the refresh token no second time once another replica ended the session', async () => {
     const issuer = await rotating({ unanswered: ['503'] })
     const store = Store.memory()
@@ -1375,6 +1653,106 @@ describe('BackendSessions.create', () => {
       }
     `)
   }, 30_000)
+
+  test('sends a refused refresh again after a restart only within 20 seconds of the send that the restart ended', async () => {
+    const reads = await Promise.all(
+      [1_000, 17_500, 25_000].map(async (age) => {
+        const issuer = await rotating({
+          unanswered: ['invalid_grant', 'invalid_grant', 'invalid_grant'],
+        })
+        const store = Store.memory()
+        const sessions = BackendSessions.create(issuer.auth, { store })
+        const { id } = await expired(sessions)
+        // An earlier process sent the token, and stopped before the answer.
+        const key = `tempo-id:session:${id}`
+        const stored = (await store.getItem(key)) as Record<string, unknown>
+        await store.setItem(key, { ...stored, refreshSentAt: Date.now() - age })
+
+        const session = await sessions.get({ id })
+
+        return { sends: issuer.sent.length, session }
+      }),
+    )
+
+    expect(reads).toMatchInlineSnapshot(`
+      [
+        {
+          "sends": 3,
+          "session": undefined,
+        },
+        {
+          "sends": 2,
+          "session": undefined,
+        },
+        {
+          "sends": 1,
+          "session": undefined,
+        },
+      ]
+    `)
+  }, 30_000)
+
+  test('records the send of a refresh in a store of its own, and drops the record with the new tokens', async () => {
+    const issuer = await rotating({ unanswered: ['stall'] })
+    const store = Store.memory()
+    const sessions = BackendSessions.create(issuer.auth, { store })
+    const { id } = await expired(sessions)
+    const key = `tempo-id:session:${id}`
+    const recorded = async () =>
+      typeof ((await store.getItem(key)) as { refreshSentAt?: unknown })
+        .refreshSentAt
+
+    // The send stays unanswered, as for a process that stops.
+    void sessions.get({ id }).catch(() => undefined)
+    await issuer.received
+    const during = await recorded()
+    const next = BackendSessions.create(issuer.auth, { store: remote(store) })
+    const session = await next.get({ id })
+
+    expect({
+      after: await recorded(),
+      during,
+      read: Object.keys(session ?? {}).sort(),
+    }).toMatchInlineSnapshot(`
+      {
+        "after": "undefined",
+        "during": "number",
+        "read": [
+          "accessToken",
+          "expiresAt",
+          "id",
+          "method",
+          "receivedAt",
+          "user",
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('drops the record of a send that Tempo ID answered without new tokens, so the next refresh sends a refused token once', async () => {
+    const issuer = await rotating({ unanswered: ['429', 'invalid_grant'] })
+    const store = Store.memory()
+    const sessions = BackendSessions.create(issuer.auth, { store })
+    const { id } = await expired(sessions)
+
+    const limited = await sessions.get({ id }).catch((error) => error.status)
+    const stored = await store.getItem(`tempo-id:session:${id}`)
+    const session = await sessions.get({ id })
+
+    expect({
+      limited,
+      recorded: Object.hasOwn(stored as object, 'refreshSentAt'),
+      sends: issuer.sent.length,
+      session,
+    }).toMatchInlineSnapshot(`
+      {
+        "limited": 429,
+        "recorded": false,
+        "sends": 2,
+        "session": undefined,
+      }
+    `)
+  })
 
   test('counts the lifetime of the tokens of a resend from the first send', async () => {
     const issuer = await rotating({ unanswered: ['503'] })
@@ -1654,6 +2032,58 @@ describe('BackendSessions.create', () => {
     `)
   })
 
+  test('sends no refresh token that another replica rotated while the client assertion of the first send stalled past 20 seconds', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    const store = Store.memory()
+    const signing = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const { config } = Accounts.create({
+      async clientAssertion() {
+        signing.resolve()
+        await release.promise
+        return 'assertion'
+      },
+      clientId: 'app',
+      url: String(issuer.auth.url),
+    })
+    // The lease of a stalled replica's lock ends, so the lock orders neither replica.
+    const stalled = BackendSessions.create(config, {
+      shared: true,
+      store: remote(store),
+    })
+    const { id } = await expired(stalled)
+    const started = performance.now()
+
+    const reading = stalled.get({ id })
+    await signing.promise
+    const key = `tempo-id:session:${id}`
+    const stored = (await store.getItem(key)) as Record<string, unknown>
+    await store.setItem(key, {
+      ...stored,
+      accessToken: 'access-token-3',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-token-3',
+    })
+    await expect
+      .poll(() => performance.now() - started, {
+        interval: 500,
+        timeout: 30_000,
+      })
+      .toBeGreaterThan(21_000)
+    release.resolve()
+    const session = await reading
+
+    expect({
+      accessToken: session && 'accessToken' in session && session.accessToken,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-3",
+        "sent": [],
+      }
+    `)
+  }, 40_000)
+
   test('ends the session at the deadline of its refresh when a resend stalls', async () => {
     const issuer = await rotating({ unanswered: ['503', 'stall'] })
     const sessions = BackendSessions.create(issuer.auth, {
@@ -1678,6 +2108,183 @@ describe('BackendSessions.create', () => {
       }
     `)
   }, 35_000)
+})
+
+describe('machines.wait', () => {
+  const session: NonNullable<BackendSessions.machines.wait.Context['session']> =
+    Session.from({
+      accessToken: 'access-token-2',
+      expiresAt: 1_900_000_000_000,
+      refreshToken: 'refresh-token-2',
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+  test('keeps waiting after a failed read and a stale read, then leaves the wait with the refreshed session', async () => {
+    const left: number[] = []
+    const results = [
+      () => Promise.reject(new Error('Connection lost.')),
+      () => Promise.resolve(undefined),
+      () => Promise.resolve(session),
+    ]
+    const actor = createActor(
+      BackendSessions.machines.wait.provide({
+        actions: { leave: (args) => void left.push(args.context.reads) },
+        actors: {
+          read: fromPromise<BackendSessions.machines.wait.Context['session']>(
+            () => results.shift()!(),
+          ),
+        },
+        delays: { interval: 1 },
+      }),
+      { input: { shared: true } },
+    ).start()
+    onTestFinished(() => void actor.stop())
+
+    const refreshed = await waitFor(actor, (snapshot) =>
+      snapshot.matches('refreshed'),
+    )
+
+    expect({
+      accessToken:
+        refreshed.context.session &&
+        'accessToken' in refreshed.context.session &&
+        refreshed.context.session.accessToken,
+      left,
+      reads: refreshed.context.reads,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-2",
+        "left": [
+          3,
+        ],
+        "reads": 3,
+      }
+    `)
+  })
+
+  test('reads each 50 ms four times, then doubles the time before each read up to one second', () => {
+    const { wait } = BackendSessions.machines
+    const delays: unknown[] = []
+    let [snapshot, actions] = initialTransition(wait, { shared: true })
+
+    for (let reads = 0; reads < 10; reads += 1) {
+      delays.push(
+        ...actions
+          .filter((action) => action.type === 'xstate.raise')
+          .map((action) => (action.params as { delay: number }).delay),
+      )
+      // The interval runs out, and the read returns no refreshed session.
+      for (const event of [
+        internal.interval,
+        { output: undefined, type: internal.done.type },
+      ])
+        [snapshot, actions] = transition(
+          wait,
+          snapshot,
+          event as unknown as BackendSessions.machines.wait.Event,
+        )
+    }
+
+    expect(delays).toMatchInlineSnapshot(`
+      [
+        50,
+        50,
+        50,
+        50,
+        100,
+        200,
+        400,
+        800,
+        1000,
+        1000,
+      ]
+    `)
+  })
+
+  test('reaches every state along its shortest paths, and handles every event type', () => {
+    const snapshots = getShortestPaths(
+      BackendSessions.machines.wait,
+      traversal,
+    ).map((path) => path.state)
+
+    const reached = new Set(snapshots.map((snapshot) => snapshot.value))
+    const handled = new Set(
+      snapshots.flatMap((snapshot) =>
+        traversal
+          .events(snapshot)
+          .filter((event) => snapshot.can(event))
+          .map((event) => event.type),
+      ),
+    )
+
+    expect([...reached].sort()).toMatchInlineSnapshot(`
+      [
+        "held",
+        "reading",
+        "refreshed",
+        "waiting",
+      ]
+    `)
+    expect([...handled].sort()).toEqual(Object.keys(events).sort())
+  })
+
+  test('reads no session while no other instance shares the store', () => {
+    const snapshots = getShortestPaths(BackendSessions.machines.wait, {
+      ...traversal,
+      input: { shared: false },
+    }).map((path) => path.state.value)
+
+    expect([...new Set(snapshots)].sort()).toMatchInlineSnapshot(`
+      [
+        "held",
+        "waiting",
+      ]
+    `)
+  })
+
+  /** The events of the interval and of the read, which the machine sends itself. */
+  const internal = {
+    done: { output: session, type: 'xstate.done.actor.read' },
+    error: {
+      error: new Error('Connection lost.'),
+      type: 'xstate.error.actor.read',
+    },
+    interval: { type: 'xstate.after.interval.wait.waiting' },
+  } as const
+
+  /** A machine event, or an event that the machine sends itself. */
+  type Step =
+    | BackendSessions.machines.wait.Event
+    | (typeof internal)[keyof typeof internal]
+
+  /** The events of each type that a snapshot can receive. */
+  const events: {
+    [type in Step['type']]: (
+      snapshot: BackendSessions.machines.wait.Snapshot,
+    ) => readonly Step[]
+  } = {
+    // The store runs the hold of a call once.
+    'hold.start': (snapshot) =>
+      snapshot.matches('held') ? [] : [{ type: 'hold.start' }],
+    'xstate.after.interval.wait.waiting': (snapshot) =>
+      snapshot.matches('waiting') ? [internal.interval] : [],
+    'xstate.done.actor.read': (snapshot) =>
+      snapshot.matches('reading') ? [internal.done] : [],
+    'xstate.error.actor.read': (snapshot) =>
+      snapshot.matches('reading') ? [internal.error] : [],
+  }
+
+  /** The traversal of the machine's graph, keyed by the state and whether a session is held. */
+  const traversal = {
+    // The traversal's type names only `Event`, though the machine handles every `Step`.
+    events: (snapshot: BackendSessions.machines.wait.Snapshot) =>
+      Object.values(events).flatMap((fn) =>
+        fn(snapshot),
+      ) as readonly BackendSessions.machines.wait.Event[],
+    input: { shared: true },
+    serializeState: (snapshot: BackendSessions.machines.wait.Snapshot) =>
+      JSON.stringify([snapshot.value, snapshot.context.session !== undefined]),
+  }
 })
 
 describe('BackendSessions.issuedAt', () => {
@@ -1952,7 +2559,7 @@ async function refusing() {
  * `drop` with a closed connection, `invalid_grant` as during an overlap, and `stall` never.
  */
 async function rotating(options: {
-  unanswered: readonly ('503' | 'drop' | 'invalid_grant' | 'stall')[]
+  unanswered: readonly ('429' | '503' | 'drop' | 'invalid_grant' | 'stall')[]
 }) {
   const sent: string[] = []
   const received = Promise.withResolvers<void>()
@@ -1967,7 +2574,11 @@ async function rotating(options: {
         return
       }
       const status =
-        answer === '503' ? 503 : answer === 'invalid_grant' ? 400 : 200
+        answer === '429' || answer === '503'
+          ? Number(answer)
+          : answer === 'invalid_grant'
+            ? 400
+            : 200
       response.writeHead(status, { 'content-type': 'application/json' })
       response.end(
         JSON.stringify(

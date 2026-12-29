@@ -21,10 +21,21 @@ import * as Callback from './Callback.js'
 import * as Claim from './Claim.js'
 import * as ClientId from './ClientId.js'
 import * as Dpop from './Dpop.js'
+import * as Signal from './Signal.js'
 import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
 import type { User } from './User.js'
 import * as User_ from './User.js'
+
+const missingBody =
+  'The response ended before its body arrived. Check the connection, then retry the request.'
+
+function redirect(response: Response) {
+  return (
+    response.type === 'opaqueredirect' ||
+    Math.trunc(response.status / 100) === 3
+  )
+}
 
 /**
  * Returns the account's signature of the request's challenge from Tempo ID's response, as
@@ -100,12 +111,10 @@ export async function json<value = unknown>(
 ): Promise<value> {
   // A request to the issuer sets `redirect: 'manual'`, so a redirect ends it here. React
   // Native's `fetch` ignores the option and follows the redirect, so this check never runs there.
-  if (
-    response.type === 'opaqueredirect' ||
-    Math.trunc(response.status / 100) === 3
-  ) {
-    // A body that errors before the cancel changes nothing, so the refusal always throws.
-    await response.body?.cancel().catch(() => undefined)
+  if (redirect(response)) {
+    // The refusal needs only the headers, so it waits for no cancel, which can last as long as the
+    // body of a copied response. A cancel that fails changes nothing.
+    void response.body?.cancel().catch(() => undefined)
     throw new RequestError({
       code: 'redirect_refused',
       message:
@@ -122,8 +131,7 @@ export async function json<value = unknown>(
   if (text === undefined && response.ok)
     throw new RequestError({
       code: 'server_error',
-      message:
-        'The response ended before its body arrived. Check the connection, then retry the request.',
+      message: missingBody,
       status: 0,
     })
 
@@ -278,8 +286,9 @@ export function post(
 
 /**
  * Returns `auth` with a `fetch` that throws {@link RequestError} with status 0 and `message`
- * when `fetch` throws synchronously or rejects. The original error is its `cause`. A caller after
- * the user signs in, such as the code exchange, marks the error `signedIn` itself.
+ * when `fetch` throws synchronously or rejects, or when `timeout` ends before the response. The
+ * original error is its `cause`. A caller after the user signs in, such as the code exchange, marks
+ * the error `signedIn` itself.
  */
 export function answered(
   auth: Accounts.Config,
@@ -288,15 +297,74 @@ export function answered(
   return {
     ...auth,
     fetch: (async (input, init) => {
+      const { timeout } = options
+      // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller.
+      const controller =
+        timeout === undefined ? undefined : new AbortController()
+      const timer = controller && setTimeout(() => controller.abort(), timeout)
+      let message = options.message
       try {
-        return await (auth.fetch ?? globalThis.fetch)(input, init)
+        const request = (auth.fetch ?? globalThis.fetch)(
+          input,
+          controller ? { ...init, signal: controller.signal } : init,
+        )
+        if (!controller) return await request
+
+        // A custom fetch may not forward the signal. Bound both waits independently of it.
+        const { signal } = controller
+        const response = await Signal.abortable(request, { signal })
+        // Only json cancels a redirect body. A clone would keep the stream open.
+        if (redirect(response)) return response
+
+        // The timer covers the body too. A body that fails here fails again at the caller's read,
+        // whose error describes it.
+        message = missingBody
+        // A fetch without streams, such as React Native's, already holds the whole body.
+        if (!response.body) return response
+        // A custom fetch can return a body that is no web stream, such as Node's. Its clone stops at
+        // the buffer of the unread branch, so the body moves to a new response.
+        if (typeof response.body.getReader !== 'function') {
+          const text = await Signal.abortable(response.text(), {
+            signal,
+          }).catch(() => undefined)
+          if (text !== undefined)
+            return new Response(text || null, {
+              headers: [...response.headers],
+              status: response.status,
+            })
+          // The read used the body, so the caller's read fails at once.
+          return response
+        }
+        const reader = response.clone().body!.getReader()
+        const cancel = () => {
+          // Each branch waits for the other. Neither cancel may delay the deadline.
+          void reader.cancel().catch(() => undefined)
+          void response.body?.cancel().catch(() => undefined)
+        }
+        // A fetch can resolve as the signal aborts, after which no listener runs.
+        if (signal.aborted) cancel()
+        else signal.addEventListener('abort', cancel, { once: true })
+        try {
+          while (!signal.aborted) {
+            const chunk = await reader.read().catch(() => undefined)
+            if (!chunk || chunk.done) break
+          }
+        } finally {
+          signal.removeEventListener('abort', cancel)
+          reader.releaseLock()
+        }
+        // The caller's read of a canceled body fails at once. json then reports a success with status 0
+        // and a refusal with its HTTP status, and the caller still reads the sign-in header.
+        return response
       } catch (error) {
         throw new RequestError({
           cause: error,
           code: 'server_error',
-          message: options.message,
+          message,
           status: 0,
         })
+      } finally {
+        clearTimeout(timer)
       }
     }) satisfies typeof globalThis.fetch,
   }
@@ -306,6 +374,11 @@ export declare namespace answered {
   type Options = {
     /** The message of the error for a request without a response: the fault, then the fix. */
     message: string
+    /**
+     * Milliseconds that each request waits for its response and body. Absent, a stalled request
+     * waits as long as the runtime does.
+     */
+    timeout?: number | undefined
   }
 }
 
@@ -348,6 +421,20 @@ export async function clientAuthentication(
 export const authorizeTimeout = 25_000
 
 /**
+ * Milliseconds that the request of a device code waits for its response and body, so a stalled request
+ * settles, and a CLI reports the failure. The deadline is as long as {@link exchangeTimeout}, so a slow
+ * answer still arrives.
+ */
+export const deviceCodeTimeout = 25_000
+
+/**
+ * Milliseconds that each request of an emailed-code sign-in waits for its response and body, so a
+ * stalled request settles, and the app's form accepts another try. The request can issue tokens, so
+ * the deadline is as long as {@link exchangeTimeout}, and a slow answer still arrives.
+ */
+export const emailTimeout = 25_000
+
+/**
  * Milliseconds after its fetch that a code exchange waits for its response and body, so a stalled
  * request settles, and the callback's page leaves `pending`. The code is single-use, so an exchange
  * that ends after Tempo ID redeemed the code cannot be retried. The deadline is as long as
@@ -364,6 +451,13 @@ export const logoutTimeout = 10_000
  * {@link exchangeTimeout}, so a slow answer still arrives.
  */
 export const parTimeout = 25_000
+
+/**
+ * Milliseconds after its fetch that a poll of a device code waits for its response and body, so a poll
+ * on a connection that died settles, and the next poll redeems the code. An approval redeems the code
+ * once, so the deadline is as long as {@link exchangeTimeout}, and a slow answer still arrives.
+ */
+export const pollTimeout = 25_000
 
 /**
  * Milliseconds after the first attempt's fetch until which each attempt of the session's refresh
@@ -435,9 +529,9 @@ export async function revoke(
     // sent. It is never sent again here, since a rejection can also follow a revocation that reached
     // Tempo ID, so it counts as one without an answer, which a later sign-out sends again.
     const response = await send(keepalive).catch((error: unknown) => {
-      // A revocation that the timer aborts can have reached Tempo ID, and a second revocation counts
-      // as a reuse, which revokes the app's tokens on the user's other devices. It counts as
-      // answered, as one that a page's unload aborts does.
+      // A revocation that the timer aborts can have reached Tempo ID, and a second revocation of a
+      // rotated token counts as a reuse, which can revoke the app's tokens on the user's other
+      // devices. It counts as answered, as one that a page's unload aborts does.
       if (controller.signal.aborted) return undefined
       throw new RequestError({
         cause: error,
@@ -2021,22 +2115,34 @@ type Owner = {
 /**
  * Records, for each API that `session.fetch` calls, whether the API refused the access token of the
  * call's own refresh, as `machines.refusal` decides. An API is the origin and path of a URL. The
- * oldest API leaves first once the record holds `refusalsLimit`.
+ * oldest API leaves first once the record holds `refusalsLimit`. A refusal also covers the later
+ * access tokens of the same Tempo ID session, until the refused access token expires.
  */
 export function refusals() {
   const actors = new Map<string, machines.refusal.Actor>()
   const digestOf = (token: string) =>
     Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
   return {
-    /** Records that the API answered `token` with a success. */
-    accepted(api: string, token: string) {
-      actors.get(api)?.send({ digest: digestOf(token), type: 'token.accepted' })
+    /**
+     * Records that the API answered `options.token` with a success. `options.current` is whether the
+     * session holds the token.
+     */
+    accepted(api: string, options: { current: boolean; token: string }) {
+      const { current, token } = options
+      actors.get(api)?.send({
+        current,
+        digest: digestOf(token),
+        sessionId: sessionId(token),
+        type: 'token.accepted',
+      })
     },
     /**
-     * Starts the check of the API's refusal of `token`, the token of the call's own refresh, and
-     * returns the function that ends it with whether the API refused the token.
+     * Starts the check of the API's refusal of `options.token`, the token of the call's own refresh,
+     * and returns the function that ends it with whether the API refused the token.
+     * `options.expiresAt` is the token's expiry, in milliseconds since the epoch.
      */
-    check(api: string, token: string) {
+    check(api: string, options: { expiresAt: number; token: string }) {
+      const { expiresAt, token } = options
       const actor = actors.get(api) ?? createActor(machines.refusal).start()
       // The API moves to the end, so the oldest API leaves first.
       actors.delete(api)
@@ -2047,16 +2153,29 @@ export function refusals() {
         actors.delete(oldest)
       }
       const check = Symbol()
-      actor.send({ check, digest: digestOf(token), type: 'check.start' })
+      actor.send({
+        check,
+        digest: digestOf(token),
+        expiresAt,
+        sessionId: sessionId(token),
+        type: 'check.start',
+      })
       return (refused: boolean) =>
         actor.send({ check, type: refused ? 'check.refused' : 'check.ended' })
     },
-    /** Returns whether the API refused `token`, the token of a refresh, with no success since. */
+    /**
+     * Returns whether the API refused `token`, or an earlier token of its Tempo ID session that has not
+     * expired yet, after a refresh, with no success since.
+     */
     refuses(api: string, token: string) {
       const actor = actors.get(api)
       return (
         actor !== undefined &&
-        machines.refuses(actor.getSnapshot(), digestOf(token))
+        machines.refuses(actor.getSnapshot(), {
+          digest: digestOf(token),
+          now: Date.now(),
+          sessionId: sessionId(token),
+        })
       )
     },
   }
@@ -2066,24 +2185,31 @@ export namespace machines {
   /**
    * The record of one API's refusal of the access token of a refresh. An API that refuses the token
    * of a refresh refuses each token of the session, such as an API of another audience, so
-   * `session.fetch` refreshes no more for that API until the token changes. The check of a refusal
-   * reads the body after the call returns, so a success of the API with its token, or a check of
-   * another token, ends it unrecorded. Checks of one token run together, and any of them that finds
-   * the refusal records it. A check of a refused token, such as of a call that shared the refresh,
-   * keeps the refusal.
+   * `session.fetch` refreshes no more for that API until the refused token expires. Another API's
+   * refusal, or another tab, can replace the token before that, and the refusal covers the new token
+   * too. Otherwise, two such APIs would refresh at each call in turn. The check of a refusal
+   * reads the body after the call returns, so a success of the API with its token or with the
+   * session's current token, or a check of another token, ends it unrecorded. Checks of one token run
+   * together, and any of them that finds the refusal records it. A check of a refused token, such as
+   * of a call that shared the refresh, keeps the refusal.
    *
-   * | State      | A refusal of the token                         |
-   * | ---------- | ---------------------------------------------- |
-   * | `idle`     | Refreshes.                                     |
-   * | `checking` | Refreshes.                                     |
-   * | `refused`  | Refreshes only for a token other than `digest`. |
+   * | State      | A refusal of the token                                       |
+   * | ---------- | ------------------------------------------------------------ |
+   * | `idle`     | Refreshes.                                                   |
+   * | `checking` | Refreshes.                                                   |
+   * | `refused`  | Refreshes only once {@link refuses} returns `false` for it.   |
    */
   export const refusal = setup({
     actions: {
       /** Holds the check and the digest of its token, in place of the checks of another token. */
       start: assign((args) => {
         assertEvent(args.event, 'check.start')
-        return { checks: [args.event.check], digest: args.event.digest }
+        return {
+          checks: [args.event.check],
+          digest: args.event.digest,
+          expiresAt: args.event.expiresAt,
+          sessionId: args.event.sessionId,
+        }
       }),
       /** Adds the check to the checks of its token. */
       join: assign((args) => {
@@ -2100,10 +2226,25 @@ export namespace machines {
       }),
       /** Clears the checks, once one of them recorded the refusal. */
       settle: assign(() => ({ checks: [] })),
-      /** Clears the checks and the digest. */
-      clear: assign(() => ({ checks: [], digest: undefined })),
+      /** Clears the checks and the token. */
+      clear: assign(() => ({
+        checks: [],
+        digest: undefined,
+        expiresAt: undefined,
+        sessionId: undefined,
+      })),
     },
     guards: {
+      /**
+       * The API accepted the token of the check or of the refusal, another token of its Tempo ID
+       * session, or the session's current token.
+       */
+      accepted: (args) =>
+        args.event.type === 'token.accepted' &&
+        (args.event.current ||
+          args.event.digest === args.context.digest ||
+          (args.event.sessionId !== undefined &&
+            args.event.sessionId === args.context.sessionId)),
       /** The event names a check in progress. */
       current: (args) =>
         'check' in args.event && args.context.checks.includes(args.event.check),
@@ -2121,7 +2262,12 @@ export namespace machines {
       events: {} as refusal.Event,
     },
   }).createMachine({
-    context: { checks: [], digest: undefined },
+    context: {
+      checks: [],
+      digest: undefined,
+      expiresAt: undefined,
+      sessionId: undefined,
+    },
     id: 'refusal',
     initial: 'idle',
     states: {
@@ -2142,7 +2288,7 @@ export namespace machines {
           ],
           'token.accepted': {
             actions: 'clear',
-            guard: 'token',
+            guard: 'accepted',
             target: 'idle',
           },
         },
@@ -2159,7 +2305,7 @@ export namespace machines {
           },
           'token.accepted': {
             actions: 'clear',
-            guard: 'token',
+            guard: 'accepted',
             target: 'idle',
           },
         },
@@ -2167,9 +2313,31 @@ export namespace machines {
     },
   })
 
-  /** Returns whether the API refused the token of `digest`. */
-  export function refuses(snapshot: refusal.Snapshot, digest: string) {
-    return snapshot.matches('refused') && snapshot.context.digest === digest
+  /**
+   * Returns whether the API refused the token of `options.digest`, or an earlier token of the same
+   * Tempo ID session that has not expired at `options.now`.
+   */
+  export function refuses(
+    snapshot: refusal.Snapshot,
+    options: refuses.Options,
+  ): boolean {
+    if (!snapshot.matches('refused')) return false
+    const { digest, expiresAt, sessionId } = snapshot.context
+    if (digest === options.digest) return true
+    // A token without a session ID shares no Tempo ID session with another token.
+    if (sessionId === undefined || sessionId !== options.sessionId) return false
+    return expiresAt !== undefined && options.now < expiresAt
+  }
+
+  export declare namespace refuses {
+    type Options = {
+      /** The SHA-256 digest of the token. */
+      digest: string
+      /** The current time, in milliseconds since the epoch. */
+      now: number
+      /** The ID of the token's Tempo ID session, or `undefined` for a token without one. */
+      sessionId: string | undefined
+    }
   }
 
   /** The types of {@link refusal}. */
@@ -2180,6 +2348,10 @@ export namespace machines {
       checks: readonly symbol[]
       /** The SHA-256 digest of the token of the check or of the refusal. */
       digest: string | undefined
+      /** The expiry of that token, in milliseconds since the epoch. */
+      expiresAt: number | undefined
+      /** The ID of that token's Tempo ID session. Also `undefined` for a token without one. */
+      sessionId: string | undefined
     }
 
     /** An event of the record. */
@@ -2190,6 +2362,10 @@ export namespace machines {
           check: symbol
           /** The SHA-256 digest of the token. */
           digest: string
+          /** The token's expiry, in milliseconds since the epoch. */
+          expiresAt: number
+          /** The ID of the token's Tempo ID session, or `undefined` for a token without one. */
+          sessionId: string | undefined
           type: 'check.start'
         }
       /** The check found that the API refused the token, which the session still holds. */
@@ -2206,8 +2382,12 @@ export namespace machines {
         }
       /** The API answered a token with a success that did not follow a redirect. */
       | {
+          /** Whether the session holds the token. */
+          current: boolean
           /** The SHA-256 digest of the token. */
           digest: string
+          /** The ID of the token's Tempo ID session, or `undefined` for a token without one. */
+          sessionId: string | undefined
           type: 'token.accepted'
         }
 

@@ -14,6 +14,7 @@ import { describe, expect, test } from 'vite-plus/test'
 import { createActor, initialTransition, transition, waitFor } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
+import * as Api from '../internal/Api.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Session from '../Session.js'
 import * as Redis from './Redis.js'
@@ -928,7 +929,8 @@ describe('Store.redis', () => {
       const error = await store.lock!('key', () => Promise.resolve(), {
         signal: controller.signal,
       }).catch((error: Error) => error.message)
-      return { attempts, error, timers: timers() - before }
+      // Another timer of the process, such as the client's, can end in between, so the count can drop.
+      return { attempts, error, timers: Math.max(0, timers() - before) }
     }
 
     const aborted = await wait({ silenced: false })
@@ -1409,7 +1411,7 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
-  test('behavior: instances in one process wait for the refresh lock in memory, so each takes it with one attempt', async () => {
+  test('behavior: instances in one process wait for the refresh lock in memory, so each sends at most one attempt', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
       .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
@@ -1470,11 +1472,12 @@ describe('Store.redis', () => {
       }
     })()
 
+    // A waiting instance that reads the refreshed session before its turn sends no attempt.
     expect({
       accessTokens: sessions.map((session) =>
         session?.method === 'tempo-id' ? session.accessToken : undefined,
       ),
-      attempts,
+      polled: attempts > instances.length,
       requests,
     }).toMatchInlineSnapshot(`
       {
@@ -1483,7 +1486,7 @@ describe('Store.redis', () => {
           "access-token-1",
           "access-token-1",
         ],
-        "attempts": 3,
+        "polled": false,
         "requests": [
           "/oauth2/token refresh-token",
         ],
@@ -1679,8 +1682,10 @@ describe('Store.redis', () => {
 
     // A hold whose `fn` stays pending past the lease of its lock in Redis.
     const first = store.lock!('key', async () => {
+      const started = performance.now()
       await end.promise
       calls.push('first ended')
+      return performance.now() - started
     })
     const second = await (async () => {
       try {
@@ -1697,12 +1702,14 @@ describe('Store.redis', () => {
       }
     })()
 
-    expect({ calls, second }).toMatchInlineSnapshot(`
+    expect({ calls, protected: (await first) > Api.refreshTimeout, second })
+      .toMatchInlineSnapshot(`
       {
         "calls": [
           "second",
           "first ended",
         ],
+        "protected": true,
         "second": 1,
       }
     `)
@@ -1729,7 +1736,7 @@ describe('Store.redis', () => {
       await end.promise
       calls.push('first ended')
     })
-    // The first renewal, after 10 seconds, finds the lock gone, before the lease of 30 seconds ends.
+    // The first renewal, after 9 seconds, finds the lock gone, before the lease of 27 seconds ends.
     const second = await (async () => {
       try {
         return await store.lock!(
@@ -1988,7 +1995,7 @@ describe('Store.redis', () => {
 })
 
 describe('machines.renewal', () => {
-  test('renews the lease nine times, so it ends 120 seconds after the hold starts, then lets it lapse', async () => {
+  test('renews the lease ten times, so it ends 117 seconds after the hold starts, then lets it lapse', async () => {
     const renews: number[] = []
     const actor = createActor(
       Redis.machines.renewal.provide({
@@ -1997,7 +2004,7 @@ describe('machines.renewal', () => {
             renews.push(args.context.renewals)
           },
         },
-        // A short interval runs the nine renewals at once, in the order of the real timers.
+        // A short interval runs the ten renewals at once, in the order of the real timers.
         delays: { renewalInterval: 1 },
       }),
     ).start()
@@ -2010,7 +2017,7 @@ describe('machines.renewal', () => {
     expect({ renewals: lapsing.context.renewals, renews })
       .toMatchInlineSnapshot(`
       {
-        "renewals": 9,
+        "renewals": 10,
         "renews": [
           1,
           2,
@@ -2021,6 +2028,7 @@ describe('machines.renewal', () => {
           7,
           8,
           9,
+          10,
         ],
       }
     `)

@@ -187,7 +187,7 @@ export function email(options: email.Options = {}) {
          *   third-party app, such as an origin, without client authentication. The call reads no
          *   store and sends no request.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when the request
-         *   receives no response, such as offline.
+         *   receives no response and body within 25 seconds, such as offline.
          *
          * @example
          * ```ts
@@ -347,7 +347,8 @@ export function email(options: email.Options = {}) {
          * @throws {Accounts.RequestError} With `server_error` and `status` 200, when the sign-in
          *   response holds an ID token that the app cannot read.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
-         *   receives no response, such as offline. Before the code verifies, `signedIn` is `false`
+         *   receives no response, such as offline. The request that carries the code waits 25
+         *   seconds for its response and body. Before the code verifies, `signedIn` is `false`
          *   and the session does not change. The request may have spent the code, so if Tempo ID
          *   refuses it with `invalid_code`, request a new code. On a page, if the body of a success
          *   response after the code verified does not arrive, `signedIn` is `true`, and the code is
@@ -357,8 +358,12 @@ export function email(options: email.Options = {}) {
          *   pending. The code stays valid.
          * @throws {Authentication.SignFailedError} From `ox/webauthn`, when that ceremony fails
          *   otherwise. The code stays valid.
-         * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
-         *   this sign-in was pending.
+         * @throws {Accounts.SupersededError} When another sign-in, or a sign-out that started
+         *   after this sign-in, completed while this sign-in was pending. A sign-in that starts
+         *   during a sign-out without `everywhere` of the instance follows it. One that starts before a
+         *   sign-out with `everywhere` empties the session sends no request, so the code stays valid.
+         *   A superseded call shows no further passkey prompt, and creates no passkey. If it sent no
+         *   request with the code, the code stays valid.
          * @throws {Error} Without client authentication, with the store's error, when the store's
          *   read fails. The call throws before any request, since the session's save would fail
          *   too, so the code stays valid. A stored chain selection that throws
@@ -387,16 +392,26 @@ export function email(options: email.Options = {}) {
           // the store also holds the session, so after a failed read its save fails too. The sign-in
           // then rejects before the request spends the code. An entry that holds no valid value
           // fails its own read only, and keeps the chain. The change starts at the call, so a
-          // sign-out after it overtakes it.
+          // sign-out after it overtakes it. It follows a sign-out that runs already, such as a
+          // switch of accounts in one click handler.
           const reading = context.chain.load().then(
             () => undefined,
             (error: unknown) => ({ error }),
           )
           const loading = reading.then(() => undefined)
-          const change = context.session.change({ loading })
+          const change = context.session.change({
+            followsSignOut: true,
+            loading,
+          })
+          // A sign-out that runs already can empty the session after the code verifies, so the sign-in
+          // waits until it does, beside the reads. The wait skips the revocation and the logout.
           // The stored refusals load beside the chain's first read. Where `rereads` holds, each
           // sign-in reads them, else only the first one does.
-          const [read] = await Promise.all([reading, loadUnlisted()])
+          const [read, , emptied] = await Promise.all([
+            reading,
+            loadUnlisted(),
+            context.session.emptied(),
+          ])
           // The sign-in sent nothing, so the error ends no session, whatever it is.
           if (
             !backend &&
@@ -406,6 +421,11 @@ export function email(options: email.Options = {}) {
             change.release()
             if (change.overtaken()) throw new Accounts.SupersededError()
             throw read.error
+          }
+          // The sign-in sent nothing, so the code stays valid.
+          if (emptied && change.overtaken()) {
+            change.release()
+            throw new Accounts.SupersededError()
           }
           const { challenge, code, link, userIp } = parameters
           const accessKey = SignIn.accessKey(context, parameters.accessKey, {
@@ -463,6 +483,7 @@ export function email(options: email.Options = {}) {
               },
               organization: parameters.organization,
               registration: parameters.registration,
+              superseded: change.overtaken,
             }
             // After a page load at the code step, the modules load beside each other.
             preload()
@@ -487,7 +508,8 @@ export function email(options: email.Options = {}) {
               backend ||
               !account ||
               'account' in result ||
-              'accessKey' in result
+              'accessKey' in result ||
+              change.overtaken()
             )
               return undefined
             return await SignIn.account(config, { getFn, userId }).catch(

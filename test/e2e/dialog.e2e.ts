@@ -1341,6 +1341,45 @@ test.describe('dialog', () => {
     })
   })
 
+  test('rejects an access key without limits before the dialog or a popup shows, and sends no request', async ({
+    capture,
+    context,
+    page,
+  }) => {
+    const popups: string[] = []
+    context.on('page', (popup) => popups.push(popup.url()))
+    const requests: string[] = []
+    context.on('request', (request) => {
+      const { pathname } = new URL(request.url())
+      if (['/i/embed/request', '/oauth2/authorize'].includes(pathname))
+        requests.push(pathname)
+    })
+    await page.goto(
+      Web.url({
+        accessKey: { expiry: '1d' },
+        default: '1',
+        path: Apps.web.paths.dialog,
+      }),
+    )
+
+    for (const name of ['Sign in', 'Sign in in a popup'])
+      await test.step(`rejects "${name}" with the reason`, async () => {
+        expect(await Playwright.run(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'invalid_authorization_details',
+            name: 'Accounts.RequestError',
+            reason: 'missing_permissions',
+            status: 0,
+          },
+        })
+        await Playwright.uncovered(page)
+        await capture(name)
+      })
+
+    expect({ popups, requests }).toEqual({ popups: [], requests: [] })
+  })
+
   test('centers the dialog on a page whose CSS reset removes every margin', async ({
     capture,
     page,

@@ -572,7 +572,11 @@ export function backend(options: backend.Options) {
          * keeps any other entry. A session
          * without a refresh token, from a sign-in without `offline_access`, lasts until its access
          * token expires. A session whose access key expired ends without a refresh: the store
-         * deletes it, Tempo ID revokes its refresh token, and `get` returns `undefined`. A store
+         * deletes it, and `get` returns `undefined`. If the instance's `keySet` has a
+         * `defer`, such as `KeySet.cacheApi` sets, the revocation of its refresh token runs there,
+         * beside the read. Without one, the read waits for the revocation, since a runtime that
+         * stops at the response would cancel it. A Durable Object of `Sessions.durableObject`
+         * defers it without one. A store
          * that expires entries deletes the session one day after the access key's expiry. A `get`
          * within that day still revokes the refresh token, and a later one returns `undefined`
          * without a revocation. A SIWE session returns until its `expiresAt`, without a refresh,
