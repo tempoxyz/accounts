@@ -441,6 +441,76 @@ describe('device', () => {
     }
   })
 
+  test('signIn, authorize, and fundGuest throw RequestError with status 0 after 25 seconds, when the response or the body of the code request stalls', async () => {
+    // One server accepts each connection and never answers. The other one stalls within the body.
+    const instances = await Promise.all(
+      (['response', 'body'] as const).map(async (stall) => {
+        const server = Http.createServer((request, response) => {
+          request.resume()
+          if (stall === 'response') return
+          response.setHeader('content-type', 'application/json')
+          response.write('{')
+        })
+        await new Promise<void>((resolve) =>
+          server.listen(0, '127.0.0.1', resolve),
+        )
+        onTestFinished(() => {
+          server.closeAllConnections()
+          server.close()
+        })
+        const { port } = server.address() as Net.AddressInfo
+        return Accounts.create({
+          accessKey: {
+            expiry: '7d',
+            limits: [{ limit: '100', token: 'ousd' }],
+          },
+          chain: 42431,
+          clientId: 'cli:acme-example',
+          plugins: [device({ onCode: () => {} })],
+          store: Store.memory(),
+          url: `http://127.0.0.1:${port}`,
+        })
+      }),
+    )
+    const settled: string[] = []
+    /** Records the status of the refusal of `call`, once it settles. */
+    const record = (name: string, call: Promise<unknown>) => {
+      // `expect.poll` waits for `settled`, so a call that never settles fails the snapshot, not
+      // the test's timeout.
+      void call.catch((error: Accounts.RequestError) => {
+        settled.push(`${name}: ${error.code} ${error.status}`)
+      })
+    }
+
+    for (const { device } of instances) {
+      record('signIn', device.signIn())
+      record('authorize', device.authorize({ accessKey: undefined }))
+      record(
+        'fundGuest',
+        device.fundGuest({
+          chainId: 42431,
+          funding: { amount: '5', token: 'ousd' },
+          guest: 'guest',
+        }),
+      )
+    }
+    await expect
+      .poll(() => settled.length, { interval: 100, timeout: 30_000 })
+      .toBe(6)
+      .catch(() => undefined)
+
+    expect(settled.toSorted()).toMatchInlineSnapshot(`
+      [
+        "authorize: server_error 0",
+        "authorize: server_error 0",
+        "fundGuest: server_error 0",
+        "fundGuest: server_error 0",
+        "signIn: server_error 0",
+        "signIn: server_error 0",
+      ]
+    `)
+  }, 40_000)
+
   test('signIn throws RequestError with status 0, and keeps the user signed out in the file, when the code request receives no response', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
     const file = Path.join(directory, 'session.json')

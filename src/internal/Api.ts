@@ -421,6 +421,13 @@ export async function clientAuthentication(
 export const authorizeTimeout = 25_000
 
 /**
+ * Milliseconds that the request of a device code waits for its response and body, so a stalled request
+ * settles, and a CLI reports the failure. The deadline is as long as {@link exchangeTimeout}, so a slow
+ * answer still arrives.
+ */
+export const deviceCodeTimeout = 25_000
+
+/**
  * Milliseconds that each request of an emailed-code sign-in waits for its response and body, so a
  * stalled request settles, and the app's form accepts another try. The request can issue tokens, so
  * the deadline is as long as {@link exchangeTimeout}, and a slow answer still arrives.

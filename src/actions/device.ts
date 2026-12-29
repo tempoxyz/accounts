@@ -161,41 +161,23 @@ export async function authorize<
     Object.assign(new Error('The code request was aborted.'), {
       name: 'AbortError',
     })
-  const response = await (auth.fetch ?? fetch)(
-    new URL('/device/code', auth.url),
-    {
-      body,
-      headers: { ...Api.formHeaders },
-      method: 'POST',
-      // A redirect would post the request to another origin, and each poll refuses it.
-      redirect: 'manual',
-      signal: options.signal ?? null,
-    },
-  ).catch((error: unknown) => {
-    if (options.signal?.aborted) throw aborted()
-    throw new RequestError({
-      cause: error,
-      code: 'server_error',
-      message:
-        'The code request received no response. Check the connection, and request a new code.',
-      status: 0,
-    })
-  })
-  const code = await Api.json<{
+  const { code, status } = await requestCode<{
     device_code: string
     expires_in: number
     interval?: number | undefined
     user_code: string
     verification_uri: string
     verification_uri_complete: string
-  }>(response).catch((error: unknown) => {
-    // An abort while the body arrives fails the read of the body, which is no network failure.
-    if (options.signal?.aborted) throw aborted()
-    throw error
+  }>(auth, {
+    aborted,
+    body,
+    message:
+      'The code request received no response. Check the connection, and request a new code.',
+    signal: options.signal,
   })
   DeviceResponse.check(code, {
     fields: ['device_code', 'user_code', 'verification_uri'],
-    status: response.status,
+    status,
   })
 
   // Each wait shares the expiry, including the time that the app spends in `onCode`.
@@ -537,7 +519,7 @@ export declare namespace authorize {
     scope?: string | undefined
     /**
      * Aborts the code request, and rejects with the signal's reason. Absent, the code request ends
-     * only with its response.
+     * with its response, or after 25 seconds without it.
      */
     signal?: AbortSignal | undefined
   }
@@ -609,8 +591,8 @@ export declare namespace authorize {
  * payment reads the guest account's balance until the funds arrive or the code expires.
  *
  * @throws {RequestError} When Tempo ID refuses the code request, or with `server_error` and status 0
- *   when it receives no response. A malformed `funding` throws `invalid_field` with status 0, before
- *   any request.
+ *   when it receives no response and body within 25 seconds. A malformed `funding` throws
+ *   `invalid_field` with status 0, before any request.
  * @throws {RequestError} With `server_error` and the HTTP response status, when the code response holds no user
  *   code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `upstream_unavailable` and status 503 when Tempo ID cannot read the
@@ -646,40 +628,22 @@ export async function fund(
       : Object.assign(new Error('The funding code request was aborted.'), {
           name: 'AbortError',
         })
-  const response = await (auth.fetch ?? fetch)(
-    new URL('/device/code', auth.url),
-    {
-      body,
-      headers: { ...Api.formHeaders },
-      method: 'POST',
-      // A redirect would post the request to another origin.
-      redirect: 'manual',
-      signal: options.signal ?? null,
-    },
-  ).catch((error: unknown) => {
-    if (options.signal?.aborted) throw aborted()
-    throw new RequestError({
-      cause: error,
-      code: 'server_error',
-      message:
-        'The funding code request received no response. Check the connection, and request a new code.',
-      status: 0,
-    })
-  })
-  const code = await Api.json<{
+  const { code, status } = await requestCode<{
     expires_in: number
     interval?: number | undefined
     user_code: string
     verification_uri: string
     verification_uri_complete: string
-  }>(response).catch((error: unknown) => {
-    // An abort while the body arrives fails the read of the body, which is no network failure.
-    if (options.signal?.aborted) throw aborted()
-    throw error
+  }>(auth, {
+    aborted,
+    body,
+    message:
+      'The funding code request received no response. Check the connection, and request a new code.',
+    signal: options.signal,
   })
   DeviceResponse.check(code, {
     fields: ['user_code', 'verification_uri'],
-    status: response.status,
+    status,
   })
   return {
     expiresIn: code.expires_in,
@@ -844,6 +808,75 @@ export declare namespace poll {
         /** Whether Tempo ID answered `slow_down`, so the next poll waits 5 seconds more. */
         slowDown: boolean
       }
+}
+
+/**
+ * Requests a code from Tempo ID's device authorization endpoint (RFC 8628 §3.1), and returns it with the
+ * status of its response. A request without its response and body within `Api.deviceCodeTimeout` throws
+ * the error of a request without a response. An abort of `options.signal` rejects with
+ * `options.aborted()`.
+ */
+async function requestCode<code>(
+  auth: Config,
+  options: requestCode.Options,
+): Promise<requestCode.ReturnType<code>> {
+  const { aborted, body, message, signal } = options
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller, which also
+  // covers the response's body.
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  if (signal?.aborted) abort()
+  signal?.addEventListener('abort', abort, { once: true })
+  const timer = setTimeout(abort, Api.deviceCodeTimeout)
+  const unanswered = (error: unknown) =>
+    new RequestError({ cause: error, code: 'server_error', message, status: 0 })
+  try {
+    const response = await (auth.fetch ?? fetch)(
+      new URL('/device/code', auth.url),
+      {
+        body,
+        headers: { ...Api.formHeaders },
+        method: 'POST',
+        // A redirect would post the request to another origin.
+        redirect: 'manual',
+        signal: controller.signal,
+      },
+    ).catch((error: unknown) => {
+      if (signal?.aborted) throw aborted()
+      throw unanswered(error)
+    })
+    const code = await Api.json<code>(response).catch((error: unknown) => {
+      // An abort while the body arrives fails the read of the body, which is no network failure.
+      if (signal?.aborted) throw aborted()
+      // An aborted body reads as empty, so a refusal would keep the status of its headers.
+      if (controller.signal.aborted) throw unanswered(error)
+      throw error
+    })
+    return { code, status: response.status }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', abort)
+  }
+}
+
+declare namespace requestCode {
+  type Options = {
+    /** Returns the error of an abort of `signal`. */
+    aborted: () => unknown
+    /** The form of the request. */
+    body: URLSearchParams
+    /** The message of the error for a request without a response: the fault, then the fix. */
+    message: string
+    /** Aborts the request. Absent, only the deadline ends it. */
+    signal?: AbortSignal | undefined
+  }
+
+  type ReturnType<code> = {
+    /** The JSON of the response, which the caller checks. */
+    code: code
+    /** The HTTP status of the response. */
+    status: number
+  }
 }
 
 /**
