@@ -353,7 +353,8 @@ function refusal(
   if (code === 'access_denied') return organizationRefusal(description)
   if (code === 'invalid_request') {
     const field = fieldRefusal.exec(description ?? '')?.[1]
-    return field ? { field, reason: 'invalid_field' } : {}
+    // The backend's handler reads the `field` `state` as a callback of another sign-in.
+    return field && field !== 'state' ? { field, reason: 'invalid_field' } : {}
   }
   if (code === 'invalid_target')
     return { field: 'resource', reason: 'invalid_target' }

@@ -581,6 +581,7 @@ describe('Callback.error', () => {
         'invalid_request',
         'Invalid request. `organization`: Use `org_` and 24 base-62 characters. `prompt`: Unsupported value.',
       ],
+      ['invalid_request', 'Invalid request. `state`: Too big.'],
       ['invalid_request', 'The request is missing a required parameter.'],
       ['invalid_request', undefined],
     ] as const
@@ -617,6 +618,11 @@ describe('Callback.error', () => {
           "invalid_request",
           "invalid_field",
           "organization",
+        ],
+        [
+          "invalid_request",
+          undefined,
+          undefined,
         ],
         [
           "invalid_request",
