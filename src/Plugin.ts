@@ -326,6 +326,12 @@ export type Context = {
      */
     onSignOut: (listener: () => void) => () => void
     /**
+     * Reads the stored session once, as `load` does, and leaves the status as it is, so a page stays
+     * `pending` until its own `session.get`. It shares a read that runs. Never rejects, and after a
+     * failed read the next `load` reads again.
+     */
+    preload: () => Promise<void>
+    /**
      * Resolves once every `session.get` and `authorize` call that runs now settles, with whether
      * one ran. A call that starts before the last one settles also counts. Resolves at once with
      * `false` without one. Never rejects.
