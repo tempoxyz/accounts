@@ -825,6 +825,8 @@ export function create<const options extends dialog.Options = {}>(
          *   popup, or when the next sign-in of the instance replaces a pending one. A close of the
          *   blank popup aborts the challenge even while the app prepares it. If the call ends
          *   while the page redeems the code, it revokes the refresh token that the redemption returns.
+         *   With `backend`, the end of the call cancels its request to the backend, so a response
+         *   that arrives later sets no session cookie.
          *   If the frame posts tokens after a close of the dialog or an abort of `signal` while Tempo
          *   ID redeemed the code, it revokes their refresh token. A frame that a later sign-in
          *   replaced posts nothing that the page receives.
