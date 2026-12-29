@@ -48,7 +48,6 @@ import * as Popup from '../internal/Popup.js'
 import * as PopupWindow from '../internal/PopupWindow.js'
 import * as Sheet from '../internal/Sheet.js'
 import * as SiteStorage from '../internal/SiteStorage.js'
-import type { Store } from '../Store.js'
 import * as Funding from './funding.js'
 import type * as redirect from './redirect.js'
 
@@ -893,7 +892,7 @@ async function authorize<
     name = channel({ state })
     // A popup's callback page reads the item, in either mode, since the dialog can fall back to one.
     // A custom store can take long, so the signal and a later sign-in end the wait.
-    const writing = Promise.resolve(store.setItem(name, true))
+    const writing = Promise.resolve(store.setItem(name))
     written = writing
     // A deferred request shows while the item writes, so the dialog shows at the click. Its
     // challenge, which its popup and its check need, follows the write. A failed request ends the
@@ -1505,6 +1504,13 @@ type Message = {
 const sharedTimeout = 10_000
 
 /**
+ * How long a sign-in's item stays in the store of a page that closed before the sign-in ended, in
+ * milliseconds. A popup can stay open for hours while its page waits, and its callback page still
+ * needs the item, so the lifetime is a day.
+ */
+const itemLifetime = 24 * 60 * 60 * 1000
+
+/**
  * Returns the store of a sign-in's item, which the popup's callback page reads. That page is another
  * window, so the item stays in IndexedDB, which every window of the origin shares, also for an
  * instance whose `store` holds its values in one window, such as `Store.memory`. The item stays in
@@ -1512,11 +1518,31 @@ const sharedTimeout = 10_000
  * release, finds it. A write resolves once both stores settle, and rejects only when neither holds
  * the item. A read returns the first item that either store holds. IndexedDB that refuses or stalls a
  * call fails no sign-in, since each of its calls ends after {@link sharedTimeout}.
+ *
+ * Each item expires after {@link itemLifetime}, since a page that closes during its sign-in removes
+ * none. A store that expires entries drops it then, and the next sign-in deletes it from IndexedDB.
  */
-function items(auth: Config): Store {
+function items(auth: Config): items.ReturnType {
   const own = DefaultStore.get(auth.store)!
-  const shared = DefaultStore.get(undefined)
-  if (!shared || shared === own) return own
+  const shared = DefaultStore.indexedDbOf(undefined)
+  const expiresAt = () => Date.now() + itemLifetime
+  if (!shared)
+    return {
+      getItem: (key) => own.getItem(key),
+      removeItem: (key) => own.removeItem(key),
+      setItem: (key) => own.setItem(key, true, { expiresAt: expiresAt() }),
+    }
+  const share = (key: string) =>
+    shared.setExpiring(key, {
+      expiresAt: expiresAt(),
+      prefix: channel({ state: '' }),
+    })
+  if (shared === own)
+    return {
+      getItem: (key) => own.getItem(key),
+      removeItem: (key) => own.removeItem(key),
+      setItem: share,
+    }
   // Each key's write to each store, which that store's removal follows, so no write lands after its
   // removal, and a stalled write of IndexedDB holds back no removal from the instance's store.
   const writes = new Map<
@@ -1556,9 +1582,9 @@ function items(auth: Config): Store {
         settled(pending?.own).then(() => own.removeItem(key)),
       ])
     },
-    async setItem(key, value) {
-      const sharedWrite = shared.setItem(key, value)
-      const ownWrite = own.setItem(key, value)
+    async setItem(key) {
+      const sharedWrite = share(key)
+      const ownWrite = own.setItem(key, true, { expiresAt: expiresAt() })
       writes.set(key, { own: ownWrite, shared: sharedWrite })
       // A callback page of this release in another window reads IndexedDB, and one of an earlier
       // release reads only the instance's store, so the write waits for both, and rejects only when
@@ -1570,6 +1596,17 @@ function items(auth: Config): Store {
       if (sharedResult.status === 'rejected' && ownResult.status === 'rejected')
         throw ownResult.reason
     },
+  }
+}
+
+declare namespace items {
+  type ReturnType = {
+    /** Returns the sign-in's item, or `undefined` or `null` without one. */
+    getItem: (key: string) => Promise<unknown>
+    /** Removes the sign-in's item. */
+    removeItem: (key: string) => Promise<void>
+    /** Writes the sign-in's item, which expires after {@link itemLifetime}. */
+    setItem: (key: string) => Promise<void>
   }
 }
 
