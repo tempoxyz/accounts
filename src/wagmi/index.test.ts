@@ -2383,6 +2383,97 @@ describe('tempoId', () => {
     expect(getConnection(config).connector?.id).toMatchInlineSnapshot(`"mock"`)
   })
 
+  test("ends the connection of a sign-in during the sign-out of `disconnect` with its session, beside an app's own listeners", async () => {
+    const release = Promise.withResolvers<void>()
+    const config = tabs({
+      plugins: [
+        Plugin.from({
+          hooks: { beforeSignOut: () => release.promise },
+          id: 'hold',
+        }),
+      ],
+    })()
+    const connector = config.connectors[0]!
+    await connect(config, { connector, signIn })
+    connector.emitter.on('change', () => {})
+    connector.emitter.on('disconnect', () => {})
+    const instance = await connector.getInstance()
+
+    const disconnecting = disconnect(config)
+    await expect.poll(() => connector.getAccounts()).toEqual([])
+    await signIn(instance as unknown as Parameters<typeof signIn>[0])
+    release.resolve()
+    await disconnecting
+    await expect.poll(() => getConnection(config).status).toBe('connected')
+    await instance.switchChain({ chainId: tempo.id })
+    const { chainId } = getConnection(config)
+    await instance.signOut()
+
+    expect(chainId).toMatchInlineSnapshot(`4217`)
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
+  test("keeps another wallet's connection after a sign-in during the sign-out of `disconnect`, without a state in wagmi's storage", async () => {
+    const release = Promise.withResolvers<void>()
+    const reads: string[] = []
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          plugins: [
+            Test.dialog(),
+            Plugin.from({
+              hooks: { beforeSignOut: () => release.promise },
+              id: 'hold',
+            }),
+          ],
+          store: Store.memory(),
+          url: 'http://127.0.0.1:9',
+        }),
+        mock({ accounts: ['0x0000000000000000000000000000000000000001'] }),
+      ],
+      storage: createStorage({
+        storage: {
+          getItem: (name) => {
+            reads.push(name)
+            return null
+          },
+          removeItem: () => {},
+          setItem: () => {},
+        },
+      }),
+      transports,
+    })
+    const [connector, wallet] = config.connectors
+    await connect(config, { connector: wallet! })
+    await connect(config, { connector: connector!, signIn } as never)
+    const instance = await connector!.getInstance()
+
+    const disconnecting = disconnect(config, { connector: connector! })
+    await expect.poll(() => connector!.getAccounts()).toEqual([])
+    await signIn(instance as unknown as Parameters<typeof signIn>[0])
+    reads.length = 0
+    release.resolve()
+    await disconnecting
+    await expect.poll(() => reads.includes('wagmi.store')).toBe(true)
+    await config.storage!.getItem('store')
+
+    expect(getConnection(config).connector?.id).toMatchInlineSnapshot(`"mock"`)
+  })
+
+  test("keeps wagmi disconnected after the connector's own `onDisconnect` beside a held session", async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    await connect(config, { connector, signIn })
+
+    connector.onDisconnect()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+    expect(await connector.getAccounts()).toHaveLength(1)
+  })
+
   test('emits one disconnect when two calls end the restored connection', async () => {
     const tab = tabs()
     const first = tab()
@@ -6271,6 +6362,61 @@ describe('machines.disconnect', () => {
     expect(retried.value).toMatchInlineSnapshot(`"idle"`)
   })
 
+  test("marks a new session at the end of the last sign-out, until wagmi's connection starts or the session ends", () => {
+    const [initial] = initialTransition(machines.disconnect)
+    const started = step(
+      initial,
+      { type: 'connection.start' },
+      { type: 'signOut.start' },
+      { type: 'signOut.start' },
+      { type: 'signOut.finish' },
+      { type: 'signOut.replaced' },
+    )
+    const replaced = step(
+      started,
+      { type: 'signOut.finish' },
+      { type: 'signOut.replaced' },
+    )
+
+    expect(
+      [
+        started,
+        replaced,
+        step(replaced, { type: 'connection.start' }),
+        step(replaced, { type: 'session.end' }),
+        step(replaced, { type: 'session.expire' }),
+        step(replaced, { type: 'signOut.start' }),
+      ].map((snapshot) => [snapshot.value, machines.replaced(snapshot)]),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "signingOut",
+          false,
+        ],
+        [
+          "replaced",
+          true,
+        ],
+        [
+          "connected",
+          false,
+        ],
+        [
+          "lapsed",
+          false,
+        ],
+        [
+          "expired",
+          false,
+        ],
+        [
+          "signingOut",
+          false,
+        ],
+      ]
+    `)
+  })
+
   test("ends a connected session once at its access keys' expiry, until a change of the session", () => {
     const actor = createActor(machines.disconnect).start()
 
@@ -6381,6 +6527,7 @@ describe('machines.disconnect', () => {
         "held",
         "idle",
         "lapsed",
+        "replaced",
         "settled",
         "signingOut",
       ]
@@ -6446,6 +6593,7 @@ describe('machines.disconnect', () => {
       snapshot.context.runs > 0 ? [{ type: 'signOut.fail' }] : [],
     'signOut.finish': (snapshot) =>
       snapshot.context.runs > 0 ? [{ type: 'signOut.finish' }] : [],
+    'signOut.replaced': () => [{ type: 'signOut.replaced' }],
     'signOut.start': (snapshot) =>
       snapshot.context.runs < 2 ? [{ type: 'signOut.start' }] : [],
   }
@@ -6466,6 +6614,7 @@ describe('machines.disconnect', () => {
       ...events['signOut.end'](snapshot),
       ...events['signOut.fail'](snapshot),
       ...events['signOut.finish'](snapshot),
+      ...events['signOut.replaced'](snapshot),
       ...events['signOut.start'](snapshot),
     ],
     serializeState: (snapshot: machines.disconnect.Snapshot) =>

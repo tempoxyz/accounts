@@ -431,7 +431,7 @@ export const accounts = Accounts.create({
 
 ### Sign the user in
 
-<SourceLink name="signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink> opens Tempo ID in an authentication sheet, and returns the session. <SourceLink name="useSession" path="src/react/index.ts">`accounts.useSession`</SourceLink> restores it after a restart of the app.
+<SourceLink name="signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink> opens Tempo ID in an authentication sheet, and returns the session. <SourceLink name="useSession" path="src/react/index.ts">`accounts.useSession`</SourceLink> restores it after a restart of the app, with <SourceLink name="isPending" path="src/react/index.ts">`isPending`</SourceLink> until the read of the secure store ends.
 
 :::code-group
 
@@ -440,8 +440,9 @@ import { Button, Text } from 'react-native'
 import { accounts } from './tempo.config.js'
 
 export function App() {
-  const { session } = accounts.useSession()
+  const { isPending, session } = accounts.useSession()
 
+  if (isPending) return null
   // [!code hl:start]
   if (!session?.accessKey)
     return (
