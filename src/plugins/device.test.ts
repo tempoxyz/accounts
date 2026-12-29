@@ -525,78 +525,101 @@ describe('device', () => {
     }
   })
 
-  test('signIn throws the error of the store before the code request, when the user cannot write to the folder of the `Store.file` file', async () => {
-    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
-    const file = Path.join(directory, 'store.json')
-    const requests: string[] = []
-    // The server issues a code, and denies each poll, so a sign-in that requests a code ends.
-    const server = Http.createServer((request, response) => {
-      requests.push(request.url!)
-      request.resume()
-      response.setHeader('content-type', 'application/json')
-      if (request.url === '/device/code')
-        return void response.end(
-          JSON.stringify({
-            device_code: 'code',
-            expires_in: 60,
-            interval: 0.01,
-            user_code: 'BCDF-GHJK',
-            verification_uri: 'https://id.tempo.xyz/device',
-            verification_uri_complete:
-              'https://id.tempo.xyz/device?code=BCDF-GHJK',
-          }),
-        )
-      response.statusCode = 400
-      response.end(JSON.stringify({ error: 'access_denied' }))
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const { port } = server.address() as Net.AddressInfo
-    const codes: device.Code[] = []
-    const accounts = Accounts.create({
-      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
-      chain: 42431,
-      clientId: 'cli:acme-example',
-      plugins: [device({ onCode: (code) => void codes.push(code) })],
-      store: Store.file(file),
-      url: `http://127.0.0.1:${port}`,
-    })
-    const signIn = () =>
-      accounts.device.signIn().catch((error: unknown) => error)
+  // A root user writes to the folder in spite of its mode.
+  test.skipIf(process.getuid?.() === 0)(
+    'signIn throws the error of the store before the code request, when the user cannot write to the folder of the `Store.file` file',
+    async () => {
+      const directory = Fs.mkdtempSync(
+        Path.join(Os.tmpdir(), 'accounts-device-'),
+      )
+      const file = Path.join(directory, 'store.json')
+      const requests: string[] = []
+      // The server issues a code, and denies each poll, so a sign-in that requests a code ends.
+      const server = Http.createServer((request, response) => {
+        requests.push(request.url!)
+        request.resume()
+        response.setHeader('content-type', 'application/json')
+        if (request.url === '/device/code')
+          return void response.end(
+            JSON.stringify({
+              device_code: 'code',
+              expires_in: 60,
+              interval: 0.01,
+              user_code: 'BCDF-GHJK',
+              verification_uri: 'https://id.tempo.xyz/device',
+              verification_uri_complete:
+                'https://id.tempo.xyz/device?code=BCDF-GHJK',
+            }),
+          )
+        response.statusCode = 400
+        response.end(JSON.stringify({ error: 'access_denied' }))
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      const { port } = server.address() as Net.AddressInfo
+      const codes: device.Code[] = []
+      const locks: string[] = []
+      const store = Store.file(file)
+      const accounts = Accounts.create({
+        accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [device({ onCode: (code) => void codes.push(code) })],
+        store: {
+          ...store,
+          lock(key, fn, options) {
+            locks.push(key)
+            return store.lock!(key, fn, options)
+          },
+        },
+        url: `http://127.0.0.1:${port}`,
+      })
+      const signIn = () =>
+        accounts.device.signIn().catch((error: unknown) => error)
 
-    try {
-      // The user reads the folder but cannot write to it, such as in a read-only home.
-      Fs.chmodSync(directory, 0o500)
-      const refused = (await signIn()) as NodeJS.ErrnoException
-      const before = { codes: codes.length, requests: [...requests] }
-      Fs.chmodSync(directory, 0o700)
-      const allowed = (await signIn()) as Accounts.RequestError
+      try {
+        // The user reads the folder but cannot write to it, such as in a read-only home.
+        Fs.chmodSync(directory, 0o500)
+        const refused = (await signIn()) as NodeJS.ErrnoException
+        const before = { codes: codes.length, requests: [...requests] }
+        Fs.chmodSync(directory, 0o700)
+        const allowed = (await signIn()) as Accounts.RequestError
 
-      expect({ ...before, error: refused.code }).toMatchInlineSnapshot(`
+        expect({ ...before, error: refused.code }).toMatchInlineSnapshot(`
         {
           "codes": 0,
           "error": "EACCES",
           "requests": [],
         }
       `)
-      // A folder that the user can write to keeps no file of the check.
-      expect({
-        codes: codes.length,
-        error: allowed.code,
-        files: Fs.readdirSync(directory),
-      }).toMatchInlineSnapshot(`
+        // A folder that the user can write to keeps no file of the check.
+        expect({
+          codes: codes.length,
+          error: allowed.code,
+          files: Fs.readdirSync(directory),
+        }).toMatchInlineSnapshot(`
         {
           "codes": 1,
           "error": "access_denied",
           "files": [],
         }
       `)
-    } finally {
-      Fs.chmodSync(directory, 0o700)
-      Fs.rmSync(directory, { force: true, recursive: true })
-      server.closeAllConnections()
-      await new Promise((resolve) => server.close(resolve))
-    }
-  })
+        // Both sign-ins take one key, so a lock file that a crash leaves goes at the next sign-in.
+        expect(locks).toMatchInlineSnapshot(`
+        [
+          "tempo-id:device:writable",
+          "tempo-id:device:writable",
+        ]
+      `)
+      } finally {
+        Fs.chmodSync(directory, 0o700)
+        Fs.rmSync(directory, { force: true, recursive: true })
+        server.closeAllConnections()
+        await new Promise((resolve) => server.close(resolve))
+      }
+    },
+  )
 
   test('signIn keeps the configured chain and requests a code, when the stored chain selection of a store that parses each entry alone holds no valid JSON', async () => {
     const database = new PGlite()

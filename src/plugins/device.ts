@@ -654,15 +654,20 @@ export function device(options: device.Options = {}) {
 /**
  * Rejects with the store's error when the program cannot write to the file of a `private` store,
  * such as in a folder that another user owns. The store's `lock` writes and removes a file beside
- * it, as each save does. The random key waits for no other holder. Any other store resolves at once,
- * since a write to a database costs the sign-in a round trip.
+ * it, as each save does. Every sign-in takes one key, so the next one removes the lock file of a
+ * process that ended during the check. A `local` store, such as the `expo` preset's, holds no file.
+ * Any other store resolves at once, since a write to a database costs the sign-in a round trip.
  */
 async function writable(
   store: Store | undefined,
   options: { signal: AbortSignal },
 ) {
-  if (!store?.private) return
-  await store.lock?.(crypto.randomUUID(), () => Promise.resolve(), options)
+  if (!store?.private || store.local) return
+  await store.lock?.(
+    'tempo-id:device:writable',
+    () => Promise.resolve(),
+    options,
+  )
 }
 
 /** A sign-in in progress of the device plugin. */
