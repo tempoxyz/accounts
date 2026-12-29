@@ -364,8 +364,11 @@ export declare namespace relay {
      * `temporarily_unavailable`.
      * In the Tempo API mode, an unreachable Tempo API also returns 503 with the reason
      * `temporarily_unavailable`, as does a redirect of the Tempo API, which receives no request
-     * and no API key. The DPoP proof of a DPoP token verifies against `url`, or `request.url`
-     * without it.
+     * and no API key. A response of the Tempo API without JSON, such as the error page of a
+     * gateway, returns the same 503 and reason. A 429 without JSON keeps its status and
+     * `Retry-After`, with the reason `rate_limited`, and another 4xx keeps its status, with the
+     * reason `unexpected`. The DPoP proof of a DPoP token verifies against
+     * `url`, or `request.url` without it.
      * @throws {Error} When a `POST` reaches the Viem relay and the `viem` plugin lacks a definition for `chainId`.
      *   Return the chain's definition as the `viem` plugin's `chain`.
      */
