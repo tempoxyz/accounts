@@ -137,3 +137,41 @@ describe('headless', () => {
     ).toMatchInlineSnapshot(`true`)
   })
 })
+
+describe('refused', () => {
+  const account = '0x14791697260E4c9A71f18484C9f997B308e59325'
+  const accessKey = { account, chainId: 4217 } as const
+  const renewal = {
+    accessKey,
+    handoff: false,
+    passkey: 'skip',
+    session: { accessKey, account: { address: account, owner: 'webAuthn' } },
+    thirdParty: false,
+  } as const
+
+  test.each([
+    ['a passkey account without a prompt', renewal, true],
+    ['a call that runs the prompt', { ...renewal, passkey: true }, false],
+    [
+      'a call that names no `passkey`',
+      { ...renewal, passkey: undefined },
+      false,
+    ],
+    [
+      'a page with the state of a handoff',
+      { ...renewal, handoff: true },
+      false,
+    ],
+    ['a third-party app', { ...renewal, thirdParty: true }, false],
+    [
+      'an account of another owner',
+      {
+        ...renewal,
+        session: { accessKey, account: { address: account, owner: 'server' } },
+      },
+      false,
+    ],
+  ] as const)('%s', (_, options, refuses) => {
+    expect(Renewal.refused(options) === refuses).toMatchInlineSnapshot(`true`)
+  })
+})

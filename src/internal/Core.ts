@@ -11,6 +11,7 @@ import * as Actions from './Actions.js'
 import { RequestError, SupersededError } from '../Accounts.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
+import * as ClientId from './ClientId.js'
 import * as Login from './Login.js'
 import * as Permissions from '../Permissions.js'
 import type * as Plugin from '../Plugin.js'
@@ -231,15 +232,16 @@ export async function runAuthorize(
         })
       : undefined
 
-  // With `skip`, the call runs no passkey prompt, so Tempo ID always refuses the renewal of an access
-  // key for an account that only passkeys own. The call refuses it before any request, so a restore
-  // shows the page's sign-in at once. A page that returns from Tempo ID's sign-in still sends the
-  // state of its handoff.
+  // The call refuses such a renewal before any request, so a restore shows the page's sign-in at once.
   const prompted =
     derived &&
-    parameters.passkey === 'skip' &&
-    Object.keys(Login.header(config.url)).length === 0 &&
-    !Renewal.headless({ accessKey: renewing!, session: renewed! })
+    Renewal.refused({
+      accessKey: renewing!,
+      handoff: Object.keys(Login.header(config.url)).length > 0,
+      passkey: parameters.passkey,
+      session: renewed!,
+      thirdParty: ClientId.thirdParty(config.clientId),
+    })
       ? new RequestError({
           code: 'interaction_required',
           field: 'accessKey',

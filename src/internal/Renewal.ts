@@ -68,6 +68,41 @@ export declare namespace headless {
 }
 
 /**
+ * Returns whether Tempo ID always refuses the renewal of an expired access key, so the caller sends
+ * no request: the call runs no passkey prompt, and only passkeys own the account. A page that returns
+ * from Tempo ID's sign-in still sends the state of its handoff. A third-party app authorizes on an
+ * approval page alone, so its call keeps the refusal of the app.
+ *
+ * @example
+ * ```ts
+ * const refused = Renewal.refused({
+ *   accessKey: { account: '0x…', chainId: 4217 },
+ *   handoff: false,
+ *   passkey: 'skip',
+ *   session: { account: { address: '0x…', owner: 'webAuthn' } },
+ *   thirdParty: false,
+ * })
+ * ```
+ */
+export function refused(options: refused.Options): boolean {
+  const { accessKey, handoff, passkey, session, thirdParty } = options
+  if (passkey !== 'skip') return false
+  if (handoff || thirdParty) return false
+  return !headless({ accessKey, session })
+}
+
+export declare namespace refused {
+  type Options = headless.Options & {
+    /** Whether the page holds the state of a sign-in on Tempo ID's page. */
+    handoff: boolean
+    /** The `passkey` of the authorization. */
+    passkey: boolean | 'skip' | undefined
+    /** Whether the client ID is a third-party app's. */
+    thirdParty: boolean
+  }
+}
+
+/**
  * Returns whether every owner signed with a passkey. A quorum alone reveals nothing about the other owners.
  */
 function passkeySigned(authorization: headless.Signed) {
