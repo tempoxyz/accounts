@@ -96,7 +96,9 @@ A browser sends a cross-origin request only if the API's CORS policy allows the 
 
 Without that header, <SourceLink name="session.fetch" path="src/Accounts.ts">`session.fetch`</SourceLink> reads the `error` of a JSON body, such as `{ error: 'invalid_token' }`.
 
-After a refresh, the app can resend a `Blob` or an `ArrayBuffer` from the page or an iframe. A stream reads once, so the app receives the first response.
+If the API refuses the new access token too, such as an API of another audience, later calls to that path return the 401 without a refresh. The next refresh for that path follows a success of the API, or the expiry of that access token.
+
+After a refresh, the app can resend a `Blob` or an `ArrayBuffer` from the page or an iframe. An Expo app can also resend a `File` of `expo-file-system`. A stream reads once, so the app receives the first response.
 :::
 
 ### Create the instance<StepTag kind="server" />

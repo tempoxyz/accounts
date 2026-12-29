@@ -127,6 +127,14 @@ Each use case reads one property of <SourceLink name="RequestError" path="src/Ac
 
 Tempo ID's OAuth endpoints return no <SourceLink name="RequestError.reason" path="src/Accounts.ts">`reason`</SourceLink>, so the app branches on the <SourceLink name="RequestError.code" path="src/Accounts.ts">`code`</SourceLink>. A refresh with a revoked or expired refresh token fails with `invalid_grant`.
 
+A refusal that names its fault is the exception. The package reads the `reason` from the error code or the description:
+
+| Refusal                                 | `reason`                          |
+| --------------------------------------- | --------------------------------- |
+| The user's organization                 | Such as `sso_required`            |
+| An unregistered or disabled `resource`  | `invalid_target`                  |
+| Another field of a redirect or a dialog | `invalid_field`, with the `field` |
+
 If the sign-in response holds a malformed ID token, <SourceLink name="signIn" path="src/plugins/email.ts">`email.signIn`</SourceLink> throws `server_error` with status 200. Start a new sign-in. A response that holds no sign-in, such as the JSON of a proxy, throws the same error. The session stays, unless the error has <SourceLink name="RequestError.signedIn" path="src/Accounts.ts">`signedIn`</SourceLink>.
 
 <SourceLink name="userInfo" path="src/plugins/tokens.ts">`tokens.userInfo`</SourceLink> sets the reason `invalid_token` itself, for each access token that Tempo ID refuses.
@@ -263,7 +271,9 @@ export const accounts = Accounts.create({
 
 A closed dialog is no refusal. <SourceLink name="signIn" path="src/plugins/dialog.ts">`dialog.signIn`</SourceLink> throws a `DOMException` named `AbortError` for it, and for a sign-in that a later one replaces. A closed passkey prompt is none either: <SourceLink name="signIn" path="src/plugins/passkey.ts">`passkey.signIn`</SourceLink>, <SourceLink name="register" path="src/plugins/passkey.ts">`passkey.register`</SourceLink>, and <SourceLink name="signIn" path="src/plugins/email.ts">`email.signIn`</SourceLink> with `link` throw an `Error` named `AbortError` for it, since React Native has no `DOMException`. The app checks the name alone.
 
-The browser runs one passkey prompt at a time. While another prompt of the page is pending, such as at a second click, the plugins throw the same `AbortError`, and that prompt continues. <SourceLink name="authorize" path="src/Accounts.ts">`accounts.authorize`</SourceLink> with `passkey: true` throws it too. An autofill sign-in with `mediation: 'conditional'` stays pending, so the app aborts it through `signal` before a sign-in from a button.
+The browser runs one passkey prompt at a time. While another prompt of the page is pending, the plugins throw the same `AbortError`, and that prompt continues. <SourceLink name="authorize" path="src/Accounts.ts">`accounts.authorize`</SourceLink> with `passkey: true` throws it too.
+
+When the `passkey` plugin opens another prompt, a pending autofill sign-in with `mediation: 'conditional'` throws `AbortError`. Before another plugin opens a prompt, the app aborts the autofill sign-in through `signal`.
 
 While a sign-in or registration prompt of the `passkey` plugin runs, another <SourceLink name="signIn" path="src/plugins/passkey.ts">`passkey.signIn`</SourceLink> or <SourceLink name="register" path="src/plugins/passkey.ts">`passkey.register`</SourceLink> of the same instance throws before its options request. For any other prompt of the page, it throws after that request.
 
