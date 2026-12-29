@@ -7433,7 +7433,11 @@ export namespace machines {
     return snapshot.context.exclusives > 0 && snapshot.context.signInHooks > 0
   }
 
-  /** Returns the grant after adoption. For records without an identifier, only an account switch proves a new grant. */
+  /**
+   * Returns the grant after adoption. For records without an identifier, only an account switch
+   * proves a new grant. Any other such record keeps the version and the source in a new object,
+   * since it can still be a sign-in, so {@link updated} reports no kept grant.
+   */
   export function storedGrant(
     context: Pick<session.Context, 'grant' | 'version'>,
     id: string | undefined,
@@ -7443,7 +7447,7 @@ export namespace machines {
     if (id !== undefined && id === current.id) return current
     if (switched || id !== undefined)
       return { id, source: 'adopted', version: context.version + 1 }
-    return id === current.id ? current : { ...current, id }
+    return { ...current, id }
   }
 
   /** Returns whether this instance committed the held grant rather than adopting another instance's permissions. */
@@ -7458,6 +7462,20 @@ export namespace machines {
   ) {
     const grant = snapshot.context.grant
     return grant.version > started.context.version ? grant.source : undefined
+  }
+
+  /**
+   * Returns whether the last change kept `grant`, the grant before it, such as a token refresh, also
+   * one that another tab saved. A sign-in, a sign-out, and the restore of an earlier grant return
+   * `false`. So does a session that another context saved without a grant identifier, since it can
+   * be a sign-in of the same account.
+   */
+  export function updated(
+    snapshot: session.Snapshot,
+    grant: session.Context['grant'] | undefined,
+  ) {
+    const { grant: held, session } = snapshot.context
+    return session !== undefined && held === grant
   }
 
   /**

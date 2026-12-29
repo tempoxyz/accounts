@@ -3988,6 +3988,67 @@ describe('machines.session', () => {
       })
   })
 
+  test('updated returns whether the last change kept the grant before it', () => {
+    const first = { id: 'first', source: 'local', version: 1 } as const
+    const second = { id: 'second', source: 'local', version: 2 } as const
+    const unnamed = { ...first, id: undefined }
+    const refresh = { session: renewed, type: 'set', update: true } as const
+    const adopt = { session: renewed, signIn: false, type: 'adopt' } as const
+    const adopted = [
+      { grant: unnamed, session: renewed, type: 'set' },
+      adopt,
+    ] as const satisfies readonly machines.session.Event[]
+    const cases = {
+      'a sign-in': [first, { grant: second, session: renewed, type: 'set' }],
+      'a sign-out': [first, { type: 'signOut' }],
+      'a token refresh': [first, refresh],
+      'a token refresh of a record without an identifier': [unnamed, refresh],
+      "another tab's save without an identifier": [unnamed, adopt],
+      "another tab's sign-in": [
+        first,
+        { ...adopt, grantId: 'second', signIn: true },
+      ],
+      "another tab's token refresh": [first, { ...adopt, grantId: 'first' }],
+      'the restore of an earlier grant': [
+        second,
+        { grant: first, session: renewed, type: 'set' },
+      ],
+    } as const satisfies Record<
+      string,
+      readonly [machines.session.Context['grant'], machines.session.Event]
+    >
+
+    const updated = Object.entries(cases).map(([name, [grant, event]]) => {
+      const actor = createActor(machines.session).start()
+      actor.send({ grant, session: renewed, type: 'set' })
+      const before = actor.getSnapshot().context.grant
+      actor.send(event)
+      return [name, machines.updated(actor.getSnapshot(), before)]
+    })
+
+    // A refresh here keeps the grant of an adopted record without an identifier too.
+    const actor = createActor(machines.session).start()
+    for (const event of adopted) actor.send(event)
+    const { grant } = actor.getSnapshot().context
+    actor.send(refresh)
+
+    expect(machines.updated(actor.getSnapshot(), grant)).toMatchInlineSnapshot(
+      `true`,
+    )
+    expect(Object.fromEntries(updated)).toMatchInlineSnapshot(`
+      {
+        "a sign-in": false,
+        "a sign-out": false,
+        "a token refresh": true,
+        "a token refresh of a record without an identifier": true,
+        "another tab's save without an identifier": false,
+        "another tab's sign-in": false,
+        "another tab's token refresh": true,
+        "the restore of an earlier grant": false,
+      }
+    `)
+  })
+
   describe('switches', () => {
     const cases = [
       ["another user's session", other, renewed, true],
