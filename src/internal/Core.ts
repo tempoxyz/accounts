@@ -233,8 +233,10 @@ export async function runAuthorize(
       : undefined
 
   // The call refuses such a renewal before any request, so a restore shows the page's sign-in at once.
+  // A renewal that `foreign` refuses keeps that refusal.
   const prompted =
     derived &&
+    !foreign &&
     Renewal.refused({
       accessKey: renewing!,
       handoff: Object.keys(Login.header(config.url)).length > 0,
