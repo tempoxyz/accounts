@@ -217,6 +217,8 @@ export function App() {
 
 `disconnect.mutate` signs the user out of the app with <SourceLink name="signOut" path="src/Accounts.ts">`accounts.signOut`</SourceLink>. If the instance already signed out, the connector emits no second disconnect event for its own config. If several configs reuse one connector object, cleanup can emit again for a listener that may belong to another config.
 
+If the user signs in again before the sign-out ends, wagmi connects the new session once the mutation settles.
+
 If the revocation receives no answer, the mutation fails and wagmi stays connected. TanStack Query pauses a mutation offline with no error, so `networkMode: 'always'` runs the sign-out offline too. Show `disconnect.error` until the account changes, so the user disconnects again.
 
 ```tsx [Disconnect.tsx]

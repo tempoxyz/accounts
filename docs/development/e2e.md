@@ -10,6 +10,8 @@ The session suite sends a `Blob` from an iframe with a DPoP proof. If the API re
 
 The session suite also checks how long a page keeps each instance alive. It drops 20 instances on one memory store and asks Chromium to collect them. No session channel should keep a dropped instance alive.
 
+The session suite also launches a browser whose profile blocks the storage of the test apps. The page then holds its session in memory, and a reload shows the sign-in again.
+
 Chromium provides `WeakRef`. The test in `src/stores/Memory.test.ts` runs workerd without it and checks that an instance can restore a session without a listener.
 
 ## Model
@@ -371,7 +373,7 @@ To check a change of spending limit, get the connector's provider with `getProvi
 | `revoke`, `deposit`         | Tempo ID's revocation page, and the parts of its deposit page                    |
 | `device`, `funding`         | Tempo ID's device page, and the funding page that follows its approval           |
 | `grant`                     | The notes of a sign-in form or an approval page: what the user grants or signs   |
-| `issue`                     | Return, or refuse, the message of a sign-in whose challenge is a function        |
+| `issue`                     | Answer a challenge function with its message, no message, or a refusal           |
 | `form`                      | The email field of Tempo ID's sign-in form, which shows with no Tempo ID session |
 | `failure`                   | The error that the page shows in place of its controls                           |
 | `idle`                      | Wait until the page holds no user gesture                                        |
