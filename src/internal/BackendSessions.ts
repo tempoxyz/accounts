@@ -19,8 +19,21 @@ import * as TempoAccount from './TempoAccount.js'
 import * as Api from './Api.js'
 import * as Callback from './Callback.js'
 import * as InternalSession from './Session.js'
+import * as Lock from './Lock.js'
 import { authorizeUrl } from './Request.js'
+import * as StoreValue from './StoreValue.js'
 import * as Verifier from './Verifier.js'
+
+/** A failed session read from the store, distinct from a fault in the app's signer. */
+export class StoreReadError extends Error {
+  override readonly name = 'BackendSessions.StoreReadError'
+
+  constructor(cause: unknown) {
+    super('The store could not read the session. Retry the request later.', {
+      cause,
+    })
+  }
+}
 
 /**
  * A session of a backend's user from a Tempo ID sign-in, as `get` returns it. The `backend`
@@ -132,6 +145,9 @@ export function operations() {
   // rewrites the index, so each waits for the one before it. The store's `lock` also orders the
   // writes of other instances on `store`.
   const indexing = new Map<string, Promise<unknown>>()
+  // The DPoP nonce that each API's last refusal named, by origin, so the proofs of later calls hold
+  // it. A Durable Object keeps it between the instances that a Worker creates in each request.
+  const nonces = new Map<string, string>()
 
   return {
     completing,
@@ -139,6 +155,7 @@ export function operations() {
     endingIssuedAt,
     endingSid,
     indexing,
+    nonces,
     refreshes,
     revoked,
     saving,
@@ -185,6 +202,7 @@ export function create(
     endingIssuedAt,
     endingSid,
     indexing,
+    nonces,
     refreshes,
     revoked,
     saving,
@@ -314,7 +332,16 @@ export function create(
    * Reads the stored session of `id`, of any owner, as {@link parse} returns it.
    */
   async function entry(id: string): Promise<Stored | undefined> {
-    return parse(id, await store.getItem(sessionKey(id)))
+    const value = await (async () => {
+      try {
+        return await store.getItem(sessionKey(id))
+      } catch (error) {
+        // A retry cannot repair invalid JSON. Let the host handle the corrupt entry.
+        if (error instanceof StoreValue.InvalidValueError) throw error
+        throw new StoreReadError(error)
+      }
+    })()
+    return parse(id, value)
   }
 
   /**
@@ -350,20 +377,38 @@ export function create(
    * Refreshes the session under the store's `lock`, so instances on the store, such as processes on
    * one `Store.file`, send one refresh: the later reads the tokens of the first, and sends none. If
    * the lock rejects before the refresh, such as a folder that refuses the lock file, the refresh
-   * runs without it.
+   * runs without it. An expired lease cannot prove that a refresh token remains unused. A later
+   * request could resend it outside the replay window, so the lock in memory has no lease. In
+   * workerd, the request of a hold can disappear, so a call waits at most {@link lockTimeout}, and
+   * then rejects without a refresh. The session stays for the next request.
    */
   async function exclusive(id: string, refused?: string) {
     // Without the lock, another process that shares the store can refresh the session meanwhile.
     const alone = !shared
     if (!store.lock) return refresh(id, { alone, refused })
     let started = false
+    const signal = Lock.workerd() ? AbortSignal.timeout(lockTimeout) : undefined
     return await store
-      .lock(refreshKey(id), () => {
-        started = true
-        return refresh(id, { alone: true, refused })
-      })
+      .lock(
+        refreshKey(id),
+        () => {
+          started = true
+          return refresh(id, { alone: true, refused })
+        },
+        { signal },
+      )
       .catch((error: unknown) => {
         if (started) throw error
+        // The holder can still send the refresh token, so this call sends none. The status keeps the
+        // session, and marks a failure that can pass at the next request.
+        if (signal?.aborted)
+          throw new RequestError({
+            cause: error,
+            code: 'temporarily_unavailable',
+            message:
+              'Session unavailable: another request did not finish its refresh. Send the request again.',
+            status: 408,
+          })
         return refresh(id, { alone, refused })
       })
   }
@@ -1150,10 +1195,16 @@ export function create(
       if (!session || session.method === 'siwe') return undefined
       // Every API refuses a token that another DPoP key binds, so the request goes unsent.
       Api.checkBound(auth, { accessToken: session.accessToken })
+      // Only the nonce of a refusal replaces the kept one, since a caller's own copy can be older. A
+      // request to Tempo ID names no nonce of an app's API, also at the same origin.
+      const { origin } = new URL(options.url)
+      if (options.nonce !== undefined && options.refusedNonce)
+        nonces.set(origin, options.nonce)
       return Api.tokenHeaders(auth, {
         accessToken: session.accessToken,
         method: options.method,
-        nonce: options.nonce,
+        nonce:
+          options.nonce ?? (options.tempoId ? undefined : nonces.get(origin)),
         tempoId: options.tempoId,
         url: options.url,
       })
@@ -1171,10 +1222,14 @@ export function create(
       // `end` of the ID deletes it, also in another process. The challenge names it, so `take`
       // writes none.
       const challenge: StoredChallenge = { ...options.challenge, signIn: true }
-      await Promise.all([
-        store.setItem(challengeKey(options), challenge, { expiresAt }),
-        store.setItem(signInKey(store, options.id), signInEntry, { expiresAt }),
-      ])
+      await starting(() =>
+        Promise.all([
+          store.setItem(challengeKey(options), challenge, { expiresAt }),
+          store.setItem(signInKey(store, options.id), signInEntry, {
+            expiresAt,
+          }),
+        ]),
+      )
     },
     async link(options) {
       const { id, sid } = options
@@ -1333,9 +1388,11 @@ export function create(
         : pendingLifetime
       const stored: StoredPending = { createdAt, lifetime, pending }
       // A redirect that never returns leaves this entry, so a store that expires entries deletes it.
-      await store.setItem(pendingKey(id), stored, {
-        expiresAt: createdAt + lifetime,
-      })
+      await starting(() =>
+        store.setItem(pendingKey(id), stored, {
+          expiresAt: createdAt + lifetime,
+        }),
+      )
       return { id, ...(options.prompt ? { prompt: options.prompt } : {}), url }
     },
   }
@@ -1414,7 +1471,8 @@ export declare namespace create {
     /**
      * Returns the session, after a refresh if its access token expires within 30 seconds. A SIWE
      * session returns until its expiry, without a refresh. Instances on a store with `lock` refresh
-     * one at a time through it, so they send one refresh. With
+     * one at a time through it, so they send one refresh. On Cloudflare Workers, a call that waits 40
+     * seconds for another refresh throws `temporarily_unavailable` with status 408, and keeps the session. With
      * `shared`, a refresh that Tempo ID refuses with `invalid_grant` goes once more after one second,
      * since another process can refresh the same token at once. A session whose access key
      * expired ends without a refresh, and returns `undefined`. If `clientAssertion`
@@ -1431,6 +1489,8 @@ export declare namespace create {
     /**
      * Returns the headers that send the session's access token to `url` with `method`, after a
      * refresh if necessary: a `DPoP` proof with the key that bound the token, or a Bearer token.
+     * The sessions keep the last `nonce` that a call with `refusedNonce` passed for each origin in
+     * memory, for the proofs of later calls to an app's API.
      * Returns `undefined` without a session, and for a SIWE session, which holds no access token.
      */
     headers: (
@@ -1441,7 +1501,8 @@ export declare namespace create {
      * challenge of a SIWE sign-in, or with `name`, an approval of the session. A SIWE sign-in also
      * stores the sign-in in progress under `id` until the same expiry: under the key of the session,
      * which `save` replaces, or if `store` has no `update`, under a key of its own, so `save`
-     * writes the session's key once.
+     * writes the session's key once. A failed write of a SIWE sign-in throws `Accounts.RequestError`
+     * `temporarily_unavailable` with status 503.
      */
     issue: (options: issue.Options) => Promise<void>
     /**
@@ -1469,7 +1530,8 @@ export declare namespace create {
      * Starts a redirect sign-in, and stores its pending state with an `expiresAt` 10 minutes later,
      * which `complete` also checks. Returns the session ID to set in the browser's cookie, and the
      * URL to redirect to. Throws `Accounts.RequestError` with `invalid_request` and the `field` `id`,
-     * before any request, for an `id` that is no session ID.
+     * before any request, for an `id` that is no session ID, and with `temporarily_unavailable` and
+     * status 503 for a failed write of the sign-in.
      */
     start: (options?: start.Options) => Promise<start.ReturnType>
     /**
@@ -1564,7 +1626,8 @@ export declare namespace unlink {
 
 /**
  * Returns whether `error` is the refusal of `complete` for a failed store call before the sign-in
- * is spent, which keeps the sign-in in progress.
+ * is spent, which keeps the sign-in in progress, or of `start` or `issue` for a failed write of the
+ * sign-in, which starts none.
  *
  * @example
  * ```ts
@@ -1591,15 +1654,34 @@ function spending<value>(promise: Promise<value>): Promise<value> {
 }
 
 /**
+ * Runs `write`, the store's write of a sign-in that starts. Its failure, also a synchronous throw,
+ * becomes the refusal that {@link unspent} reads, since no sign-in is in progress to spend.
+ */
+async function starting(write: () => Promise<unknown>) {
+  try {
+    await write()
+  } catch (error) {
+    throw unavailable(error, {
+      message:
+        'Store unavailable: the store kept no sign-in. Start the sign-in again later.',
+    })
+  }
+}
+
+/**
  * Returns the refusal of a failed store call before a sign-in is spent: `temporarily_unavailable`
  * with status 503. Tempo ID's refusals of a callback have status 0, and those of its code exchange
- * sign in, so the status and `signedIn` set it apart.
+ * sign in, so the status and `signedIn` set it apart. `message` defaults to the failure of a callback.
  */
-function unavailable(error: unknown) {
+function unavailable(
+  error: unknown,
+  options: { message?: string | undefined } = {},
+) {
   return new RequestError({
     cause: error,
     code: 'temporarily_unavailable',
     message:
+      options.message ??
       'Store unavailable: the store failed before the sign-in was spent. Retry the callback.',
     status: 503,
   })
@@ -1701,9 +1783,16 @@ export declare namespace headers {
     method: string
     /**
      * The API's nonce, from the `DPoP-Nonce` header of its `use_dpop_nonce` refusal (RFC 9449
-     * §9), which the DPoP proof names. Absent for an API that requires no nonce.
+     * §9), which the DPoP proof names. Absent, the proof names the nonce that the sessions keep for
+     * the origin of `url`, or none. A proof for `tempoId` names no kept nonce.
      */
     nonce?: string | undefined
+    /**
+     * Whether `nonce` comes from a refusal of the API that the call answers, so the sessions keep it
+     * for later calls. Absent for a nonce that the caller held before, which can be older than the
+     * kept one.
+     */
+    refusedNonce?: true | undefined
     /**
      * The request goes to a route of Tempo ID, such as the one of `backend.disconnect`. The DPoP
      * proof then names the URL's path at Tempo ID's issuer. Absent for an app's own API.
@@ -1802,6 +1891,12 @@ export declare namespace start {
 
 /** Unpadded URL-safe Base64 for session IDs. */
 const base64url = { pad: false, url: true } as const
+
+/**
+ * How long a request in workerd waits for the refresh of another request, in milliseconds. It is
+ * longer than `refreshTimeout` in `Api.ts` and the lease of a crashed replica's lock in a database.
+ */
+const lockTimeout = 40_000
 
 /** Maximum comparisons before a session expiry defers to a later request. */
 const expiryAttempts = 3
