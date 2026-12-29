@@ -375,6 +375,9 @@ const registrationBlocks = 900n
  */
 const resent = Symbol('resent')
 
+/** The property of an mppx fetch wrapper that holds its identity provers. */
+const provers = Symbol.for('mppx.fetch.identity')
+
 /** The symbol of mppx's fetch wrapper, which names the fetch it wraps. */
 const wrapper = Symbol.for('mppx.fetch.wrapper')
 
@@ -2859,6 +2862,26 @@ function proves(headers: Headers) {
   )
 }
 
+/**
+ * Returns the signed transaction of the session credential in `headers`, which opens or tops up a
+ * channel. Returns `undefined` for any other credential, and for a malformed one.
+ */
+function deposited(headers: Headers) {
+  for (const [, value] of headers) {
+    const serialized = Credential.extractPaymentScheme(value)
+    if (serialized === null) continue
+    try {
+      const { payload } = Credential.deserialize<{
+        transaction?: string | undefined
+      }>(serialized)
+      return payload.transaction
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
 /** Returns the fetch that an mppx fetch wrapper wraps, as `Mppx.create` unwraps it. */
 function unwrap(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
   let current = fetch as typeof fetch & { [wrapper]?: typeof fetch }
@@ -3230,7 +3253,10 @@ function create(options: {
    * Records the registration that a signed transaction attached, once the chain confirms it, after
    * the endpoint reports that the transaction landed.
    */
-  landed: (signed: string, confirm: () => Promise<boolean>) => void
+  landed: (
+    signed: string,
+    confirm: (accessKey: Address.Address) => Promise<boolean>,
+  ) => void
   /**
    * The token limits of the access key, in the node's RPC format. Absent, the access key spends any
    * token, and a payer without an access key pays no charge.
@@ -3543,8 +3569,34 @@ function create(options: {
   // The challenge's entry is removed with `createCredential` once the request settles.
   const requests = new WeakMap<object, Challenged>()
   const http = MppxTransport.http()
+  /**
+   * Returns a fetch that sends each request through `source`. It records the registration that the
+   * transaction of the request's session credential attached, once the endpoint accepts it and the
+   * chain confirms it. So the next transaction waits for one read, not for the turn of a transaction
+   * that nothing else reports. A WebSocket sends its transaction in a frame, so `ws` records nothing.
+   */
+  function observe(source: typeof globalThis.fetch): typeof globalThis.fetch {
+    const observed: typeof globalThis.fetch = async (input, init) => {
+      const response = await unwrap(source)(input, init)
+      if (!response.ok || !keyed) return response
+      const headers = new Headers(
+        init?.headers ?? (input instanceof Request ? input.headers : undefined),
+      )
+      const signed = deposited(headers)
+      if (signed) landed(signed, confirmation(keyed))
+      return response
+    }
+    // A session manager inherits the identity provers of an mppx `fetch` of the app.
+    if (provers in source)
+      Object.assign(observed, { [provers]: source[provers] })
+    return observed
+  }
+  const fetch_observed = observe(
+    fetch ?? ((input, init) => unwrap(globalThis.fetch)(input, init)),
+  )
   const mppx = Mppx.create({
-    ...(fetch ? { fetch } : {}),
+    // Only a session manager with the identity sends its credentials through this fetch.
+    ...(identity ? { fetch: fetch_observed } : fetch ? { fetch } : {}),
     ...(identity ? { identity } : {}),
     // mppx flattens the nested arrays. Each type holds its method without the method too, so the
     // type of `orderChallenges` admits both offers.
@@ -3747,17 +3799,21 @@ function create(options: {
       }
     })()
     if (!keyed || payload?.type !== 'transaction' || !payload.signature) return
-    const { accessKeyAddress, address } = keyed
-    landed(payload.signature, async () => {
+    landed(payload.signature, confirmation(keyed))
+  }
+
+  /**
+   * Returns the check of the access key that a transaction of the account of `keyed` registered,
+   * which reads the chain.
+   */
+  function confirmation(keyed: Account.AccessKeyAccount) {
+    return async (accessKey: Address.Address) => {
       const metadata = await Actions.accessKey.getMetadata(
         getClient({ chainId }),
-        { accessKey: accessKeyAddress, account: address },
+        { accessKey, account: keyed.address },
       )
-      return (
-        !metadata.isRevoked &&
-        Address.isEqual(metadata.address, accessKeyAddress)
-      )
-    })
+      return !metadata.isRevoked && Address.isEqual(metadata.address, accessKey)
+    }
   }
 
   /**
@@ -4509,11 +4565,13 @@ function create(options: {
             : undefined
         throw limited ?? accessKeyRequired(error)
       }
+      const inherited = identity ? mppx.fetch : fetch_observed
       const manager = tempo.session.manager({
         ...(autoSwap !== undefined ? { autoSwap } : {}),
-        // The manager inherits the identity provers of the payer's mppx fetch.
-        ...(identity ? { fetch: mppx.fetch } : fetch ? { fetch } : {}),
         ...parameters,
+        // Without a `fetch` of the call, the manager inherits the identity provers of the payer's
+        // mppx fetch, whose requests `fetch_observed` sends too.
+        fetch: parameters.fetch ? observe(parameters.fetch) : inherited,
         // An absent `maxDeposit` of the call keeps the payer's, so the manager holds the value
         // that a guest session's check read.
         ...(deposit !== undefined ? { maxDeposit: deposit } : {}),

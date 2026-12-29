@@ -2962,6 +2962,161 @@ describe('mpp', () => {
     `)
   })
 
+  test.each(['accepted', 'overlapped', 'own', 'refused', 'stream'] as const)(
+    'checks access key registration once for an accepted session open and never for a refusal (%s)',
+    async (outcome) => {
+      const held = session({ expiry: 3600 })
+      const { challenge } = await channel(held.accessKey!)
+      // The endpoint broadcasts the transaction of the credential that opens the channel, which
+      // registers the access key, before it answers.
+      let registered = false
+      let unpaid = false
+      // Starts another request while the endpoint holds the paid one.
+      let overlap: (() => Promise<unknown>) | undefined
+      const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        if (unpaid) return new Response(null)
+        if (!request.headers.has('authorization'))
+          return new Response(null, {
+            headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+            status: 402,
+          })
+        const { payload } = Credential.fromRequest<{ action: string }>(request)
+        if (outcome === 'refused') return new Response(null, { status: 403 })
+        if (outcome === 'stream')
+          return new Response('data: refused\n\n', {
+            headers: { 'content-type': 'text/event-stream' },
+            status: 403,
+          })
+        await overlap?.()
+        registered ||= payload.action === 'open'
+        return new Response(null)
+      }) as typeof globalThis.fetch
+      // The calls of the node, and whether each fill carries a key authorization.
+      const calls: string[] = []
+      const store = Store.memory()
+      const accounts = instance({
+        ...(outcome !== 'own' && { fetch }),
+        store,
+        transport: custom(
+          {
+            // oxlint-disable-next-line typescript/require-await
+            async request(request: { method: string; params?: unknown }) {
+              if (request.method === 'eth_chainId') return '0xa5bf'
+              if (request.method === 'eth_fillTransaction') {
+                const [tx] = request.params as [Record<string, unknown>]
+                calls.push(
+                  tx.keyAuthorization ? 'fill with authorization' : 'fill',
+                )
+                return {
+                  tx: {
+                    ...tx,
+                    chainId: '0xa5bf',
+                    gas: '0x30d40',
+                    maxFeePerGas: '0x4a817c800',
+                    maxPriorityFeePerGas: '0x1',
+                    type: '0x76',
+                  },
+                }
+              }
+              if (request.method !== 'eth_call')
+                throw new Error(`The node does not answer ${request.method}.`)
+              const [{ data }] = request.params as [{ data: Hex.Hex }]
+              const { functionName } = decodeFunctionData({
+                abi: Abis.accountKeychain,
+                data,
+              })
+              calls.push(functionName)
+              return encodeFunctionResult({
+                abi: Abis.accountKeychain,
+                functionName: 'getKey',
+                result: {
+                  enforceLimits: false,
+                  expiry: BigInt(Math.floor(Date.now() / 1000) + 3600),
+                  isRevoked: false,
+                  keyId: registered
+                    ? (held.accessKey!.keyAuthorization
+                        .keyId as Address.Address)
+                    : zeroAddress,
+                  signatureType: 0,
+                },
+              })
+            },
+          },
+          { retryCount: 0 },
+        ),
+      })
+      await store.setItem(name, { state: { session: held }, version: 0 })
+      await accounts.session.get()
+      const manager = accounts.mpp.session({
+        ...(outcome === 'own' && { fetch }),
+        maxDeposit: '10',
+      })
+
+      let refusal: unknown
+      if (outcome === 'overlapped')
+        overlap = () =>
+          manager.fetch('https://mpp.test/content').catch((error: unknown) => {
+            refusal = error
+          })
+      if (outcome === 'stream') {
+        await manager.sse('https://mpp.test/content')
+        expect(calls).toMatchInlineSnapshot(`
+          [
+            "fill with authorization",
+          ]
+        `)
+        return
+      }
+
+      const { status } = await manager.fetch('https://mpp.test/content')
+      expect(refusal instanceof Error).toBe(outcome === 'overlapped')
+      if (outcome === 'refused') {
+        unpaid = true
+        await manager.fetch('https://mpp.test/content')
+        expect({ calls, status }).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "fill with authorization",
+          ],
+          "status": 403,
+        }
+      `)
+        return
+      }
+      const opened = calls.splice(0, 1)
+      const start = performance.now()
+      // The node takes no transaction, so the payment rejects after its fill.
+      await accounts
+        .pay({
+          amount: '1',
+          to: '0x00000000000000000000000000000000000000aa',
+          token: '0x20c0000000000000000000000000000000000000',
+        })
+        .catch(() => undefined)
+
+      expect({
+        next: calls,
+        opened,
+        status,
+        withinSecond: performance.now() - start < 1_000,
+      }).toMatchInlineSnapshot(`
+      {
+        "next": [
+          "getKey",
+          "fill",
+        ],
+        "opened": [
+          "fill with authorization",
+        ],
+        "status": 200,
+        "withinSecond": true,
+      }
+    `)
+    },
+    10_000,
+  )
+
   test('signs the first proof with the replacement access key without another unpaid request', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
