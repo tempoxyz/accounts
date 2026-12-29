@@ -76,6 +76,7 @@ export async function refresh(
     // reads the session no second time.
     let first: ReturnType<typeof context.session.rotations> | undefined
     await context.session.load({
+      hold,
       locked: true,
       onRead() {
         first = context.session.rotations()

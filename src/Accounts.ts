@@ -1584,13 +1584,15 @@ export type Accounts<
        * `POST /oauth2/revoke`, when the saved access key expired. The revocation runs beside a
        * renewal, and a failed one rejects nothing. If that revocation receives no response, such
        * as offline, the store keeps the refresh token, or the instance when the store refuses it,
-       * and the next `signOut` revokes it. A call that finds no session while an authorization
-       * runs, such as `authorize` beside a sign-in, waits for it and returns its session. So does a
-       * call that finds no session while another instance on the store authorizes, such as another
-       * tab that renews the expired session both tabs read. That wait keeps `session.status`, such
-       * as `signedOut`. Makes no other request unless a hook does. If a hook throws, such as for a
-       * refused redirect callback, the call reads the saved session before it rethrows, so
-       * `session.status` is `signedIn` or `signedOut`, not `pending`.
+       * and the next `signOut` revokes it. Outside a page, a persistent store that sets `local` or
+       * holds its `lock` also holds the token before the call returns. The next `signOut` then revokes the
+       * token of a process that exited before the answer. A call that finds no session while an
+       * authorization runs, such as `authorize` beside a sign-in, waits for it and returns its
+       * session. So does a call that finds no session while another instance on the store
+       * authorizes, such as another tab that renews the expired session both tabs read. That wait
+       * keeps `session.status`, such as `signedOut`. Makes no other request unless a hook does. If a
+       * hook throws, such as for a refused redirect callback, the call reads the saved session before
+       * it rethrows, so `session.status` is `signedIn` or `signedOut`, not `pending`.
        *
        * With `reauthorize`, a call that finds no session, or an expired one, authorizes the
        * browser's Tempo ID session, as `authorize` does, unless a sign-out without `everywhere`
@@ -4566,8 +4568,16 @@ export function create<
             // One authorization spans the restore, so the status shows no sign-out between the two.
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {
-              if (!declined)
+              if (!declined) {
+                // An expired saved session leads to the authorization, so its module loads beside
+                // the one that rebuilds the session's account. The authorization reports a failed
+                // load.
+                void session
+                  .expiring()
+                  .then((expired) => (expired ? loadCore() : undefined))
+                  .catch(() => undefined)
                 await restore((end) => session.delegate(() => runRestore(end)))
+              }
               // A page that returns from Tempo ID's sign-in holds the state of its handoff, and only
               // the authorization takes that sign-in's session. So it runs over a saved session and
               // the sign-out mark, or each load of the page would start the sign-in again.
