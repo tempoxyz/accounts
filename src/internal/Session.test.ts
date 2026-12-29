@@ -1034,6 +1034,55 @@ describe('machines.session', () => {
       `)
     })
 
+    test('declines an authorization while a sign-out with `everywhere` of the instance runs, and no more once it finishes', () => {
+      const actor = createActor(machines.session).start()
+
+      actor.send({ session: renewed, signIn: true, type: 'set' })
+      actor.send({ everywhere: true, type: 'signOut.start' })
+      const started = machines.declined(actor.getSnapshot())
+      actor.send({ type: 'signOut' })
+      const running = machines.declined(actor.getSnapshot())
+      actor.send({ everywhere: true, type: 'signOut.finish' })
+      const finished = machines.declined(actor.getSnapshot())
+
+      expect({ finished, running, started }).toMatchInlineSnapshot(`
+        {
+          "finished": false,
+          "running": true,
+          "started": false,
+        }
+      `)
+    })
+
+    test("departs while another tab's logout runs after its sign-out, until its end, its refusal, or a sign-in here", () => {
+      const actor = createActor(machines.session).start()
+      actor.send({ session: renewed, signIn: true, type: 'adopt' })
+      actor.send({ marked: false, type: 'signOut.remote' })
+      const signedOut = actor.getSnapshot()
+      actor.send({ session: renewed, signIn: true, type: 'set' })
+      const ended = { ended: true, refused: false }
+      const refused = { ended: false, refused: true }
+      const running = { ended: false, refused: false }
+
+      expect({
+        ended: machines.departing(signedOut, { starts: [ended] }),
+        none: machines.departing(signedOut, { starts: [] }),
+        refused: machines.departing(signedOut, { starts: [refused] }),
+        running: machines.departing(signedOut, { starts: [ended, running] }),
+        signedIn: machines.departing(actor.getSnapshot(), {
+          starts: [running],
+        }),
+      }).toMatchInlineSnapshot(`
+        {
+          "ended": false,
+          "none": false,
+          "refused": false,
+          "running": true,
+          "signedIn": false,
+        }
+      `)
+    })
+
     test('requests a write at each change and at save, with the session of that change, and none at hydrate or load', () => {
       const saved: (string | undefined)[] = []
       const actor = createActor(
@@ -3937,6 +3986,67 @@ describe('machines.session', () => {
           expect(completion).toMatchInlineSnapshot(`"local"`)
         else expect(completion).toMatchInlineSnapshot(`"adopted"`)
       })
+  })
+
+  test('updated returns whether the last change kept the grant before it', () => {
+    const first = { id: 'first', source: 'local', version: 1 } as const
+    const second = { id: 'second', source: 'local', version: 2 } as const
+    const unnamed = { ...first, id: undefined }
+    const refresh = { session: renewed, type: 'set', update: true } as const
+    const adopt = { session: renewed, signIn: false, type: 'adopt' } as const
+    const adopted = [
+      { grant: unnamed, session: renewed, type: 'set' },
+      adopt,
+    ] as const satisfies readonly machines.session.Event[]
+    const cases = {
+      'a sign-in': [first, { grant: second, session: renewed, type: 'set' }],
+      'a sign-out': [first, { type: 'signOut' }],
+      'a token refresh': [first, refresh],
+      'a token refresh of a record without an identifier': [unnamed, refresh],
+      "another tab's save without an identifier": [unnamed, adopt],
+      "another tab's sign-in": [
+        first,
+        { ...adopt, grantId: 'second', signIn: true },
+      ],
+      "another tab's token refresh": [first, { ...adopt, grantId: 'first' }],
+      'the restore of an earlier grant': [
+        second,
+        { grant: first, session: renewed, type: 'set' },
+      ],
+    } as const satisfies Record<
+      string,
+      readonly [machines.session.Context['grant'], machines.session.Event]
+    >
+
+    const updated = Object.entries(cases).map(([name, [grant, event]]) => {
+      const actor = createActor(machines.session).start()
+      actor.send({ grant, session: renewed, type: 'set' })
+      const before = actor.getSnapshot().context.grant
+      actor.send(event)
+      return [name, machines.updated(actor.getSnapshot(), before)]
+    })
+
+    // A refresh here keeps the grant of an adopted record without an identifier too.
+    const actor = createActor(machines.session).start()
+    for (const event of adopted) actor.send(event)
+    const { grant } = actor.getSnapshot().context
+    actor.send(refresh)
+
+    expect(machines.updated(actor.getSnapshot(), grant)).toMatchInlineSnapshot(
+      `true`,
+    )
+    expect(Object.fromEntries(updated)).toMatchInlineSnapshot(`
+      {
+        "a sign-in": false,
+        "a sign-out": false,
+        "a token refresh": true,
+        "a token refresh of a record without an identifier": true,
+        "another tab's save without an identifier": false,
+        "another tab's sign-in": false,
+        "another tab's token refresh": true,
+        "the restore of an earlier grant": false,
+      }
+    `)
   })
 
   describe('switches', () => {

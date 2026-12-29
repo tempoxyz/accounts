@@ -10,8 +10,10 @@
 import { Address, Value } from 'ox'
 import { TokenId } from 'ox/tempo'
 import {
+  type BaseError,
   decodeFunctionData,
   encodeErrorResult,
+  ExecutionRevertedError,
   formatUnits,
   type Hex,
   RpcRequestError,
@@ -263,6 +265,26 @@ export function create(): create.ReturnType {
             typeof (error as { code?: unknown } | null)?.code === 'number' &&
             !(args.method === 'eth_sendRawTransactionSync' && timeout(error))
           if (refusal) refused.set(error as object, true)
+          // Viem skips the error hook when it fills again without the authorization. A revert
+          // ends that fill before the fallback estimate. Keep the marked refusal in its own cause
+          // chain, not on the account that concurrent payments share.
+          if (
+            refusal &&
+            args.method === 'eth_fillTransaction' &&
+            Array.isArray(args.params)
+          ) {
+            const transaction = args.params[0] as
+              | { keyAuthorization?: unknown; keyId?: unknown }
+              | undefined
+            if (
+              typeof transaction?.keyId === 'string' &&
+              !transaction.keyAuthorization &&
+              (bare(error) ?? ExecutionError.from(error as Error).errorName) ===
+                'KeyAlreadyRevoked'
+            )
+              // The transport can come from another copy of Viem, whose errors extend its own class.
+              throw new ExecutionRevertedError({ cause: error as BaseError })
+          }
           // A transaction whose request fails without a refusal, such as one whose answer did not
           // arrive, can be one that the node took.
           if (!refusal && takes.has(args.method)) taken++
@@ -349,6 +371,7 @@ export function create(): create.ReturnType {
             sent
               ?.asyncSince(startedAsync)
               .filter((hash) => returned(result, hash)),
+          reason: options.reason,
           signal,
           surface,
         },
@@ -499,6 +522,8 @@ export declare namespace wrap {
       parameters: unknown,
       state: unknown,
     ) => Promise<Held | undefined | void>
+    /** Returns the rejection when the signal ends the wait for a fix. */
+    reason?: typeof Signal.aborted | undefined
     /** Rejects a call that waits for a fix with the signal's reason, before it sends again. */
     signal: AbortSignal | undefined
     /** The members of the target that are its settings, not its actions. */
@@ -533,7 +558,15 @@ export function attempt<value>(
   send: (account?: unknown) => value,
   options: attempt.Options,
 ): value {
-  const { classify, enabled, fix, pending, signal, surface } = options
+  const {
+    classify,
+    enabled,
+    fix,
+    pending,
+    reason = Signal.aborted,
+    signal,
+    surface,
+  } = options
 
   function endOf(held: Held | undefined | void): Release | undefined {
     return typeof held === 'function' ? held : held?.release
@@ -572,18 +605,19 @@ export function attempt<value>(
         // wait, and stops its own send. A fix that resolves after the abort holds a send that never
         // follows, so its hold ends.
         const fixing = fix(failure, error)
-        const nextHeld = await Signal.abortable(fixing, { signal }).catch(
-          (reason: unknown) => {
-            void fixing.then(
-              (late) => endOf(late)?.(),
-              () => undefined,
-            )
-            throw reason
-          },
-        )
+        const nextHeld = await Signal.abortable(fixing, {
+          reason,
+          signal,
+        }).catch((reason: unknown) => {
+          void fixing.then(
+            (late) => endOf(late)?.(),
+            () => undefined,
+          )
+          throw reason
+        })
         if (signal?.aborted) {
           endOf(nextHeld)?.()
-          throw Signal.aborted(signal)
+          throw reason(signal)
         }
         return call(new Set([...tried, failure.kind]), nextHeld)
       })
@@ -608,6 +642,8 @@ export declare namespace attempt {
      * with, as `result`, if any.
      */
     pending?: ((result: unknown) => readonly Hex[] | undefined) | undefined
+    /** Returns the rejection when the signal ends the wait for a fix. */
+    reason?: typeof Signal.aborted | undefined
     /** Rejects a call that waits for a fix with the signal's reason, before it sends again. */
     signal: AbortSignal | undefined
     /**
@@ -642,6 +678,13 @@ export function bare(error: unknown): keyof typeof kinds | undefined {
     if (typeof details !== 'string') continue
     const name = details.trim()
     if (Object.hasOwn(kinds, name)) return name as keyof typeof kinds
+    // Some nodes print the zero-argument refusal without the repeated name that Viem decodes.
+    if (
+      /^(?:keychain precompile error: Account keychain error: )?KeyAlreadyRevoked(?:\(\))?$/.test(
+        name,
+      )
+    )
+      return 'KeyAlreadyRevoked'
   }
   return undefined
 }

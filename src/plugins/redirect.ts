@@ -310,7 +310,11 @@ export function redirect(options: redirect.Options = {}) {
         // The page returns with no state of its own host, so a signed-out mark of an earlier
         // sign-out of the app would keep it signed out. The call is a sign-in, so the mark goes
         // first. The write never rejects.
-        void context.session.unmark().then(() => window.location.replace(url))
+        // The return needs the instance, so a page that loads it only with the session hint finds one.
+        void context.session.unmark().then(() => {
+          context.session.hint?.()
+          window.location.replace(url)
+        })
         return undefined
       }
 
@@ -465,6 +469,9 @@ export function redirect(options: redirect.Options = {}) {
          *     carried no key authorization. Only the first redemption, within 10 minutes of the
          *     approval, returns the access key. Start the sign-in again.
          *     For a refused code, the error keeps the issuer's `field`, `meta`, and `uri`.
+         *     With the `reason` `organization_app_access_required`,
+         *     `organization_membership_required`, or `sso_required`, Tempo ID refused the user's
+         *     organization, and a new sign-in meets the same refusal.
          *   - With `open`, with `invalid_client`, when the code exchange's client authentication
          *     fails, such as for a rotated `clientSecret`. Check `clientSecret` or
          *     `clientAssertion`.
@@ -768,6 +775,9 @@ export function redirect(options: redirect.Options = {}) {
               ...request(),
               ...requestHint(loginHint),
             })
+            // Only the instance completes the callback, so a page that loads it only with the session
+            // hint finds one at the return. A start that throws leaves no hint.
+            context.session.hint?.()
             return undefined
           }
           // The copy and the mark read the configuration in one tick, after the last await, so an
@@ -833,6 +843,7 @@ export function redirect(options: redirect.Options = {}) {
               ...request(),
               ...requestHint(loginHint),
             })
+            context.session.hint?.()
             return undefined
           } catch (error) {
             if (push.state === 'failed') silentMark.retry()
