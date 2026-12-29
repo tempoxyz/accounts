@@ -14,6 +14,7 @@ import { Address, Base64, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as Api from '../internal/Api.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as TempoAccount from '../internal/TempoAccount.js'
@@ -1935,6 +1936,182 @@ describe('backend', () => {
     },
   )
 
+  test('signs a new DPoP proof for each redirect to the same origin, with the nonce that the redirect names', async () => {
+    const dpop = await Dpop.create()
+    const accessToken = boundToken(dpop)
+    const jkt = Dpop.thumbprint(dpop)
+    const jtis = new Set<string>()
+    const requests: string[] = []
+    // The API moved `/notes` to `/v2/notes`, which answers a `POST` with a redirect to the new note.
+    // It accepts each proof once, for its method and URL, with the last nonce that it named.
+    const redirects: Record<string, { location: string; status: number }> = {
+      'POST /notes': { location: '/v2/notes', status: 308 },
+      'POST /v2/notes': { location: '/v2/notes/1', status: 303 },
+    }
+    let nonce = 0
+    const api = await listen((request, response) => {
+      const route = `${request.method} ${request.url}`
+      jwtVerify(String(request.headers.dpop ?? ''), EmbeddedJWK, {
+        typ: 'dpop+jwt',
+      })
+        .then(async ({ payload, protectedHeader }) => {
+          const bound =
+            request.headers.authorization === `DPoP ${accessToken}` &&
+            (await calculateJwkThumbprint(protectedHeader.jwk!)) === jkt &&
+            payload.htm === request.method &&
+            payload.htu === `http://${request.headers.host}${request.url}`
+          const repeated = jtis.has(String(payload.jti))
+          jtis.add(String(payload.jti))
+          const { nonce: proved } = payload as { nonce?: string | undefined }
+          requests.push(
+            `${route} bound=${bound} nonce=${proved} repeated=${repeated}`,
+          )
+          if (!bound || repeated) return response.writeHead(401).end()
+          const current = proved === `nonce-${nonce}`
+          if (nonce === 0 || current) nonce++
+          response.setHeader('dpop-nonce', `nonce-${nonce}`)
+          if (!current)
+            return response
+              .writeHead(401, {
+                'www-authenticate': 'DPoP error="use_dpop_nonce"',
+              })
+              .end()
+          const redirect = redirects[route]
+          if (!redirect) return response.end('note')
+          response.writeHead(redirect.status, { location: redirect.location })
+          response.end()
+        })
+        .catch(() => {
+          requests.push(`${route} invalid proof`)
+          response.writeHead(401).end()
+        })
+    })
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop,
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 3600 }), accessToken },
+    })
+
+    const statuses: (number | undefined)[] = []
+    for (const [method, path] of [
+      ['POST', '/notes'],
+      ['GET', '/v2/notes/1'],
+    ] as const) {
+      const response = await accounts.backend.fetch({
+        id,
+        init: { method, ...(method === 'POST' ? { body: 'note' } : {}) },
+        url: `${api}${path}`,
+      })
+      statuses.push(response?.status)
+    }
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /notes bound=true nonce=undefined repeated=false",
+          "POST /notes bound=true nonce=nonce-1 repeated=false",
+          "POST /v2/notes bound=true nonce=nonce-2 repeated=false",
+          "GET /v2/notes/1 bound=true nonce=nonce-3 repeated=false",
+          "GET /v2/notes/1 bound=true nonce=nonce-4 repeated=false",
+        ],
+        "statuses": [
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
+  test('sends the renewed access token when the session renews during a redirect to the same origin, and returns the refusal when it ends', async () => {
+    const dpop = await Dpop.create()
+    const auth = Accounts.from({ clientId: 'https://app.example.com', dpop })
+    // Each access token has a `jti` of its own, as a refresh issues it.
+    const tokens = ['1', '2', '3'].map((jti) => boundToken(dpop, { jti }))
+    const name = (token: string | undefined) =>
+      token && `token-${tokens.indexOf(token) + 1}`
+    const requests: string[] = []
+    const api = await listen((request, response) => {
+      const accessToken = request.headers.authorization?.split(' ')[1]
+      const [, payload = ''] = String(request.headers.dpop).split('.')
+      const { htu } = JSON.parse(Base64.toString(payload)) as { htu: string }
+      requests.push(
+        `${request.url} htu=${new URL(htu).pathname} ${name(accessToken)}`,
+      )
+      if (request.url === '/me')
+        return response.writeHead(308, { location: '/v2/me' }).end()
+      if (accessToken === tokens[2]) return response.end('me')
+      response
+        .writeHead(401, { 'www-authenticate': 'DPoP error="invalid_token"' })
+        .end()
+    })
+
+    /** Calls the API with sessions whose second read renews or ends the session. */
+    async function call(change: 'ends' | 'renews') {
+      requests.length = 0
+      const refused: (string | undefined)[] = []
+      let reads = 0
+      // The instance holds no DPoP key, as beside a Durable Object, so only the sessions sign.
+      const accounts = Accounts.create({
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({
+            sessions: () => ({
+              ...BackendSessions.create(auth, { store: Store.memory() }),
+              async headers(options) {
+                refused.push(name(options.refused))
+                const accessToken = tokens[Math.min(reads++, 2)]!
+                if (change === 'ends' && reads > 1) return undefined
+                return Api.tokenHeaders(auth, { ...options, accessToken })
+              },
+            }),
+          }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+      const response = await accounts.backend.fetch({
+        id: 'session_1',
+        url: `${api}/me`,
+      })
+      return { refused, requests: [...requests], status: response?.status }
+    }
+
+    expect(await call('renews')).toMatchInlineSnapshot(`
+      {
+        "refused": [
+          undefined,
+          undefined,
+          "token-2",
+          undefined,
+        ],
+        "requests": [
+          "/me htu=/me token-1",
+          "/v2/me htu=/v2/me token-2",
+          "/me htu=/me token-3",
+          "/v2/me htu=/v2/me token-3",
+        ],
+        "status": 200,
+      }
+    `)
+    expect(await call('ends')).toMatchInlineSnapshot(`
+      {
+        "refused": [
+          undefined,
+          undefined,
+          "token-1",
+        ],
+        "requests": [
+          "/me htu=/me token-1",
+          "/v2/me htu=/me token-1",
+        ],
+        "status": 401,
+      }
+    `)
+  })
+
   test('keeps the nonce of the API, and sends no request again, when a redirect to another origin names a nonce', async () => {
     const dpop = await Dpop.create()
     const requests: string[] = []
@@ -3594,13 +3771,16 @@ describe('session.get', () => {
   })
 })
 
-/** Returns an unsigned access token whose `cnf.jkt` names `dpop`, as a DPoP token of Tempo ID's does. */
-function boundToken(dpop: Dpop.Dpop) {
+/**
+ * Returns an unsigned access token whose `cnf.jkt` names `dpop`, as a DPoP token of Tempo ID's does,
+ * with `claims`.
+ */
+function boundToken(dpop: Dpop.Dpop, claims: Record<string, unknown> = {}) {
   const part = (value: unknown) =>
     Base64.fromString(JSON.stringify(value), { pad: false, url: true })
   return [
     part({ alg: 'ES256', typ: 'at+jwt' }),
-    part({ cnf: { jkt: Dpop.thumbprint(dpop) } }),
+    part({ cnf: { jkt: Dpop.thumbprint(dpop) }, ...claims }),
     'signature',
   ].join('.')
 }

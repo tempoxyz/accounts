@@ -365,7 +365,8 @@ export function backend(options: backend.Options) {
          * no access token, and sends no request. If the API requires a DPoP nonce, its
          * `use_dpop_nonce` refusal sends the request once more with a proof of the nonce. The
          * instance keeps the last nonce of each API origin, so later requests send it in their first
-         * proof. A redirect to another origin drops the access token. If the response has status 401
+         * proof. A redirect to the same origin sends a new DPoP proof of its method and URL. A
+         * redirect to another origin drops the access token. If the response has status 401
          * and `WWW-Authenticate`
          * names `invalid_token`, such as after Tempo ID ended the user's session, the call refreshes
          * the session once. Without a challenge that holds an `error`, a JSON body whose `error` is
@@ -406,26 +407,32 @@ export function backend(options: backend.Options) {
           const method = (init.method ?? 'GET').toUpperCase()
           // The sessions sign the request with the configuration that redeemed the tokens, such as a
           // Durable Object's, whose DPoP key bound them. The proof holds `nonce`, or else the API's
-          // last nonce.
+          // last nonce. A redirect names another `method` or `url` than the call's.
           const headers = async (
             options: {
+              method?: string | undefined
               nonce?: string | undefined
               refused?: string | undefined
+              url?: URL | undefined
             } = {},
           ) => {
             const tokenHeaders = await sessions.headers({
               id: parameters.id,
-              method,
+              method: options.method ?? method,
               nonce: options.nonce ?? nonces.get(url.origin),
               refused: options.refused,
-              url: url.href,
+              url: (options.url ?? url).href,
             })
             // An adapter can name the headers in any case, such as `DPoP`, so the call reads them
             // in lower case.
             return tokenHeaders && Object.fromEntries(new Headers(tokenHeaders))
           }
-          // Returns the response, and the nonce that the API requires in the next proof, if any.
+          // Returns the response, the nonce that the API requires in the next proof, if any, and the
+          // headers of the last request that carried the access token.
           const send = async (tokenHeaders: Record<string, string>) => {
+            let sent = tokenHeaders
+            // A redirect can name a new nonce (RFC 9449 §8.2), which only an API that requires one gets.
+            let current = tokenHeaders.dpop && nonceOf(tokenHeaders.dpop)
             const { answered, response } = await Api.tokenFetch(
               config.fetch ?? globalThis.fetch,
               {
@@ -433,6 +440,38 @@ export function backend(options: backend.Options) {
                   ...init,
                   headers: Api.requestHeaders(init.headers, { tokenHeaders }),
                   method,
+                },
+                // A proof names one method and URL, so a redirect to the same origin needs a new one.
+                async sign(next) {
+                  if (current !== undefined && next.nonce !== undefined) {
+                    current = next.nonce
+                    nonces.set(next.url.origin, next.nonce)
+                  }
+                  const accessToken = accessTokenOf(sent)
+                  // The DPoP key of the instance signs without another read of the session.
+                  if (accessToken && !Api.unbound(config, { accessToken })) {
+                    sent = await Api.tokenHeaders(config, {
+                      accessToken,
+                      method: next.method,
+                      nonce: current,
+                      url: next.url,
+                    })
+                    return sent
+                  }
+                  // Only the sessions hold the DPoP key, such as in a Durable Object. If the session
+                  // ended or its read fails, the request keeps the last headers, which the API refuses.
+                  const signed = await abortable(
+                    () =>
+                      headers({
+                        method: next.method,
+                        nonce: current,
+                        url: next.url,
+                      }).catch(() => undefined),
+                    signal,
+                  )
+                  if (signed?.dpop && sameAudience(signed, { other: sent }))
+                    sent = signed
+                  return sent
                 },
                 url,
               },
@@ -447,6 +486,7 @@ export function backend(options: backend.Options) {
             return {
               nonce: names ? Api.dpopNonce(response) : undefined,
               response,
+              sent,
             }
           }
           // An abort during a slow refresh or the read of a slow body rejects at once with the
@@ -460,8 +500,8 @@ export function backend(options: backend.Options) {
           const attempt = async (tokenHeaders: Record<string, string>) => {
             // The retry proves the nonce of this refusal, since a concurrent request to the API can
             // replace the last nonce of its origin first.
-            const { nonce, response } = await send(tokenHeaders)
-            const first = { response, sent: tokenHeaders }
+            const first = await send(tokenHeaders)
+            const { nonce, response } = first
             if (nonce === undefined || !Api.resendable(init.body)) return first
             // The request reached the API, so a failed read of the session returns its refusal.
             const proved = await abortable(
@@ -470,18 +510,14 @@ export function backend(options: backend.Options) {
             )
             // Sessions that ignore `nonce`, such as of an earlier release, sign no proof of it, which
             // the API refuses again, so the call sends no second request.
-            const firstToken = accessTokenOf(first.sent)
-            const provedToken = proved && accessTokenOf(proved)
             if (
               !proved?.dpop ||
               nonceOf(proved.dpop) !== nonce ||
-              (firstToken &&
-                provedToken &&
-                !Api.sameAudience(firstToken, { other: provedToken }))
+              !sameAudience(proved, { other: first.sent })
             )
               return first
             void response.body?.cancel().catch(() => undefined)
-            return { response: (await send(proved)).response, sent: proved }
+            return await send(proved)
           }
           const tokenHeaders = await abortable(() => headers(), signal)
           if (!tokenHeaders) return undefined
@@ -495,19 +531,17 @@ export function backend(options: backend.Options) {
           // The API refused a token that the session still holds, so the session refreshes once. The
           // request already reached the API, so a failed refresh returns its response. Sessions that
           // ignore `refused` return the same token, and the call returns the first response.
-          // The refused token is the one of the last send, which a nonce's resend can read anew.
+          // The refused token is the one of the last send, which a redirect or a nonce's resend can
+          // read anew.
           const refused = accessTokenOf(sent)
           const renewed = await abortable(
             () => headers({ refused }).catch(() => undefined),
             signal,
           )
-          const nextToken = renewed && accessTokenOf(renewed)
           if (
             !renewed ||
-            nextToken === refused ||
-            (refused &&
-              nextToken &&
-              !Api.sameAudience(refused, { other: nextToken })) ||
+            accessTokenOf(renewed) === refused ||
+            !sameAudience(renewed, { other: sent }) ||
             !Api.resendable(init.body)
           )
             return response
@@ -1484,6 +1518,19 @@ function abortable<value>(
  */
 function accessTokenOf(headers: Record<string, string>) {
   return new Headers(headers).get('authorization')?.split(' ')[1]
+}
+
+/**
+ * Returns whether the access tokens of two requests' headers name the same audiences, so a request
+ * goes on with the token of `headers` in place of the token of `other`. Headers without a token match.
+ */
+function sameAudience(
+  headers: Record<string, string>,
+  options: { other: Record<string, string> },
+) {
+  const token = accessTokenOf(headers)
+  const other = accessTokenOf(options.other)
+  return !token || !other || Api.sameAudience(token, { other })
 }
 
 /** Returns the `nonce` claim of a DPoP proof, or `undefined` for a proof without one. */
