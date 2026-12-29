@@ -62,10 +62,10 @@ const resetDelay = 1_000
  * refuse such an `id` before they call an object.
  *
  * A deployment or a fault of the runtime resets an object, which rejects its calls in progress.
- * `get`, `headers`, and `end` then call the object once more after one second. A repeated `end`
- * finds the session ended, or ends it. It can revoke one refresh token twice, which ends no other
- * session at Tempo ID. No other operation repeats its call, since the first call can have changed
- * the session.
+ * `get`, `headers`, and `end` with `revoke: false` then call the object once more after one
+ * second. A repeated `end` without a revocation finds the session ended, or ends it. No other
+ * operation repeats its call, since the first call can have changed the session. An `end` that
+ * revokes can have revoked the refresh token, and a second revocation counts as a reuse.
  *
  * @throws {Accounts.PendingNotFoundError} From a returned operation, when an object returns it.
  * @throws {Accounts.RedirectUriRequiredError} From `start`, when neither the call nor the instance
@@ -144,12 +144,16 @@ export function durableObject(
       async end(options) {
         const { id, issuedAt, revoke, sid } = options
         if (!named(id)) return
+        // Only an end without a revocation calls an object that reset again. The first call can have
+        // revoked the refresh token, and Tempo ID reads a second revocation of it as a reuse.
+        const call = <value>(fn: () => Promise<value>) =>
+          revoke === false ? recall(fn) : fn()
         // An object of an earlier release reads only `id` from `end` and `discard`, and would end a
         // session of another `sid`. It has no `endSid`, so a call with `sid` throws there instead,
         // and a logout token's retry ends the session.
         if (sid !== undefined)
           Rpc.unwrap(
-            await recall(() =>
+            await call(() =>
               stub(id).endSid({
                 id,
                 issuedAt,
@@ -164,7 +168,7 @@ export function durableObject(
           // `discard`, so the call throws instead. An object that reads no `issuedAt` from `discard`
           // or `end` ends the session of any issue.
           const ended = Rpc.unwrap(
-            await recall(() =>
+            await call(() =>
               revoke === false
                 ? stub(id).discard({ id, issuedAt, ...settings })
                 : stub(id).end({ id, issuedAt, ...settings }),
@@ -341,7 +345,7 @@ export declare namespace durableObject {
 }
 
 /**
- * Returns the result of `fn`, a read or an end of an object's session, and calls `fn` once more
+ * Returns the result of `fn`, a read or an end without a revocation of an object's session, and calls `fn` once more
  * after {@link resetDelay} if the object reset during the first call. The object's storage records
  * the send of a refresh that the reset ended, so each read after the reset sends a refused token
  * again. A stub that threw can stay broken, so `fn` takes a new stub at each call. An overloaded

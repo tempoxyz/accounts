@@ -1508,6 +1508,65 @@ describe('fetch', () => {
     `)
   })
 
+  test('GET /session keeps the cookie of an ended session while a sign-in that replaces it is in progress', async () => {
+    const accounts = instance()
+    const { id } = await accounts.backend.save({ session: session() })
+    const login = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login`),
+    )
+    await accounts.backend.end({ id, revoke: false })
+    const sid = `__Host-tempo-id.sid=${id}`
+    const read = async (cookie: string) => {
+      const response = await accounts.handler.fetch(
+        new Request(`${origin}/accounts/auth/session`, {
+          headers: { cookie },
+        }),
+      )
+      return {
+        body: await response.json(),
+        cookies: response.headers.getSetCookie(),
+      }
+    }
+
+    // The callback of another tab can set the new session's cookie before the read's response
+    // arrives, and a deletion would then delete the new cookie.
+    expect({
+      ended: await read(sid),
+      grant: await read(`${sid}; __Secure-tempo-id-grant=grant`),
+      redirect: await read(`${sid}; ${cookies(login)}`),
+      siwe: await read(`${sid}; __Host-tempo-id.siwe=pending`),
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": {
+          "body": {
+            "session": null,
+          },
+          "cookies": [
+            "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+          ],
+        },
+        "grant": {
+          "body": {
+            "session": null,
+          },
+          "cookies": [],
+        },
+        "redirect": {
+          "body": {
+            "session": null,
+          },
+          "cookies": [],
+        },
+        "siwe": {
+          "body": {
+            "session": null,
+          },
+          "cookies": [],
+        },
+      }
+    `)
+  })
+
   test("GET /session and POST /logout keep the entries of an instance that shares the store, for a cookie that holds the instance's session name", async () => {
     const store = Store.memory()
     const options = {
@@ -4074,6 +4133,98 @@ describe('authenticate', () => {
         "org_0123456789abcdefghijklmn",
         "none",
       ]
+    `)
+  })
+
+  test('signs in again on a page with accessKey for a session without an access key, such as of a silent sign-in', async () => {
+    const accounts = instance()
+    const accessKey = { expiry: '1d' } as const
+    const { id } = await accounts.backend.save({ session: session() })
+    const sid = `__Host-tempo-id.sid=${id}`
+    const authenticate = async (
+      headers: Record<string, string>,
+      options: Parameters<typeof accounts.handler.authenticate>[1],
+    ) => {
+      const result = await accounts.handler.authenticate(
+        new Request(headers.cookie ? `${page}&error=access_denied` : page, {
+          headers: { cookie: sid, ...headers },
+        }),
+        options,
+      )
+      if (result.type !== 'response') return result.type
+      const location = result.response.headers.get('location')
+      if (!location) return `${result.response.status}`
+      const requested = new URL(location).searchParams.has('key_authorization')
+      return `${result.response.status} ${requested ? 'with' : 'without'} an access key`
+    }
+
+    expect({
+      bearer: await authenticate(
+        { authorization: 'Bearer token' },
+        { accessKey },
+      ),
+      fetch: await authenticate({}, { accessKey }),
+      page: await authenticate(navigate, { accessKey }),
+      pageOfRefusal: await authenticate(
+        { ...navigate, cookie: `${sid}; __Host-tempo-id.failed=1` },
+        { accessKey },
+      ),
+      pageWithoutAccessKey: await authenticate(navigate, {}),
+      silentPage: await authenticate(navigate, { accessKey, mode: 'silent' }),
+    }).toMatchInlineSnapshot(`
+      {
+        "bearer": "signedOut",
+        "fetch": "401",
+        "page": "302 with an access key",
+        "pageOfRefusal": "401",
+        "pageWithoutAccessKey": "session",
+        "silentPage": "session",
+      }
+    `)
+    // The session stays until the callback of the new sign-in replaces it.
+    expect((await accounts.backend.get({ id }))?.method).toMatchInlineSnapshot(
+      `"tempo-id"`,
+    )
+  })
+
+  test('keeps a session without an access key on a page whose accessKey function returns none, and signs in again for the organization of the session', async () => {
+    const accounts = instance()
+    const plain = await accounts.backend.save({ session: session() })
+    const scoped = await accounts.backend.save({
+      session: Session.from({
+        ...session(),
+        user: {
+          email: 'user@example.com',
+          id: 'user_1',
+          organization: { id: 'org_aaaaaaaaaaaaaaaaaaaaaaaa', role: 'admin' },
+        },
+      }),
+    })
+    const authenticate = async (
+      id: string,
+      options: Parameters<typeof accounts.handler.authenticate>[1],
+    ) => {
+      const result = await accounts.handler.authenticate(
+        new Request(page, {
+          headers: { ...navigate, cookie: `__Host-tempo-id.sid=${id}` },
+        }),
+        options,
+      )
+      if (result.type !== 'response') return result.type
+      const location = new URL(result.response.headers.get('location') ?? '')
+      return `${result.response.status} for ${location.searchParams.get('organization')}`
+    }
+
+    expect({
+      none: await authenticate(plain.id, { accessKey: () => undefined }),
+      organization: await authenticate(scoped.id, {
+        accessKey: () => ({ expiry: '1d' }),
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "none": "session",
+        "organization": "302 for org_aaaaaaaaaaaaaaaaaaaaaaaa",
+      }
     `)
   })
 

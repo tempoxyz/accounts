@@ -1176,7 +1176,7 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
-  test('behavior: ends the session after its object resets during the end, such as at a deployment', async () => {
+  test('behavior: ends the session without a revocation after its object resets during the end, and revokes a refresh token once, such as at a deployment', async () => {
     const received = new Map(
       ['refresh', 'sign-out'].map((token) => [
         token,
@@ -1198,7 +1198,8 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
         const entry = `${url.pathname} ${token}`
         sent.push(entry)
         received.get(token)?.resolve()
-        // The first request of each session stays unanswered, so the reset ends it.
+        // The first request of each session stays unanswered, so the reset ends it. A sign-out
+        // sends its revocation once, since a second one counts as a reuse.
         if (sent.filter((other) => other === entry).length === 1) return
         response.setHeader('content-type', 'application/json')
         response.end('{}')
@@ -1255,13 +1256,12 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
             "stored": false,
           },
           "signOut": {
-            "result": 204,
-            "stored": false,
+            "result": 503,
+            "stored": true,
           },
         },
         "sent": [
           "/oauth2/token refresh",
-          "/oauth2/revoke sign-out",
           "/oauth2/revoke sign-out",
         ],
       }

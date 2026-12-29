@@ -483,7 +483,11 @@ export function redirect(options: redirect.Options = {}) {
          *     an access key that breaks a
          *     [rule](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#rules). Its
          *     `message` is the `error_description`, or without one, a message that states the fault
-         *     and the fix. Its `uri` is the `error_uri`.
+         *     and the fix. Its `uri` is the `error_uri`. A refused `resource` has the `reason`
+         *     [`invalid_target`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_target),
+         *     and another refused field, such as a `challenge` above 1,024 characters,
+         *     [`invalid_field`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_field),
+         *     both with the `field`.
          *   - With `open`, with `server_error`, status 0, and `signedIn`, when the code exchange
          *     receives no response and body within 25 seconds, such as offline. Start the sign-in again.
          *   - With `open`, with `invalid_grant`, when the code was already redeemed, expired, or
@@ -1306,8 +1310,9 @@ export function redirect(options: redirect.Options = {}) {
                   .reload({ hooks: true })
                   .catch(() => undefined)
               }
-              const completion = (async () => {
-                const change = context.session.change({ onSaved: settle })
+              const complete = async (
+                change: ReturnType<typeof context.session.change>,
+              ) => {
                 const config = configOf(context)
                 // A page holds one result for each app and chain, a failure too, which applies once.
                 // Only a silent redirect reads the sign-out mark, beside the code exchange. A sign-out
@@ -1331,17 +1336,20 @@ export function redirect(options: redirect.Options = {}) {
                     return 'guest' as const
                   // A silent sign-in that found no Tempo ID session restores no session, and no error.
                   if (SignIn.silentRefusal(error)) return undefined
-                  return change.fail(error)
+                  return { error }
                 })
                 if (result === 'guest') {
                   await SignIn.guest(context, { change })
-                  return
+                  return undefined
                 }
                 // `undefined` means the page is not a callback. The page holds one result for each app and
                 // chain, which applies once, so an instance created after a sign-out restores no session.
-                if (!result) return
+                if (!result || 'error' in result) return result
                 const applying = applied.get(result)
-                if (applying) return await adopt(applying, result.receivedAt)
+                if (applying) {
+                  await adopt(applying, result.receivedAt)
+                  return undefined
+                }
                 applied.set(result, saved)
                 // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
                 // redirect that started before it restores no session, as a silent sign-in after it
@@ -1356,9 +1364,23 @@ export function redirect(options: redirect.Options = {}) {
                     (await context.session.signedOut().catch(() => false)))
                 if (signedOut) {
                   context.session.discard(SignIn.toSession(result))
-                  return
+                  return undefined
                 }
                 await change.commit(SignIn.toSession(result))
+                return undefined
+              }
+              const completion = (async () => {
+                const change = context.session.change({ onSaved: settle })
+                // An access token read without a session waits for the exchange as for any other
+                // authorization. The authorization starts in this turn, as the instance's preflight
+                // ends. No other tab signs in with this callback, so it takes no lock.
+                const refusal = await context.session.authorize(
+                  () => complete(change),
+                  { lock: false },
+                )
+                // The refusal follows the authorization, so a sign-out hook that reads the access
+                // token never waits for the refusal that awaits the hook.
+                if (refusal) await change.fail(refusal.error)
               })().finally(() => {
                 settle()
                 completing.set(context.config, Promise.resolve())
@@ -1741,7 +1763,8 @@ export declare namespace redirect {
       /**
        * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
        * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
-       * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+       * `openid` scope. A user who is not a member returns with `access_denied` and the reason
+       * `organization_membership_required`.
        *
        * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
        * `organization_membership_required`.

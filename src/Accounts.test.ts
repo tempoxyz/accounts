@@ -4974,6 +4974,96 @@ describe('pay', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('throws AccessKeyRequiredError, not SignedOutError, for a transaction, a signature, and a payment of a signed-in user without a Tempo Account', async () => {
+    const requests: string[] = []
+    // A Tempo ID whose user signed in, and holds no Tempo Account yet.
+    const server = Http.createServer((request, response) => {
+      requests.push(
+        `${request.method} ${new URL(request.url!, 'http://localhost').pathname}`,
+      )
+      response.setHeader('content-type', 'application/json')
+      response.end(JSON.stringify({ id: 'user_1', tempo: [] }))
+    })
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', resolve)
+    })
+    onTestFinished(() => {
+      server.close()
+    })
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    // A new user's sign-in with `accessKey: false` stores neither an account nor an access key.
+    await store.setItem(`tempo-id:session:["${url}","client_1",1337]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = DefaultAccounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      plugins: [viem()],
+      store,
+      url,
+    })
+    await accounts.session.get()
+    const transfer = {
+      amount: 1n,
+      to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+      token: '0x20c0000000000000000000000000000000000000',
+    } as const
+    const attempt = () =>
+      Promise.all(
+        [
+          () => accounts.token.transferSync(transfer),
+          () => accounts.sendTransactionSync({ calls: [{ to: transfer.to }] }),
+          () => accounts.signMessage({ message: 'hello' }),
+          () => accounts.pay({ ...transfer, amount: '1' }),
+        ].map(async (fn) => {
+          try {
+            await fn()
+            return undefined
+          } catch (error) {
+            return (error as Error).name
+          }
+        }),
+      )
+
+    const signedIn = await attempt()
+    const { status } = accounts.session.status.get()
+    const sent = requests.splice(0)
+    await accounts.signOut()
+    const signedOut = await attempt()
+
+    expect(status).toMatchInlineSnapshot(`"signedIn"`)
+    expect(signedIn).toMatchInlineSnapshot(`
+      [
+        "Accounts.AccessKeyRequiredError",
+        "Accounts.AccessKeyRequiredError",
+        "Accounts.AccessKeyRequiredError",
+        "Accounts.AccessKeyRequiredError",
+      ]
+    `)
+    expect(sent).toMatchInlineSnapshot(`
+      [
+        "GET /v1/account",
+      ]
+    `)
+    expect(signedOut).toMatchInlineSnapshot(`
+      [
+        "Accounts.SignedOutError",
+        "Accounts.SignedOutError",
+        "Accounts.SignedOutError",
+        "Accounts.SignedOutError",
+      ]
+    `)
+  })
+
   test("throws AccessKeyRequiredError outside a page for the instance's session whose access key holds no private key, as after a revocation, and sends no request", async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',
@@ -5948,6 +6038,103 @@ describe('session.fetch', () => {
           401,
           401,
           401,
+        ],
+      }
+    `)
+  })
+
+  test('refreshes once per API and instance, when two instances on one store call two APIs in turn that refuse every access token', async () => {
+    const store = Store.memory()
+    let refreshes = 0
+    let accepts = false
+    /** Returns the access token of version `version` of one Tempo ID session. */
+    const jwt = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { sid: 'session_1', version },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname === '/oauth2/token') {
+            refreshes++
+            return Promise.resolve(
+              Response.json({
+                access_token: jwt(refreshes),
+                expires_in: 300,
+                refresh_token: `refresh-token-${refreshes}`,
+                token_type: 'Bearer',
+              }),
+            )
+          }
+          if (accepts) return Promise.resolve(Response.json({}))
+          // The API refuses each token of the app, such as an API that names another audience.
+          return Promise.resolve(
+            Response.json(
+              { error: 'invalid_token' },
+              {
+                headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+                status: 401,
+              },
+            ),
+          )
+        }) as typeof globalThis.fetch,
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: jwt(0),
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // The instances share the session through the store, as two tabs of an app do.
+    const instances = [create(), create()]
+    for (const accounts of instances) await accounts.session.get()
+    /** Calls each API at each instance in turn, and returns the refresh requests since the start. */
+    const round = async () => {
+      for (const accounts of instances)
+        for (const path of ['/notes', '/files'])
+          await accounts.session.fetch({
+            url: `https://api.example.com${path}`,
+          })
+      return refreshes
+    }
+
+    const refused = [await round(), await round(), await round()]
+    accepts = true
+    const accepted = await round()
+    accepts = false
+    const later = [await round(), await round()]
+
+    // Each API refreshes once at each instance, and once more after it accepted an access token.
+    expect({ accepted, later, refused }).toMatchInlineSnapshot(`
+      {
+        "accepted": 4,
+        "later": [
+          8,
+          8,
+        ],
+        "refused": [
+          4,
+          4,
+          4,
         ],
       }
     `)
@@ -12785,6 +12972,165 @@ describe('session.get', () => {
       }
     `)
   })
+
+  test.each(['session.get', 'signOut'] as const)(
+    '%s uses the saved session snapshot when an account appears during restore',
+    async (action) => {
+      const requests: string[] = []
+      const server = Http.createServer((request, response) => {
+        let body = ''
+        request.setEncoding('utf8')
+        request.on('data', (chunk: string) => {
+          body += chunk
+        })
+        request.on('end', () => {
+          const token = new URLSearchParams(body).get('token')
+          requests.push(`${request.method} ${request.url} ${token}`)
+          response.end()
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      const { port } = server.address() as AddressInfo
+      const url = `http://127.0.0.1:${port}`
+
+      // This store shares records by reference. Add an account after the first read of the field.
+      const entries = new Map<string, unknown>()
+      const store = Store.from({
+        getItem: (key) => Promise.resolve(entries.get(key)),
+        removeItem(key) {
+          entries.delete(key)
+          return Promise.resolve()
+        },
+        setItem(key, value) {
+          entries.set(key, value)
+          return Promise.resolve()
+        },
+      })
+      let reads = 0
+      const session = {
+        ...Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+        get account() {
+          reads++
+          queueMicrotask(() => {
+            Object.defineProperty(session, 'account', {
+              get() {
+                reads++
+                return { address: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326' }
+              },
+            })
+          })
+          return undefined
+        },
+      }
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify([url, 'https://app.example.com', 1337])}`,
+        {
+          state: { session },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        store,
+        url,
+      })
+
+      try {
+        if (action === 'session.get') {
+          const restored = await accounts.session.get()
+          expect(restored?.refreshToken).toMatchInlineSnapshot(
+            `"refresh-token"`,
+          )
+        } else {
+          await accounts.signOut()
+          expect(requests).toMatchInlineSnapshot(`
+            [
+              "POST /oauth2/revoke refresh-token",
+            ]
+          `)
+        }
+        expect(reads).toMatchInlineSnapshot(`1`)
+      } finally {
+        server.closeAllConnections()
+        server.close()
+      }
+    },
+  )
+
+  test("rejects while the module of the saved session's account does not load, such as during a dropped connection, and returns the session at the next call", async () => {
+    // The program runs the package split into chunks, as an app's bundler splits it. The
+    // chunk that rebuilds the account is missing during the first call, and back for the second.
+    const directory = Fs.realpathSync(
+      Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      outdir: directory,
+      platform: 'node',
+      splitting: true,
+      stdin: {
+        contents: [
+          "import * as Fs from 'node:fs'",
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "const address = '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326'",
+          'const store = Store.memory()',
+          'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\', {',
+          '  state: { session: {',
+          "    ...Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, user: { email: 'user@example.com', id: 'user_1' } }),",
+          "    account: { address, keys: [{ address, type: 'webAuthn' }], owner: 'webAuthn', realm: { id: 'default', name: 'Tempo' } },",
+          '  } },',
+          '  version: 0,',
+          '})',
+          "const accounts = Accounts.create({ chain: 1337, clientId: 'https://app.example.com', store, url: 'http://127.0.0.1:9' })",
+          'const read = () => accounts.session.get().then(',
+          "  (session) => session?.account?.address ?? 'no session',",
+          '  (error) => error.code,',
+          ')',
+          'const [, , chunk] = process.argv',
+          'const moved = `${chunk}.moved`',
+          'Fs.renameSync(chunk, moved)',
+          'const first = await read()',
+          'const { status } = accounts.session.status.get()',
+          'Fs.renameSync(moved, chunk)',
+          'const second = await read()',
+          'console.log(JSON.stringify({ first, second, status }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: true,
+    })
+    const chunk = Fs.readdirSync(directory).find((file) =>
+      file.startsWith('TempoAccount-'),
+    )!
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      [Path.join(directory, 'stdin.js'), Path.join(directory, chunk)],
+      { encoding: 'utf8' },
+    )
+    Fs.rmSync(directory, { force: true, recursive: true })
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "first": "ERR_MODULE_NOT_FOUND",
+        "second": "0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326",
+        "status": "pending",
+      }
+    `)
+  }, 20_000)
 
   test('returns no session, and sets the status `signedOut`, for a stored entry without valid JSON, which the next save replaces', async () => {
     const name =

@@ -121,6 +121,8 @@ export const accounts = Accounts.create({
 
 Each signed-in user can spend the fee payer's balance, so <SourceLink name="relay.authorize" path="src/plugins/relay.ts">`authorize`</SourceLink> refuses a request above its user's limit. The sender then pays its own fee.
 
+A payment of the access key's whole limit leaves nothing for that fee, and on a page, a payment within 0.1 of the limit leaves too little. If the route refuses it, <SourceLink name="pay" path="src/Accounts.ts">`accounts.pay`</SourceLink> sends nothing with the access key, and opens the payment page.
+
 Here a count in a <SourceLink name="Store" path="src/Store.ts">`Store`</SourceLink> allows 10 requests a minute for each user. It takes two store calls, so concurrent requests can pass the limit. For an exact limit, count in one atomic database step.
 
 :::note

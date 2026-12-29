@@ -441,6 +441,76 @@ describe('device', () => {
     }
   })
 
+  test('signIn, authorize, and fundGuest throw RequestError with status 0 after 25 seconds, when the response or the body of the code request stalls', async () => {
+    // One server accepts each connection and never answers. The other one stalls within the body.
+    const instances = await Promise.all(
+      (['response', 'body'] as const).map(async (stall) => {
+        const server = Http.createServer((request, response) => {
+          request.resume()
+          if (stall === 'response') return
+          response.setHeader('content-type', 'application/json')
+          response.write('{')
+        })
+        await new Promise<void>((resolve) =>
+          server.listen(0, '127.0.0.1', resolve),
+        )
+        onTestFinished(() => {
+          server.closeAllConnections()
+          server.close()
+        })
+        const { port } = server.address() as Net.AddressInfo
+        return Accounts.create({
+          accessKey: {
+            expiry: '7d',
+            limits: [{ limit: '100', token: 'ousd' }],
+          },
+          chain: 42431,
+          clientId: 'cli:acme-example',
+          plugins: [device({ onCode: () => {} })],
+          store: Store.memory(),
+          url: `http://127.0.0.1:${port}`,
+        })
+      }),
+    )
+    const settled: string[] = []
+    /** Records the status of the refusal of `call`, once it settles. */
+    const record = (name: string, call: Promise<unknown>) => {
+      // `expect.poll` waits for `settled`, so a call that never settles fails the snapshot, not
+      // the test's timeout.
+      void call.catch((error: Accounts.RequestError) => {
+        settled.push(`${name}: ${error.code} ${error.status}`)
+      })
+    }
+
+    for (const { device } of instances) {
+      record('signIn', device.signIn())
+      record('authorize', device.authorize({ accessKey: undefined }))
+      record(
+        'fundGuest',
+        device.fundGuest({
+          chainId: 42431,
+          funding: { amount: '5', token: 'ousd' },
+          guest: 'guest',
+        }),
+      )
+    }
+    await expect
+      .poll(() => settled.length, { interval: 100, timeout: 30_000 })
+      .toBe(6)
+      .catch(() => undefined)
+
+    expect(settled.toSorted()).toMatchInlineSnapshot(`
+      [
+        "authorize: server_error 0",
+        "authorize: server_error 0",
+        "fundGuest: server_error 0",
+        "fundGuest: server_error 0",
+        "signIn: server_error 0",
+        "signIn: server_error 0",
+      ]
+    `)
+  }, 40_000)
+
   test('signIn throws RequestError with status 0, and keeps the user signed out in the file, when the code request receives no response', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
     const file = Path.join(directory, 'session.json')
@@ -885,6 +955,79 @@ describe('device', () => {
       await new Promise((resolve) => server.close(resolve))
     }
   }, 10_000)
+
+  test('signIn polls again after a poll whose response or body stalls for 25 seconds, such as on a connection that a change of the network ended', async () => {
+    // The server stalls the first poll, before its response or within its body, and answers the
+    // next one. The code outlives the stall.
+    const signIn = async (stall: 'body' | 'response') => {
+      let polls = 0
+      const server = Http.createServer((request, response) => {
+        request.resume()
+        response.setHeader('content-type', 'application/json')
+        if (request.url === '/device/code') {
+          response.end(
+            JSON.stringify({
+              device_code: 'code',
+              expires_in: 35,
+              interval: 0.2,
+              user_code: 'BCDF-GHJK',
+              verification_uri: 'https://id.tempo.xyz/device',
+              verification_uri_complete:
+                'https://id.tempo.xyz/device?user_code=BCDF-GHJK',
+            }),
+          )
+          return
+        }
+        response.statusCode = 400
+        polls++
+        if (polls > 1) response.end(JSON.stringify({ error: 'access_denied' }))
+        else if (stall === 'body') response.write('{')
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      onTestFinished(() => {
+        server.closeAllConnections()
+        server.close()
+      })
+      const { port } = server.address() as Net.AddressInfo
+      const accounts = Accounts.create({
+        accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [device({ onCode: () => {} })],
+        store: Store.memory(),
+        url: `http://127.0.0.1:${port}`,
+      })
+      const settled = { code: 'pending' }
+      // `expect.poll` waits for `settled`, so a sign-in that never settles fails the snapshot, not
+      // the test's timeout.
+      void accounts.device.signIn().catch((error: Accounts.RequestError) => {
+        settled.code = error.code
+      })
+
+      // The code expires after 35 seconds, so a sign-in that stays pending then never settles.
+      await expect
+        .poll(() => settled.code, { interval: 100, timeout: 38_000 })
+        .not.toBe('pending')
+        .catch(() => undefined)
+      return { code: settled.code, polls }
+    }
+
+    expect(await Promise.all([signIn('response'), signIn('body')]))
+      .toMatchInlineSnapshot(`
+      [
+        {
+          "code": "access_denied",
+          "polls": 2,
+        },
+        {
+          "code": "access_denied",
+          "polls": 2,
+        },
+      ]
+    `)
+  }, 50_000)
 
   test('signIn lets a poll in flight finish past the expiry of the code, after an abort of signal', async () => {
     // The server answers the code request with a code that expires in 2 seconds, and holds each poll
