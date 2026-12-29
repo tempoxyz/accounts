@@ -300,7 +300,7 @@ export async function register<
   auth: Config,
   options: register.Options<accessKey> = {},
 ): Promise<register.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>> {
-  const { createFn, getFn } = options
+  const { createFn, getFn, superseded } = options
   // Only the access key's registration selects the new passkey's account, which signs the challenge.
   if (options.challenge !== undefined && !options.accessKey)
     throw new RequestError({
@@ -334,6 +334,7 @@ export async function register<
   // A sign-in's registration options save the options request while their challenge lasts. Their
   // proof signs no access key, so a registration with `accessKey` requests its own, unless the
   // sign-in's options already sign that access key, as a new user's passkey account's do.
+  if (superseded?.()) throw new SupersededError()
   const prepared =
     options.registration &&
     RegistrationOptions.usable(options.registration) &&
@@ -346,15 +347,17 @@ export async function register<
             sessionId: options.sessionId,
           },
         )
+  if (superseded?.()) throw new SupersededError()
   const deserialized = Registration.deserializeOptions(prepared.options)
   const passkey = await Registration.create(
     // ox reads `createFn` beside creation options at runtime, which its types admit only beside flat options.
     createFn ? ({ ...deserialized, createFn } as never) : deserialized,
-  ).catch((error: unknown) =>
-    excluded(error, {
+  ).catch((error: unknown) => {
+    if (superseded?.()) throw new SupersededError()
+    return excluded(error, {
       excludes: (deserialized.publicKey?.excludeCredentials?.length ?? 0) > 0,
-    }),
-  )
+    })
+  })
   const credential = Credential.serialize(passkey)
 
   const created = {
@@ -371,8 +374,10 @@ export async function register<
   // that binds the account, which the new passkey's public key derives, so the page derives that
   // proof challenge. A server without either returns the proof step. A failure before the proof
   // leaves the passkey unstored, so the authenticator drops it.
-  const assertion = await (async () => {
+  const { assertion, headers } = await (async () => {
     try {
+      // A change during the creation prompt leaves the passkey unstored.
+      if (superseded?.()) throw new SupersededError()
       const proof = await (async () => {
         if (prepared.proof)
           return Authentication.deserializeOptions({
@@ -406,12 +411,20 @@ export async function register<
         )
         return Authentication.deserializeOptions(next.options)
       })()
-      return Authentication.serializeResponse(
-        await Authentication.sign(
-          // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.
-          getFn ? ({ ...proof, getFn } as never) : proof,
-        ).catch(Headless.closed),
-      )
+      if (superseded?.()) throw new SupersededError()
+      const signed = await Authentication.sign(
+        // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.
+        getFn ? ({ ...proof, getFn } as never) : proof,
+      ).catch((error: unknown) => {
+        if (superseded?.()) throw new SupersededError()
+        return Headless.closed(error)
+      })
+      // The authorization's code redeems in the verify request.
+      const headers = headless ? await Headless.redemption(auth) : undefined
+      // Tempo ID stores the passkey at the verify request, so a change during the prompt or the
+      // proof of the redemption leaves none stored.
+      if (superseded?.()) throw new SupersededError()
+      return { assertion: Authentication.serializeResponse(signed), headers }
     } catch (error) {
       forget(created)
       throw error
@@ -432,8 +445,7 @@ export async function register<
     }),
     '/v1/account/passkey/verify',
     {
-      // The authorization's code redeems in the same request.
-      ...(headless ? { headers: await Headless.redemption(auth) } : {}),
+      ...(headers ? { headers } : {}),
       json: {
         assertion,
         ...(chain !== undefined ? { chain } : {}),
@@ -522,6 +534,7 @@ export async function register<
             account: registered.address,
             challenge: options.challenge,
             getFn,
+            superseded,
             userId: authorization.user.id,
           },
         )
@@ -570,6 +583,7 @@ async function challenge(auth: Config, options: challenge.Options) {
         account: options.account,
         challenge: options.challenge,
       }),
+      superseded: options.superseded,
     })
     const body = await Api.json<Api.Headless>(response)
     // Refused tokens hold no session either, so their refresh token goes too.
@@ -593,6 +607,7 @@ async function challenge(auth: Config, options: challenge.Options) {
             "Account mismatch: Tempo ID signed the challenge as another account or user than the new passkey's. The passkey is registered, so sign in with it and the challenge.",
           status: 200,
         })
+      if (options.superseded?.()) throw new SupersededError()
       return signed
     } finally {
       // The registration's tokens hold the session, so this grant's refresh token goes.
@@ -625,6 +640,8 @@ declare namespace challenge {
     challenge: string
     /** Runs the passkey's ceremony. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
+    /** Returns whether a later change superseded the registration, as `register.Options` describes it. */
+    superseded?: Headless.complete.Options['superseded']
     /** The user that the registration signed in. */
     userId: string
   }
@@ -651,6 +668,14 @@ export declare namespace register {
      * session. Requested options only.
      */
     sessionId?: string | undefined
+    /**
+     * Returns whether a later change, such as a sign-out, superseded the registration. If it returns
+     * `true` before the request that stores the passkey, the call throws
+     * `Accounts.SupersededError`, and Tempo ID stores none. After that request, the call shows no
+     * prompt for `challenge`, and returns the authorization with `challengeError`, so the caller can
+     * revoke its tokens. Absent, nothing supersedes the registration.
+     */
+    superseded?: Headless.complete.Options['superseded']
   } & (Options.WithAccessKey<accessKey> | Options.WithoutAccessKey)
 
   namespace Options {
