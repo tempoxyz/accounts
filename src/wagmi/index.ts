@@ -51,6 +51,7 @@ import * as DefaultStore from '../internal/DefaultStore.js'
 import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as ClientId from '../internal/ClientId.js'
+import * as Clock from '../internal/Clock.js'
 import * as DefaultDialog from '../internal/DefaultDialog.js'
 import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
@@ -1003,7 +1004,12 @@ type Refusal = {
 function emitConnection(
   emitter: Parameters<CreateConnectorFn>[0]['emitter'],
   options:
-    | { handlers: readonly object[]; removed: () => void; type: 'disconnect' }
+    | {
+        /** The callback pairs of wagmi's configs. */
+        handlers: readonly machines.disconnect.Handlers[]
+        removed: () => void
+        type: 'disconnect'
+      }
     | {
         data: { accounts: readonly Address.Address[]; chainId: number }
         /**
@@ -1041,6 +1047,10 @@ function emitConnection(
   for (const listener of listeners) {
     if (listener.once)
       source.removeListener(options.type, listener.fn, undefined, true)
+    const pair =
+      options.type === 'disconnect'
+        ? options.handlers.find((entry) => entry.disconnect === listener.fn)
+        : undefined
     try {
       if (options.type === 'connect' && listener.fn === options.setup) {
         const { owned } = options
@@ -1050,7 +1060,15 @@ function emitConnection(
           setup: options.setup,
         })
         if (added) handler = added
-      } else listener.fn.call(listener.context, event)
+      } else if (pair)
+        // wagmi adds its `connect` handler again only if the emitter has none, so an app's listener
+        // would leave the next session of the instance without a connection.
+        count(emitter, {
+          events: ['connect'],
+          fn: () => listener.fn.call(listener.context, event),
+          own: (fn) => fn === pair.connect,
+        })
+      else listener.fn.call(listener.context, event)
     } catch (error) {
       if (options.type === 'connect') throw error
       errors.push(error)
@@ -1058,7 +1076,7 @@ function emitConnection(
       // A prior observer can detach wagmi's handler without cancelling this delivery.
       if (
         options.type === 'disconnect' &&
-        options.handlers.includes(listener.fn) &&
+        pair &&
         !source.listeners('disconnect').includes(listener.fn)
       )
         options.removed()
@@ -1066,6 +1084,31 @@ function emitConnection(
   }
   if (errors.length) throw errors[0]
   return handler
+}
+
+/**
+ * Runs `fn`, a handler of wagmi, while the emitter counts only the listeners of `events` that `own`
+ * accepts. wagmi's handlers read the count to decide whether to add their own listeners.
+ */
+function count(
+  emitter: Parameters<CreateConnectorFn>[0]['emitter'],
+  options: {
+    events: readonly ('change' | 'connect' | 'disconnect')[]
+    fn: () => void
+    own: (listener: object) => boolean
+  },
+) {
+  const { events, fn, own } = options
+  emitter.listenerCount = (event) =>
+    events.some((entry) => entry === event)
+      ? emitter._emitter.listeners(event).filter(own).length
+      : emitter._emitter.listenerCount(event)
+  try {
+    fn()
+  } finally {
+    // The emitter reads the method of its class again.
+    Reflect.deleteProperty(emitter, 'listenerCount')
+  }
 }
 
 /**
@@ -1088,18 +1131,11 @@ function follow(
   const before = new Set<object>(
     events.flatMap((event) => emitter._emitter.listeners(event)),
   )
-  emitter.listenerCount = (event) =>
-    event === 'change' || event === 'disconnect'
-      ? emitter._emitter
-          .listeners(event)
-          .filter((fn) => owned.get(fn) === setup).length
-      : emitter._emitter.listenerCount(event)
-  try {
-    connect()
-  } finally {
-    // The emitter reads the method of its class again.
-    Reflect.deleteProperty(emitter, 'listenerCount')
-  }
+  count(emitter, {
+    events,
+    fn: connect,
+    own: (fn) => owned.get(fn) === setup,
+  })
 
   for (const event of events)
     for (const fn of emitter._emitter.listeners(event))
@@ -1442,8 +1478,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           // A renewal that ends before a read empties the held expired session leaves the expiry's
           // end of wagmi's connection as it is, so that read ends nothing again.
           if (snapshot && InternalSession.machines.expired(snapshot)) return
-          // The expiry ended wagmi's connection already, so a failed renewal ends nothing again.
-          if (machines.expired(disconnects.getSnapshot()))
+          // The expiry ended wagmi's connection already, also if a read emptied the expired session
+          // since, so a failed renewal ends nothing again.
+          if (machines.resumes(disconnects.getSnapshot()))
             return disconnects.send({ type: 'session.clear' })
           endSession()
         }
@@ -2006,9 +2043,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     /** Emits the end of wagmi's connection to wagmi. */
     function endConnection() {
       emitConnection(config.emitter, {
-        handlers: disconnects
-          .getSnapshot()
-          .context.handlers.map((entry) => entry.disconnect),
+        handlers: disconnects.getSnapshot().context.handlers,
         removed: () => disconnects.send({ type: 'connection.removed' }),
         type: 'disconnect',
       })
@@ -2115,6 +2150,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // later change.
       getInstance()
       const current = options.current || context!.session.unread()
+      const since = Clock.now()
       const session = await restored(options)
       if (typeof document !== 'undefined') return session
       if (current) return session
@@ -2122,8 +2158,11 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       if (store?.local && store.connect) return session
       // A held session can be stale: another context can end it, or save one that replaces it.
       // A failed read keeps the held session, or leaves none. No commit follows the adoption, so the
-      // reload runs the plugins' hooks.
-      return await context!.session.reload({ hooks: true }).catch(() => session)
+      // reload runs the plugins' hooks. After an expiry, `restored` took in a read of the store,
+      // so the reload reads nothing more.
+      return await context!.session
+        .reload({ hooks: true, since })
+        .catch(() => session)
     }
 
     /**

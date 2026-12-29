@@ -2021,6 +2021,219 @@ describe('backend', () => {
     },
   )
 
+  test('signs a new DPoP proof for each redirect to the same origin, with the nonce that the redirect names', async () => {
+    const dpop = await Dpop.create()
+    const accessToken = boundToken(dpop)
+    const jkt = Dpop.thumbprint(dpop)
+    const jtis = new Set<string>()
+    const requests: string[] = []
+    // The API moved `/notes` to `/v2/notes`, which answers a `POST` with a redirect to the new note.
+    // It accepts each proof once, for its method and URL, with the last nonce that it named.
+    const redirects: Record<string, { location: string; status: number }> = {
+      'POST /notes': { location: '/v2/notes', status: 308 },
+      'POST /v2/notes': { location: '/v2/notes/1', status: 303 },
+    }
+    let nonce = 0
+    const api = await listen((request, response) => {
+      const route = `${request.method} ${request.url}`
+      jwtVerify(String(request.headers.dpop ?? ''), EmbeddedJWK, {
+        typ: 'dpop+jwt',
+      })
+        .then(async ({ payload, protectedHeader }) => {
+          const bound =
+            request.headers.authorization === `DPoP ${accessToken}` &&
+            (await calculateJwkThumbprint(protectedHeader.jwk!)) === jkt &&
+            payload.htm === request.method &&
+            payload.htu === `http://${request.headers.host}${request.url}`
+          const repeated = jtis.has(String(payload.jti))
+          jtis.add(String(payload.jti))
+          const { nonce: proved } = payload as { nonce?: string | undefined }
+          requests.push(
+            `${route} bound=${bound} nonce=${proved} repeated=${repeated}`,
+          )
+          if (!bound || repeated) return response.writeHead(401).end()
+          const current = proved === `nonce-${nonce}`
+          if (nonce === 0 || current) nonce++
+          response.setHeader('dpop-nonce', `nonce-${nonce}`)
+          if (!current)
+            return response
+              .writeHead(401, {
+                'www-authenticate': 'DPoP error="use_dpop_nonce"',
+              })
+              .end()
+          const redirect = redirects[route]
+          if (!redirect) return response.end('note')
+          response.writeHead(redirect.status, { location: redirect.location })
+          response.end()
+        })
+        .catch(() => {
+          requests.push(`${route} invalid proof`)
+          response.writeHead(401).end()
+        })
+    })
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop,
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 3600 }), accessToken },
+    })
+
+    const statuses: (number | undefined)[] = []
+    for (const [method, path] of [
+      ['POST', '/notes'],
+      ['GET', '/v2/notes/1'],
+    ] as const) {
+      const response = await accounts.backend.fetch({
+        id,
+        init: { method, ...(method === 'POST' ? { body: 'note' } : {}) },
+        url: `${api}${path}`,
+      })
+      statuses.push(response?.status)
+    }
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /notes bound=true nonce=undefined repeated=false",
+          "POST /notes bound=true nonce=nonce-1 repeated=false",
+          "POST /v2/notes bound=true nonce=nonce-2 repeated=false",
+          "GET /v2/notes/1 bound=true nonce=nonce-3 repeated=false",
+          "GET /v2/notes/1 bound=true nonce=nonce-4 repeated=false",
+        ],
+        "statuses": [
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
+  test('sends the access token of a session that changes during a redirect to the same origin, and returns the refusal when it ends', async () => {
+    const dpop = await Dpop.create()
+    // Each access token has a `jti` of its own, as Tempo ID issues it.
+    const [first, second] = ['1', '2'].map((jti) => boundToken(dpop, { jti }))
+    const requests: string[] = []
+    // The instance holds no DPoP key, as beside a Durable Object, so only the sessions sign.
+    const auth = Accounts.from({ clientId: 'https://app.example.com', dpop })
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({
+          sessions: () =>
+            BackendSessions.create(auth, { store: Store.memory() }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const save = (id: string, accessToken: string | undefined) =>
+      accounts.backend.save({
+        id,
+        session: { ...session({ expiry: 3600 }), accessToken: accessToken! },
+      })
+    // The session changes while the API answers `/ends` or `/changes`, whose name is its ID.
+    const api = await listen((request, response) => {
+      const accessToken = request.headers.authorization?.split(' ')[1]
+      const [, payload = ''] = String(request.headers.dpop).split('.')
+      const { htu } = JSON.parse(Base64.toString(payload)) as { htu: string }
+      const { pathname } = new URL(htu)
+      requests.push(
+        `${request.url} htu=${pathname} token=${accessToken === second ? 2 : 1}`,
+      )
+      if (request.url === '/me')
+        return response.writeHead(pathname === '/me' ? 200 : 401).end()
+      const id = request.url!.slice(1)
+      const changed =
+        id === 'ends' ? accounts.backend.end({ id }) : save(id, second)
+      void changed.then(() =>
+        response.writeHead(308, { location: '/me' }).end(),
+      )
+    })
+
+    const statuses: (number | undefined)[] = []
+    for (const id of ['changes', 'ends']) {
+      await save(id, first)
+      const response = await accounts.backend.fetch({ id, url: `${api}/${id}` })
+      statuses.push(response?.status)
+    }
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/changes htu=/changes token=1",
+          "/me htu=/me token=2",
+          "/ends htu=/ends token=1",
+          "/me htu=/ends token=1",
+        ],
+        "statuses": [
+          200,
+          401,
+        ],
+      }
+    `)
+  })
+
+  test('sends no completed POST again when the API refuses the GET after its redirect to the same origin', async () => {
+    const dpop = await Dpop.create()
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop,
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+    const requests: string[] = []
+    // The API completes the `POST`, and then refuses the `GET` of the new note: for a DPoP token
+    // without a nonce, and for a Bearer token that a newer one of the session replaced meanwhile.
+    const api = await listen((request, response) => {
+      const [scheme] = (request.headers.authorization ?? '').split(' ')
+      requests.push(`${request.method} ${request.url} ${scheme}`)
+      if (request.method === 'POST')
+        return response.writeHead(303, { location: '/notes/1' }).end()
+      const refuse = (error: string) =>
+        response
+          .writeHead(401, {
+            'dpop-nonce': 'nonce-1',
+            'www-authenticate': `${scheme} error="${error}"`,
+          })
+          .end()
+      if (scheme === 'DPoP') return refuse('use_dpop_nonce')
+      void save('newer-token').then(() => refuse('invalid_token'))
+    })
+    const save = (accessToken: string) =>
+      accounts.backend.save({
+        id: 'session_1',
+        session: { ...session({ expiry: 3600 }), accessToken },
+      })
+
+    const statuses: (number | undefined)[] = []
+    for (const accessToken of [boundToken(dpop), 'access-token']) {
+      await save(accessToken)
+      const response = await accounts.backend.fetch({
+        id: 'session_1',
+        init: { body: 'note', method: 'POST' },
+        url: `${api}/notes`,
+      })
+      statuses.push(response?.status)
+    }
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /notes DPoP",
+          "GET /notes/1 DPoP",
+          "POST /notes Bearer",
+          "GET /notes/1 Bearer",
+        ],
+        "statuses": [
+          401,
+          401,
+        ],
+      }
+    `)
+  })
+
   test('keeps the nonce of the API, and sends no request again, when a redirect to another origin names a nonce', async () => {
     const dpop = await Dpop.create()
     const requests: string[] = []
@@ -3680,13 +3893,16 @@ describe('session.get', () => {
   })
 })
 
-/** Returns an unsigned access token whose `cnf.jkt` names `dpop`, as a DPoP token of Tempo ID's does. */
-function boundToken(dpop: Dpop.Dpop) {
+/**
+ * Returns an unsigned access token whose `cnf.jkt` names `dpop`, as a DPoP token of Tempo ID's does,
+ * with `claims`.
+ */
+function boundToken(dpop: Dpop.Dpop, claims: Record<string, unknown> = {}) {
   const part = (value: unknown) =>
     Base64.fromString(JSON.stringify(value), { pad: false, url: true })
   return [
     part({ alg: 'ES256', typ: 'at+jwt' }),
-    part({ cnf: { jkt: Dpop.thumbprint(dpop) } }),
+    part({ cnf: { jkt: Dpop.thumbprint(dpop) }, ...claims }),
     'signature',
   ].join('.')
 }

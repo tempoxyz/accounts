@@ -206,7 +206,7 @@ If the user denies the code, or the code expires, <SourceLink name="signIn" path
 
 With a `cli:` client ID and no <SourceLink name="create.store" path="src/Accounts.ts">`store`</SourceLink> option, the instance saves its session to `~/.tempo/id/store.json`. Every CLI of the user shares the file, with one session for each client ID and chain.
 
-Only the user can read the file and its folder, since the file holds a refresh token and the access key's private key.
+Only the user can read the file and its folder, since the file holds a refresh token and the access key's private key. If the CLI cannot write to the folder, such as in a read-only home directory, <SourceLink name="signIn" path="src/plugins/device.ts">`device.signIn`</SourceLink> throws the file system's error before it requests a code.
 
 The example's `login` reads the saved session first. If the session holds an access key, `login` prints its user and starts no device grant.
 

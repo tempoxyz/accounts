@@ -2,9 +2,15 @@
  * Tests the decisions of who sends a payment: the session's access key, or Tempo ID's payment page.
  * @module
  */
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { Address, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
+import * as Accounts from '../../Accounts.js'
+import * as Plugin from '../../Plugin.js'
+import * as Session from '../../Session.js'
+import * as Store from '../../Store.js'
 import * as Token from './Token.js'
 
 const owner = Secp256k1.randomPrivateKey()
@@ -92,6 +98,63 @@ describe('ownerSends', () => {
     const session = { accessKeys: [key({ chainId: 42431, material: true })] }
 
     expect(Token.ownerSends(session, { chainId: 4217 })).toBe(false)
+  })
+})
+
+describe('payer', () => {
+  test('throws AccessKeyRequiredError for a signed-in user without a Tempo Account, and SignedOutError after the sign-out', async () => {
+    // A Tempo ID whose user signed in, and holds no Tempo Account yet.
+    const server = Http.createServer((_, response) => {
+      response.setHeader('content-type', 'application/json')
+      response.end(JSON.stringify({ id: 'user_1', tempo: [] }))
+    })
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', resolve)
+    })
+    onTestFinished(() => {
+      server.close()
+    })
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    await store.setItem(`tempo-id:session:["${url}","client_1",4217]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // The plugin reads the payer with its own context, as the `viem` and `mpp` plugins do.
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            read: () => Token.payer(context, { chainId: 4217 }),
+          }),
+          id: 'payer',
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+    const read = () =>
+      accounts.payer.read().then(
+        (address) => address,
+        (error: Error) => error.name,
+      )
+
+    const signedIn = await read()
+    await accounts.signOut()
+    const signedOut = await read()
+
+    expect(signedIn).toMatchInlineSnapshot(`"Accounts.AccessKeyRequiredError"`)
+    expect(signedOut).toMatchInlineSnapshot(`"Accounts.SignedOutError"`)
   })
 })
 

@@ -133,7 +133,7 @@ export const accounts = Accounts.create({
 
 ### Call the app's API
 
-<SourceLink name="session.fetch" path="src/Accounts.ts">`session.fetch`</SourceLink> sends a request with the session's [access token](/docs/guides/api-authentication/authenticate-requests). If the access token expires within 30 seconds, the tokens refresh beside the request. Without a session, the call throws <SourceLink name="SignedOutError" path="src/Accounts.ts">`Accounts.SignedOutError`</SourceLink>, and sends no request.
+<SourceLink name="session.fetch" path="src/Accounts.ts">`session.fetch`</SourceLink> sends a request with the session's [access token](/docs/guides/api-authentication/authenticate-requests). If the access token expires within 30 seconds, the tokens refresh beside the request. Without a session, the call throws <SourceLink name="SignedOutError" path="src/Accounts.ts">`Accounts.SignedOutError`</SourceLink>, and sends no request. A call beside the restore, such as during the code exchange of a [redirect](/docs/guides/redirect), waits for its session.
 
 :::code-group
 
