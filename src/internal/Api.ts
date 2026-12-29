@@ -27,7 +27,8 @@ import type { Tokens } from './Tokens.js'
 import type { User } from './User.js'
 import * as User_ from './User.js'
 
-const missingBody =
+/** The message of a success response whose body does not arrive, such as on a dropped connection. */
+export const missingBody =
   'The response ended before its body arrived. Check the connection, then retry the request.'
 
 function redirect(response: Response) {
@@ -413,10 +414,10 @@ export async function clientAuthentication(
 }
 
 /**
- * Milliseconds that each `POST /v1/authorize` waits for its response and body, so a stalled
- * authorization settles, and a page that renews its session leaves `pending` or `reauthorizing`.
- * The request issues tokens, so the deadline is as long as {@link exchangeTimeout}, and a slow
- * answer still arrives.
+ * Milliseconds that each `POST /v1/authorize`, and each request of a passkey sign-in or
+ * registration, waits for its response and body. A stalled authorization thus settles, and a page
+ * that renews its session leaves `pending` or `reauthorizing`. The request can issue tokens, so the
+ * deadline is as long as {@link exchangeTimeout}, and a slow answer still arrives.
  */
 export const authorizeTimeout = 25_000
 
