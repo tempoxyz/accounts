@@ -8,7 +8,10 @@ import type { AddressInfo } from 'node:net'
 import * as Consumers from 'node:stream/consumers'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
+import { Address, Secp256k1 } from 'ox'
+import { KeyAuthorization } from 'ox/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
+import * as Dpop from '../internal/Dpop.js'
 
 /**
  * Runs `contents` in the `fetch` of a Worker, with `accounts`, an instance whose `backend`
@@ -33,7 +36,8 @@ async function run(
         "import { backend } from '../plugins/backend.ts'",
         "import { DurableObject, Sessions } from './index.ts'",
         'const dpop = async (jwk) => ({ jwk: { crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y }, privateKey: await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]) })',
-        `export const SESSIONS = DurableObject.sessions(${config})`,
+        // `reset` ends the object's memory and its calls in progress, as a deployment does.
+        `export class SESSIONS extends DurableObject.sessions(${config}) { reset() { this.ctx.abort('reset') } }`,
         'export default {',
         '  async fetch(request, env) {',
         '    const names = []',
@@ -52,6 +56,8 @@ async function run(
         ...contents,
         '  },',
         '}',
+        // `fail` makes each later read of the object's storage reject.
+        "SESSIONS.prototype.fail = function () { this.ctx.storage.get = () => Promise.reject(new Error('storage failed')) }",
       ].join('\n'),
       loader: 'ts',
       resolveDir: import.meta.dirname,
@@ -91,6 +97,29 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
         "calls": 1,
         "signedIn": false,
         "status": 204,
+      }
+    `)
+  })
+
+  test("behavior: `authenticate` answers 503 for a required page, and signed out for a silent one, when the object's storage fails", async () => {
+    const result = await run([
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, user: { email: "user@example.com", id: "user_1" } }',
+      'const { id } = await accounts.backend.save({ session })',
+      'const read = async (options) => {',
+      '  const request = new Request("https://app.example.com/notes", { headers: { cookie: `__Host-tempo-id.sid=${id}`, "sec-fetch-mode": "navigate" } })',
+      '  const result = await accounts.handler.authenticate(request, options)',
+      '  return result.response?.status ?? result.type',
+      '}',
+      'const before = await read({})',
+      "await env.SESSIONS.getByName(JSON.stringify(['app', id])).fail()",
+      "return Response.json({ before, required: await read({}), silent: await read({ mode: 'silent' }) })",
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "before": "session",
+        "required": 503,
+        "silent": "signedOut",
       }
     `)
   })
@@ -347,6 +376,82 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
           "name": "Accounts.RequestError",
           "objects": 0,
         },
+      ]
+    `)
+  })
+
+  test('behavior: returns undefined for a session whose access key expired before Tempo ID answers the revocation, which the object finishes', async () => {
+    const events: string[] = []
+    const read = Promise.withResolvers<void>()
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/oauth2/revoke') {
+        events.push('revoke')
+        // The answer waits until the Worker has the result of the read.
+        void read.promise.then(() => {
+          response.end()
+          events.push('answered')
+        })
+        return
+      }
+      events.push(String(request.url).slice(1))
+      read.resolve()
+      response.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const owner = Secp256k1.randomPrivateKey()
+    const privateKey = Secp256k1.randomPrivateKey()
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
+      chainId: 42431n,
+      expiry: Math.floor(Date.now() / 1000) - 60,
+      type: 'secp256k1',
+    })
+    const session = {
+      accessKey: {
+        account: Address.fromPublicKey(
+          Secp256k1.getPublicKey({ privateKey: owner }),
+        ),
+        chainId: 42431,
+        keyAuthorization: KeyAuthorization.toRpc(
+          KeyAuthorization.from(authorization, {
+            signature: Secp256k1.sign({
+              payload: KeyAuthorization.getSignPayload(authorization),
+              privateKey: owner,
+            }),
+          }),
+        ),
+        privateKey,
+      },
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-token',
+      user: { email: 'user@example.com', id: 'user_1' },
+    }
+
+    await run([
+      'const worker = Accounts.create({',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      `  url: 'http://127.0.0.1:${port}',`,
+      '})',
+      `const { id } = await worker.backend.save({ session: ${JSON.stringify(session)} })`,
+      'const read = await worker.backend.get({ id })',
+      `await fetch(\`http://127.0.0.1:${port}/read-\${read}\`)`,
+      'return Response.json(null)',
+    ])
+    await expect.poll(() => events.length).toBe(3)
+
+    // The read returns first, so the answer never precedes it.
+    expect(events.filter((event) => event !== 'revoke')).toMatchInlineSnapshot(`
+      [
+        "read-undefined",
+        "answered",
       ]
     `)
   })
@@ -923,6 +1028,100 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
+  test('behavior: `backend.fetch` of a new instance sends the DPoP nonce that an earlier instance learned in its first proof', async () => {
+    const key = await jwk()
+    const jkt = Dpop.thumbprint(await Dpop.fromJwk(key))
+    const encode = (value: unknown) =>
+      Buffer.from(JSON.stringify(value)).toString('base64url')
+    const accessToken = `${encode({ alg: 'none' })}.${encode({ cnf: { jkt } })}.signature`
+
+    // The API accepts only a proof of its current nonce (RFC 9449 §9). `/last` changes the nonce
+    // without a notice, and `/rolls` names the next one in its response (RFC 9449 §8.2).
+    let current = 'nonce-1'
+    const nonces: unknown[] = []
+    const server = Http.createServer((request, response) => {
+      const proof = String(request.headers.dpop).split('.')[1]!
+      const { nonce } = JSON.parse(
+        Buffer.from(proof, 'base64url').toString(),
+      ) as { nonce?: string | undefined }
+      nonces.push(nonce ?? null)
+      if (nonce === current) {
+        if (request.url === '/last') current = 'nonce-2'
+        if (request.url === '/rolls') {
+          current = 'nonce-3'
+          response.setHeader('dpop-nonce', current)
+        }
+        response.end('{}')
+        return
+      }
+      response.writeHead(401, {
+        'dpop-nonce': current,
+        'www-authenticate': 'DPoP error="use_dpop_nonce"',
+      })
+      response.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+
+    const result = await run(
+      [
+        // A Worker creates an instance in each request.
+        `const key = await dpop(${JSON.stringify(key)})`,
+        'const create = () => Accounts.create({',
+        "  clientId: 'app',",
+        "  clientSecret: 'secret',",
+        '  dpop: key,',
+        '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        `const session = { accessToken: '${accessToken}', expiresAt: Date.now() + 3600000, user: { email: 'user@example.com', id: 'user_1' } }`,
+        'const { id } = await create().backend.save({ session })',
+        'names.length = 0',
+        'const statuses = []',
+        "for (const paths of [['/first'], ['/second'], ['/last'], ['/changed'], ['/rolls', '/after']]) {",
+        '  const instance = create()',
+        '  for (const path of paths) {',
+        `    const response = await instance.backend.fetch({ id, url: 'http://127.0.0.1:${port}' + path })`,
+        '    statuses.push(response.status)',
+        '  }',
+        '}',
+        'return Response.json({ calls: names.length, statuses })',
+      ],
+      {
+        config: `async () => ({ clientSecret: 'secret', dpop: await dpop(${JSON.stringify(key)}) })`,
+      },
+    )
+
+    expect({ nonces, result }).toMatchInlineSnapshot(`
+      {
+        "nonces": [
+          null,
+          "nonce-1",
+          "nonce-1",
+          "nonce-1",
+          "nonce-1",
+          "nonce-2",
+          "nonce-2",
+          "nonce-3",
+        ],
+        "result": {
+          "calls": 8,
+          "statuses": [
+            200,
+            200,
+            200,
+            200,
+            200,
+            200,
+          ],
+        },
+      }
+    `)
+  })
+
   test('returns the rotated tokens from a resend in the object after an unanswered refresh', async () => {
     const sent: string[] = []
     const server = Http.createServer((request, response) => {
@@ -972,6 +1171,198 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
         "sent": [
           "refresh-token",
           "refresh-token",
+        ],
+      }
+    `)
+  })
+
+  test('behavior: ends the session without a revocation after its object resets during the end, and revokes a refresh token once, such as at a deployment', async () => {
+    const received = new Map(
+      ['refresh', 'sign-out'].map((token) => [
+        token,
+        Promise.withResolvers<void>(),
+      ]),
+    )
+    const sent: string[] = []
+    const server = Http.createServer((request, response) => {
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+      if (url.pathname === '/received') {
+        void received
+          .get(String(url.searchParams.get('token')))
+          ?.promise.then(() => response.end())
+        return
+      }
+      void Consumers.text(request).then((body) => {
+        const form = new URLSearchParams(body)
+        const token = String(form.get('token') ?? form.get('refresh_token'))
+        const entry = `${url.pathname} ${token}`
+        sent.push(entry)
+        received.get(token)?.resolve()
+        // The first request of each session stays unanswered, so the reset ends it. A sign-out
+        // sends its revocation once, since a second one counts as a reuse.
+        if (sent.filter((other) => other === entry).length === 1) return
+        response.setHeader('content-type', 'application/json')
+        response.end('{}')
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.closeAllConnections()
+      return new Promise<void>((resolve) => server.close(() => resolve()))
+    })
+    const { port } = server.address() as AddressInfo
+
+    const result = await run([
+      `const url = 'http://127.0.0.1:${port}'`,
+      'const worker = Accounts.create({',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      '  url,',
+      '})',
+      'const object = (id) => env.SESSIONS.getByName(JSON.stringify(["app", id]))',
+      'const interrupted = async (refreshToken, options) => {',
+      '  const session = { accessToken: "access-token", expiresAt: Date.now() + options.lifetime, refreshToken, user: { email: "user@example.com", id: "user_1" } }',
+      '  const { id } = await worker.backend.save({ session })',
+      '  const ending = options.end(id).catch((e) => `${e.name}: ${e.message}`)',
+      '  await fetch(`${url}/received?token=${refreshToken}`)',
+      '  await object(id).reset().catch(() => undefined)',
+      '  const result = await ending',
+      '  const key = `tempo-id:session:${id}`',
+      '  return { result, stored: (await object(id).getItem({ key })).value !== undefined }',
+      '}',
+      'const signOut = async (id) => {',
+      '  const headers = { cookie: `__Host-tempo-id.sid=${id}`, origin: "https://app.example.com" }',
+      '  const response = await worker.handler.fetch(new Request("https://app.example.com/api/auth/logout", { headers, method: "POST" }))',
+      '  return response.status',
+      '}',
+      // The end without a revocation waits for the refresh that the reset interrupts.
+      'const discard = async (id) => {',
+      '  void object(id).get({ id, tempoIdUrl: url }).catch(() => undefined)',
+      '  await worker.backend.end({ id, revoke: false })',
+      '  return "ended"',
+      '}',
+      'return Response.json({',
+      '  discard: await interrupted("refresh", { end: discard, lifetime: 0 }),',
+      '  signOut: await interrupted("sign-out", { end: signOut, lifetime: 3600000 }),',
+      '})',
+    ])
+
+    expect({ result, sent }).toMatchInlineSnapshot(`
+      {
+        "result": {
+          "discard": {
+            "result": "ended",
+            "stored": false,
+          },
+          "signOut": {
+            "result": 503,
+            "stored": true,
+          },
+        },
+        "sent": [
+          "/oauth2/token refresh",
+          "/oauth2/revoke sign-out",
+        ],
+      }
+    `)
+  })
+
+  test('behavior: reads the session again after its object resets during the read, such as at a deployment', async () => {
+    const sent: string[] = []
+    const received = new Map(
+      ['fetch', 'get', 'overlap'].map((token) => [
+        token,
+        Promise.withResolvers<void>(),
+      ]),
+    )
+    const server = Http.createServer((request, response) => {
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+      if (url.pathname === '/me') {
+        response.end(request.headers.authorization)
+        return
+      }
+      if (url.pathname === '/received') {
+        void received
+          .get(String(url.searchParams.get('token')))
+          ?.promise.then(() => response.end())
+        return
+      }
+      void Consumers.text(request).then((body) => {
+        const token = String(new URLSearchParams(body).get('refresh_token'))
+        sent.push(token)
+        const sends = sent.filter((entry) => entry === token)
+        received.get(token)?.resolve()
+        // The first refresh of each session stays unanswered, so the reset ends it.
+        if (sends.length === 1) return
+        response.setHeader('content-type', 'application/json')
+        // The rotation of the first refresh still runs, which refuses the token.
+        if (sends.length === 2) {
+          response.statusCode = 400
+          response.end(JSON.stringify({ error: 'invalid_grant' }))
+          return
+        }
+        response.end(
+          JSON.stringify({
+            access_token: `${token}-renewed`,
+            expires_in: 3600,
+            refresh_token: `${token}-rotated`,
+            token_type: 'Bearer',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.closeAllConnections()
+      return new Promise<void>((resolve) => server.close(() => resolve()))
+    })
+    const { port } = server.address() as AddressInfo
+    const result = await run([
+      `const url = 'http://127.0.0.1:${port}'`,
+      'const worker = Accounts.create({',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      '  url,',
+      '})',
+      'const read = async (refreshToken, fn, during) => {',
+      '  const session = { accessToken: "access-token", expiresAt: Date.now(), refreshToken, user: { email: "user@example.com", id: "user_1" } }',
+      '  const { id } = await worker.backend.save({ session })',
+      '  const result = fn(id).catch((e) => `${e.name}: ${e.message}`)',
+      '  await fetch(`${url}/received?token=${refreshToken}`)',
+      "  await env.SESSIONS.getByName(JSON.stringify(['app', id])).reset().catch(() => undefined)",
+      '  return during ? Promise.all([result, during(id)]) : result',
+      '}',
+      'const get = async (id) => (await worker.session.get(new Request("https://app.example.com/", { headers: { cookie: `__Host-tempo-id.sid=${id}` } }))).accessToken',
+      'return Response.json({',
+      "  fetch: await read('fetch', async (id) => (await worker.backend.fetch({ id, url: `${url}/me` })).text()),",
+      "  get: await read('get', get),",
+      // Another request reads the session before the interrupted read calls the object again.
+      "  overlap: await read('overlap', get, get),",
+      '})',
+    ])
+
+    expect({ result, sent }).toMatchInlineSnapshot(`
+      {
+        "result": {
+          "fetch": "Bearer fetch-renewed",
+          "get": "get-renewed",
+          "overlap": [
+            "overlap-renewed",
+            "overlap-renewed",
+          ],
+        },
+        "sent": [
+          "fetch",
+          "fetch",
+          "fetch",
+          "get",
+          "get",
+          "get",
+          "overlap",
+          "overlap",
+          "overlap",
         ],
       }
     `)

@@ -44,10 +44,11 @@ export async function redeem<
 ): Promise<redeem.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>> {
   // Validation and cleanup belong to the configuration that sent the grant.
   const auth = Api.grantConfig(instance)
-  const { accessKey, challenge, fields, message, organization } = options
+  const { accessKey, challenge, fields, message, organization, timeout } =
+    options
   authenticated(auth)
   const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
-  const offline = Api.answered(auth, { message })
+  const offline = Api.answered(auth, { message, timeout })
   const body = await Api.token(offline, {
     // A challenge without an access key names the instance's chain, whose view of the account signs it.
     ...(challenge !== undefined && !resolved
@@ -130,6 +131,8 @@ export declare namespace redeem {
      * none.
      */
     organization?: string | undefined
+    /** Milliseconds that the request waits for its response and body. Absent, it has no deadline. */
+    timeout?: number | undefined
   }
 
   /**
