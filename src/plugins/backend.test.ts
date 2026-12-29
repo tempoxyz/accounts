@@ -1799,7 +1799,7 @@ describe('backend', () => {
     })
 
     const read = await accounts.backend.get({ id })
-    events.push(`read ${read}`)
+    events.push(`read ${typeof read}`)
 
     expect(events).toMatchInlineSnapshot(`
       [
