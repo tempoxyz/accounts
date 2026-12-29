@@ -782,7 +782,8 @@ export function create<const options extends dialog.Options = {}>(
          *   - With `server_error` and status 0, in a browser without a connection, before the
          *     dialog or the popup opens.
          *   - With `server_error` and status 0, when the instance pushes its requests, with `par`,
-         *     and `POST /oauth2/par` receives no response, such as offline.
+         *     and `POST /oauth2/par` receives no response and body within 25 seconds, such as
+         *     offline.
          *   - With `invalid_request`, when the `state` of the callback or of the posted
          *     authorization does not match the pending sign-in. Start the sign-in again.
          *   - With `invalid_request` and the `field` `response_mode`, when the frame or the popup
@@ -798,6 +799,9 @@ export function create<const options extends dialog.Options = {}>(
          *   - With `invalid_grant`, when the code was already redeemed, expired, or carried no key
          *     authorization. Only the first redemption, within 10 minutes of the approval, returns
          *     the access key. Start the sign-in again.
+         *     With the `reason` `organization_app_access_required`,
+         *     `organization_membership_required`, or `sso_required`, Tempo ID refused the user's
+         *     organization, and a new sign-in meets the same refusal.
          *   - With the `reason`
          *     [`rate_limited`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#rate_limited),
          *     when the redemption of the code exceeded a rate limit. Retry later.
