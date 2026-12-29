@@ -823,6 +823,103 @@ describe('viem', () => {
     `)
   })
 
+  test('rejects an unsigned failure of a live access key with its own error while the sign-in of another call waits for its approval', async () => {
+    const tempoId = Http.createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        const code = request.url === '/device/code'
+        response.writeHead(code ? 200 : 400, {
+          'Content-Type': 'application/json',
+        })
+        response.end(
+          JSON.stringify(
+            code
+              ? {
+                  device_code: 'device-code',
+                  expires_in: 600,
+                  interval: 1,
+                  user_code: 'ABCD-EFGH',
+                  verification_uri: `${url}/device`,
+                }
+              : { error: 'authorization_pending' },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+    const clientId = 'cli:acme-example'
+    const state = Session.from({
+      accessKey: createAccessKey({
+        chainId: 42431,
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      refreshToken: 'refresh-token',
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, clientId, 42431])}`,
+      { state: { session: state }, version: 0 },
+    )
+    const codes: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId,
+      plugins: [
+        device({ onCode: (code) => void codes.push(code.userCode) }),
+        viem({ transport: http('http://127.0.0.1:9') }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+    const { retry } = accounts.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+    const fix = (options: {
+      error: Error
+      signal?: AbortSignal | undefined
+      unsigned?: true | undefined
+    }) =>
+      retry
+        .fix(
+          { kind: 'accessKey', unsigned: options.unsigned },
+          {
+            address: state.accessKey!.account,
+            chainId: 42431,
+            error: options.error,
+            signal: options.signal,
+            state,
+          },
+        )
+        .catch((error: unknown) => error)
+    const controller = new AbortController()
+    const signing = fix({
+      error: new Error('The node refused the access key.'),
+      signal: controller.signal,
+    })
+    await expect.poll(() => codes, { timeout: 5_000 }).toEqual(['ABCD-EFGH'])
+
+    const unsigned = await fix({
+      error: new Accounts.AccessKeyRequiredError(),
+      unsigned: true,
+    })
+    controller.abort(new Error('The user left.'))
+
+    expect((unsigned as Error).name).toMatchInlineSnapshot(
+      `"Accounts.AccessKeyRequiredError"`,
+    )
+    expect(await signing).toMatchInlineSnapshot(`[Error: The user left.]`)
+  })
+
   test('rejects a retry with SignedOutError at a sign-out while its device grant waits for the approval, before the revocation has an answer, also beside a plugin whose hook rejects, for a client that another plugin builds, and while a sign-out with `everywhere` waits for the first', async () => {
     const token = '0x20c0000000000000000000000000000000000001' as const
     const revocations: Http.ServerResponse[] = []

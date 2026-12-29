@@ -40,6 +40,7 @@ import * as AccessKey from '../internal/AccessKey.js'
 import * as DefaultAccounts from '../internal/DefaultAccounts.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as Payer from '../internal/mpp/Payer.js'
+import * as Retry from '../internal/viem/Retry.js'
 import * as Plugin from '../Plugin.js'
 import { backend } from '../plugins/backend.js'
 import { device } from '../plugins/device.js'
@@ -386,6 +387,90 @@ describe('mpp', () => {
           "eth_fillTransaction",
           "eth_fillTransaction",
         ]
+      `)
+    },
+  )
+
+  test.each(['fixed', 'instance'] as const)(
+    "rejects a charge above the access key's whole limit with Accounts.AccessKeyRequiredError once the chain holds the %s session's access key revoked",
+    async (kind) => {
+      const token = '0x20c0000000000000000000000000000000000000'
+      const reads: string[] = []
+      // The chain's keychain clears each field of a revoked access key but `isRevoked`.
+      const transport = custom(
+        {
+          // oxlint-disable-next-line typescript/require-await
+          async request(request: { method: string; params?: unknown }) {
+            if (request.method !== 'eth_call')
+              throw new Error(`The node does not answer ${request.method}.`)
+            const [call] = request.params as [{ data: Hex.Hex }]
+            const { functionName } = decodeFunctionData({
+              abi: Abis.accountKeychain,
+              data: call.data,
+            })
+            reads.push(functionName)
+            if (functionName === 'getKey')
+              return encodeFunctionResult({
+                abi: Abis.accountKeychain,
+                functionName,
+                result: {
+                  enforceLimits: false,
+                  expiry: 0n,
+                  isRevoked: true,
+                  keyId: zeroAddress,
+                  signatureType: 0,
+                },
+              })
+            return encodeFunctionResult({
+              abi: Abis.accountKeychain,
+              functionName: 'getRemainingLimitWithPeriod',
+              result: [0n, 0n],
+            })
+          },
+        },
+        { retryCount: 0 },
+      )
+      const endpoint = server({ amount: '1' })
+      const current = session({
+        expiry: 3600,
+        limits: [{ limit: 500_000n, token }],
+      })
+      const store = Store.memory()
+      if (kind === 'instance')
+        await store.setItem(name, { state: { session: current }, version: 0 })
+      const accounts = instance({ fetch: endpoint.fetch, store, transport })
+      const payer =
+        kind === 'fixed'
+          ? accounts.mpp({ session: current })
+          : accounts.mpp({ mode: 'pull' })
+
+      const error = await payer
+        .fetch('http://mpp.test/fortune')
+        .catch((error: unknown) => error)
+
+      // A page with a live signer skips sign-in for an unsigned failure.
+      expect(Retry.create().classify(error)).toMatchInlineSnapshot(`
+        {
+          "kind": "accessKey",
+          "unsigned": true,
+        }
+      `)
+      expect((error as Error).cause).toMatchInlineSnapshot(`undefined`)
+      expect({
+        credentials: endpoint.credentials,
+        error: (error as Error).name,
+        reads,
+      }).toMatchInlineSnapshot(`
+        {
+          "credentials": [
+            false,
+          ],
+          "error": "Accounts.AccessKeyRequiredError",
+          "reads": [
+            "getKey",
+            "getRemainingLimitWithPeriod",
+          ],
+        }
       `)
     },
   )

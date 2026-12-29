@@ -3117,6 +3117,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // which failed.
         const before = options.state
         const current = accessKeyOn(before, { chainId })
+        // A new access key resolves no refusal to sign of a live access key on the chain, so the call
+        // also joins no sign-in that another call started.
+        if (
+          failure.kind === 'accessKey' &&
+          failure.unsigned &&
+          current &&
+          !AccessKey_internal.expired(current)
+        )
+          throw error
         // The final transaction pays this fee even if a relay declined sponsorship.
         const preflight =
           failure.kind === 'limit' ? failure.preflight : undefined
