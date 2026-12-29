@@ -525,7 +525,8 @@ export async function send(auth: Config, options: send.Options) {
         message: Api.missingBody,
         status: 0,
       })
-      // The headers alone tell that the session started, so the error says so, as `read` does.
+      // The `Tempo-Id-Signed-In` header reports a started session, so the error is marked `signedIn`,
+      // as in `read`. Only the verification routes send it, so an error of the options has no mark.
       if (response.headers.get('Tempo-Id-Signed-In') === 'true')
         return Api.signedIn(error)
       throw error
