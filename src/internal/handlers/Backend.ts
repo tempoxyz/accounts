@@ -374,13 +374,14 @@ export function create(options: create.Options): create.ReturnType {
     request: Request,
     options: authenticate.Options = {},
   ): Promise<authenticate.ReturnType> {
-    const {
-      accessKey = false,
-      hint = true,
-      mode = 'required',
-      organization,
-      par = accessKey ? undefined : false,
-    } = options
+    const { hint = true, mode = 'required', organization } = options
+    // A function resolves once, so each check below and the sign-in agree on whether the page
+    // requests an access key.
+    const accessKey =
+      (typeof options.accessKey === 'function'
+        ? options.accessKey()
+        : options.accessKey) ?? false
+    const par = options.par ?? (accessKey ? undefined : false)
 
     const url = new URL(request.url)
     // The handler's own routes, such as `GET /callback`, run without a session. A redirect from them
@@ -421,7 +422,25 @@ export function create(options: create.Options): create.ReturnType {
         !(read instanceof RequestError) &&
         read.method === 'tempo-id' &&
         read.user.organization?.id === organization)
-    if (read && !(read instanceof RequestError) && member) {
+    // A Tempo ID session without an access key, such as of a silent sign-in, cannot pay on a page that
+    // requires one, so the request signs in for the access key, and the new session replaces it.
+    const keyless =
+      mode === 'required' &&
+      Boolean(accessKey) &&
+      read !== undefined &&
+      !(read instanceof RequestError) &&
+      read.method === 'tempo-id' &&
+      !read.accessKey
+    // The sign-in that replaces a session without an access key keeps the session's organization.
+    const target =
+      organization ??
+      (keyless &&
+      read &&
+      !(read instanceof RequestError) &&
+      read.method === 'tempo-id'
+        ? read.user.organization?.id
+        : undefined)
+    if (read && !(read instanceof RequestError) && member && !keyless) {
       // A presence mark that differs from the one that the app saw shows that the browser switched
       // to another Tempo ID session, such as another user's. A silent sign-in then follows that
       // session. The start saves the mark, so a check runs once for each mark. A start that fails
@@ -533,7 +552,7 @@ export function create(options: create.Options): create.ReturnType {
         .exchange({
           accessKey: mode === 'required' ? accessKey : false,
           grant,
-          organization,
+          organization: target,
           userIp: options.userIp,
         })
         .catch((error: unknown) => {
@@ -663,7 +682,7 @@ export function create(options: create.Options): create.ReturnType {
     return {
       response: await redirect(request, {
         accessKey,
-        organization,
+        organization: target,
         par,
         prompt: signedOut(request, { scope }) ? 'login' : undefined,
         returnTo: returnPath,
@@ -1626,6 +1645,7 @@ export function create(options: create.Options): create.ReturnType {
  * | The cookie names a live session | `session` | `session` |
  * | With `sessionGrant`, a navigation without a session, with Tempo ID's session grant (`__Secure-tempo-id-grant`) | `session`, with `headers` that set the app's cookie | The same, without an access key, unless a refused check marked the browser in the last hour |
  * | A navigation with a live session of Tempo ID, after the browser switched Tempo ID sessions | `response`: a 302 to Tempo ID with `prompt=none` | The same |
+ * | A request with a Tempo ID session without an access key, on a page with `accessKey` | As without a session, for the session's organization if the page names none | `session` |
  * | A navigation without a session | `response`: a 302 to Tempo ID | `response`: a 302 to Tempo ID with `prompt=none`, if a hint cookie is present, else `signedOut` |
  * | Any other request without a session | `response`: a 401 `login_required` | `signedOut` |
  * | Any other request with an `Authorization` header, such as a bearer access token | `signedOut` | `signedOut` |
@@ -1652,9 +1672,11 @@ export declare namespace authenticate {
   type Options = {
     /**
      * The access key that a `required` sign-in requests. A request with an access key opens the
-     * approval page, also for a signed-in first-party user. A `silent` sign-in requests none, also
-     * the check after a switch of Tempo ID session, so another user's session holds no access key.
-     * Defaults to `false`.
+     * approval page, also for a signed-in first-party user. A Tempo ID session without an access key,
+     * such as of a `silent` sign-in, signs in again, and the new session replaces it. A SIWE session
+     * holds no access key, and stays. A function runs once for each request. A `silent` sign-in
+     * requests none, also the check after a switch of Tempo ID session, so another user's session
+     * holds no access key. Defaults to `false`.
      */
     accessKey?: backend.start.Parameters['accessKey']
     /**

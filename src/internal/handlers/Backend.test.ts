@@ -4136,6 +4136,98 @@ describe('authenticate', () => {
     `)
   })
 
+  test('signs in again on a page with accessKey for a session without an access key, such as of a silent sign-in', async () => {
+    const accounts = instance()
+    const accessKey = { expiry: '1d' } as const
+    const { id } = await accounts.backend.save({ session: session() })
+    const sid = `__Host-tempo-id.sid=${id}`
+    const authenticate = async (
+      headers: Record<string, string>,
+      options: Parameters<typeof accounts.handler.authenticate>[1],
+    ) => {
+      const result = await accounts.handler.authenticate(
+        new Request(headers.cookie ? `${page}&error=access_denied` : page, {
+          headers: { cookie: sid, ...headers },
+        }),
+        options,
+      )
+      if (result.type !== 'response') return result.type
+      const location = result.response.headers.get('location')
+      if (!location) return `${result.response.status}`
+      const requested = new URL(location).searchParams.has('key_authorization')
+      return `${result.response.status} ${requested ? 'with' : 'without'} an access key`
+    }
+
+    expect({
+      bearer: await authenticate(
+        { authorization: 'Bearer token' },
+        { accessKey },
+      ),
+      fetch: await authenticate({}, { accessKey }),
+      page: await authenticate(navigate, { accessKey }),
+      pageOfRefusal: await authenticate(
+        { ...navigate, cookie: `${sid}; __Host-tempo-id.failed=1` },
+        { accessKey },
+      ),
+      pageWithoutAccessKey: await authenticate(navigate, {}),
+      silentPage: await authenticate(navigate, { accessKey, mode: 'silent' }),
+    }).toMatchInlineSnapshot(`
+      {
+        "bearer": "signedOut",
+        "fetch": "401",
+        "page": "302 with an access key",
+        "pageOfRefusal": "401",
+        "pageWithoutAccessKey": "session",
+        "silentPage": "session",
+      }
+    `)
+    // The session stays until the callback of the new sign-in replaces it.
+    expect((await accounts.backend.get({ id }))?.method).toMatchInlineSnapshot(
+      `"tempo-id"`,
+    )
+  })
+
+  test('keeps a session without an access key on a page whose accessKey function returns none, and signs in again for the organization of the session', async () => {
+    const accounts = instance()
+    const plain = await accounts.backend.save({ session: session() })
+    const scoped = await accounts.backend.save({
+      session: Session.from({
+        ...session(),
+        user: {
+          email: 'user@example.com',
+          id: 'user_1',
+          organization: { id: 'org_aaaaaaaaaaaaaaaaaaaaaaaa', role: 'admin' },
+        },
+      }),
+    })
+    const authenticate = async (
+      id: string,
+      options: Parameters<typeof accounts.handler.authenticate>[1],
+    ) => {
+      const result = await accounts.handler.authenticate(
+        new Request(page, {
+          headers: { ...navigate, cookie: `__Host-tempo-id.sid=${id}` },
+        }),
+        options,
+      )
+      if (result.type !== 'response') return result.type
+      const location = new URL(result.response.headers.get('location') ?? '')
+      return `${result.response.status} for ${location.searchParams.get('organization')}`
+    }
+
+    expect({
+      none: await authenticate(plain.id, { accessKey: () => undefined }),
+      organization: await authenticate(scoped.id, {
+        accessKey: () => ({ expiry: '1d' }),
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "none": "session",
+        "organization": "302 for org_aaaaaaaaaaaaaaaaaaaaaaaa",
+      }
+    `)
+  })
+
   test('returns a stored session only for its organization, signs in again for another or none, and checks a switch of the Tempo ID session without one', async () => {
     const accounts = instance()
     const member = await accounts.backend.save({
