@@ -20,6 +20,7 @@ import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import { authorizeUrl } from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as SiteStorage from '../internal/SiteStorage.js'
 import * as User from '../internal/User.js'
 import * as Verifier from '../internal/Verifier.js'
 import type * as Pending from '../internal/Pending.js'
@@ -549,7 +550,10 @@ export function handleResult<
   // here, as the page's own redemption would. The user signed in on Tempo ID's pages either way.
   if (typeof authorization.error === 'string')
     throw signedIn(
-      Api.error(authorization as Partial<Api.ErrorBody>, { status: 400 }),
+      Api.error(authorization as Partial<Api.ErrorBody>, {
+        status: 400,
+        tokenEndpoint: true,
+      }),
     )
   if (
     typeof authorization.access_token !== 'string' ||
@@ -1051,6 +1055,9 @@ export declare namespace prefetch {
  * the tab's `sessionStorage`, without the access key's material. {@link complete} finishes it when the
  * browser returns.
  *
+ * With `prompt: 'none'` at the exact redirect URI, the navigation replaces the page's history
+ * entry. Any other start adds an entry.
+ *
  * Throws a `RequestError` with `invalid_request`, the `field` `store`, and status 0, before any
  * request, for a `store` that sets `local`, such as `Store.memory`. The page load at the return
  * empties such a store, so no callback completes the redirect.
@@ -1134,7 +1141,12 @@ export async function start(
   const refreshed = refresh?.()
   const target = refreshed ? await refreshed : url
   Verifier.save(auth, pending)
-  window.location.assign(target)
+  // A silent redirect that returns to the page's own URL replaces its history entry, since a second
+  // entry of the URL would return Back to the app. Any other page keeps its entry, so Back returns
+  // to it.
+  if (pending.silent && Callback.samePage(window.location.href, pending))
+    window.location.replace(target)
+  else window.location.assign(target)
 }
 
 export declare namespace start {
@@ -1176,8 +1188,7 @@ function exclusive<value>(
   auth: Config,
   fn: () => Promise<value>,
 ): Promise<value> {
-  const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
-    ?.locks
+  const locks = SiteStorage.locks()
   if (auth.store || !locks) return fn()
   return locks.request(`${indexKey}:exclusive`, fn)
 }

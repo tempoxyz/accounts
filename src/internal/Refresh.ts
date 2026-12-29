@@ -8,6 +8,7 @@ import type * as Plugin from '../Plugin.js'
 import type * as Session from '../Session.js'
 import * as Api from './Api.js'
 import * as InternalSession from './Session.js'
+import * as SiteStorage from './SiteStorage.js'
 /**
  * Refreshes the session's tokens with its refresh token, saves them, and returns the session.
  * Returns `undefined` without a session or without a refresh token. With `margin`, returns the
@@ -49,14 +50,23 @@ export async function refresh(
     // only the refresh's read of the store sets it, which the refresh's own change yields to.
     // This change commits nothing.
     const signedOut = context.session.change().overtaken
-    await context.session.load({ locked: true })
+    // A new instance, such as each run of a CLI, reads the store first here under the lock. That
+    // read holds the store's latest session. The rotations then read beside it, and the refresh
+    // reads the session no second time.
+    let first: ReturnType<typeof context.session.rotations> | undefined
+    await context.session.load({
+      locked: true,
+      onRead() {
+        first = context.session.rotations()
+      },
+    })
     const loaded = context.session.get()
     // The rotations read beside the session, so the refresh waits for one round trip of the store
     // before its record of the pending rotation. A refresh that sends no request ignores them. The
     // reload reads them too, so an adoption of another context's refresh takes no lock again.
-    const read = context.session.rotations()
+    const read = first ?? context.session.rotations()
     const [current, rotations] = await Promise.all([
-      context.session.reload({ rotations: read }),
+      first ? loaded : context.session.reload({ rotations: read }),
       read,
     ])
     // A sign-out in this instance can empty the session after the read returned it. The refresh
@@ -158,8 +168,7 @@ export async function refresh(
       update: true,
     })
     const latest = await reread
-    const locks = !!(globalThis.navigator as { locks?: unknown } | undefined)
-      ?.locks
+    const locks = !!SiteStorage.locks()
     // Only a browser's Web Locks span every context on the store: its pages and workers, which
     // also hold IndexedDB. Node's span the threads of one process only.
     const spansContexts = typeof indexedDB !== 'undefined' && locks
@@ -167,12 +176,12 @@ export async function refresh(
     // serializes every refresh of its token, and a refusal is final too. Without Web Locks, such as
     // in React Native, the store's own lock serializes them. A store that outlives the process, such
     // as `Store.durableObject`, can hold the pending rotation of a run that a restart ended while
-    // Tempo ID still rotates its token. A refusal of that token within `rotationSettle` of its
-    // record, or after a failed read of the rotations, is then not final. The store's own lock, such
-    // as the lock file of `Store.file`, serializes the refreshes of every process on a shared store. A
-    // refusal under it is final only while its check shows that no other process took it over or ran
-    // without it, since such a process can rotate the token at once. A lock without a check, such as
-    // the lease of `Store.redis`, keeps the retry.
+    // Tempo ID still rotates its token. A refusal of that token, or after a failed read of the
+    // rotations, is then not final. The store's own lock, such as the lock file of `Store.file`,
+    // serializes the refreshes of every process on a shared store. A refusal under it is final only
+    // while its check shows that no other process took it over or ran without it, since such a
+    // process can rotate the token at once. A lock without a check, such as the lease of
+    // `Store.redis`, keeps the retry.
     const sentDigest = Hash.sha256(Bytes.fromString(refreshToken), {
       as: 'Hex',
     })
@@ -183,9 +192,13 @@ export async function refresh(
     )
     const pending = !latest || !!joined
     // Whether no rotation that the store records can still run at Tempo ID. An example is a refresh
-    // that an earlier launch of an app sent hours ago without an answer.
+    // that an earlier launch of an app sent hours ago without an answer: past `rotationSettle`, its
+    // refusal is final. The age of a record counts only under a lock that this call holds. If the
+    // store's lock rejected, its holder can send the token at once.
     const settled =
-      !!latest && (!joined || Date.now() - joined.at > rotationSettle)
+      !!latest &&
+      (!joined ||
+        ((locks || hold.store) && Date.now() - joined.at > rotationSettle))
     // A call that waited for the lock behind another context's retries shares a window from its
     // own start, so calls that start together on one store end together, while each still retries
     // its own unanswered send. A call that got the lock at once keeps its full retry schedule, also
