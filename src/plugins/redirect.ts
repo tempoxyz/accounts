@@ -1310,8 +1310,9 @@ export function redirect(options: redirect.Options = {}) {
                   .reload({ hooks: true })
                   .catch(() => undefined)
               }
-              const completion = (async () => {
-                const change = context.session.change({ onSaved: settle })
+              const complete = async (
+                change: ReturnType<typeof context.session.change>,
+              ) => {
                 const config = configOf(context)
                 // A page holds one result for each app and chain, a failure too, which applies once.
                 // Only a silent redirect reads the sign-out mark, beside the code exchange. A sign-out
@@ -1335,17 +1336,20 @@ export function redirect(options: redirect.Options = {}) {
                     return 'guest' as const
                   // A silent sign-in that found no Tempo ID session restores no session, and no error.
                   if (SignIn.silentRefusal(error)) return undefined
-                  return change.fail(error)
+                  return { error }
                 })
                 if (result === 'guest') {
                   await SignIn.guest(context, { change })
-                  return
+                  return undefined
                 }
                 // `undefined` means the page is not a callback. The page holds one result for each app and
                 // chain, which applies once, so an instance created after a sign-out restores no session.
-                if (!result) return
+                if (!result || 'error' in result) return result
                 const applying = applied.get(result)
-                if (applying) return await adopt(applying, result.receivedAt)
+                if (applying) {
+                  await adopt(applying, result.receivedAt)
+                  return undefined
+                }
                 applied.set(result, saved)
                 // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
                 // redirect that started before it restores no session, as a silent sign-in after it
@@ -1360,9 +1364,23 @@ export function redirect(options: redirect.Options = {}) {
                     (await context.session.signedOut().catch(() => false)))
                 if (signedOut) {
                   context.session.discard(SignIn.toSession(result))
-                  return
+                  return undefined
                 }
                 await change.commit(SignIn.toSession(result))
+                return undefined
+              }
+              const completion = (async () => {
+                const change = context.session.change({ onSaved: settle })
+                // An access token read without a session waits for the exchange as for any other
+                // authorization. The authorization starts in this turn, as the instance's preflight
+                // ends. No other tab signs in with this callback, so it takes no lock.
+                const refusal = await context.session.authorize(
+                  () => complete(change),
+                  { lock: false },
+                )
+                // The refusal follows the authorization, so a sign-out hook that reads the access
+                // token never waits for the refusal that awaits the hook.
+                if (refusal) await change.fail(refusal.error)
               })().finally(() => {
                 settle()
                 completing.set(context.config, Promise.resolve())
