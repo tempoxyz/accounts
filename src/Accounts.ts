@@ -2353,7 +2353,10 @@ export function create<
   const session = InternalSession.create({
     chainId: chain.get,
     enabled,
-    getFn: config.getFn,
+    // A plugin's actions can replace `getFn`, so a restored session's account reads it late.
+    get getFn() {
+      return config.getFn
+    },
     guest: config.guest === true,
     loadChain: chain.load,
     name,

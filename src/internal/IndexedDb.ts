@@ -11,6 +11,8 @@ export function create(): create.ReturnType {
   // connection refuses every transaction. The store also closes it for another page that deletes the
   // database. A closed or failed connection opens again at the next request.
   let database: Promise<IDBDatabase> | undefined
+  // The writes in progress of a key that a deletion must wait for.
+  let keyWrites = 0
 
   /** Returns the open connection, or opens one. */
   function open() {
@@ -36,13 +38,8 @@ export function create(): create.ReturnType {
             .objectStore(store)
             .getAllKeys()
           request.onsuccess = () => {
-            if (
-              request.result.some(
-                (key) =>
-                  key === dpopKey || String(key).startsWith(ownerKeyPrefix),
-              )
-            )
-              return
+            // A write that started after this read can still commit, and the deletion would erase it.
+            if (keyWrites > 0 || request.result.some(isKey)) return
             release()
             connection.close()
           }
@@ -107,7 +104,13 @@ export function create(): create.ReturnType {
       await run('readwrite', (objectStore) => objectStore.delete(key))
     },
     async setItem(key, value) {
-      await run('readwrite', (objectStore) => objectStore.put(value, key))
+      const held = isKey(key)
+      if (held) keyWrites += 1
+      try {
+        await run('readwrite', (objectStore) => objectStore.put(value, key))
+      } finally {
+        if (held) keyWrites -= 1
+      }
     },
   }
 }
@@ -127,6 +130,11 @@ export const dpopKey = 'tempo-id:dpop'
 
 /** The start of each entry that holds an owner key of the `local` plugin. The app's client ID follows. */
 export const ownerKeyPrefix = 'tempo-id:local:'
+
+/** Returns whether the entry `key` holds a key that no new database could replace. */
+function isKey(key: IDBValidKey) {
+  return key === dpopKey || String(key).startsWith(ownerKeyPrefix)
+}
 
 /** The object store that holds every value. */
 const store = 'store'
