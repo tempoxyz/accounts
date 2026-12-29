@@ -3722,7 +3722,7 @@ describe('tempoId', () => {
     `)
   }, 10_000)
 
-  test('reads a shared store once at each reconnect after the expiry, and connects the sign-in of another process', async () => {
+  test('reads a shared store once at each reconnect after one emptied the expired session, and connects the sign-in of another process', async () => {
     const owner = Secp256k1.randomPrivateKey()
     const key =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
@@ -3775,7 +3775,7 @@ describe('tempoId', () => {
           "status": "disconnected",
         },
         "emptying": {
-          "reads": 1,
+          "reads": 2,
           "status": "disconnected",
         },
         "signedIn": {

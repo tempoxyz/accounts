@@ -874,6 +874,7 @@ export function create(options: create.Options): create.ReturnType {
       return Promise.resolve(undefined)
     }
     hydrating = (async () => {
+      const at = Clock.now()
       // The stored chain selection loads beside the session, so the session selects the access
       // key of the instance's chain. After a failed read of the selection, the chain can still
       // change, so the session stays as the store holds it.
@@ -913,6 +914,8 @@ export function create(options: create.Options): create.ReturnType {
         session,
         type: 'hydrate',
       })
+      // A change since the start, such as a sign-in, kept the read out.
+      if (context().version === 0) reconciled = Math.max(reconciled, at)
       hydrating = 'read'
       return stored
     })()
@@ -1129,7 +1132,7 @@ export function create(options: create.Options): create.ReturnType {
     } = {},
   ) {
     if (!actor) return undefined
-    if (options.since !== undefined && reconciled >= options.since)
+    if (options.since !== undefined && reconciled > options.since)
       return context().session
     // The first read of the store, such as a page's preload beside its restore, holds the store's
     // latest copy, so the reload reads nothing more. A change before it keeps the second read.
@@ -2644,6 +2647,9 @@ export function create(options: create.Options): create.ReturnType {
       }
       // The next authorization renews the expired session, and the status shows it while one runs.
       set(undefined, { renewing: latest })
+      // Another context can sign in right after the empty write, so the read before it covers no
+      // later reload.
+      reconciled = Number.NEGATIVE_INFINITY
       // The read covers the authorizations in progress, so their later loads read the store no more.
       actor.send({ type: 'lapsed.checked' })
       await writes?.flush()
