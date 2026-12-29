@@ -52,6 +52,8 @@ async function run(
         ...contents,
         '  },',
         '}',
+        // `fail` makes each later read of the object's storage reject.
+        "SESSIONS.prototype.fail = function () { this.ctx.storage.get = () => Promise.reject(new Error('storage failed')) }",
       ].join('\n'),
       loader: 'ts',
       resolveDir: import.meta.dirname,
@@ -91,6 +93,29 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
         "calls": 1,
         "signedIn": false,
         "status": 204,
+      }
+    `)
+  })
+
+  test("behavior: `authenticate` answers 503 for a required page, and signed out for a silent one, when the object's storage fails", async () => {
+    const result = await run([
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, user: { email: "user@example.com", id: "user_1" } }',
+      'const { id } = await accounts.backend.save({ session })',
+      'const read = async (options) => {',
+      '  const request = new Request("https://app.example.com/notes", { headers: { cookie: `__Host-tempo-id.sid=${id}`, "sec-fetch-mode": "navigate" } })',
+      '  const result = await accounts.handler.authenticate(request, options)',
+      '  return result.response?.status ?? result.type',
+      '}',
+      'const before = await read({})',
+      "await env.SESSIONS.getByName(JSON.stringify(['app', id])).fail()",
+      "return Response.json({ before, required: await read({}), silent: await read({ mode: 'silent' }) })",
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "before": "session",
+        "required": 503,
+        "silent": "signedOut",
       }
     `)
   })

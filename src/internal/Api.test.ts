@@ -3,7 +3,7 @@
  * build them, the requests to Tempo ID that carry a secret, and the read of a challenge signature
  * from Tempo ID's response, and the refusal of a token response without an access token or a
  * lifetime, or of a key authorization that does not parse, or of an account that is no address, and
- * the refusal of an access token by an API response.
+ * the refusal of an access token by an API response, and the media type of each form request.
  * @module
  */
 import * as Http from 'node:http'
@@ -11,12 +11,14 @@ import type { AddressInfo } from 'node:net'
 import * as Vm from 'node:vm'
 import { decodeJwt, exportJWK, generateKeyPair } from 'jose'
 import { Address, Base64, Hex, Secp256k1, Signature } from 'ox'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import { createActor } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
 import * as Polyfill from 'whatwg-fetch'
 import * as Accounts from '../Accounts.js'
 import type { RequestError } from '../Accounts.js'
+import * as DeviceActions from '../actions/device.js'
+import * as OauthActions from '../actions/oauth.js'
 import * as Api from './Api.js'
 import { machines } from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
@@ -273,6 +275,75 @@ describe('challengeSignature', () => {
       }
     `)
     expect(none).toMatchInlineSnapshot(`{}`)
+  })
+})
+
+describe('formHeaders', () => {
+  test('names the media type of each form request and isolates in-place header edits', async () => {
+    const leaks: string[] = []
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      requests.push(
+        [request.url, request.headers['content-type'] ?? 'none'].join(' '),
+      )
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token',
+          active: false,
+          device_code: 'device-code',
+          expires_in: 60,
+          request_uri: 'urn:ietf:params:oauth:request_uri:1',
+          user_code: 'ABCD-EFGH',
+          verification_uri: 'https://id.tempo.xyz/device',
+          verification_uri_complete:
+            'https://id.tempo.xyz/device?code=ABCD-EFGH',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.close()
+    })
+    const auth = Accounts.from({
+      clientId: 'client_1',
+      // The fetch of Expo encodes the form to bytes, and OkHttp sends only the headers of the call.
+      fetch: (input, init) => {
+        if (new Headers(init?.headers).has('x-trace')) leaks.push(String(input))
+        if (init?.headers) Object.assign(init.headers, { 'x-trace': 'trace' })
+        return fetch(input, {
+          ...init,
+          body: new TextEncoder().encode(String(init?.body)),
+        })
+      },
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    })
+
+    await Api.par(auth, () => new URLSearchParams({ response_type: 'code' }))
+    await Api.token(auth, { code: 'code', grant_type: 'authorization_code' })
+    await Api.refresh(auth, { refreshToken: 'refresh-token' })
+    await Api.revoke(auth, { refreshToken: 'refresh-token' })
+    await DeviceActions.authorize(auth, { accessKey: undefined })
+    await DeviceActions.fund(auth, {
+      chainId: 1337,
+      funding: { amount: '1', currency: 'USD' },
+      guest: 'guest',
+    })
+    await OauthActions.introspect(auth, { token: 'access-token' })
+
+    expect(leaks).toMatchInlineSnapshot(`[]`)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "/oauth2/par application/x-www-form-urlencoded;charset=UTF-8",
+        "/oauth2/token application/x-www-form-urlencoded;charset=UTF-8",
+        "/oauth2/token application/x-www-form-urlencoded;charset=UTF-8",
+        "/oauth2/revoke application/x-www-form-urlencoded;charset=UTF-8",
+        "/device/code application/x-www-form-urlencoded;charset=UTF-8",
+        "/device/code application/x-www-form-urlencoded;charset=UTF-8",
+        "/oauth2/introspect application/x-www-form-urlencoded;charset=UTF-8",
+      ]
+    `)
   })
 })
 
