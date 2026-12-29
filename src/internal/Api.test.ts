@@ -472,6 +472,79 @@ describe('json', () => {
     `)
   })
 
+  test("names the reason and the organization of the token endpoint's refusal for an organization, and keeps any other refusal as it is", async () => {
+    const organization = 'org_7Hq2LmN9pR4sT6vW8xY0zA1b'
+    const required = `SSO required: ${organization} requires sign-in through its SSO provider. Sign in through the organization SSO provider.`
+    const bodies = [
+      {
+        error: 'invalid_grant',
+        error_description: `Organization app access required: ${organization} holds no access to app_1. Ask a Tempo ID admin to grant the organization access.`,
+      },
+      { error: 'invalid_grant', error_description: required },
+      { error: 'invalid_grant', error_description: 'invalid refresh token' },
+      { error: 'invalid_grant' },
+      { error: 'invalid_request', error_description: required },
+      {
+        error: 'invalid_grant',
+        error_description: required,
+        reason: 'invalid_code',
+      },
+    ]
+
+    const errors = await Promise.all(
+      bodies.map((body) => {
+        const auth = Accounts.from({
+          clientId: 'client_1',
+          fetch: () => Promise.resolve(Response.json(body, { status: 400 })),
+        })
+        return Api.refresh(auth, { refreshToken: 'refresh-token' }).catch(
+          (error: unknown) => error,
+        ) as Promise<RequestError>
+      }),
+    )
+
+    expect(
+      errors.map((error) => [
+        error.reason,
+        error.field,
+        error.meta?.organization,
+      ]),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "organization_app_access_required",
+          "organization",
+          "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+        ],
+        [
+          "sso_required",
+          "organization",
+          "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+        ],
+        [
+          undefined,
+          undefined,
+          undefined,
+        ],
+        [
+          undefined,
+          undefined,
+          undefined,
+        ],
+        [
+          undefined,
+          undefined,
+          undefined,
+        ],
+        [
+          "invalid_code",
+          undefined,
+          undefined,
+        ],
+      ]
+    `)
+  })
+
   test('throws the refusal of an error response without JSON', async () => {
     const response = new Response('Forbidden', { status: 403 })
 

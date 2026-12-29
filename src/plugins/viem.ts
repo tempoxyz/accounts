@@ -124,6 +124,21 @@ export class OwnerRequiredError extends Error {
   }
 }
 
+/** Marks only the abort of a payment retry, never a transport failure with the same reason. */
+class PaymentAbortError extends Error {
+  override readonly name = 'Plugins.viem.PaymentAbortError'
+  /**
+   * The reason of the signal, which can be any value. It is no `cause`, since Viem reads the data of
+   * each cause, which fails for `null`.
+   */
+  readonly reason: unknown
+
+  constructor(options: { reason: unknown }) {
+    super('The payment retry stopped.')
+    this.reason = options.reason
+  }
+}
+
 /**
  * The sign-in for a new access key returned another user or Tempo Account, so the transaction did
  * not send. A transaction whose retry signed in for a new access key throws it. A retry also throws
@@ -247,7 +262,8 @@ export declare namespace RetryClosedError {
  * the node refuses the second fill as registered, and Viem fills it again without the key
  * authorization. A receipt of a transaction that attaches
  * it, or a fill that the node refuses for a registered access key, marks the access key in the
- * instance and in its `store`, or else in the `store` of `backend({ store })`. The next
+ * instance and in its `store`, or else in the `store` of `backend({ store })`. With `connect` and
+ * `FinalizationRegistry`, other instances on the store that hold the access key receive the mark. The next
  * transaction of the session after a synchronous send, such as `token.transferSync`, and of a
  * restored or refreshed session, then attaches no key authorization that the node refuses. A client
  * of a session, such as `accounts.viem({ session })` on a new instance of a backend, starts the
@@ -443,6 +459,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // hold trusts without the node. A mark of the store can be stale, such as after a reset of a
       // local chain, so the node decides a fill that carries an authorization that only it covers.
       const registeredHere = new Set<string>()
+      // The function that posts each registration that the instance follows to the other instances
+      // on the store, by registration. It holds the instance's listener, which the store holds weakly.
+      const posts = new Map<string, (message: unknown) => void>()
       // The store reads of registration marks in progress, by registration, which `hydrate` starts
       // when a client of the session is created, and which the access key's next fill awaits.
       const reads_mark = new Map<string, Promise<void>>()
@@ -719,10 +738,21 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // The chain holds the access key, so no later fill carries its authorization.
         filling.get(name)?.send({ type: 'registered' })
         filling.delete(name)
+        // The payments that wait for the turn of a payment that keeps it wake too.
+        carrying.get(name)?.end()
+        carrying.delete(name)
         if (expiresAt && expiresAt <= Date.now()) return
         // A transaction in flight when its access key left the session lands later, and would write
         // the mark that `follow` deleted back for good.
         if (departed.has(name)) return
+        // A live instance on the store reads the mark only at its start, so it hears it here. One
+        // that heard the registration from another instance posts it no more.
+        // The transaction landed already, so a post that throws, such as a custom store's, never
+        // rejects it.
+        if (!registrations.has(name))
+          try {
+            listen(name)?.({ expiresAt })
+          } catch {}
         remember(name)
         if (registeredHere.size >= registeredLimit)
           registeredHere.delete(registeredHere.values().next().value!)
@@ -732,6 +762,34 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         write(name, async () =>
           store()?.setItem(name, { expiresAt }, expiresAt ? { expiresAt } : {}),
         )
+      }
+
+      /**
+       * Hears the registration `name` from the other instances on the store, and returns the function
+       * that posts it to them, or `undefined` on a store without `connect`. A message counts as a mark
+       * that the store held, so the node still decides a fill that carries the authorization already.
+       */
+      function listen(name: string) {
+        // Without finalizers the store cannot reclaim a topic after its last listener leaves.
+        // Keep the stored mark, but skip the optional announcement.
+        if (typeof FinalizationRegistry !== 'function') return undefined
+        const current = posts.get(name)
+        if (current) return current
+        const post = store()?.connect?.(name, (message) => {
+          // The store delivers any value that a peer posts, and a throw here would reach no caller.
+          const { expiresAt } = (message ?? {}) as { expiresAt?: unknown }
+          if (typeof expiresAt !== 'number') return
+          // An access key that left the session since keeps no mark.
+          if (departed.has(name)) return
+          if (expiresAt && expiresAt <= Date.now()) return
+          remember(name)
+        })
+        if (!post) return undefined
+        // The oldest entry goes first, so a long-running backend holds a bounded map.
+        if (posts.size >= registeredLimit)
+          posts.delete(posts.keys().next().value!)
+        posts.set(name, post)
+        return post
       }
 
       // The last store write of each mark in progress, which the next write of the same mark follows,
@@ -788,6 +846,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const held = store()
         if (!held) return
         const name = markName(accessKey)
+        // The instance listens before it reads, so it misses no registration between the two. A
+        // store whose `connect` throws still holds the mark.
+        try {
+          listen(name)
+        } catch {}
         if (registrations.has(name) || reads_mark.has(name)) return
         // A failed read changes nothing. A fill of the access key waits for the read in progress, since
         // a fill that attaches a registered access key's authorization is refused and sent again.
@@ -858,6 +921,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (signal?.aborted) throw Signal.aborted(signal)
         let end = () => {}
         const current: Turn = {
+          end: () => end(),
           ended: new Promise<void>((resolve) => {
             end = resolve
           }),
@@ -902,6 +966,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         for (const name of followed) {
           if (names.includes(name)) continue
           forget(name)
+          posts.delete(name)
           if (departed.size >= registeredLimit)
             departed.delete(departed.values().next().value!)
           departed.add(name)
@@ -919,6 +984,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const name = markName(accessKey)
           if (names.includes(name) || departed.has(name)) continue
           forget(name)
+          posts.delete(name)
           if (departed.size >= registeredLimit)
             departed.delete(departed.values().next().value!)
           departed.add(name)
@@ -1494,6 +1560,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               transport: rpc(options.chainId),
             }),
           kinds: (chainId, call) => kinds(resolve(chainId).retry ?? true, call),
+          resends: (chainId) => {
+            const value = resolve(chainId).retry ?? true
+            return typeof value === 'boolean'
+              ? value
+              : value.accessKey !== false
+          },
           transport: retry.transport,
         },
         rpc,
@@ -3506,7 +3578,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       /** Returns a new client with `overrides`. */
       function create(
         overrides: viem.Overrides = {},
-        options: { payer?: Transport } = {},
+        options: { payer?: Transport; reason?: typeof Signal.aborted } = {},
       ): viem.Client {
         const {
           chainId = config.chainId,
@@ -3851,6 +3923,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               state: state as Session.Any | undefined,
               transport: reads,
             }),
+          reason: options.reason,
           signal: retries.signal,
           skip: internal,
           snapshot: () => context.session.get(),
@@ -3880,6 +3953,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const payerRetry = page
         ? { accessKey: false, limit: false }
         : { balance: false }
+
+      function paymentAbort(signal: AbortSignal) {
+        return new PaymentAbortError({ reason: Signal.aborted(signal) })
+      }
 
       /**
        * Sends the `transfer` of `options`, the transfer of `payment` that `Token.payable` returned, with the access
@@ -3946,7 +4023,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               chainId,
               retry: signal ? { ...payerRetry, signal } : payerRetry,
             },
-            { payer },
+            { payer, reason: paymentAbort },
           )
         })()
 
@@ -4017,14 +4094,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const live =
             started && holds(now, started, { chainId }) ? now : undefined
           const after = session ?? live ?? started
-          // The retry's own error ends the payment, such as a close of the deposit page, or a refusal
-          // or a failure of its device grant. Viem's error holds it among its causes, and its own
-          // cause can be the node's refusal, which would otherwise show the payment page.
+          // The retry's own error ends the payment, such as a close of the deposit page, a refusal or a
+          // failure of its device grant, or the reason of an abort. Viem's error holds it among its
+          // causes, and its own cause can be the node's refusal, which would otherwise show the
+          // payment page. An abort that ended no retry stays out of the causes, so a transfer that the
+          // node may have taken rejects with its own error.
           const ended = (() => {
             const seen = new Set<unknown>()
             let current = error
             while (current instanceof Error && !seen.has(current)) {
               if (
+                current instanceof PaymentAbortError ||
                 current instanceof RequestError ||
                 current instanceof RetryAccountError ||
                 current instanceof RetryClosedError ||
@@ -4036,6 +4116,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             }
             return undefined
           })()
+          if (ended instanceof PaymentAbortError) throw ended.reason
           if (ended) throw ended
           const resolvable =
             retry.classify(error) !== undefined ||
@@ -4643,6 +4724,11 @@ export declare namespace viem {
       chainId: number,
       call?: RetryOptions,
     ) => false | Exclude<RetryOptions, boolean>
+    /**
+     * Returns whether `accounts.pay` outside a page sends a refused payment again with an access key
+     * that another process saved: whether the `retry` of the chain's options leaves `accessKey` on.
+     */
+    resends: (chainId: number) => boolean
     /** Returns `transport`, whose refusals of a send carry the mark that `classify` reads. */
     transport: (transport: Transport) => Transport
   }
@@ -4884,6 +4970,8 @@ const signLimit = 1_000
 
 /** The turn of a payment whose transaction carries the authorization of a registration. */
 type Turn = {
+  /** Ends the turn, so each payment that waits for it wakes. */
+  end: () => void
   /** Settles once the payment ends its turn. */
   ended: Promise<void>
   /** When the turn expires, in Unix milliseconds. */
