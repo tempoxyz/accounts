@@ -1404,8 +1404,9 @@ export function redirect(options: redirect.Options = {}) {
     setup() {
       // The restore waits for the store before it completes a callback, so the actions load beside
       // the reads. A store over a network then adds no round trip before the code exchange. The
-      // restore reports a failed load.
-      if (!open && hasCallback())
+      // restore reports a failed load. A browser can keep a failed load until a reload, so an offline
+      // page leaves it to the restore.
+      if (!open && hasCallback() && navigator.onLine !== false)
         void import('../actions/redirect.js').catch(() => undefined)
     },
   })
