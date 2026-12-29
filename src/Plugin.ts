@@ -306,6 +306,8 @@ export type Context = {
     load: (options?: {
       /** Leaves an expired session in the store instead of taking the lock to empty it. */
       expired?: 'keep' | undefined
+      /** The lock hold of the caller's `exclusive` run, beside `locked`. */
+      hold?: Hold | undefined
       locked?: boolean | undefined
       /** Runs only when this load starts the initial store read. */
       onRead?: (() => void) | undefined
