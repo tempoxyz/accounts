@@ -11,8 +11,6 @@ export function create(): create.ReturnType {
   // connection refuses every transaction. The store also closes it for another page that deletes the
   // database. A closed or failed connection opens again at the next request.
   let database: Promise<IDBDatabase> | undefined
-  // The writes in progress of a key that a deletion must wait for.
-  let keyWrites = 0
 
   /** Returns the open connection, or opens one. */
   function open() {
@@ -31,15 +29,30 @@ export function create(): create.ReturnType {
         // can hold the stored DPoP key, and a new database would keep its next tokens without the
         // key that binds them. The owner key of the `local` plugin has no other copy, and its account
         // can hold funds. Every page then keeps its connection: one that closed its own would wait for
-        // the deletion, which the others block. The entries tell each page the same.
+        // the deletion, which the others block. So every page takes the decision that the first one
+        // records. The browser runs readwrite transactions of one store one at a time, also those of
+        // other tabs, so a key write lands before the decision, which then keeps it, or after it.
         connection.onversionchange = () => {
-          const request = connection
-            .transaction(store)
-            .objectStore(store)
-            .getAllKeys()
-          request.onsuccess = () => {
-            // A write that started after this read can still commit, and the deletion would erase it.
-            if (keyWrites > 0 || request.result.some(isKey)) return
+          let keep = true
+          const transaction = connection.transaction(store, 'readwrite')
+          const objectStore = transaction.objectStore(store)
+          const recorded = objectStore.get(deletionKey)
+          const keys = objectStore.getAllKeys()
+          const values = objectStore.getAll()
+          values.onsuccess = () => {
+            const decision = current(recorded.result)
+            keep =
+              decision?.keep ??
+              keys.result.some((key, index) => isKey(key, values.result[index]))
+            if (!decision)
+              objectStore.put(
+                { at: Date.now(), keep } satisfies Decision,
+                deletionKey,
+              )
+          }
+          // A failed decision keeps the connection, as every page did before a decision existed.
+          transaction.oncomplete = () => {
+            if (keep) return
             release()
             connection.close()
           }
@@ -103,14 +116,45 @@ export function create(): create.ReturnType {
     async removeItem(key) {
       await run('readwrite', (objectStore) => objectStore.delete(key))
     },
+    async setExpiring(key, options) {
+      const { expiresAt, prefix } = options
+      await run('readwrite', (objectStore) => {
+        const now = Date.now()
+        const sweep = objectStore.openCursor(
+          IDBKeyRange.bound(prefix, `${prefix}\uffff`),
+        )
+        sweep.onsuccess = () => {
+          const cursor = sweep.result
+          if (!cursor) return
+          // An entry of an earlier version holds no expiry, and its writer can still wait on it.
+          if (typeof cursor.value !== 'number') cursor.update(expiresAt)
+          else if (cursor.value <= now) cursor.delete()
+          cursor.continue()
+        }
+        return objectStore.put(expiresAt, key)
+      })
+    },
     async setItem(key, value) {
-      const held = isKey(key)
-      if (held) keyWrites += 1
-      try {
+      if (!isKey(key, value)) {
         await run('readwrite', (objectStore) => objectStore.put(value, key))
-      } finally {
-        if (held) keyWrites -= 1
+        return
       }
+      // The write reads the decision of a deletion in its own transaction. After a decision to
+      // let the deletion through, the database ends, so the key goes to the next one.
+      const recorded = await run('readwrite', (objectStore) => {
+        const request = objectStore.get(deletionKey)
+        request.onsuccess = () => {
+          if (current(request.result)?.keep !== false)
+            objectStore.put(value, key)
+        }
+        return request
+      })
+      if (current(recorded)?.keep !== false) return
+      // The next connection opens once the deletion completes, so it holds a new database.
+      const closing = database
+      database = undefined
+      await closing?.then((connection) => connection.close()).catch(() => {})
+      await run('readwrite', (objectStore) => objectStore.put(value, key))
     },
   }
 }
@@ -122,6 +166,19 @@ export declare namespace create {
      * so a write of another tab lands before the read or after the deletion.
      */
     removeIf: (key: string, fn: (value: unknown) => boolean) => Promise<void>
+    /**
+     * Writes `options.expiresAt` at `key`, and deletes each entry under `options.prefix` whose expiry
+     * passed, in one transaction. An entry under the prefix without an expiry takes `expiresAt`.
+     */
+    setExpiring: (
+      key: string,
+      options: {
+        /** When a later write under the prefix deletes the entry, in milliseconds. */
+        expiresAt: number
+        /** The start of the key of each entry that the write sweeps, which starts `key` too. */
+        prefix: string
+      },
+    ) => Promise<void>
   }
 }
 
@@ -131,9 +188,40 @@ export const dpopKey = 'tempo-id:dpop'
 /** The start of each entry that holds an owner key of the `local` plugin. The app's client ID follows. */
 export const ownerKeyPrefix = 'tempo-id:local:'
 
-/** Returns whether the entry `key` holds a key that no new database could replace. */
-function isKey(key: IDBValidKey) {
-  return key === dpopKey || String(key).startsWith(ownerKeyPrefix)
+/** The decision of the pages on a deletion of the database, which the first page records. */
+type Decision = {
+  /** When the page recorded it, in milliseconds since the epoch. */
+  at: number
+  /** Whether every page keeps its connection, which holds the deletion off. */
+  keep: boolean
+}
+
+/** The entry that holds the decision of the pages on a deletion of the database. */
+const deletionKey = 'tempo-id:deletion'
+
+/**
+ * The milliseconds that a recorded decision applies. Every page receives the deletion's event at
+ * once, so only a decision whose deletion never ran, such as before a crash, is older.
+ */
+const decisionLifetime = 60_000
+
+/** Returns the decision that `value` holds, or `undefined` without a current one. */
+function current(value: unknown): Decision | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const { at, keep } = value as Partial<Decision>
+  if (typeof at !== 'number' || typeof keep !== 'boolean') return undefined
+  if (Date.now() - at > decisionLifetime) return undefined
+  return { at, keep }
+}
+
+/**
+ * Returns whether the entry `key` holds a key that no new database could replace: the DPoP key, or
+ * an owner key, but not the mark of a removed owner key.
+ */
+function isKey(key: IDBValidKey, value: unknown) {
+  if (key === dpopKey) return true
+  if (!String(key).startsWith(ownerKeyPrefix)) return false
+  return !(typeof value === 'object' && value !== null && 'removed' in value)
 }
 
 /** The object store that holds every value. */

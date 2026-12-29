@@ -173,6 +173,48 @@ test.describe('session', () => {
     })
   })
 
+  test('reports to the error boundary a module of the saved account that does not load, and restores the session at the next page load', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    const before = await enter(page, { code, email })
+    // Only a saved session that holds an account loads the module at a restore.
+    expect(before.account).toMatch(/^0x[0-9a-fA-F]{40}$/)
+    // The app imports a part of the module statically, whose file the page preloads. The build gives
+    // the import on demand a file of its own.
+    const html = await (await page.request.get(url)).text()
+    const files = (file: URL) =>
+      file.pathname.startsWith('/assets/TempoAccount-') &&
+      !html.includes(file.pathname)
+
+    await test.step('shows the failed import, not the sign-in, while the file does not load', async () => {
+      const aborted: string[] = []
+      await page.route(files, (route) => {
+        aborted.push(new URL(route.request().url()).pathname)
+        return route.abort()
+      })
+      await page.reload()
+
+      await expect.poll(() => aborted.length).toBeGreaterThan(0)
+      await expect(page.locator('#failure')).toContainText('TypeError')
+      await capture('import failed')
+    })
+
+    await test.step('shows the saved session after a reload once the file loads', async () => {
+      await page.unroute(files)
+      await page.reload()
+
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
+      expect((await Playwright.run(page, { name: 'Session' })).value).toEqual(
+        before,
+      )
+      await capture('restored')
+    })
+  })
+
   test('sets the session hint at a sign-in and a restore, and expires it at a sign-out and at a load without a session', async ({
     capture,
     code,
@@ -314,6 +356,89 @@ test.describe('session', () => {
         },
       )
       await capture('user info')
+    })
+  })
+
+  test('rejects a refresh in a browser without a connection at once, and refreshes once the connection returns', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+    const requests = grants(page)
+
+    await test.step('rejects with server_error and status 0, and sends no request', async () => {
+      await context.setOffline(true)
+      await Playwright.start(page, { name: 'Refresh' })
+
+      expect(
+        await Playwright.outcome(page, { name: 'Refresh', timeout: 2_000 }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: {
+          code: 'server_error',
+          name: 'Accounts.RequestError',
+          status: 0,
+        },
+      })
+      expect(requests).toEqual([])
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('offline')
+    })
+
+    await test.step('rotates the tokens with one request after the connection returns', async () => {
+      await context.setOffline(false)
+
+      expect((await Playwright.run(page, { name: 'Refresh' })).state).toBe(
+        'fulfilled',
+      )
+      expect(requests).toEqual(['refresh_token'])
+      await capture('refreshed')
+    })
+  })
+
+  test('retries a refresh in a browser without a connection while an earlier send of the token has no answer', async ({
+    capture,
+    code,
+    context,
+    email,
+    errors,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+
+    await test.step('leaves a refresh without an answer at a reload', async () => {
+      const requests = grants(page)
+      // Tempo ID can have rotated the token of a request whose answer never arrives.
+      await page.route(tokenUrl, () => {})
+      await Playwright.start(page, { name: 'Refresh' })
+      await expect.poll(() => requests).toEqual(['refresh_token'])
+      await page.reload()
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await page.unroute(tokenUrl)
+      await capture('reloaded')
+    })
+
+    await test.step('refreshes once the connection returns between two attempts', async () => {
+      const requests = grants(page)
+      await context.setOffline(true)
+      await Playwright.start(page, { name: 'Refresh' })
+      await expect.poll(() => requests).toEqual(['refresh_token'])
+      await context.setOffline(false)
+
+      expect(
+        (await Playwright.outcome(page, { name: 'Refresh', timeout: 10_000 }))
+          .state,
+      ).toBe('fulfilled')
+      // The browser logs each attempt that failed offline.
+      expect(new Set(errors.splice(0))).toEqual(
+        new Set(['Failed to load resource: net::ERR_INTERNET_DISCONNECTED']),
+      )
+      await capture('recovered')
     })
   })
 
@@ -725,6 +850,57 @@ test.describe('session', () => {
       )
       expect(requests).toEqual([])
       await capture('user info')
+    })
+  })
+
+  test('sends a relative request to the base URL of the document, and to no other origin', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+    const requests: string[] = []
+    await page.route('**/notes', (route) => {
+      requests.push(route.request().url())
+      return route.fulfill({ status: 204 })
+    })
+    /** Sends the request of a page whose `<base>` names `href`. */
+    const send = async (href: string) => {
+      await page.evaluate((href) => {
+        document.querySelector('base')?.remove()
+        const base = document.createElement('base')
+        base.href = href
+        document.head.append(base)
+      }, href)
+      return await Playwright.run(page, { name: 'Send a relative request' })
+    }
+
+    await test.step('resolves the URL against a base URL of the page’s origin', async () => {
+      expect((await send('/nested/')).state).toBe('fulfilled')
+      expect(requests.splice(0)).toEqual([`${Apps.web.url}/nested/notes`])
+      await capture('own origin')
+    })
+
+    await test.step('resolves the URL against the page for a base URL of another origin', async () => {
+      expect((await send('https://cdn.example.com/assets/')).state).toBe(
+        'fulfilled',
+      )
+      expect(requests.splice(0)).toEqual([new URL('notes', url).href])
+      await capture('another origin')
+    })
+
+    await test.step('resolves the URL against the page beside an element named `baseURI`', async () => {
+      await page.evaluate(() => {
+        const image = document.createElement('img')
+        image.name = 'baseURI'
+        document.body.append(image)
+      })
+
+      expect((await send('/nested/')).state).toBe('fulfilled')
+      expect(requests).toEqual([new URL('notes', url).href])
+      await capture('named element')
     })
   })
 

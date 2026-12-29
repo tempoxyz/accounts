@@ -96,6 +96,12 @@ export type Plugin<
          * such as to complete a redirect's callback through `context.session.change()`.
          */
         restore?: ((context: Context) => Promise<void>) | undefined
+        /**
+         * Runs in the call of `signOut`, before the first `beforeSignOut` hook, so the wait of
+         * another plugin's hook never delays it. It starts work, such as a write to the store, and
+         * returns without a wait. A throw skips the remaining hooks, as one of `beforeSignOut` does. The plugin's `beforeSignOut` waits for that work.
+         */
+        signOutStart?: ((context: Context) => void) | undefined
       }
     | undefined
   /**
@@ -225,6 +231,12 @@ export type Context = {
   config: Accounts.Config
   /** The instance's session. */
   session: {
+    /**
+     * Returns the access token that the latest refresh after a refusal adopted, which Tempo ID did not
+     * issue since the refusal, or `undefined` before one. A caller that an API refuses with it calls
+     * `recover` with `last`.
+     */
+    adoption: () => string | undefined
     /**
      * Runs `fn`, an authorization of the browser's Tempo ID session, and holds the session's status at
      * `pending`, or at `reauthorizing` while it renews a saved session that expired.
@@ -386,6 +398,11 @@ export type Context = {
        * revokes nothing, and takes no lock. Absent, the adoption reads them under the lock.
        */
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
+      /**
+       * The `performance.now()` at the start of the caller's call. If the instance took in a read of
+       * the store that started since then, the reload reads nothing more. Absent, the reload reads.
+       */
+      since?: number | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * Returns the saved session whose access key expired, which the next authorization in this
@@ -400,6 +417,17 @@ export type Context = {
      * a record that the library cannot decode. Rejects only when the store's read fails.
      */
     stored: () => Promise<Session.Any | undefined>
+    /**
+     * Returns the last refresh token that `entries` record for the lineage of `refreshToken`.
+     * Resolves `refreshToken` itself without a completed rotation. So it does when the store queues
+     * the last one for the next sign-out, or fails to show its queue. Never rejects.
+     */
+    successor: (options: {
+      /** The store's refresh token rotations, or `undefined` after a failed read. */
+      entries: readonly Rotation[] | undefined
+      /** The refresh token of the stored session. */
+      refreshToken: string
+    }) => Promise<string>
     /**
      * Reads the store's refresh token rotations, which a change with `sent` takes as its
      * `rotations`, so the read runs beside the read of the token. Resolves `undefined` when the

@@ -1,10 +1,11 @@
 /**
  * Tests the request builders: the registered resources that a request names, the authorization URL
  * that holds them, the key authorization of an access key that another party holds, the chain that
- * a challenge without an access key names, and the refusal of an access key expiry that has passed,
- * is fractional, holds milliseconds, or is a duration that ends after the year 33658, a negative limit, a fractional or negative period, a duration
- * period above the safe integers, two limits on one token, two scopes of one call, a zero or repeated
- * recipient, a scope on a listed token without its limit, and empty limits or scopes.
+ * a challenge without an access key names, and the refusal of a challenge without a message. The rest
+ * covers the refusal of an access key expiry that has passed, is fractional, holds milliseconds, or is
+ * a duration that ends after the year 33658, a negative limit, a fractional or negative period, a
+ * duration period above the safe integers, two limits on one token, two scopes of one call, a zero or
+ * repeated recipient, a scope on a listed token without its limit, and empty limits or scopes.
  * @module
  */
 import { Base64 } from 'ox'
@@ -712,6 +713,64 @@ describe('authorizeUrl', () => {
 })
 
 describe('challenge', () => {
+  test('refuses an empty challenge with `invalid_field` and status 0, in the authorization URL and the headless request', async () => {
+    const auth = Accounts.from({ chain: 4217, clientId: 'client_1' })
+    const options = {
+      challenge: '',
+      redirectUri: 'https://app.example/callback',
+    }
+
+    const errors = await Promise.all([
+      refusal(() => Request.authorizeUrl(auth, options)),
+      refusal(() => Request.request(auth, options)),
+    ])
+
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        {
+          "code": "invalid_request",
+          "field": "challenge",
+          "message": "Missing challenge: the message is empty or not a string. Pass the message to sign, and throw from a function that receives none.",
+          "reason": "invalid_field",
+          "status": 0,
+        },
+        {
+          "code": "invalid_request",
+          "field": "challenge",
+          "message": "Missing challenge: the message is empty or not a string. Pass the message to sign, and throw from a function that receives none.",
+          "reason": "invalid_field",
+          "status": 0,
+        },
+      ]
+    `)
+  })
+
+  test('refuses a function that returns no message, and returns the message of one that does', async () => {
+    const { signal } = new AbortController()
+
+    // A failed response of the app's server holds no message, which its type does not show.
+    const absent = await refusal(() =>
+      Request.issueChallenge(() => Promise.resolve(JSON.parse('{}').message), {
+        signal,
+      }),
+    )
+    const message = await Request.issueChallenge(
+      () => Promise.resolve('Sign in to app.example'),
+      { signal },
+    )
+
+    expect(absent).toMatchInlineSnapshot(`
+      {
+        "code": "invalid_request",
+        "field": "challenge",
+        "message": "Missing challenge: the message is empty or not a string. Pass the message to sign, and throw from a function that receives none.",
+        "reason": "invalid_field",
+        "status": 0,
+      }
+    `)
+    expect(message).toMatchInlineSnapshot(`"Sign in to app.example"`)
+  })
+
   test("names the instance's chain beside a challenge without an access key, in the authorization URL and the headless request", async () => {
     const auth = Accounts.from({ chain: 4217, clientId: 'client_1' })
 
@@ -1013,3 +1072,15 @@ describe('permissions', () => {
     `)
   })
 })
+
+/** Returns the fields of the `RequestError` that `fn` throws, or `undefined` for none. */
+async function refusal(fn: () => unknown) {
+  try {
+    await fn()
+    return undefined
+  } catch (error) {
+    if (!(error instanceof Accounts.RequestError)) throw error
+    const { code, field, message, reason, status } = error
+    return { code, field, message, reason, status }
+  }
+}

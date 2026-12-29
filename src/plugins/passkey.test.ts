@@ -9,7 +9,7 @@ import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Address, P256, PublicKey, Secp256k1 } from 'ox'
-import { Authentication } from 'ox/webauthn'
+import { Authentication, Registration } from 'ox/webauthn'
 import { Account } from 'viem/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
@@ -1465,12 +1465,15 @@ describe('passkey', () => {
     expect(bodies).toMatchInlineSnapshot(`
       [
         {
+          "chain": 42431,
           "session_id": "session_1",
         },
         {
+          "chain": 42431,
           "session_id": "session_2",
         },
         {
+          "chain": 42431,
           "session_id": "session_2",
         },
       ]
@@ -1507,8 +1510,8 @@ describe('passkey', () => {
     )
     expect(reads).toMatchInlineSnapshot(`
       [
-        "//app.example.com",42431]",
         "chain",
+        "//app.example.com",42431]",
         "signed-out",
         "logout",
       ]
@@ -2396,6 +2399,228 @@ describe('passkey', () => {
       }
     `)
   })
+
+  test('signIn, prepare, available, and register settle when a request receives no response, or no body, within 25 seconds', async () => {
+    const encode = (value: string) =>
+      new TextEncoder().encode(value).buffer as ArrayBuffer
+    const { publicKey } = await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const spki = await crypto.subtle.exportKey('spki', publicKey)
+    const credential = {
+      authenticatorAttachment: 'platform',
+      id: 'Y3JlZGVudGlhbC0x',
+      rawId: encode('credential-1'),
+      type: 'public-key',
+    }
+    const options = Authentication.serializeOptions(
+      Authentication.getOptions({ challenge: '0x01', rpId: 'example.com' }),
+    )
+    const registration = {
+      options: Registration.serializeOptions(
+        Registration.getOptions({
+          challenge: '0x02',
+          name: 'user@example.com',
+          rp: { id: 'example.com', name: 'Example' },
+        }),
+      ),
+      proof: { options },
+    }
+    // Answers each request except those to the path of the `stall` header, which stay open, before
+    // their headers or during their body.
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      const { pathname } = new URL(request.url!, 'http://localhost')
+      const [stalled, part] = String(request.headers['x-stall']).split(' ')
+      if (pathname === stalled) {
+        if (part !== 'body') return
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.write('{"options":')
+        return
+      }
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify(
+          pathname === '/v1/account/passkey/options'
+            ? registration
+            : { options, passkeys: true },
+        ),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+    const { port } = server.address() as { port: number }
+    const start = (stall: string) =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          // A transport that ignores the abort once the headers arrived, such as Expo's on iOS, and
+          // whose body never ends.
+          if (
+            stall === 'abort dropped' &&
+            new URL(String(input)).pathname === '/v1/auth/passkey/options'
+          )
+            return Promise.resolve(
+              new Response(
+                new ReadableStream({
+                  start: (controller) =>
+                    controller.enqueue(new TextEncoder().encode('{"options":')),
+                }),
+                { headers: { 'content-type': 'application/json' } },
+              ),
+            )
+          return fetch(input, {
+            ...init,
+            headers: {
+              ...(init?.headers as Record<string, string>),
+              'x-stall': stall,
+            },
+          })
+        },
+        plugins: [
+          passkey({
+            createFn: () =>
+              Promise.resolve({
+                ...credential,
+                response: {
+                  attestationObject: encode('attestation'),
+                  authenticatorData: encode('data'),
+                  clientDataJSON: encode('{"type":"webauthn.create"}'),
+                  getPublicKey: () => spki,
+                },
+              } as never),
+            getFn: () =>
+              Promise.resolve({
+                ...credential,
+                response: {
+                  authenticatorData: encode('data'),
+                  clientDataJSON: encode(
+                    '{"type":"webauthn.get","challenge":"AQ"}',
+                  ),
+                  signature: new Uint8Array([
+                    0x30,
+                    0x44,
+                    0x02,
+                    0x20,
+                    ...new Uint8Array(32).fill(0x11),
+                    0x02,
+                    0x20,
+                    ...new Uint8Array(32).fill(0x22),
+                  ]).buffer,
+                },
+              } as never),
+          }),
+        ],
+        store: Store.memory(),
+        url: `http://127.0.0.1:${port}`,
+      })
+    const { signal } = new AbortController()
+    const signInOptions = '/v1/auth/passkey/options'
+    const calls = {
+      available: start('/v1/realms').passkey.available(),
+      'available, body': start('/v1/realms body').passkey.available(),
+      // The handle then requests the options, and the server's verification holds no result.
+      'prepare, realms': start('/v1/realms')
+        .passkey.prepare({ accessKey: false })
+        .signIn(),
+      'register, options': start(
+        '/v1/account/passkey/options',
+      ).passkey.register(),
+      'register, verify': start(
+        '/v1/account/passkey/verify',
+      ).passkey.register(),
+      'signIn, options': start(signInOptions).passkey.signIn({
+        accessKey: false,
+      }),
+      'signIn, options body': start(`${signInOptions} body`).passkey.signIn({
+        accessKey: false,
+      }),
+      'signIn, options body, abort dropped': start(
+        'abort dropped',
+      ).passkey.signIn({ accessKey: false }),
+      'signIn, options body, signal': start(
+        `${signInOptions} body`,
+      ).passkey.signIn({ accessKey: false, signal }),
+      'signIn, options, signal': start(signInOptions).passkey.signIn({
+        accessKey: false,
+        signal,
+      }),
+      'signIn, verify': start('/v1/auth/passkey/verify').passkey.signIn({
+        accessKey: false,
+      }),
+    }
+    const settled: Record<string, unknown> = {}
+    for (const [name, call] of Object.entries(calls))
+      void (call as Promise<unknown>).then(
+        (value) => {
+          settled[name] = value
+        },
+        (error: Accounts.RequestError) => {
+          settled[name] = [error.code, error.status, error.message]
+        },
+      )
+
+    await expect
+      .poll(() => Object.keys(settled).toSorted(), { timeout: 30_000 })
+      .toEqual(Object.keys(calls))
+    expect(settled).toMatchInlineSnapshot(`
+      {
+        "available": false,
+        "available, body": false,
+        "prepare, realms": [
+          "server_error",
+          200,
+          "Invalid response: the sign-in response holds no result or no user. Check the instance's \`url\`, then sign in again.",
+        ],
+        "register, options": [
+          "server_error",
+          0,
+          "The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.",
+        ],
+        "register, verify": [
+          "server_error",
+          0,
+          "The registration received no response, and the passkey can be registered. Check the connection, then sign in with the passkey or register it again.",
+        ],
+        "signIn, options": [
+          "server_error",
+          0,
+          "The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.",
+        ],
+        "signIn, options body": [
+          "server_error",
+          0,
+          "The response ended before its body arrived. Check the connection, then retry the request.",
+        ],
+        "signIn, options body, abort dropped": [
+          "server_error",
+          0,
+          "The response ended before its body arrived. Check the connection, then retry the request.",
+        ],
+        "signIn, options body, signal": [
+          "server_error",
+          0,
+          "The response ended before its body arrived. Check the connection, then retry the request.",
+        ],
+        "signIn, options, signal": [
+          "server_error",
+          0,
+          "The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.",
+        ],
+        "signIn, verify": [
+          "server_error",
+          0,
+          "The sign-in received no response. Check the connection, and sign in again.",
+        ],
+      }
+    `)
+  }, 40_000)
 
   test('register throws RequestError with status 0 when the request receives no response', async () => {
     const accounts = create()

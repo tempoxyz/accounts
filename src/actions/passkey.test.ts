@@ -9,6 +9,8 @@ import { Authentication, Registration } from 'ox/webauthn'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import type { Config, RequestError } from '../Accounts.js'
+import * as Dpop from '../internal/Dpop.js'
+import * as RegistrationOptions from '../internal/Registration.js'
 import * as Passkey from './passkey.js'
 
 const base64url = { pad: false, url: true } as const
@@ -256,6 +258,7 @@ describe('register', () => {
       {
         "bodies": [
           {
+            "chain": 42431,
             "session_id": "session_1",
           },
         ],
@@ -263,6 +266,327 @@ describe('register', () => {
         "reason": "session_changed",
         "status": 409,
       }
+    `)
+  })
+
+  describe('without an access key', () => {
+    /** Registers on `auth`'s chain, and returns the chains, the ceremonies, and the result. */
+    async function run(
+      options: {
+        chain?: number | string | undefined
+        chainId?: number | undefined
+        /** The chains that the scripted Tempo ID does not list. */
+        unlisted?: readonly (number | string)[] | undefined
+        withRegistration?: boolean | undefined
+      } = {},
+    ) {
+      const { chain, chainId = 1337, unlisted = [] } = options
+      const { auth, createFn, getFn } = await setup()
+      const calls: string[] = []
+      const config = {
+        ...auth,
+        chainId,
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+          const { chain } = JSON.parse(String(init?.body)) as {
+            chain?: number | string | undefined
+          }
+          const step = new URL(String(input)).pathname.split('/').at(-1)
+          calls.push(`${step} ${chain ?? 'none'}`)
+          if (chain !== undefined && unlisted.includes(chain))
+            return Promise.resolve(
+              Response.json(
+                {
+                  error: 'invalid_request',
+                  error_description: 'Invalid request. No chain has the name.',
+                  field: 'chain',
+                  reason: 'invalid_field',
+                },
+                { status: 400 },
+              ),
+            )
+          return auth.fetch!(input, init)
+        }) as typeof globalThis.fetch,
+      } as Config
+      const registration = options.withRegistration
+        ? await RegistrationOptions.request(auth)
+        : undefined
+
+      const result = await Passkey.register(config, {
+        chain,
+        createFn: (() => {
+          calls.push('create')
+          return createFn()
+        }) as never,
+        getFn: (() => {
+          calls.push('get')
+          return getFn()
+        }) as never,
+        registration,
+      }).catch((error: unknown) => error as RequestError)
+      return {
+        calls,
+        ...('reason' in result ? { reason: result.reason } : {}),
+      }
+    }
+
+    test("names the instance's chain in both requests, so the passkey owns its account there", async () => {
+      expect(await run()).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "options 1337",
+            "create",
+            "get",
+            "verify 1337",
+          ],
+        }
+      `)
+    })
+
+    test('names `chain` in place of the chain of the instance', async () => {
+      expect(await run({ chain: 'testnet' })).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "options testnet",
+            "create",
+            "get",
+            "verify testnet",
+          ],
+        }
+      `)
+    })
+
+    test('throws the refusal of an unlisted `chain` before any prompt', async () => {
+      expect(await run({ chain: 'nowhere', unlisted: ['nowhere'] }))
+        .toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "options nowhere",
+          ],
+          "reason": "invalid_field",
+        }
+      `)
+    })
+
+    test('registers without a chain where Tempo ID does not list the chain of the instance', async () => {
+      expect(await run({ unlisted: [1337] })).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "options 1337",
+            "options none",
+            "create",
+            "get",
+            "verify none",
+          ],
+        }
+      `)
+    })
+
+    test("uses a sign-in's registration options on testnet, and requests its own on a chain that Tempo ID can refuse, unless it refuses the chain", async () => {
+      expect({
+        local: await run({ withRegistration: true }),
+        testnet: await run({ chainId: 42431, withRegistration: true }),
+        unlisted: await run({ unlisted: [1337], withRegistration: true }),
+      }).toMatchInlineSnapshot(`
+        {
+          "local": {
+            "calls": [
+              "options 1337",
+              "create",
+              "get",
+              "verify 1337",
+            ],
+          },
+          "testnet": {
+            "calls": [
+              "create",
+              "get",
+              "verify 42431",
+            ],
+          },
+          "unlisted": {
+            "calls": [
+              "options 1337",
+              "create",
+              "get",
+              "verify none",
+            ],
+          },
+        }
+      `)
+    })
+  })
+
+  test('reports supersession when the proof prompt closes after a sign-out', async () => {
+    const { accessKey, auth, createFn, verify } = await setup()
+    const change = new AbortController()
+
+    const error = await Passkey.register(auth, {
+      accessKey: { account: accessKey, expiry: 0 },
+      createFn: createFn as never,
+      getFn: () => {
+        change.abort()
+        return Promise.reject(
+          new DOMException('The prompt closed.', 'NotAllowedError'),
+        )
+      },
+      superseded: () => change.signal.aborted,
+    }).catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.]`,
+    )
+    expect(verify.arrivedAt).toMatchInlineSnapshot(`0`)
+  })
+
+  test('stops before its next request once a change supersedes the registration, also where the options hold no proof', async () => {
+    const { accessKey, auth, createFn, getFn } = await setup()
+    const register = async (change: 'before' | 'create' | 'dismissed') => {
+      const paths: string[] = []
+      let superseded = change === 'before'
+      const error = await Passkey.register(
+        {
+          ...auth,
+          fetch: async (input, init) => {
+            paths.push(new URL(String(input)).pathname)
+            const response = await auth.fetch!(input, init)
+            const { options } = await response.json()
+            return Response.json({ options })
+          },
+        },
+        {
+          accessKey: { account: accessKey, expiry: 0 },
+          createFn: (() => {
+            superseded = true
+            if (change === 'create') return createFn()
+            return Promise.reject(
+              new DOMException('The prompt closed.', 'NotAllowedError'),
+            )
+          }) as never,
+          getFn: getFn as never,
+          superseded: () => superseded,
+        },
+      ).catch((error: Error) => error.name)
+      return { error, paths }
+    }
+
+    expect({
+      before: await register('before'),
+      create: await register('create'),
+      dismissed: await register('dismissed'),
+    }).toMatchInlineSnapshot(`
+      {
+        "before": {
+          "error": "Accounts.SupersededError",
+          "paths": [],
+        },
+        "create": {
+          "error": "Accounts.SupersededError",
+          "paths": [
+            "/v1/account/passkey/options",
+          ],
+        },
+        "dismissed": {
+          "error": "Accounts.SupersededError",
+          "paths": [
+            "/v1/account/passkey/options",
+          ],
+        },
+      }
+    `)
+  })
+
+  test('returns challengeError once a change supersedes the registration while Tempo ID answers the challenge', async () => {
+    const { accessKey, auth, createFn, getFn, idToken, owner } = await setup()
+    const revoked: string[] = []
+    let superseded = false
+
+    const result = await Passkey.register(
+      {
+        ...auth,
+        fetch: (input, init) => {
+          const { pathname } = new URL(String(input))
+          if (pathname === '/oauth2/revoke') {
+            revoked.push(new URLSearchParams(String(init?.body)).get('token')!)
+            return Promise.resolve(new Response(null))
+          }
+          if (pathname !== '/v1/authorize') return auth.fetch!(input, init)
+          superseded = true
+          return Promise.resolve(
+            Response.json({
+              account: owner.address,
+              challenge_signature: `0x${'ab'.repeat(65)}`,
+              tokens: {
+                access_token: 'challenge-access-token',
+                expires_in: lifetime,
+                id_token: idToken,
+                refresh_token: 'challenge-refresh-token',
+              },
+              type: 'tokens',
+            }),
+          )
+        },
+      },
+      {
+        accessKey: { account: accessKey, expiry: 0 },
+        challenge: 'hello',
+        createFn: createFn as never,
+        getFn: getFn as never,
+        superseded: () => superseded,
+      },
+    )
+
+    expect({
+      cause: (result.challengeError?.cause as Error | undefined)?.name,
+      revoked,
+      signature: result.authorization.challengeSignature,
+    }).toMatchInlineSnapshot(`
+      {
+        "cause": "Accounts.SupersededError",
+        "revoked": [
+          "challenge-refresh-token",
+        ],
+        "signature": undefined,
+      }
+    `)
+  })
+
+  test('throws SupersededError, and sends no verify request, once a change supersedes the registration during its DPoP proof', async () => {
+    const { accessKey, auth, createFn, getFn } = await setup()
+    const key = await Dpop.create()
+    const paths: string[] = []
+    let superseded = false
+
+    const error = await Passkey.register(
+      {
+        ...auth,
+        dpop: {
+          jwk: key.jwk,
+          // The proof reads the private key after both ceremonies, and signs asynchronously.
+          get privateKey() {
+            superseded = true
+            return key.privateKey
+          },
+        },
+        fetch: (input, init) => {
+          paths.push(new URL(String(input)).pathname)
+          return auth.fetch!(input, init)
+        },
+      },
+      {
+        accessKey: { account: accessKey, expiry: 0 },
+        createFn: createFn as never,
+        getFn: getFn as never,
+        superseded: () => superseded,
+      },
+    ).catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.]`,
+    )
+    expect(paths).toMatchInlineSnapshot(`
+      [
+        "/v1/account/passkey/options",
+      ]
     `)
   })
 
