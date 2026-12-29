@@ -4195,21 +4195,22 @@ export function create(options: create.Options): create.ReturnType {
           // logout. The revocations run first, and a sign-in can commit during them, so the decision
           // reads the count of sign-ins before the logout. A restore reads the session that the
           // sign-out ends, so it counts as no sign-in. Another context's sign-in can commit during
-          // them too, and its message defers its adoption here, so only then the store is read again.
+          // them too, and its message defers its adoption here. Only then, and only while the first
+          // read still allows a logout, the store is read again.
           logout: async () => {
-            const latest =
-              options.everywhere && actor && context().arrival
-                ? await read()
-                : undefined
-            const { kept } = latest
-              ? endingOf({ current: context().session, stored: latest })
-              : ending
-            return machines.logout({
-              everywhere: options.everywhere,
-              kept,
-              signIns: actor ? context().signIns : 0,
-              started: ownSignIns,
-            })
+            const decide = (kept: boolean) =>
+              machines.logout({
+                everywhere: options.everywhere,
+                kept,
+                signIns: actor ? context().signIns : 0,
+                started: ownSignIns,
+              })
+            if (!decide(ending.kept)) return false
+            if (!actor || !context().arrival) return true
+            const latest = await read()
+            return decide(
+              endingOf({ current: context().session, stored: latest }).kept,
+            )
           },
           // The machine counts the logout that succeeded, and the one of unknown outcome, which a
           // restore that the sign-out overtook reads. Only after a logout that Tempo ID refused,
