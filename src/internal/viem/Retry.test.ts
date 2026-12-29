@@ -4,6 +4,7 @@
  * kind of failure.
  * @module
  */
+import { SignatureEnvelope } from 'ox/tempo'
 import { custom, http, RpcRequestError, type Transport } from 'viem'
 import { Actions } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
@@ -1075,6 +1076,269 @@ describe('keeps', () => {
   })
 })
 
+describe('exhausts', () => {
+  const to = '0x0000000000000000000000000000000000000002'
+
+  /** Returns a call that sends `amount` of `token`. */
+  function transfer(amount: bigint, token: `0x${string}` = pathUsd) {
+    const { data, to: contract } = Actions.token.transfer.call({
+      amount,
+      to,
+      token,
+    })
+    return { data, to: contract }
+  }
+
+  const limit = { limit: 1_000_000n, token: pathUsd } as const
+  const other = { limit: 1_000_000n, token: otherToken } as const
+  const filled = { gas: 21_000n, maxFeePerGas: 1n } as const
+
+  const account = { accessKeyAddress: accessKey, source: 'accessKey' } as const
+
+  const rows: readonly {
+    name: string
+    /** The token that a read reports as the payer of the fee. */
+    payer?: `0x${string}` | undefined
+    request: object
+    reverts: boolean
+    transaction: object | undefined
+  }[] = [
+    {
+      name: 'a transfer of the whole limit',
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      reverts: true,
+      transaction: filled,
+    },
+    {
+      name: 'a batch that sums to the whole limit',
+      request: {
+        calls: [transfer(400_000n), transfer(600_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      reverts: true,
+      transaction: filled,
+    },
+    {
+      name: 'a transfer below the limit',
+      request: {
+        calls: [transfer(999_999n)],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'an access key that the chain holds, whose request carries no authorization',
+      request: { calls: [transfer(1_000_000n)] },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'an access key without limits',
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a fee payer that signs later',
+      request: {
+        calls: [transfer(1_000_000n)],
+        feePayer: true,
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a request that already carries a fee payer signature',
+      request: {
+        calls: [transfer(1_000_000n)],
+        feePayerSignature: { r: '0x1', s: '0x1' },
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a fill that a fee payer signed',
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      reverts: false,
+      transaction: { ...filled, feePayerSignature: { r: '0x1', s: '0x1' } },
+    },
+    {
+      name: 'a fee that another token pays',
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
+      },
+      reverts: false,
+      transaction: { ...filled, feeToken: otherToken },
+    },
+    {
+      name: 'several limits and the transferred token as the fee token',
+      request: {
+        calls: [transfer(1_000_000n)],
+        feeToken: pathUsd,
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
+      },
+      reverts: true,
+      transaction: filled,
+    },
+    {
+      name: 'several limits and no fee token, where the transferred token pays',
+      payer: pathUsd,
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
+      },
+      reverts: true,
+      transaction: filled,
+    },
+    {
+      name: 'several limits and no fee token, where another limit pays',
+      payer: otherToken,
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'several limits and no known payer',
+
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a batch that also transfers another token',
+      payer: pathUsd,
+      request: {
+        calls: [transfer(1_000_000n), transfer(1n, otherToken)],
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
+      },
+      reverts: true,
+      transaction: filled,
+    },
+    {
+      name: 'a batch whose exhausted limit is not that of the payer',
+      payer: pathUsd,
+      request: {
+        calls: [transfer(1n), transfer(1_000_000n, otherToken)],
+        keyAuthorization: { address: accessKey, limits: [limit, other] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a batch with a call that is no transfer',
+
+      request: {
+        calls: [transfer(1_000_000n), { data: '0x', to: pathUsd }],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      reverts: true,
+      transaction: filled,
+    },
+    {
+      name: 'an access key that the account of another signer registers',
+
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+        account: { source: 'root' },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'an access key that another access key registers',
+
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+        account: { accessKeyAddress: otherToken, source: 'accessKey' },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a chain that charges no fee',
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      reverts: false,
+      transaction: { ...filled, maxFeePerGas: 0n },
+    },
+    {
+      name: 'a call that is no transfer',
+      request: {
+        calls: [{ data: '0x', to: pathUsd }],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      reverts: false,
+      transaction: filled,
+    },
+    {
+      name: 'a response without a transaction',
+      request: {
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      reverts: false,
+      transaction: undefined,
+    },
+  ]
+
+  test.each(rows)('returns $reverts for $name', async (row) => {
+    const { payer, request, reverts, transaction } = row
+
+    const retry = Retry.create()
+    const error = await retry.limit(
+      { account, ...transaction, ...request },
+      { payer: () => Promise.resolve(payer) },
+    )
+    expect(Boolean(error) === reverts).toMatchInlineSnapshot(`true`)
+  })
+
+  test('keeps the fee-paying transfer on a local refusal when the relay did not sign', async () => {
+    const retry = Retry.create()
+    const error = await retry.limit(
+      {
+        account,
+        ...filled,
+        calls: [transfer(1_000_000n)],
+        keyAuthorization: { address: accessKey, limits: [limit] },
+      },
+      { payer: () => Promise.resolve(undefined) },
+    )
+    expect(retry.classify(new Error('transfer', { cause: error })))
+      .toMatchInlineSnapshot(`
+      {
+        "kind": "limit",
+        "preflight": {
+          "amount": 1000000n,
+          "token": "0x20c0000000000000000000000000000000000000",
+        },
+      }
+    `)
+  })
+})
+
 describe('headless', () => {
   const holder = '0x14791697260E4c9A71f18484C9f997B308e59325'
   const accessKey = { account: holder, chainId: 4217 } as const
@@ -1123,6 +1387,86 @@ describe('headless', () => {
   ] as const)('%s returns %o', (_, session, requests) => {
     expect(
       Retry.headless({ accessKey, session }) === requests,
+    ).toMatchInlineSnapshot(`true`)
+  })
+
+  const secp256k1 = {
+    signature: { r: 1n, s: 1n, yParity: 0 },
+    type: 'secp256k1',
+  } as const
+  const webAuthn = {
+    metadata: {
+      // The relying party's hash, the flags, and the counter.
+      authenticatorData: `0x${'00'.repeat(32)}0500000000`,
+      clientDataJSON: '{"type":"webauthn.get"}',
+    },
+    publicKey: { prefix: 4, x: 1n, y: 1n },
+    signature: { r: 1n, s: 1n },
+    type: 'webAuthn',
+  } as const
+  /** The fields of a configurable account's signature with two owners. */
+  const configurable = {
+    account: holder,
+    config: {
+      owners: [
+        { owner: '0x0000000000000000000000000000000000000001', weight: 1 },
+        { owner: '0x0000000000000000000000000000000000000002', weight: 1 },
+      ],
+      salt: `0x${'00'.repeat(32)}`,
+      threshold: 2,
+      version: 0n,
+    },
+    type: 'configurable',
+  } as const
+
+  test.each([
+    ['a passkey', webAuthn, false],
+    [
+      'two passkeys',
+      { ...configurable, signatures: [webAuthn, webAuthn] },
+      false,
+    ],
+    ['another owner', secp256k1, true],
+    [
+      'one of two owners with a passkey',
+      {
+        ...configurable,
+        config: { ...configurable.config, threshold: 1 },
+        signatures: [webAuthn],
+      },
+      true,
+    ],
+    [
+      'a passkey and another owner',
+      { ...configurable, signatures: [secp256k1, webAuthn] },
+      true,
+    ],
+  ] as const)(
+    'an access key that %s signed, for a session without an account',
+    (_, signature, requests) => {
+      const signed = {
+        ...accessKey,
+        keyAuthorization: { signature: SignatureEnvelope.toRpc(signature) },
+      }
+
+      expect(
+        Retry.headless({ accessKey: signed, session: { accessKey } }) ===
+          requests,
+      ).toMatchInlineSnapshot(`true`)
+    },
+  )
+
+  test('requests the renewal of an access key that a passkey signed for an account of another owner', () => {
+    const signed = {
+      ...accessKey,
+      keyAuthorization: { signature: SignatureEnvelope.toRpc(webAuthn) },
+    }
+
+    expect(
+      Retry.headless({
+        accessKey: signed,
+        session: { accessKey, account: { address: holder, owner: 'server' } },
+      }),
     ).toMatchInlineSnapshot(`true`)
   })
 })

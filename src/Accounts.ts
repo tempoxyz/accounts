@@ -44,10 +44,10 @@ import * as Refresh from './internal/Refresh.js'
 import * as DefaultStore from './internal/DefaultStore.js'
 // The request of `session.fetch` is small, so its first call loads no chunk.
 import * as Fetch from './internal/Fetch.js'
-import * as Hint from './internal/Hint.js'
 import * as Login from './internal/Login.js'
 import * as InstanceChain from './internal/InstanceChain.js'
 import * as InternalSession from './internal/Session.js'
+import * as SessionHint from './internal/SessionHint.js'
 import type * as KeySet from './internal/KeySet.js'
 import type * as Payment from './internal/Payment.js'
 import * as PaymentFields from './internal/PaymentFields.js'
@@ -2349,7 +2349,10 @@ export function create<
   const session = InternalSession.create({
     chainId: chain.get,
     enabled,
-    getFn: config.getFn,
+    // A plugin's actions can replace `getFn`, so a restored session's account reads it late.
+    get getFn() {
+      return config.getFn
+    },
     guest: config.guest === true,
     loadChain: chain.load,
     name,
@@ -2525,22 +2528,32 @@ export function create<
   // A page reads the hint at startup, before the instance reads IndexedDB, which has no synchronous
   // read. A restore without a session, such as after an expired access key, removes it. An access
   // key that expires in an open page leaves its session in the instance and the store, so the hint
-  // stays for a next load that renews it, such as with `reauthorize`.
-  if (hint && typeof document !== 'undefined') {
-    const cookie = hint.cookie === true ? Hint.cookie : hint.cookie
+  // stays for a next load that renews it, such as with `reauthorize`. An instance that keeps no session
+  // has no hint.
+  const sessionHint =
+    hint && enabled && typeof document !== 'undefined'
+      ? SessionHint.create({
+          cookie: hint.cookie === true ? undefined : hint.cookie,
+          page: {
+            document,
+            load: String(performance.timeOrigin),
+            storage: () => sessionStorage,
+          },
+        })
+      : undefined
+  if (sessionHint) {
     session.status.subscribe((status) => {
-      if (status.status === 'signedIn')
-        document.cookie = Hint.serialize({ cookie })
+      if (status.status === 'signedIn') sessionHint.set()
       // A restore that finds the access key expired removes it too, as a read that empties the
       // session does, though the store keeps the session for a renewal.
       if (status.status === 'signedOut' && (!session.get() || session.lapsed()))
-        document.cookie = Hint.expire({ cookie })
+        sessionHint.remove()
     })
     // A sign-out or a read after that expiry empties the held session, and the status stays
     // `signedOut`, so no status change reports it.
     session.subscribe((current) => {
       if (!current && session.status.get().status === 'signedOut')
-        document.cookie = Hint.expire({ cookie })
+        sessionHint.remove()
     })
   }
 
@@ -2585,6 +2598,7 @@ export function create<
       ended: session.ended,
       exclusive: session.exclusive,
       get: session.get,
+      hint: sessionHint?.leave,
       // The stored chain loads beside the stored session, so a restored session reads its chain.
       load: async (options) => {
         const [loaded] = await Promise.all([
@@ -4936,6 +4950,11 @@ export declare namespace create {
        * instance only for a returning visitor. `Hint.has` of `accounts/hint` reads it. A session in
        * IndexedDB has no synchronous read. In a browser, the instance sets the cookie for 30 days at
        * each sign-in or restore, and removes it at each sign-out, and when it reads no saved session.
+       * `redirect.signIn` without `open`, and `redirect.login` on a page, set a second cookie as they
+       * leave, whose name adds `_pending.` and an ID of the tab, and which `Hint.has` reads too. The page that Tempo ID
+       * returns to then loads the instance, and its `session.get` completes `redirect.signIn`. A return
+       * from `redirect.login` holds no code, so only `session.get({ reauthorize: true })` completes it.
+       * The return removes that cookie, and it lasts an hour at most.
        * An access key that expires in an open page keeps it, since the store keeps the session for a
        * next load that renews it, such as `session.get` with `reauthorize` or `useSession`. A next
        * load without a renewal empties the session and removes the cookie. The cookie holds only `1`, on the path `/`, and no token.
