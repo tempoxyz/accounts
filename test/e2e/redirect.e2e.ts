@@ -1,8 +1,9 @@
 /**
  * Tests the redirect page of the web test app: a sign-in that leaves the page for Tempo ID's sign-in
- * and returns to it, a sign-in on Tempo ID's own sign-in page with `redirect.login`, the renewal of its access key, the callbacks that the page refuses, and the
- * state that the return needs. Also tests the open page, whose `open` shows the sign-in in a window
- * in place of a system browser.
+ * and returns to it, a sign-in on Tempo ID's own sign-in page with `redirect.login`, the end of a
+ * session whose access key expired, the callbacks that the page refuses, and the state that the return
+ * needs. Also tests the open page, whose `open` shows the sign-in in a window in place of a system
+ * browser.
  * @module
  */
 import type { Page } from '@playwright/test'
@@ -14,7 +15,6 @@ import * as Chain from '../Chain.js'
 import * as Playwright from '../Playwright.js'
 import { expect, test } from '../Playwright.js'
 import * as TempoId from '../TempoId.js'
-import * as Web from '../Web.js'
 
 /** The URL of the redirect page, which is its redirect URI. */
 const url = `${Apps.web.url}${Apps.web.paths.redirect}`
@@ -79,11 +79,10 @@ test.describe('redirect', () => {
     })
   })
 
-  test('requests the renewal of an access key that only the sign-in named for the lifetime that the sign-in requested, and ends the session at its refusal', async ({
+  test('ends the session of an expired access key that only the sign-in named with no authorization, since only the passkey renews it', async ({
     capture,
     code,
     email,
-    errors,
     page,
   }) => {
     // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
@@ -112,25 +111,19 @@ test.describe('redirect', () => {
       await capture('expired')
     })
 
-    await test.step('requests the access key for 15 seconds at the next page load, and signs out at the refusal', async () => {
-      const renewal = page.waitForRequest(
-        (request) => request.url() === `${TempoId.url}/v1/authorize`,
-      )
+    await test.step('signs out at the next page load, with no authorization', async () => {
+      const requests: string[] = []
+      page.on('request', (request) => {
+        if (request.url() === `${TempoId.url}/v1/authorize`)
+          requests.push(request.method())
+      })
       await page.goto(`${url}?signInKey=1`)
-      const request = await renewal
-      await request.response()
 
-      // Only the passkey signs the access key, so Tempo ID refuses the renewal with no page.
       await expect(page.locator('#history')).toHaveText(
         'pending reauthorizing signedOut',
       )
-      expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
-      const { expiry } = request.postDataJSON().key_authorization
-      // The page reads its clock in whole seconds before the request starts.
-      const lifetime = expiry - Math.floor(request.timing().startTime / 1000)
-      expect(lifetime).toBeGreaterThanOrEqual(14)
-      expect(lifetime).toBeLessThanOrEqual(15)
-      await capture('refused')
+      expect(requests).toEqual([])
+      await capture('signed out')
     })
   })
 
@@ -1570,6 +1563,40 @@ test.describe('redirect', () => {
       await expect(page.locator('#failure')).toHaveCount(0)
       await capture('signed out')
     })
+  })
+
+  test('throws the reason of a challenge and of a resource that Tempo ID refuses', async ({
+    capture,
+    page,
+  }) => {
+    const refused = [
+      {
+        code: 'invalid_request',
+        name: 'challenge',
+        query: { challenge: 'x'.repeat(1025) },
+        reason: 'invalid_field',
+      },
+      {
+        code: 'invalid_target',
+        name: 'resource',
+        query: { resource: 'https://api.accounts-e2e.example/unregistered' },
+        reason: 'invalid_target',
+      },
+    ]
+    for (const { code, name, query, reason } of refused)
+      await test.step(`throws ${reason} for the ${name}`, async () => {
+        await page.goto(`${url}?${new URLSearchParams(query)}`)
+        await Playwright.start(page, { name: 'Sign in' })
+
+        expect(await Playwright.failure(page)).toMatchObject({
+          code,
+          name: 'Accounts.RequestError',
+          reason,
+          status: 0,
+        })
+        expect(page.url()).toBe(url)
+        await capture(name)
+      })
   })
 
   test('requests the code of the redirect at the click, beside the reads of a store over a network', async ({

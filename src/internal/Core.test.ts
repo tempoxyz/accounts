@@ -8,7 +8,7 @@ import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Base64, Bytes, Hash, WebCryptoP256 } from 'ox'
-import { KeyAuthorization } from 'ox/tempo'
+import { KeyAuthorization, SignatureEnvelope } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, onTestFinished, test, vi } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
@@ -637,6 +637,123 @@ describe('getSession', () => {
           "POST /oauth2/revoke",
         ],
         "session": undefined,
+      }
+    `)
+  })
+
+  test('ends the restore of an expired access key that only a passkey signed with no authorization request, also through `authorize` with `skip` as in React, and requests the renewal of one that another owner signed for its lifetime', async () => {
+    const saved = await expired({ accessToken: 'a', expiresIn: -1000 })
+    const accessKey = saved.accessKey as AccessKey.AccessKey
+    /**
+     * Restores a session whose expired access key holds `signature`, with `restores`. Returns the
+     * lifetime that each authorization requested, in minutes.
+     */
+    async function restore(options: {
+      restores?:
+        | ((
+            accounts: Pick<Accounts.Accounts<[]>, 'authorize' | 'session'>,
+          ) => Promise<unknown>)
+        | undefined
+      signature: AccessKey.AccessKey['keyAuthorization']['signature']
+    }) {
+      const {
+        restores = (accounts) => accounts.session.get({ reauthorize: true }),
+        signature,
+      } = options
+      const lifetimes: number[] = []
+      const store = Store.memory()
+      await store.setItem(
+        'tempo-id:session:["https://id.invalid","tempo-example-web",42431]',
+        {
+          state: {
+            session: Session.from({
+              ...saved,
+              accessKey: {
+                ...accessKey,
+                keyAuthorization: { ...accessKey.keyAuthorization, signature },
+                lifetime: 3600,
+              },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        fetch: (input, init) => {
+          const { pathname } = new URL(String(input))
+          if (pathname === '/v1/authorize') {
+            const body = JSON.parse(String(init?.body)) as {
+              key_authorization: { expiry: number }
+            }
+            lifetimes.push(
+              // The clock can tick between the request and this read.
+              Math.round(
+                (body.key_authorization.expiry - Date.now() / 1000) / 60,
+              ),
+            )
+          }
+          return Promise.resolve(
+            Response.json(
+              {
+                error: 'interaction_required',
+                error_description: 'Sign in again.',
+                reason: 'webauthn_required',
+              },
+              { status: 403 },
+            ),
+          )
+        },
+        redirectUri: 'https://app.example/',
+        store,
+        url: 'https://id.invalid',
+      })
+      const result = await restores(accounts).catch(
+        (error: Accounts.RequestError) => error.reason,
+      )
+      const { status } = accounts.session.status.get()
+      return { lifetimes, result, status }
+    }
+
+    const signature = SignatureEnvelope.toRpc({
+      metadata: {
+        // The relying party's hash, the flags, and the counter.
+        authenticatorData: `0x${'00'.repeat(32)}0500000000`,
+        clientDataJSON: '{"type":"webauthn.get"}',
+      },
+      publicKey: { prefix: 4, x: 1n, y: 1n },
+      signature: { r: 1n, s: 1n },
+      type: 'webAuthn',
+    })
+    expect({
+      another: await restore({
+        signature: accessKey.keyAuthorization.signature,
+      }),
+      passkey: await restore({ signature }),
+      react: await restore({
+        restores: (accounts) => accounts.authorize({ passkey: 'skip' }),
+        signature,
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "another": {
+          "lifetimes": [
+            60,
+          ],
+          "result": undefined,
+          "status": "signedOut",
+        },
+        "passkey": {
+          "lifetimes": [],
+          "result": undefined,
+          "status": "signedOut",
+        },
+        "react": {
+          "lifetimes": [],
+          "result": "webauthn_required",
+          "status": "signedOut",
+        },
       }
     `)
   })
