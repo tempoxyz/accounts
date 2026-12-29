@@ -555,6 +555,9 @@ describe('refusesAccessKey', () => {
       true,
     ],
     ['the bare KeyExpired of the transaction pool', 'KeyExpired', true],
+    ['the bare revocation', 'KeyAlreadyRevoked', true],
+    ['the display form of a revocation', 'KeyAlreadyRevoked()', true],
+    ['an unrelated message', 'not KeyAlreadyRevoked', false],
     ['the bare SpendingLimitExceeded', 'SpendingLimitExceeded', false],
     ['another failure', 'nonce too low', false],
   ])('reads %s', (_, message, expected) => {

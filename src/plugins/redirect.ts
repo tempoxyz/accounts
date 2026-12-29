@@ -465,6 +465,9 @@ export function redirect(options: redirect.Options = {}) {
          *     carried no key authorization. Only the first redemption, within 10 minutes of the
          *     approval, returns the access key. Start the sign-in again.
          *     For a refused code, the error keeps the issuer's `field`, `meta`, and `uri`.
+         *     With the `reason` `organization_app_access_required`,
+         *     `organization_membership_required`, or `sso_required`, Tempo ID refused the user's
+         *     organization, and a new sign-in meets the same refusal.
          *   - With `open`, with `invalid_client`, when the code exchange's client authentication
          *     fails, such as for a rotated `clientSecret`. Check `clientSecret` or
          *     `clientAssertion`.
@@ -1522,7 +1525,8 @@ export declare namespace redirect {
        * OpenID Connect's `prompt=none`. Without a Tempo ID session, the callback restores no session,
        * and no error. It skips the default access key and takes no `accessKey`, `challenge`, or
        * `funding`. A tab tries at most once an hour, so a page that calls it at each load never
-       * loops. After a failed pushed request, it waits a minute.
+       * loops. After a failed pushed request, it waits a minute. Without `open`, a call at the
+       * redirect URI itself replaces the page's history entry, so Back opens the page before it.
        *
        * With `open`, a sign-out before it returns `undefined` without a request. Without `open`,
        * the callback's page restores no session after a sign-out without `everywhere`, and revokes

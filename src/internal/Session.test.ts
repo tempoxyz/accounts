@@ -472,6 +472,32 @@ describe('machines.session', () => {
       `)
     })
 
+    test('reads authorized once no authorization runs or one sets the session, and not while a callback inside one runs', () => {
+      const actor = createActor(machines.session).start()
+      const authorized: boolean[] = []
+
+      actor.send({ type: 'authorize.start' })
+      authorized.push(machines.authorized(actor.getSnapshot()))
+      actor.send({ type: 'delegate.start' })
+      authorized.push(machines.authorized(actor.getSnapshot()))
+      actor.send({ type: 'delegate.end' })
+      actor.send({ type: 'authorize.end' })
+      authorized.push(machines.authorized(actor.getSnapshot()))
+      actor.send({ type: 'authorize.start' })
+      actor.send({ type: 'load' })
+      actor.send({ session: renewed, type: 'set' })
+      authorized.push(machines.authorized(actor.getSnapshot()))
+
+      expect(authorized).toMatchInlineSnapshot(`
+        [
+          false,
+          false,
+          true,
+          true,
+        ]
+      `)
+    })
+
     test("reads no idle while an authorization's `before` runs, keeping the status, and through its authorization", () => {
       const actor = createActor(machines.session).start()
       actor.send({ type: 'load' })
@@ -1004,6 +1030,55 @@ describe('machines.session', () => {
           "app": true,
           "everywhere": false,
           "kept": true,
+        }
+      `)
+    })
+
+    test('declines an authorization while a sign-out with `everywhere` of the instance runs, and no more once it finishes', () => {
+      const actor = createActor(machines.session).start()
+
+      actor.send({ session: renewed, signIn: true, type: 'set' })
+      actor.send({ everywhere: true, type: 'signOut.start' })
+      const started = machines.declined(actor.getSnapshot())
+      actor.send({ type: 'signOut' })
+      const running = machines.declined(actor.getSnapshot())
+      actor.send({ everywhere: true, type: 'signOut.finish' })
+      const finished = machines.declined(actor.getSnapshot())
+
+      expect({ finished, running, started }).toMatchInlineSnapshot(`
+        {
+          "finished": false,
+          "running": true,
+          "started": false,
+        }
+      `)
+    })
+
+    test("departs while another tab's logout runs after its sign-out, until its end, its refusal, or a sign-in here", () => {
+      const actor = createActor(machines.session).start()
+      actor.send({ session: renewed, signIn: true, type: 'adopt' })
+      actor.send({ marked: false, type: 'signOut.remote' })
+      const signedOut = actor.getSnapshot()
+      actor.send({ session: renewed, signIn: true, type: 'set' })
+      const ended = { ended: true, refused: false }
+      const refused = { ended: false, refused: true }
+      const running = { ended: false, refused: false }
+
+      expect({
+        ended: machines.departing(signedOut, { starts: [ended] }),
+        none: machines.departing(signedOut, { starts: [] }),
+        refused: machines.departing(signedOut, { starts: [refused] }),
+        running: machines.departing(signedOut, { starts: [ended, running] }),
+        signedIn: machines.departing(actor.getSnapshot(), {
+          starts: [running],
+        }),
+      }).toMatchInlineSnapshot(`
+        {
+          "ended": false,
+          "none": false,
+          "refused": false,
+          "running": true,
+          "signedIn": false,
         }
       `)
     })
