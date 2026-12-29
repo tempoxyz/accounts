@@ -1994,22 +1994,31 @@ type Owner = {
 /**
  * Records, for each API that `session.fetch` calls, whether the API refused the access token of the
  * call's own refresh, as `machines.refusal` decides. An API is the origin and path of a URL. The
- * oldest API leaves first once the record holds `refusalsLimit`.
+ * oldest API leaves first once the record holds `refusalsLimit`. A refusal also covers the later
+ * access tokens of the same Tempo ID session, until the refused access token expires.
  */
 export function refusals() {
   const actors = new Map<string, machines.refusal.Actor>()
   const digestOf = (token: string) =>
     Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
   return {
-    /** Records that the API answered `token` with a success. */
-    accepted(api: string, token: string) {
-      actors.get(api)?.send({ digest: digestOf(token), type: 'token.accepted' })
+    /**
+     * Records that the API answered `token` with a success. `options.current` is whether the session
+     * holds the token.
+     */
+    accepted(api: string, token: string, options: { current: boolean }) {
+      actors.get(api)?.send({
+        current: options.current,
+        digest: digestOf(token),
+        type: 'token.accepted',
+      })
     },
     /**
      * Starts the check of the API's refusal of `token`, the token of the call's own refresh, and
      * returns the function that ends it with whether the API refused the token.
+     * `options.expiresAt` is the token's expiry, in milliseconds since the epoch.
      */
-    check(api: string, token: string) {
+    check(api: string, token: string, options: { expiresAt: number }) {
       const actor = actors.get(api) ?? createActor(machines.refusal).start()
       // The API moves to the end, so the oldest API leaves first.
       actors.delete(api)
@@ -2020,16 +2029,29 @@ export function refusals() {
         actors.delete(oldest)
       }
       const check = Symbol()
-      actor.send({ check, digest: digestOf(token), type: 'check.start' })
+      actor.send({
+        check,
+        digest: digestOf(token),
+        expiresAt: options.expiresAt,
+        sessionId: sessionId(token),
+        type: 'check.start',
+      })
       return (refused: boolean) =>
         actor.send({ check, type: refused ? 'check.refused' : 'check.ended' })
     },
-    /** Returns whether the API refused `token`, the token of a refresh, with no success since. */
+    /**
+     * Returns whether the API refused `token`, or an earlier token of its Tempo ID session that has not
+     * expired yet, after a refresh, with no success since.
+     */
     refuses(api: string, token: string) {
       const actor = actors.get(api)
       return (
         actor !== undefined &&
-        machines.refuses(actor.getSnapshot(), digestOf(token))
+        machines.refuses(actor.getSnapshot(), {
+          digest: digestOf(token),
+          now: Date.now(),
+          sessionId: sessionId(token),
+        })
       )
     },
   }
@@ -2039,24 +2061,31 @@ export namespace machines {
   /**
    * The record of one API's refusal of the access token of a refresh. An API that refuses the token
    * of a refresh refuses each token of the session, such as an API of another audience, so
-   * `session.fetch` refreshes no more for that API until the token changes. The check of a refusal
-   * reads the body after the call returns, so a success of the API with its token, or a check of
-   * another token, ends it unrecorded. Checks of one token run together, and any of them that finds
-   * the refusal records it. A check of a refused token, such as of a call that shared the refresh,
-   * keeps the refusal.
+   * `session.fetch` refreshes no more for that API until the refused token expires. Another API's
+   * refusal, or another tab, can replace the token before that, and the refusal covers the new token
+   * too. Otherwise, two such APIs would refresh at each call in turn. The check of a refusal
+   * reads the body after the call returns, so a success of the API with its token or with the
+   * session's current token, or a check of another token, ends it unrecorded. Checks of one token run
+   * together, and any of them that finds the refusal records it. A check of a refused token, such as
+   * of a call that shared the refresh, keeps the refusal.
    *
-   * | State      | A refusal of the token                         |
-   * | ---------- | ---------------------------------------------- |
-   * | `idle`     | Refreshes.                                     |
-   * | `checking` | Refreshes.                                     |
-   * | `refused`  | Refreshes only for a token other than `digest`. |
+   * | State      | A refusal of the token                                       |
+   * | ---------- | ------------------------------------------------------------ |
+   * | `idle`     | Refreshes.                                                   |
+   * | `checking` | Refreshes.                                                   |
+   * | `refused`  | Refreshes only once {@link refuses} returns `false` for it.   |
    */
   export const refusal = setup({
     actions: {
       /** Holds the check and the digest of its token, in place of the checks of another token. */
       start: assign((args) => {
         assertEvent(args.event, 'check.start')
-        return { checks: [args.event.check], digest: args.event.digest }
+        return {
+          checks: [args.event.check],
+          digest: args.event.digest,
+          expiresAt: args.event.expiresAt,
+          sessionId: args.event.sessionId,
+        }
       }),
       /** Adds the check to the checks of its token. */
       join: assign((args) => {
@@ -2073,10 +2102,19 @@ export namespace machines {
       }),
       /** Clears the checks, once one of them recorded the refusal. */
       settle: assign(() => ({ checks: [] })),
-      /** Clears the checks and the digest. */
-      clear: assign(() => ({ checks: [], digest: undefined })),
+      /** Clears the checks and the token. */
+      clear: assign(() => ({
+        checks: [],
+        digest: undefined,
+        expiresAt: undefined,
+        sessionId: undefined,
+      })),
     },
     guards: {
+      /** The API accepted the token of the check or of the refusal, or the session's current token. */
+      accepted: (args) =>
+        args.event.type === 'token.accepted' &&
+        (args.event.current || args.event.digest === args.context.digest),
       /** The event names a check in progress. */
       current: (args) =>
         'check' in args.event && args.context.checks.includes(args.event.check),
@@ -2094,7 +2132,12 @@ export namespace machines {
       events: {} as refusal.Event,
     },
   }).createMachine({
-    context: { checks: [], digest: undefined },
+    context: {
+      checks: [],
+      digest: undefined,
+      expiresAt: undefined,
+      sessionId: undefined,
+    },
     id: 'refusal',
     initial: 'idle',
     states: {
@@ -2115,7 +2158,7 @@ export namespace machines {
           ],
           'token.accepted': {
             actions: 'clear',
-            guard: 'token',
+            guard: 'accepted',
             target: 'idle',
           },
         },
@@ -2132,7 +2175,7 @@ export namespace machines {
           },
           'token.accepted': {
             actions: 'clear',
-            guard: 'token',
+            guard: 'accepted',
             target: 'idle',
           },
         },
@@ -2140,9 +2183,30 @@ export namespace machines {
     },
   })
 
-  /** Returns whether the API refused the token of `digest`. */
-  export function refuses(snapshot: refusal.Snapshot, digest: string) {
-    return snapshot.matches('refused') && snapshot.context.digest === digest
+  /**
+   * Returns whether the API refused the token of `options.digest`, or an earlier token of the same
+   * Tempo ID session that has not expired at `options.now`.
+   */
+  export function refuses(
+    snapshot: refusal.Snapshot,
+    options: refuses.Options,
+  ): boolean {
+    if (!snapshot.matches('refused')) return false
+    const { digest, expiresAt, sessionId } = snapshot.context
+    if (digest === options.digest) return true
+    if (sessionId !== options.sessionId) return false
+    return expiresAt !== undefined && options.now < expiresAt
+  }
+
+  export declare namespace refuses {
+    type Options = {
+      /** The SHA-256 digest of the token. */
+      digest: string
+      /** The current time, in milliseconds since the epoch. */
+      now: number
+      /** The ID of the token's Tempo ID session, or `undefined` for a token without one. */
+      sessionId: string | undefined
+    }
   }
 
   /** The types of {@link refusal}. */
@@ -2153,6 +2217,10 @@ export namespace machines {
       checks: readonly symbol[]
       /** The SHA-256 digest of the token of the check or of the refusal. */
       digest: string | undefined
+      /** The expiry of that token, in milliseconds since the epoch. */
+      expiresAt: number | undefined
+      /** The ID of that token's Tempo ID session. Also `undefined` for a token without one. */
+      sessionId: string | undefined
     }
 
     /** An event of the record. */
@@ -2163,6 +2231,10 @@ export namespace machines {
           check: symbol
           /** The SHA-256 digest of the token. */
           digest: string
+          /** The token's expiry, in milliseconds since the epoch. */
+          expiresAt: number
+          /** The ID of the token's Tempo ID session, or `undefined` for a token without one. */
+          sessionId: string | undefined
           type: 'check.start'
         }
       /** The check found that the API refused the token, which the session still holds. */
@@ -2179,6 +2251,8 @@ export namespace machines {
         }
       /** The API answered a token with a success that did not follow a redirect. */
       | {
+          /** Whether the session holds the token. */
+          current: boolean
           /** The SHA-256 digest of the token. */
           digest: string
           type: 'token.accepted'

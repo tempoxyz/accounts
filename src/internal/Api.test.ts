@@ -1606,25 +1606,52 @@ describe('machines.refusal', () => {
   const first = Symbol('first')
   const second = Symbol('second')
 
+  /** Returns the start of the check `check` of the token of `digest`, which expires at 1,000. */
+  const start = (check: symbol, digest: string) =>
+    ({
+      check,
+      digest,
+      expiresAt: 1_000,
+      sessionId: 'session-1',
+      type: 'check.start',
+    }) as const
+
+  /** Returns the token of `digest` after the refused token expired. */
+  const token = (digest: string) => ({
+    digest,
+    now: 1_000,
+    sessionId: 'session-1',
+  })
+
   test('records the refusal of the token of a check, until the API answers that token with a success', () => {
     const actor = createActor(machines.refusal).start()
 
-    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send(start(first, '0x1'))
     actor.send({ check: first, type: 'check.refused' })
     const refused = actor.getSnapshot()
-    actor.send({ digest: '0x2', type: 'token.accepted' })
+    actor.send({
+      current: false,
+      digest: '0x2',
+      type: 'token.accepted',
+    })
     const other = actor.getSnapshot().value
-    actor.send({ digest: '0x1', type: 'token.accepted' })
+    actor.send({
+      current: false,
+      digest: '0x1',
+      type: 'token.accepted',
+    })
 
     expect(refused.value).toMatchInlineSnapshot(`"refused"`)
-    expect(machines.refuses(refused, '0x1')).toBe(true)
-    expect(machines.refuses(refused, '0x2')).toBe(false)
+    expect(machines.refuses(refused, token('0x1'))).toBe(true)
+    expect(machines.refuses(refused, token('0x2'))).toBe(false)
     expect(other).toMatchInlineSnapshot(`"refused"`)
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
     expect(actor.getSnapshot().context).toMatchInlineSnapshot(`
       {
         "checks": [],
         "digest": undefined,
+        "expiresAt": undefined,
+        "sessionId": undefined,
       }
     `)
   })
@@ -1632,8 +1659,12 @@ describe('machines.refusal', () => {
   test('records nothing for a check that ends after a success of its token', () => {
     const actor = createActor(machines.refusal).start()
 
-    actor.send({ check: first, digest: '0x1', type: 'check.start' })
-    actor.send({ digest: '0x1', type: 'token.accepted' })
+    actor.send(start(first, '0x1'))
+    actor.send({
+      current: false,
+      digest: '0x1',
+      type: 'token.accepted',
+    })
     actor.send({ check: first, type: 'check.refused' })
 
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
@@ -1642,50 +1673,95 @@ describe('machines.refusal', () => {
   test('records only the latest check, when an earlier check ends after it started', () => {
     const actor = createActor(machines.refusal).start()
 
-    actor.send({ check: first, digest: '0x1', type: 'check.start' })
-    actor.send({ check: second, digest: '0x2', type: 'check.start' })
+    actor.send(start(first, '0x1'))
+    actor.send(start(second, '0x2'))
     actor.send({ check: first, type: 'check.refused' })
     const late = actor.getSnapshot().value
     actor.send({ check: second, type: 'check.refused' })
 
     expect(late).toMatchInlineSnapshot(`"checking"`)
-    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(false)
-    expect(machines.refuses(actor.getSnapshot(), '0x2')).toBe(true)
+    expect(machines.refuses(actor.getSnapshot(), token('0x1'))).toBe(false)
+    expect(machines.refuses(actor.getSnapshot(), token('0x2'))).toBe(true)
   })
 
   test('records the refusal that one check of a token finds, when another check of that token found none', () => {
     const actor = createActor(machines.refusal).start()
 
-    actor.send({ check: first, digest: '0x1', type: 'check.start' })
-    actor.send({ check: second, digest: '0x1', type: 'check.start' })
+    actor.send(start(first, '0x1'))
+    actor.send(start(second, '0x1'))
     actor.send({ check: second, type: 'check.ended' })
     const pending = actor.getSnapshot().value
     actor.send({ check: first, type: 'check.refused' })
 
     expect(pending).toMatchInlineSnapshot(`"checking"`)
-    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(true)
+    expect(machines.refuses(actor.getSnapshot(), token('0x1'))).toBe(true)
   })
 
   test('keeps the refusal of a token, when a later check of that token finds none', () => {
     const actor = createActor(machines.refusal).start()
 
-    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send(start(first, '0x1'))
     actor.send({ check: first, type: 'check.refused' })
-    actor.send({ check: second, digest: '0x1', type: 'check.start' })
+    actor.send(start(second, '0x1'))
     actor.send({ check: second, type: 'check.ended' })
 
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"refused"`)
-    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(true)
+    expect(machines.refuses(actor.getSnapshot(), token('0x1'))).toBe(true)
   })
 
   test('records nothing for a check that found no refusal', () => {
     const actor = createActor(machines.refusal).start()
 
-    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send(start(first, '0x1'))
     actor.send({ check: first, type: 'check.ended' })
 
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
-    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(false)
+    expect(machines.refuses(actor.getSnapshot(), token('0x1'))).toBe(false)
+  })
+
+  for (const { expected, name, options } of [
+    {
+      expected: true,
+      name: 'the refused token after its expiry',
+      options: { digest: '0x1', now: 1_000, sessionId: 'session-1' },
+    },
+    {
+      expected: true,
+      name: 'a later token of the session before the expiry of the refused token',
+      options: { digest: '0x2', now: 999, sessionId: 'session-1' },
+    },
+    {
+      expected: false,
+      name: 'a later token of the session at the expiry of the refused token',
+      options: { digest: '0x2', now: 1_000, sessionId: 'session-1' },
+    },
+    {
+      expected: false,
+      name: 'a token of another session',
+      options: { digest: '0x2', now: 999, sessionId: 'session-2' },
+    },
+  ] satisfies readonly {
+    expected: boolean
+    name: string
+    options: machines.refuses.Options
+  }[])
+    test(`refuses returns ${expected} for ${name}`, () => {
+      const actor = createActor(machines.refusal).start()
+
+      actor.send(start(first, '0x1'))
+      actor.send({ check: first, type: 'check.refused' })
+
+      expect(machines.refuses(actor.getSnapshot(), options)).toBe(expected)
+    })
+
+  test("clears the refusal at a success of the session's current token, which replaced the refused token", () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send(start(first, '0x1'))
+    actor.send({ check: first, type: 'check.refused' })
+    actor.send({ current: true, digest: '0x2', type: 'token.accepted' })
+
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
   })
 
   test('reaches every state along its shortest paths, handles every event type, and ends in no transient state', () => {
@@ -1734,12 +1810,11 @@ describe('machines.refusal', () => {
       snapshot.context.checks.includes(second)
         ? []
         : snapshot.context.checks.includes(first)
-          ? [
-              { check: second, digest: '0x1', type: 'check.start' },
-              { check: second, digest: '0x2', type: 'check.start' },
-            ]
-          : [{ check: first, digest: '0x1', type: 'check.start' }],
-    'token.accepted': () => [{ digest: '0x1', type: 'token.accepted' }],
+          ? [start(second, '0x1'), start(second, '0x2')]
+          : [start(first, '0x1')],
+    'token.accepted': () => [
+      { current: false, digest: '0x1', type: 'token.accepted' },
+    ],
   }
 
   /** The traversal of the machine's graph. */

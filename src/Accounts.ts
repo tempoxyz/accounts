@@ -1504,8 +1504,9 @@ export type Accounts<
        * too. Examples are an access token that expired at the API first, or a Tempo ID session that
        * ended elsewhere. A JSON body can start with a UTF-8 byte order mark, also in React Native.
        * If the API refuses the new access token too, such as an API of another audience, later
-       * calls to that URL's origin and path with that access token return the refusal with no
-       * refresh, until the API accepts the token.
+       * calls to that URL's origin and path return the refusal with no refresh, until the API accepts
+       * an access token of the session, or that access token expires. A refresh for another API or in
+       * another tab does not end that time.
        *
        * A readable challenge still applies if the response body fails to decode.
        * New tokens send the request again if its body reads twice. Examples include a string,
@@ -2673,8 +2674,8 @@ export function create<
   // in its first proof.
   const nonces = new Map<string, string>()
   // The access token that each API refused after the refresh of its own refusal, by origin and
-  // path, so `session.fetch` refreshes no more for that token at that API. Another API's refusal of
-  // the token still refreshes it, and the API's success with it clears it.
+  // path, so `session.fetch` refreshes no more at that API until that token expires. Another API's
+  // first refusal still refreshes, and the API's success with the session's token clears it.
   const refused = Api.refusals()
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
@@ -4071,8 +4072,8 @@ export function create<
           if (current.accessToken === options.token) {
             // An API that refused the token of a refresh refuses each token of the session, such as
             // an API of another audience, so the call refreshes no more for that API until the
-            // token changes. A response that followed a redirect came from another API, so it
-            // refreshes.
+            // refused token expires, also after another API's refusal or another tab replaced it. A
+            // response that followed a redirect came from another API, so it refreshes.
             if (reached(response, key) && refused.refuses(key, options.token))
               return response
             // At the first refusal, the refresh beside the request replaces the refused token too,
@@ -4153,7 +4154,7 @@ export function create<
           // replaced starts no check, so it never replaces the record of the newer token.
           const finish =
             refreshed && context.session.get()?.accessToken === renewed
-              ? refused.check(key, renewed)
+              ? refused.check(key, renewed, { expiresAt: latest.expiresAt })
               : undefined
           const resent = await Fetch.fetch(config, {
             ...request,
@@ -4165,7 +4166,10 @@ export function create<
           })
           // A success of the resend is the API's acceptance of the token, as for the first
           // response.
-          if (resent.ok && reached(resent, key)) refused.accepted(key, renewed)
+          if (resent.ok && reached(resent, key))
+            refused.accepted(key, renewed, {
+              current: context.session.get()?.accessToken === renewed,
+            })
           if (adopted && !options.last) {
             finish?.(false)
             if (!(await until(Api.refusesToken(resent)))) return resent
@@ -4209,7 +4213,9 @@ export function create<
           // of an earlier refusal that ends after this success records nothing. Only a success
           // counts as acceptance, since an outage such as a 503 says nothing of the token.
           if (response.ok && reached(response, key))
-            refused.accepted(key, token)
+            refused.accepted(key, token, {
+              current: context.session.get()?.accessToken === token,
+            })
           return response
         }
         return await resend(response, { requestedAt, token })
