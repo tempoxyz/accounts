@@ -351,7 +351,7 @@ describe('examples/mobile', () => {
         process.execPath,
         [
           '-e',
-          `const Metro = require(${JSON.stringify(expo.resolve('metro'))})
+          `const Metro = require(${JSON.stringify(expo.resolve('@expo/metro/metro'))})
           Metro.loadConfig({ config: ${JSON.stringify(config())} }).then((config) =>
             Metro.runBuild(
               { ...config, serializer: { ...config.serializer, getModulesRunBeforeMainModule: () => [], getPolyfills: () => [] } },
