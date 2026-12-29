@@ -8,11 +8,12 @@ import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
 import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Base64, PublicKey, Secp256k1 } from 'ox'
 import { Account } from 'viem/tempo'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
 import type * as Permissions from '../Permissions.js'
@@ -3180,6 +3181,296 @@ describe('redirect', () => {
     `)
   })
 
+  test('signIn that starts in the same handler as a signOut keeps its session after one without everywhere, and yields to one with everywhere and to a second signOut', async () => {
+    const claims = {
+      aud: 'example-mobile',
+      email: 'next@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      sub: 'user_2',
+    }
+    const requests: string[] = []
+    const revocations: string[] = []
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url!, 'http://127.0.0.1')
+      requests.push(pathname)
+      response.setHeader('content-type', 'application/json')
+      if (pathname === '/oauth2/revoke') {
+        let body = ''
+        request.setEncoding('utf8')
+        request.on('data', (chunk: string) => {
+          body += chunk
+        })
+        request.on('end', () => {
+          const token = new URLSearchParams(body).get('token')
+          revocations.push(token === 'refresh-token' ? 'previous' : 'other')
+          response.end('{}')
+        })
+        return
+      }
+      if (pathname !== '/oauth2/token') return void response.end('{}')
+      const address = server.address() as AddressInfo
+      const idToken = `e30.${Base64.fromString(
+        JSON.stringify({ ...claims, iss: `http://127.0.0.1:${address.port}` }),
+        { pad: false, url: true },
+      )}.e30`
+      response.end(
+        JSON.stringify({
+          access_token: 'access-next',
+          expires_in: 3600,
+          id_token: idToken,
+          refresh_token: 'refresh-next',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+
+    const results: Record<string, unknown> = {}
+    for (const [name, { options, twice }] of Object.entries({
+      everywhere: { options: { everywhere: true }, twice: false },
+      local: { options: {}, twice: false },
+      twice: { options: {}, twice: true },
+    })) {
+      requests.length = 0
+      revocations.length = 0
+      const memory = Store.memory()
+      const opened = Promise.withResolvers<void>()
+      const read = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const key = `tempo-id:session:["${url}","example-mobile",42431]`
+      let reading = false
+      const store = Store.from({
+        ...memory,
+        async getItem(item) {
+          if (reading && item === key) {
+            read.resolve()
+            await resume.promise
+          }
+          return memory.getItem(item)
+        },
+      })
+      await store.setItem(key, {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: [
+          Plugin.from({
+            hooks: { beforeSignOut: () => opened.promise },
+            id: 'preset',
+          }),
+          redirect({
+            async open(sent) {
+              await read.promise
+              opened.resolve()
+              const state = new URL(sent).searchParams.get('state')
+              return `com.example.app:/callback?code=code&state=${state}`
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      reading = true
+      const signedOut = accounts.signOut(options)
+      const signedIn = accounts.redirect.signIn({ accessKey: false }).then(
+        (session) => session?.user?.email,
+        (error: Error) => error.name,
+      )
+      const second = twice ? accounts.signOut() : undefined
+      await opened.promise
+      resume.resolve()
+      const [result] = await Promise.all([signedIn, signedOut, second])
+
+      results[name] = {
+        flagged: !!(await store.getItem(
+          `tempo-id:signed-out:["${url}","example-mobile"]`,
+        )),
+        redeemed: requests.includes('/oauth2/token'),
+        result,
+        revocations: [...revocations],
+        session: (await accounts.session.get())?.user?.email,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "everywhere": {
+          "flagged": true,
+          "redeemed": false,
+          "result": "Accounts.SupersededError",
+          "revocations": [
+            "previous",
+          ],
+          "session": undefined,
+        },
+        "local": {
+          "flagged": false,
+          "redeemed": true,
+          "result": "next@example.com",
+          "revocations": [
+            "previous",
+          ],
+          "session": "next@example.com",
+        },
+        "twice": {
+          "flagged": true,
+          "redeemed": false,
+          "result": "Accounts.SupersededError",
+          "revocations": [
+            "previous",
+          ],
+          "session": undefined,
+        },
+      }
+    `)
+  })
+
+  test.each(['before', 'after'] as const)(
+    'signIn completes inside a beforeSignOut hook of a plugin %s redirect that waits for it',
+    async (order) => {
+      const url = await tokenServer()
+      const store = await signedInStore(url)
+      const result = Promise.withResolvers<string | undefined>()
+      const switcher = Plugin.from({
+        hooks: {
+          async beforeSignOut(context) {
+            await context.session.emptied()
+            const session = await accounts.redirect.signIn({ accessKey: false })
+            result.resolve(session?.user?.email)
+          },
+        },
+        id: 'switcher',
+      })
+      const plugin = redirect({
+        open: (sent) =>
+          Promise.resolve(
+            `com.example.app:/callback?code=code&state=${new URL(sent).searchParams.get('state')}`,
+          ),
+      })
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: order === 'before' ? [switcher, plugin] : [plugin, switcher],
+        redirectUri: 'com.example.app:/callback',
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      await accounts.signOut()
+
+      expect(await result.promise).toMatchInlineSnapshot(`"next@example.com"`)
+      expect(
+        await store.getItem(`tempo-id:signed-out:["${url}","example-mobile"]`),
+      ).toMatchInlineSnapshot(`undefined`)
+    },
+  )
+
+  test('signIn after a signOut joins no signIn from before it while the hook of an earlier plugin is pending', async () => {
+    const url = await tokenServer()
+    const store = await signedInStore(url)
+    const hook = Promise.withResolvers<void>()
+    const both = Promise.withResolvers<void>()
+    const prompts: (string | null)[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        Plugin.from({
+          hooks: { beforeSignOut: () => hook.promise },
+          id: 'pending',
+        }),
+        redirect({
+          async open(sent) {
+            const { searchParams } = new URL(sent)
+            prompts.push(searchParams.get('prompt'))
+            if (prompts.length === 2) both.resolve()
+            await both.promise
+            return `com.example.app:/callback?code=code&state=${searchParams.get('state')}`
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url,
+    })
+    await accounts.session.get()
+    const settle = (promise: ReturnType<typeof accounts.redirect.signIn>) =>
+      promise.then(
+        (session) => session?.user?.email,
+        (error: Error) => error.name,
+      )
+
+    const first = settle(accounts.redirect.signIn({ accessKey: false }))
+    const signedOut = accounts.signOut()
+    const second = settle(accounts.redirect.signIn({ accessKey: false }))
+    // A joined call opens no second browser, so its result ends the wait of the first one too.
+    void second.then(() => both.resolve())
+    await expect.poll(() => prompts.length).toBe(2)
+    const results = await Promise.all([first, second])
+    hook.resolve()
+    await signedOut
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "Accounts.SupersededError",
+        "next@example.com",
+      ]
+    `)
+    expect((await accounts.session.get())?.user?.email).toMatchInlineSnapshot(
+      `"next@example.com"`,
+    )
+  })
+
+  test('overlapping signOuts keep the flag of the last one when the store delays the first write', async () => {
+    const memory = Store.memory()
+    const key = 'tempo-id:signed-out:["http://127.0.0.1:9","example-mobile"]'
+    const flags: unknown[] = []
+    const held = Promise.withResolvers<void>()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [redirect({ open: () => Promise.resolve(undefined) })],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.from({
+        ...memory,
+        async setItem(item, value) {
+          if (item === key && flags.push(value) === 1) await held.promise
+          return memory.setItem(item, value)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const signedOut = Promise.all([accounts.signOut(), accounts.signOut()])
+    await expect.poll(() => flags.length).toBeGreaterThan(0)
+    held.resolve()
+    await signedOut
+
+    expect(flags.length).toMatchInlineSnapshot(`2`)
+    expect((await memory.getItem(key)) === flags[1]).toMatchInlineSnapshot(
+      `true`,
+    )
+  })
+
   test('redeems no code of a sign-in that a sign-out overtook while open was pending, and logs out again after one with everywhere only for a code', async () => {
     // Port 9 refuses each connection, so the sign-out completes offline, and a redemption fails.
     const url = 'http://127.0.0.1:9'
@@ -3949,4 +4240,53 @@ type Opened = {
   options: unknown
   /** The `redirect_uri` of the URL, or `null` without one. */
   redirectUri: string | null
+}
+
+/** Starts a server that redeems each code for the tokens of `next@example.com`. */
+async function tokenServer() {
+  const server = Http.createServer((request, response) => {
+    request.resume()
+    response.setHeader('content-type', 'application/json')
+    if (request.url !== '/oauth2/token') return void response.end('{}')
+    const { port } = server.address() as AddressInfo
+    const claims = {
+      aud: 'example-mobile',
+      email: 'next@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: `http://127.0.0.1:${port}`,
+      sub: 'user_2',
+    }
+    response.end(
+      JSON.stringify({
+        access_token: 'access-next',
+        expires_in: 3600,
+        id_token: `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`,
+        refresh_token: 'refresh-next',
+        token_type: 'Bearer',
+      }),
+    )
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+
+/** Returns a store that holds the session of `user@example.com` at the deployment of `url`. */
+async function signedInStore(url: string) {
+  const store = Store.memory()
+  await store.setItem(`tempo-id:session:["${url}","example-mobile",42431]`, {
+    state: {
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    },
+    version: 0,
+  })
+  return store
 }
