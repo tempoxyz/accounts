@@ -1341,6 +1341,127 @@ test.describe('dialog', () => {
     })
   })
 
+  test('shows the dialog while the store still writes, and signs in once it wrote', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(`${url}?default=1`)
+    await expect(Playwright.frame(page)).toHaveCount(1)
+
+    await test.step('shows the dialog while another transaction holds the store', async () => {
+      // An open transaction of the page's origin, such as another tab's, holds back each later write.
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const opened = indexedDB.open('tempo-id')
+            opened.onerror = () => reject(opened.error)
+            opened.onsuccess = () => {
+              let held = true
+              window.addEventListener('test-app-web:release', () => {
+                held = false
+              })
+              const store = opened.result
+                .transaction('store', 'readwrite')
+                .objectStore('store')
+              const hold = () => {
+                if (!held) return
+                store.get('held').onsuccess = hold
+              }
+              store.get('held').onsuccess = () => {
+                hold()
+                resolve()
+              }
+            }
+          }),
+      )
+      await Playwright.start(page, { name: 'Sign in' })
+      await expect(
+        page.locator('dialog[data-tempo-id-dialog][open]'),
+      ).toBeVisible()
+      await capture('dialog')
+    })
+
+    await test.step('signs in once the transaction ends', async () => {
+      await page.evaluate(() =>
+        window.dispatchEvent(new Event('test-app-web:release')),
+      )
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        { state: 'fulfilled', value: { email } },
+      )
+      await capture('signed in')
+    })
+  })
+
+  test('deletes the item of a sign-in whose page closed, once the item expired', async ({
+    capture,
+    page,
+  }) => {
+    /** Runs `fn` on the store's items of dialogs, and returns the count of items before it. */
+    const items = (age: boolean) =>
+      page.evaluate(
+        (age) =>
+          new Promise<number>((resolve, reject) => {
+            const opened = indexedDB.open('tempo-id')
+            opened.onerror = () => reject(opened.error)
+            opened.onsuccess = () => {
+              const transaction = opened.result.transaction(
+                'store',
+                'readwrite',
+              )
+              const store = transaction.objectStore('store')
+              const range = IDBKeyRange.bound(
+                'tempo-id:dialog:',
+                'tempo-id:dialog:\uffff',
+              )
+              const keys = store.getAllKeys(range)
+              keys.onsuccess = () => {
+                if (age) for (const key of keys.result) store.put(1, key)
+              }
+              transaction.oncomplete = () => {
+                opened.result.close()
+                resolve(keys.result.length)
+              }
+              transaction.onabort = () => reject(transaction.error)
+            }
+          }),
+        age,
+      )
+
+    await page.goto(`${url}?default=1`)
+
+    await test.step('leaves the item of each sign-in that a page load ends', async () => {
+      for (let count = 0; count < 2; count++) {
+        await Playwright.start(page, { name: 'Sign in' })
+        await Playwright.dialog(page)
+        await capture(`sign-in ${count + 1}`)
+        await page.reload()
+      }
+      // The page writes an expiry of the past, as a day after the page load.
+      expect(await items(true)).toBe(2)
+      await capture('reloaded')
+    })
+
+    await test.step('holds only its own item at the next sign-in', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.dialog(page)
+      expect(await items(false)).toBe(1)
+      await capture('next sign-in')
+    })
+
+    await test.step('holds no item once the sign-in ends', async () => {
+      await page.keyboard.press('Escape')
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        { state: 'rejected', value: closed },
+      )
+      await expect.poll(() => items(false)).toBe(0)
+      await capture('closed')
+    })
+  })
+
   test('rejects an access key without limits before the dialog or a popup shows, and sends no request', async ({
     capture,
     context,

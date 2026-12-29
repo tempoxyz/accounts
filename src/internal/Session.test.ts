@@ -4634,6 +4634,7 @@ describe('machines.session', () => {
         signInHooks,
         signingOut,
         standing,
+        standingDelegations,
         version,
       } = snapshot.context
       return JSON.stringify([
@@ -4661,12 +4662,52 @@ describe('machines.session', () => {
           : false,
         signingOut,
         standing.length,
+        standingDelegations.length,
       ])
     },
   }
 })
 
 describe('create', () => {
+  test('lets a callback of an authorization read the session without waiting for an authorization that a sign-out overtook', async () => {
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.memory(),
+    })
+    await instance.change().commit(
+      Session.from({
+        accessToken: 'a',
+        expiresAt: Date.now() + 60_000,
+        refreshToken: 'r',
+        user: { email: 'user@example.org', id: 'user_1' },
+      }),
+    )
+    const answer = Promise.withResolvers<void>()
+    const overtaken = instance.authorize(() => answer.promise)
+    await instance.signOut()
+    const reads: string[] = []
+
+    // The callback reads the session, as a function `reauthorize` reads the access token.
+    const later = instance.authorize(() =>
+      instance.delegate(async () => {
+        await instance.idle()
+        reads.push('read')
+      }),
+    )
+    await expect.poll(() => reads).toEqual(['read'])
+    answer.resolve()
+    await Promise.all([later, overtaken])
+
+    expect(reads).toMatchInlineSnapshot(`
+      [
+        "read",
+      ]
+    `)
+  })
+
   test('counts no authorization after a status listener signs out as it starts, during a sign-out, so a later one shows pending', async () => {
     const revoked = Promise.withResolvers<void>()
     const instance = create({

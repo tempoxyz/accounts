@@ -5,6 +5,7 @@
  */
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as Dpop from '../internal/Dpop.js'
+import * as IndexedDb from '../internal/IndexedDb.js'
 import * as Plugin from '../Plugin.js'
 import type { Store } from '../Store.js'
 
@@ -12,7 +13,7 @@ import type { Store } from '../Store.js'
 const failed = Symbol('failed')
 
 /** The entry of the store that holds the DPoP key. */
-const key = 'tempo-id:dpop'
+const key = IndexedDb.dpopKey
 
 /**
  * Resolves with the plugin of a DPoP key, which sets the instance's `dpop`, so Tempo ID binds the

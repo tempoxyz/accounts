@@ -5452,7 +5452,29 @@ describe('wagmi', () => {
     `)
   })
 
-  test('sends a payment with the access key without a `viem` plugin, also after `relay`, as with one', async () => {
+  test('sends a payment with the access key without a `viem` plugin, also after `relay`, as with one', async (context) => {
+    // The instance's chain is Tempo localnet, whose default RPC URL is http://localhost:8545. The test
+    // holds the port with a node that answers each request with an error, so the payment fails at
+    // the RPC. Another test file can serve the port meanwhile, which then skips this test.
+    const node = Http.createServer((_, response) => {
+      response.writeHead(503)
+      response.end()
+    })
+    const listening = await new Promise<boolean>((resolve, reject) => {
+      node.once('error', (error: NodeJS.ErrnoException) => {
+        if (error.code === 'EADDRINUSE') resolve(false)
+        else reject(error)
+      })
+      node.listen(8545, '127.0.0.1', () => resolve(true))
+    })
+    if (!listening) {
+      context.skip()
+      return
+    }
+    onTestFinished(
+      () => new Promise<void>((resolve) => node.close(() => resolve())),
+    )
+
     const owner = Secp256k1.randomPrivateKey()
     const cases = {
       'relay(), wagmi()': [relay({ apiKey: 'key', verify: false }), wagmi()],

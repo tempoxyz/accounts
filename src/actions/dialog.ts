@@ -48,7 +48,6 @@ import * as Popup from '../internal/Popup.js'
 import * as PopupWindow from '../internal/PopupWindow.js'
 import * as Sheet from '../internal/Sheet.js'
 import * as SiteStorage from '../internal/SiteStorage.js'
-import type { Store } from '../Store.js'
 import * as Funding from './funding.js'
 import type * as redirect from './redirect.js'
 
@@ -757,8 +756,8 @@ async function authorize<
   const unblock = popup
     ? Sheet.waiting({ onCancel: () => close?.(), popup })
     : undefined
-  // A function `challenge` and `settle` stop their own requests once the call ends, such as when a
-  // later sign-in replaced it, so an ended call's request changes no state of the active one.
+  // A function `challenge`, `settle`, and the requests to the backend stop once the call ends, such as
+  // when a later sign-in replaced it, so an ended call's request changes no state of the active one.
   const ending = new AbortController()
   // Each step that waits takes the rejections, unless the call fails before it waits.
   aborted.catch(() => {})
@@ -853,7 +852,7 @@ async function authorize<
       url: popupUrl,
     } = await prepare(
       backend
-        ? login(auth, backend)
+        ? login(auth, { ...backend, signal: ending.signal })
         : (async () =>
             authorizeUrl(auth, {
               ...rest,
@@ -893,7 +892,7 @@ async function authorize<
     name = channel({ state })
     // A popup's callback page reads the item, in either mode, since the dialog can fall back to one.
     // A custom store can take long, so the signal and a later sign-in end the wait.
-    const writing = Promise.resolve(store.setItem(name, true))
+    const writing = Promise.resolve(store.setItem(name))
     written = writing
     // A deferred request shows while the item writes, so the dialog shows at the click. Its
     // challenge, which its popup and its check need, follows the write. A failed request ends the
@@ -934,7 +933,8 @@ async function authorize<
     early?.catch(() => {})
     // A failed challenge ends the call at once, without the write.
     const failed = message?.then(() => new Promise<never>(() => {}))
-    await prepare(written, ...(failed ? [failed] : []))
+    // The frame needs no item, so its dialog shows while the item writes.
+    if (!sheet || message) await prepare(written, ...(failed ? [failed] : []))
 
     // The channel opens before any popup navigates, so it receives the callback however fast the
     // popup returns.
@@ -963,14 +963,18 @@ async function authorize<
           origin: new URL(auth.url).origin,
         })
       if (early) early.then(resolve, reject)
-      else
-        sheet?.show({
+      else if (sheet) {
+        const target = sheet
+        const shown = target.show({
           onCallback: (callback, funding) => resolve({ callback, funding }),
           onClose: () => close?.(),
-          popupUrl,
           request,
           timeout,
         })
+        // The callback page of a popup that the dialog offers reads the item, so the popup opens
+        // only once a store holds it.
+        writing.then(() => target.arm({ id: shown, popupUrl }), reject)
+      }
     })
     if (popup) popup.location.href = popupUrl
     const { callback, funding } = await received
@@ -1060,7 +1064,13 @@ async function authorize<
           }),
         )
     const authorization = (await Promise.race([
-      redemption ?? complete(auth, { ...backend!, url: callbackUrl }),
+      redemption ??
+        // The end of the call cancels the request, so the backend's late response sets no cookie.
+        complete(auth, {
+          ...backend!,
+          signal: ending.signal,
+          url: callbackUrl,
+        }),
       aborted,
       closed,
       replaced,
@@ -1352,7 +1362,10 @@ declare namespace authorize {
  * its cookie. Returns the request's URL and `state`. The page keeps no pending state.
  * Throws `Accounts.RequestError` with status 0 without a response.
  */
-async function login(auth: Config, options: { basePath: string }) {
+async function login(
+  auth: Config,
+  options: { basePath: string; signal: AbortSignal },
+) {
   // A request without a response, such as offline, throws `server_error` with status 0, as the
   // sign-in without a backend does, so the app tells it from a refusal and retries.
   const response = await Api.answered(auth, {
@@ -1362,6 +1375,7 @@ async function login(auth: Config, options: { basePath: string }) {
     credentials: 'same-origin',
     method: 'POST',
     redirect: 'manual',
+    signal: options.signal,
   })
   const { url } = await Api.json<{ url: string }>(response)
   // The backend never pushes the dialog's request, so its URL holds `state`.
@@ -1375,7 +1389,10 @@ async function login(auth: Config, options: { basePath: string }) {
  * refusal, such as a callback of another sign-in, with `signedIn` when the backend's code exchange
  * failed after the user signed in, and with status 0 and `signedIn` without a response.
  */
-async function complete(auth: Config, options: { basePath: string; url: URL }) {
+async function complete(
+  auth: Config,
+  options: { basePath: string; signal: AbortSignal; url: URL },
+) {
   // The user signed in on Tempo ID, so a callback without a response, or without its body, has
   // `signedIn`.
   try {
@@ -1387,6 +1404,7 @@ async function complete(auth: Config, options: { basePath: string; url: URL }) {
         headers: { 'content-type': 'application/json' },
         method: 'POST',
         redirect: 'manual',
+        signal: options.signal,
       },
     )
     const { session } = await Api.json<{ session: PageSession.TempoId }>(
@@ -1505,6 +1523,13 @@ type Message = {
 const sharedTimeout = 10_000
 
 /**
+ * How long a sign-in's item stays in the store of a page that closed before the sign-in ended, in
+ * milliseconds. A popup can stay open for hours while its page waits, and its callback page still
+ * needs the item, so the lifetime is a day.
+ */
+const itemLifetime = 24 * 60 * 60 * 1000
+
+/**
  * Returns the store of a sign-in's item, which the popup's callback page reads. That page is another
  * window, so the item stays in IndexedDB, which every window of the origin shares, also for an
  * instance whose `store` holds its values in one window, such as `Store.memory`. The item stays in
@@ -1512,11 +1537,31 @@ const sharedTimeout = 10_000
  * release, finds it. A write resolves once both stores settle, and rejects only when neither holds
  * the item. A read returns the first item that either store holds. IndexedDB that refuses or stalls a
  * call fails no sign-in, since each of its calls ends after {@link sharedTimeout}.
+ *
+ * Each item expires after {@link itemLifetime}, since a page that closes during its sign-in removes
+ * none. A store that expires entries drops it then, and the next sign-in deletes it from IndexedDB.
  */
-function items(auth: Config): Store {
+function items(auth: Config): items.ReturnType {
   const own = DefaultStore.get(auth.store)!
-  const shared = DefaultStore.get(undefined)
-  if (!shared || shared === own) return own
+  const shared = DefaultStore.indexedDbOf(undefined)
+  const expiresAt = () => Date.now() + itemLifetime
+  if (!shared)
+    return {
+      getItem: (key) => own.getItem(key),
+      removeItem: (key) => own.removeItem(key),
+      setItem: (key) => own.setItem(key, true, { expiresAt: expiresAt() }),
+    }
+  const share = (key: string) =>
+    shared.setExpiring(key, {
+      expiresAt: expiresAt(),
+      prefix: channel({ state: '' }),
+    })
+  if (shared === own)
+    return {
+      getItem: (key) => own.getItem(key),
+      removeItem: (key) => own.removeItem(key),
+      setItem: share,
+    }
   // Each key's write to each store, which that store's removal follows, so no write lands after its
   // removal, and a stalled write of IndexedDB holds back no removal from the instance's store.
   const writes = new Map<
@@ -1556,9 +1601,9 @@ function items(auth: Config): Store {
         settled(pending?.own).then(() => own.removeItem(key)),
       ])
     },
-    async setItem(key, value) {
-      const sharedWrite = shared.setItem(key, value)
-      const ownWrite = own.setItem(key, value)
+    async setItem(key) {
+      const sharedWrite = share(key)
+      const ownWrite = own.setItem(key, true, { expiresAt: expiresAt() })
       writes.set(key, { own: ownWrite, shared: sharedWrite })
       // A callback page of this release in another window reads IndexedDB, and one of an earlier
       // release reads only the instance's store, so the write waits for both, and rejects only when
@@ -1570,6 +1615,17 @@ function items(auth: Config): Store {
       if (sharedResult.status === 'rejected' && ownResult.status === 'rejected')
         throw ownResult.reason
     },
+  }
+}
+
+declare namespace items {
+  type ReturnType = {
+    /** Returns the sign-in's item, or `undefined` or `null` without one. */
+    getItem: (key: string) => Promise<unknown>
+    /** Removes the sign-in's item. */
+    removeItem: (key: string) => Promise<void>
+    /** Writes the sign-in's item, which expires after {@link itemLifetime}. */
+    setItem: (key: string) => Promise<void>
   }
 }
 

@@ -7340,6 +7340,80 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('refreshes once, and sends an Expo `File` again, when the API refuses the live access token of the upload', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init: RequestInit = {}) => {
+        const { pathname } = new URL(String(input))
+        if (pathname === '/oauth2/token') {
+          requests.push(`${init.method} ${pathname}`)
+          return Response.json({
+            access_token: 'access-token-new',
+            expires_in: 300,
+            refresh_token: 'refresh-token-new',
+            token_type: 'Bearer',
+          })
+        }
+        // Expo's `fetch` reads a body with `arrayBuffer` and `type` as a `Blob`, at each send.
+        const authorization = new Headers(init.headers).get('authorization')
+        const body = await new Response(
+          await (init.body as Blob).arrayBuffer(),
+        ).text()
+        requests.push(`${init.method} ${pathname} ${authorization} ${body}`)
+        // The access token expired at the API during the upload.
+        if (authorization === 'Bearer access-token')
+          return Response.json({ error: 'invalid_token' }, { status: 401 })
+        return Response.json({ ok: true })
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    // The `File` of `expo-file-system` implements `Blob`, and extends the native module's class.
+    const blob = new Blob(['photo'], { type: 'image/jpeg' })
+    const file = {
+      arrayBuffer: () => blob.arrayBuffer(),
+      bytes: () => blob.bytes(),
+      size: blob.size,
+      slice: (start, end, contentType) => blob.slice(start, end, contentType),
+      stream: () => blob.stream(),
+      text: () => blob.text(),
+      type: blob.type,
+    } satisfies Blob
+    const upload = await accounts.session.fetch({
+      init: { body: file, method: 'POST' },
+      url: 'https://api.example.com/photos',
+    })
+
+    expect({ requests, status: upload.status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /photos Bearer access-token photo",
+          "POST /oauth2/token",
+          "POST /photos Bearer access-token-new photo",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
   test('refreshes once, and sends the request again, when the API refuses the live access token with a JSON body and no challenge', async () => {
     const store = Store.memory()
     const name =
@@ -13260,6 +13334,269 @@ describe('session.get', () => {
       .toEqual(['refresh-token'])
   })
 
+  test.each([
+    ['session.get', 'await accounts.session.get()'],
+    ['session.refresh', 'await accounts.session.refresh()'],
+  ])(
+    'sends the revocation of an expired session at the next sign-out, after a process exits once `%s` empties it',
+    async (_, call) => {
+      const owner = Account.fromSecp256k1(
+        '0x0123456789012345678901234567890123456789012345678901234567890123',
+      )
+      const accessKey = Account.fromSecp256k1(
+        '0x0123456789012345678901234567890123456789012345678901234567890124',
+      )
+      const directory = await Fs.promises.mkdtemp(
+        Path.join(Os.tmpdir(), 'accounts-'),
+      )
+      const path = Path.join(directory, 'store.json')
+      const revoked: (string | null)[] = []
+      const server = Http.createServer((request, response) => {
+        const chunks: Buffer[] = []
+        request.on('data', (chunk: Buffer) => chunks.push(chunk))
+        request.on('end', () => {
+          const body = new URLSearchParams(Buffer.concat(chunks).toString())
+          revoked.push(body.get('token'))
+          response.end()
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', () => resolve()),
+      )
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+      const name = `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`
+      const store = Store.file(path)
+      // The access key expired a minute ago, as when a user runs the CLI again after its expiry.
+      const keyAuthorization = await owner.signKeyAuthorization(
+        { address: accessKey.address, type: 'secp256k1' },
+        { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+      )
+      await store.setItem(name, {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: owner.address,
+              chainId: 42431,
+              keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+            },
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      const output = await Esbuild.build({
+        bundle: true,
+        format: 'esm',
+        logLevel: 'silent',
+        platform: 'node',
+        stdin: {
+          contents: [
+            "import * as Accounts from './Accounts.ts'",
+            "import * as Store from './Store.ts'",
+            'const accounts = Accounts.create({',
+            '  chain: 42431,',
+            "  clientId: 'cli:acme-example',",
+            `  store: Store.file(${JSON.stringify(path)}),`,
+            `  url: ${JSON.stringify(url)},`,
+            '})',
+            `${call}.catch(() => undefined)`,
+            'process.exit(3)',
+          ].join('\n'),
+          loader: 'ts',
+          resolveDir: import.meta.dirname,
+        },
+        write: false,
+      })
+
+      const { status } = await new Promise<{ status: number | null }>(
+        (resolve) => {
+          const child = ChildProcess.spawn(process.execPath, [
+            '--input-type=module',
+          ])
+          child.on('close', (status) => resolve({ status }))
+          child.stdin.end(output.outputFiles[0]!.text)
+        },
+      )
+      const beforeSignOut = [...revoked]
+      await Accounts.create({
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        store,
+        url,
+      }).signOut()
+      const unanswered = await store.getItem(`${name}:unanswered`)
+      server.closeAllConnections()
+      server.close()
+      await Fs.promises.rm(directory, { force: true, recursive: true })
+
+      expect({ beforeSignOut, revoked, status, unanswered })
+        .toMatchInlineSnapshot(`
+      {
+        "beforeSignOut": [],
+        "revoked": [
+          "refresh-token",
+        ],
+        "status": 3,
+        "unanswered": undefined,
+      }
+    `)
+    },
+    30_000,
+  )
+
+  test('leaves no token of an expired session in the unanswered entry, when the store refuses to erase the session', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const url = 'http://127.0.0.1:9'
+    const name = `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`
+    const memory = Store.memory()
+    let refuses = false
+    /** Rejects a write of the session while `refuses` is set. */
+    const guard = (key: string) => {
+      if (refuses && key === name) throw new Error('Refused write.')
+    }
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      local: true,
+      async removeItem(key) {
+        guard(key)
+        await memory.removeItem(key)
+      },
+      async setItem(key, value) {
+        guard(key)
+        await memory.setItem(key, value)
+      },
+    })
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await store.setItem(`${name}:unanswered`, ['earlier-token'])
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      store,
+      url,
+    })
+    refuses = true
+
+    const result = await accounts.session.get().then(
+      () => 'resolved',
+      () => 'rejected',
+    )
+    const stored = (await store.getItem(name)) as {
+      state: { session: { refreshToken?: string | undefined } }
+    }
+
+    expect({
+      result,
+      stored: stored.state.session.refreshToken,
+      unanswered: await store.getItem(`${name}:unanswered`),
+    }).toMatchInlineSnapshot(`
+      {
+        "result": "rejected",
+        "stored": "refresh-token",
+        "unanswered": [
+          "earlier-token",
+        ],
+      }
+    `)
+  })
+
+  test('revokes the refresh token of an expired session once, and leaves no token for the next sign-out, when the revocation is answered', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const revoked: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const body = new URLSearchParams(Buffer.concat(chunks).toString())
+        revoked.push(body.get('token'))
+        response.end()
+      })
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    onTestFinished(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const name = `tempo-id:session:${JSON.stringify([url, 'https://app.example.com', 42431])}`
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url,
+    })
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // The token of an earlier sign-out without an answer keeps its place.
+    await store.setItem(`${name}:unanswered`, ['earlier-token'])
+
+    await accounts.session.get()
+    await expect.poll(() => store.getItem(`${name}:revoked`)).toHaveLength(1)
+    await expect
+      .poll(() => store.getItem(`${name}:unanswered`))
+      .toEqual(['earlier-token'])
+    await accounts.signOut()
+
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-token",
+        "earlier-token",
+      ]
+    `)
+  })
+
   test('calls no `session.subscribe` listener for a saved session whose access key expired, at its restore', async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',
@@ -13317,6 +13654,202 @@ describe('session.get', () => {
         "status": "signedOut",
       }
     `)
+  })
+
+  describe('the modules of a saved session with a Tempo Account', () => {
+    // Runs `session.get` on a saved session in a bundle that splits the package into chunks, as an
+    // app's bundler does. The module that rebuilds the account loads only once `release` runs, as on
+    // a slow connection. `loads` holds each module whose load started.
+    async function restore(options: {
+      /** Whether an earlier release saved the session, which names `accessKey` as `key`. */
+      earlier?: boolean | undefined
+      /** Whether the session's access key expired. */
+      expired: boolean
+      /** Whether the session holds the access key only in `accessKeys`, for the chain to select. */
+      inactive?: boolean | undefined
+      /** The `reauthorize` of the call. */
+      reauthorize: boolean
+    }) {
+      const owner = Account.fromSecp256k1(
+        '0x0123456789012345678901234567890123456789012345678901234567890123',
+      )
+      const accessKey = Account.fromSecp256k1(
+        '0x0123456789012345678901234567890123456789012345678901234567890124',
+      )
+      const keyAuthorization = await owner.signKeyAuthorization(
+        { address: accessKey.address, type: 'secp256k1' },
+        {
+          chainId: 42431n,
+          expiry:
+            Math.floor(Date.now() / 1000) + (options.expired ? -60 : 60 * 60),
+        },
+      )
+      const directory = Fs.realpathSync(
+        Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-')),
+      )
+      const output = await Esbuild.build({
+        bundle: true,
+        entryPoints: [
+          Path.join(import.meta.dirname, 'Accounts.ts'),
+          Path.join(import.meta.dirname, 'Store.ts'),
+        ],
+        format: 'esm',
+        logLevel: 'silent',
+        outdir: directory,
+        platform: 'node',
+        splitting: true,
+        write: false,
+      })
+      const key = Symbol.for(directory)
+      const gate = Promise.withResolvers<void>()
+      const loads = new Set<string>()
+      Object.assign(globalThis, { [key]: { held: gate.promise, loads } })
+      const state = `globalThis[Symbol.for(${JSON.stringify(directory)})]`
+      for (const file of output.outputFiles) {
+        // Each dynamic import records its module as it starts.
+        const text = file.text
+          .replaceAll(
+            /import\("\.\/Core-[^"]+"\)/g,
+            `(${state}.loads.add('authorization'), $&)`,
+          )
+          .replaceAll(
+            /import\("\.\/TempoAccount-[^"]+"\)/g,
+            `(${state}.loads.add('account'), $&)`,
+          )
+        const held = Path.basename(file.path).startsWith('TempoAccount-')
+        Fs.writeFileSync(
+          file.path,
+          held ? `await ${state}.held\n${text}` : text,
+        )
+      }
+      const [app, { memory }] = (await Promise.all([
+        import(/* @vite-ignore */ Path.join(directory, 'Accounts.js')),
+        import(/* @vite-ignore */ Path.join(directory, 'Store.js')),
+      ])) as [typeof Accounts, typeof Store]
+
+      const { accessKey: saved, ...rest } = Session.from({
+        accessKey: {
+          account: owner.address,
+          chainId: 42431,
+          keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+        },
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      const store = memory()
+      await store.setItem(
+        'tempo-id:session:["http://127.0.0.1:9","example-app",42431]',
+        {
+          state: {
+            session: {
+              ...rest,
+              ...(options.inactive
+                ? { accessKeys: [saved] }
+                : { [options.earlier ? 'key' : 'accessKey']: saved }),
+              account: {
+                address: owner.address,
+                keys: [{ address: owner.address, type: 'webAuthn' }],
+                owner: 'webAuthn',
+                realm: { id: 'default', name: 'Tempo' },
+              },
+            },
+          },
+          version: 0,
+        },
+      )
+      const accounts = app.create({
+        chain: 42431,
+        clientId: 'example-app',
+        redirectUri: 'https://example.com/',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      const result = accounts.session
+        .get({ reauthorize: options.reauthorize })
+        .then(
+          (session) => session?.account?.address,
+          (error: Error) => error.name,
+        )
+      return {
+        close: () => {
+          Reflect.deleteProperty(globalThis, key)
+          Fs.rmSync(directory, { force: true, recursive: true })
+        },
+        loads,
+        release: gate.resolve,
+        result,
+      }
+    }
+
+    test.each([
+      { earlier: false, expired: true, inactive: false, reauthorize: true },
+      { earlier: true, expired: true, inactive: false, reauthorize: true },
+      { earlier: false, expired: true, inactive: true, reauthorize: true },
+    ])(
+      'loads the authorization of an expired session beside the module of its account, with earlier names: $earlier, and the access key only in `accessKeys`: $inactive',
+      async (options) => {
+        const { close, loads, release, result } = await restore(options)
+
+        try {
+          // The account's module still loads, so only a load beside it can start.
+          await expect
+            .poll(() => [...loads].sort())
+            .toEqual(['account', 'authorization'])
+          release()
+
+          expect(await result).toMatchInlineSnapshot(`"Accounts.RequestError"`)
+        } finally {
+          release()
+          await result
+          close()
+        }
+      },
+    )
+
+    test('loads no authorization for a session whose access key holds', async () => {
+      const { close, loads, release, result } = await restore({
+        expired: false,
+        reauthorize: true,
+      })
+
+      try {
+        release()
+
+        expect({ loads, result: await result }).toMatchInlineSnapshot(`
+          {
+            "loads": Set {
+              "account",
+            },
+            "result": "0x14791697260E4c9A71f18484C9f997B308e59325",
+          }
+        `)
+      } finally {
+        close()
+      }
+    })
+
+    test('loads no authorization for an expired session without `reauthorize`', async () => {
+      const { close, loads, release, result } = await restore({
+        expired: true,
+        reauthorize: false,
+      })
+
+      try {
+        release()
+
+        expect({ loads, result: await result }).toMatchInlineSnapshot(`
+          {
+            "loads": Set {
+              "account",
+            },
+            "result": undefined,
+          }
+        `)
+      } finally {
+        close()
+      }
+    })
   })
 
   test('empties a saved session whose access key expired once for overlapping calls, under one hold of the store lock', async () => {
