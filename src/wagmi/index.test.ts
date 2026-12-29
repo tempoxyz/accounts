@@ -3490,9 +3490,13 @@ describe('tempoId', () => {
 
   /**
    * Returns a wagmi config whose session's access key expires in 2 seconds, and the events of wagmi,
-   * the session's status, and the provider after the expiry.
+   * the session's status, and the provider after the expiry. With `observe`, the app listens to the
+   * connector's `connect` before the expiry.
    */
-  async function expiring(options: { owner: `0x${string}` }) {
+  async function expiring(options: {
+    observe?: boolean
+    owner: `0x${string}`
+  }) {
     const store = await sessionStore({ expiresIn: 2, owner: options.owner })
     const config = createConfig({
       chains: [tempo],
@@ -3507,6 +3511,7 @@ describe('tempoId', () => {
     })
     await reconnect(config)
     const connector = config.connectors[0]!
+    if (options.observe) connector.emitter.on('connect', () => {})
     const instance = await connector.getInstance()
     const provider = (await connector.getProvider()) as {
       on: (
@@ -3562,6 +3567,42 @@ describe('tempoId', () => {
       }
     `)
   }, 10_000)
+
+  test("connects again when the same account's valid session replaces the expired one, with an app's connect listener", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const { config, connector, store } = await expiring({
+      observe: true,
+      owner,
+    })
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const expired = getConnection(config).status
+
+    // Another tab saves a valid session of the same account, which a later read adopts.
+    await store.setItem(key, await (await sessionStore({ owner })).getItem(key))
+    await connector.getAccounts()
+
+    await expect.poll(() => getConnection(config).status).toBe('connected')
+    expect(expired).toMatchInlineSnapshot(`"disconnected"`)
+  }, 10_000)
+
+  test("connects a sign-in of the instance after its sign-out ended the connection of wagmi's connect, with an app's connect listener", async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    connector.emitter.on('connect', () => {})
+    await connect(config, { connector, signIn } as never)
+    const instance = (await connector.getInstance()) as unknown as {
+      dialog: { signIn: () => Promise<unknown> }
+      signOut: () => Promise<void>
+    }
+    await instance.signOut()
+    const ended = getConnection(config).status
+
+    await instance.dialog.signIn()
+
+    await expect.poll(() => getConnection(config).status).toBe('connected')
+    expect(ended).toMatchInlineSnapshot(`"disconnected"`)
+  })
 
   test('disconnects once at the expiry when a renewal fails before a read empties the expired session', async () => {
     const key =
@@ -3716,6 +3757,91 @@ describe('tempoId', () => {
 
     expect({ error, events }).toMatchInlineSnapshot(`
       {
+        "error": "Accounts.RequestError",
+        "events": [],
+      }
+    `)
+  }, 10_000)
+
+  test('reads a shared store once at each reconnect after one emptied the expired session, and connects the sign-in of another process', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const memory = await sessionStore({ expiresIn: 2, owner })
+    // A store that processes share, such as `Store.redis`, tells the instance of no change.
+    let reads = 0
+    const store = Store.from({
+      getItem(name) {
+        if (name === key) reads += 1
+        return memory.getItem(name)
+      },
+      removeItem: (name) => memory.removeItem(name),
+      setItem: (name, value, options) => memory.setItem(name, value, options),
+    })
+    const config = createConfig({
+      chains: [tempo],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: { [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }) },
+    })
+    await reconnect(config)
+    await expect
+      .poll(() => getConnection(config).status, { timeout: 5_000 })
+      .toBe('disconnected')
+    /** Reconnects, and returns wagmi's status and the reads of the session. */
+    async function measure() {
+      reads = 0
+      await reconnect(config)
+      return { reads, status: getConnection(config).status }
+    }
+
+    const emptying = await measure()
+    const emptied = await measure()
+    // Another process signs the user in.
+    await memory.setItem(
+      key,
+      await (await sessionStore({ owner })).getItem(key),
+    )
+    const signedIn = await measure()
+
+    expect({ emptied, emptying, signedIn }).toMatchInlineSnapshot(`
+      {
+        "emptied": {
+          "reads": 1,
+          "status": "disconnected",
+        },
+        "emptying": {
+          "reads": 2,
+          "status": "disconnected",
+        },
+        "signedIn": {
+          "reads": 1,
+          "status": "connected",
+        },
+      }
+    `)
+  }, 10_000)
+
+  test('disconnects once when a renewal fails after a read emptied the expired session', async () => {
+    const { connector, events, instance } = await expiring({
+      owner: Secp256k1.randomPrivateKey(),
+    })
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+    const emptied = await connector.getAccounts()
+
+    const error = await instance.authorize().then(
+      () => undefined,
+      (error: Error) => error.name,
+    )
+
+    expect({ emptied, error, events }).toMatchInlineSnapshot(`
+      {
+        "emptied": [],
         "error": "Accounts.RequestError",
         "events": [],
       }

@@ -26,9 +26,15 @@ import {
 import { Mppx, Transport as MppxTransport, tempo } from 'mppx/client'
 import * as TempoId from 'mppx/extensions/identity/tempo'
 import { McpClient } from 'mppx/mcp/client'
-import { Address, Hash, Hex } from 'ox'
+import { Address, Base64, Hash, Hex } from 'ox'
 import { KeyAuthorization, TempoAddress, TxEnvelopeTempo } from 'ox/tempo'
-import type { Chain, Client, TransactionReceipt, Transport } from 'viem'
+import type {
+  Chain,
+  Client,
+  RpcTransactionReceipt,
+  TransactionReceipt,
+  Transport,
+} from 'viem'
 import {
   BaseError,
   createClient,
@@ -387,6 +393,11 @@ type Challenged = {
   call: Turn
   /** The credential of the challenge's charge, once the access key creates one. */
   credential?: Promise<string> | undefined
+  /**
+   * Whether the payer's account signs the latest payment of the challenge. An endpoint can send one
+   * challenge again, and the payment page can pay it then.
+   */
+  keyed?: boolean | undefined
   /** The signal of the request. Absent for a request without one. */
   signal: AbortSignal | undefined
 }
@@ -406,6 +417,8 @@ type Charged = {
 
 /** The turn of one request of a payer, which `viem.Registrations['turn']` returns. */
 type Turn = {
+  /** The body of the request's `init`, which the paid retry sends again. Absent without one. */
+  body?: unknown
   /**
    * The challenges of the request, by their serialized form. A retry of the same challenge reuses
    * its credential, as mppx's own credential does. A challenge of the same ID with another field,
@@ -432,6 +445,11 @@ type Turn = {
   offers?: readonly Challenge.Challenge[] | undefined
   /** Whether the request sent a credential, whose transaction can land after a failed request. */
   sent?: boolean | undefined
+  /**
+   * Whether the payer's account signed the latest credential, or the transaction that it names by its
+   * hash. Tempo ID's payment page signs the transaction of its own credential.
+   */
+  signed?: boolean | undefined
 }
 
 /**
@@ -558,6 +576,9 @@ export function mpp(options: mpp.Options = {}) {
       const requestClients = new WeakMap<AbortSignal, typeof clients>()
       // The deposits of the session managers' transactions that the node refused.
       const deposits = Deposit.create()
+      // The reverted receipts of the transactions that a client sent itself, such as in `push` mode,
+      // until a failed charge reads them.
+      const reverts: Reverts = new Map()
       // The payers of each access key, one for each setting of the charges.
       const payers = new WeakMap<AccessKey.AccessKey, Map<string, mpp.Payer>>()
       // The node's refusal of a charge of each access key that the chain holds revoked, with the
@@ -824,10 +845,13 @@ export function mpp(options: mpp.Options = {}) {
           chain: settled(chain, registrations.payments),
           transport: retry.transport(
             deposits.transport(
-              registrations.watch(
-                transport(chainId, { token }),
-                chainId,
-                signal,
+              reverting(
+                registrations.watch(
+                  transport(chainId, { token }),
+                  chainId,
+                  signal,
+                ),
+                { reverts },
               ),
             ),
           ),
@@ -995,7 +1019,6 @@ export function mpp(options: mpp.Options = {}) {
       ) {
         const { chainId, signal } = options
         const account = await Token.payer(context, { chainId })
-        if (!account) throw new Accounts.SignedOutError()
 
         const { transaction } = await AccountActions.pay(instance.config, {
           account,
@@ -1361,6 +1384,7 @@ export function mpp(options: mpp.Options = {}) {
             limits: undefined,
             marks: false,
             pay: undefined,
+            reverts,
             subscribe: (parameters) => subscribe(parameters, { balance }),
             turn: registrations.turn,
             verify: undefined,
@@ -1408,6 +1432,7 @@ export function mpp(options: mpp.Options = {}) {
             limits: undefined,
             marks: false,
             pay: undefined,
+            reverts,
             subscribe: undefined,
             turn: registrations.turn,
             verify: async (options) => {
@@ -1459,6 +1484,7 @@ export function mpp(options: mpp.Options = {}) {
             marks: false,
             pay: (transfer) =>
               pay(transfer, { chainId, signal: signing.signal }),
+            reverts,
             subscribe: undefined,
             turn: registrations.turn,
             verify: undefined,
@@ -1668,6 +1694,7 @@ export function mpp(options: mpp.Options = {}) {
               limits,
               marks,
               pay: remote,
+              reverts,
               subscribe: subscriber,
               turn: registrations.turn,
               verify,
@@ -1712,6 +1739,7 @@ export function mpp(options: mpp.Options = {}) {
             limits,
             marks,
             pay: remote,
+            reverts,
             subscribe: subscriber,
             turn: registrations.turn,
             verify,
@@ -2303,9 +2331,9 @@ export declare namespace mpp {
      *
      * A payer of a fixed `session` never retries. Outside a page, only a charge retries, and only
      * on an instance whose `device` plugin has `onCode`, through a device code, as the viem
-     * plugin's `retry` describes. A request whose body
-     * is a stream, or a `Request` whose body the app read, cannot send again, so its failure
-     * rejects without a screen, such as with `BalanceError` for a low balance.
+     * plugin's `retry` describes. A `Request`
+     * whose body the app read cannot send again, so its failure rejects without a screen. Nor can a
+     * request whose `init.body` reads once, such as a stream, so the payer pays none.
      *
      * Each kind shows the screen of the viem plugin's `retry`. A payment and a transaction that
      * fail for one reason share one screen. A charge and a session's deposit retry only when the
@@ -2538,8 +2566,9 @@ export declare namespace mpp {
      *   limits confirms it. In a browser, Tempo ID's payment page pays such a charge of the
      *   instance's session in place of the error, if one transfer in `push` mode pays the charge. A
      *   charge within the signed limits that the spent limit refuses throws it once the chain
-     *   refuses it, after one read of the limit that is left. A charge that can swap from another
-     *   token, through `autoSwap` or the endpoint's machine-token route, receives the chain's own
+     *   refuses it, after one read of the limit that is left. In both modes, so does a charge whose
+     *   transaction reverts since a concurrent charge spent the limit. A charge that can swap from
+     *   another token, through `autoSwap` or the endpoint's machine-token route, receives the chain's own
      *   error.
      * @throws {MaxAmountError} For a charge that costs more than `maxAmount`.
      * @throws {MaxAmountInvalidError} For a `maxAmount` that is no decimal amount of 0 or more.
@@ -2569,6 +2598,10 @@ export declare namespace mpp {
      *   page before a deposit, or a close of the sign-in for a new access key. Its `kind` is
      *   `accessKey`, `balance`, or `limit`, and its `cause` is the payment's error. The payment
      *   paid nothing. A new call of `fetch` retries.
+     * @throws {TypeError} For a payment of a request whose `init.body` is a stream or an async
+     *   iterator, which reads once, before the access key signs. The paid retry sends the body
+     *   again. Pass a string, a `Blob`, or a `Request`, whose stream the payer copies in memory. An
+     *   endpoint that asks for no payment receives a stream as `fetch` sends it.
      * @throws {Error} For a payment on a chain that is not a Tempo chain, when the `viem` plugin's
      *   options name no `chain` of that ID.
      */
@@ -2673,7 +2706,8 @@ export declare namespace mpp {
      *   chain's own error.
      * @throws {ChainError} For a session challenge on another chain than the payer's, except during `close()`.
      * @throws {RangeError} If `allowedChainIds` excludes the payer's chain.
-     * @throws {TypeError} If every session offer names a malformed chain ID.
+     * @throws {TypeError} If every session offer names a malformed chain ID, or for a request whose
+     *   `init.body` reads once, before any payment, as for `fetch`.
      * @throws {MaxDepositInvalidError} For a `maxDeposit` that is no decimal amount above 0, before any request.
      * @throws {MaxDepositRequiredError} For a guest session without `maxDeposit`, before any request.
      * @throws {SubscriptionOnlyError} For a payer of a named `account`, before any request.
@@ -3283,6 +3317,8 @@ function create(options: {
   /** The HTTP request of each charge's signer and fill. */
   payments: viem.Registrations['payments']
   resolveAccount: mpp.ResolveAccount | undefined
+  /** The reverted receipts of the transactions that the payer sent itself. */
+  reverts: Reverts
   /** Signs a subscription's access key for the Tempo Account. Absent, the payer pays no subscription. */
   subscribe:
     | ((parameters: mpp.Subscription) => Promise<mpp.Subscription.ReturnType>)
@@ -3323,6 +3359,7 @@ function create(options: {
     pay,
     payments,
     resolveAccount,
+    reverts,
     subscribe,
     turn,
     verify,
@@ -3648,12 +3685,14 @@ function create(options: {
     // mppx passes no signal to `onChallenge`, so each request's signal comes from its event.
     onChallenge: async (challenge, { createCredential }) => {
       const request = requests.get(createCredential)
+      assertRepeatable(request?.call.body)
       const paid = await check(challenge, {
         call: request?.call,
         select:
           !!request && !request.call.sent && challenge.intent === 'charge',
         signal: request?.signal,
       })
+      if (request) request.keyed = paid === undefined
       // A subscription's credential is the Tempo Account's own signature, which no access key signs.
       if (
         paid !== undefined ||
@@ -3758,6 +3797,9 @@ function create(options: {
     call.credential = payload.credential
     call.credentials = (call.credentials ?? 0) + 1
     call.sent = true
+    call.signed = call.challenges?.get(
+      Challenge.serialize(payload.challenge),
+    )?.keyed
   })
   mppx.onPaymentResponse((payload) => {
     // mppx passes a clone of an instance of the global Response, which tees its body. The observer
@@ -3822,7 +3864,7 @@ function create(options: {
    * applies the key authorization of each transaction that it includes, also of one that reverts.
    * So the next charge attaches no key authorization, which the node refuses. With
    * `options.pushed`, it also reads the receipt of a transaction that the payer sent itself in
-   * `push` mode. Returns `undefined` for a credential that names no transaction.
+   * `push` mode, from the answer of the send if that reverted. Returns `undefined` for a credential that names no transaction.
    */
   function receiptOf(
     serialized: string,
@@ -3839,6 +3881,9 @@ function create(options: {
     let pending: Promise<Inclusion.Settled> | undefined
     const receipt: Inclusion = {
       read() {
+        const sent = reverts.get(hash)
+        reverts.delete(hash)
+        if (sent) pending ??= Promise.resolve({ receipt: sent })
         pending ??= getTransactionReceipt(client, { hash }).then(
           (value) => {
             // The receipt is the chain's own, so the registration needs no read to confirm it.
@@ -4241,7 +4286,7 @@ function create(options: {
       if (maxAmount !== undefined) assertMaxAmount(maxAmount)
       // The charge sends, and decides whether it can send again, from one read of its `init`.
       const init = request && Init.membersOf(request)
-      const call: Turn = {}
+      const call: Turn = { body: init?.body }
       const tracked = { ...init, [turnOf]: call }
       // A credential that the endpoint did not answer with success can still land, such as a
       // transaction that the endpoint broadcast before it failed. So its turn lasts until it expires,
@@ -4282,7 +4327,9 @@ function create(options: {
           throw revoked
         }
       }
-      const receipt = call.credential ? receiptOf(call.credential) : undefined
+      const receipt = call.credential
+        ? receiptOf(call.credential, { pushed: call.signed })
+        : undefined
       // Another instance on the store can register the access key while this charge carries its
       // key authorization, so the endpoint's broadcast fails. The first transaction never lands
       // then, so the charge sends once more, without the key authorization.
@@ -4303,10 +4350,15 @@ function create(options: {
       // A concurrent charge of the access key can spend the limit after this charge's fill, so its
       // transaction lands and reverts, and the endpoint fails. The charge then rejects as one above
       // the limit that remains does before its signature.
-      const limited = await reverted(receipt, call.charge)
-      // A request that cannot send again, such as one of a stream, read no registration above, so the
-      // next charge waits for this read, as after a lost response.
+      // A request that cannot send again, such as a `Request` whose body the app read, read no
+      // registration above, so the next charge waits for this read, as after a lost response.
       if (!resends && call.credential) record(call.credential)
+      const limited = await Signal.abortable(reverted(receipt, call.charge), {
+        signal: SessionManager.signalOf(input, init),
+      }).catch((error: unknown) => {
+        void response.body?.cancel().catch(() => undefined)
+        throw error
+      })
       if (limited) {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
@@ -4510,8 +4562,15 @@ function create(options: {
         const select = (
           init as (RequestInit & { orderChallenges?: typeof order }) | undefined
         )?.orderChallenges
-        return async (candidates) =>
-          order(select ? await select(candidates) : candidates)
+        return async (candidates) => {
+          const ordered = await order(
+            select ? await select(candidates) : candidates,
+          )
+          // mppx orders the offers of each challenge before it opens a channel or signs a voucher.
+          // The chain's policy and an empty list throw their own errors first.
+          if (ordered.length > 0) assertRepeatable(init?.body)
+          return ordered
+        }
       }
       function orderedInit<init extends RequestInit | undefined>(init: init) {
         return new Proxy(
@@ -4666,7 +4725,53 @@ type Inclusion = {
 
 declare namespace Inclusion {
   /** The receipt, or the read's error, such as `TransactionReceiptNotFoundError`. */
-  type Settled = { error: unknown } | { receipt: TransactionReceipt }
+  type Settled =
+    | { error: unknown }
+    | { receipt: Pick<TransactionReceipt, 'blockNumber' | 'status'> }
+}
+
+/** The most reverted receipts that an instance holds for its failed charges. */
+const revertsLimit = 100
+
+/** The reverted receipt of each transaction that a client sent, by its hash. */
+type Reverts = Map<Hex.Hex, Pick<TransactionReceipt, 'blockNumber' | 'status'>>
+
+/**
+ * Returns `transport`, which adds to `options.reverts` each transaction that reverts in the answer
+ * of `eth_sendRawTransactionSync`, so a failed charge reads its receipt no second time.
+ */
+function reverting(
+  transport: Transport,
+  options: { reverts: Reverts },
+): Transport {
+  const { reverts } = options
+  return (parameters) => {
+    const instance = transport(parameters)
+    return {
+      ...instance,
+      async request(args, options) {
+        const result: unknown = await instance.request(args, options)
+        if (args.method === 'eth_sendRawTransactionSync') {
+          const receipt = result as Partial<RpcTransactionReceipt> | null
+          if (
+            receipt?.status === '0x0' &&
+            receipt.blockNumber &&
+            receipt.transactionHash
+          ) {
+            // An endpoint can accept the payment, and nothing then reads the receipt, so the oldest
+            // goes first.
+            if (reverts.size >= revertsLimit)
+              reverts.delete(reverts.keys().next().value!)
+            reverts.set(receipt.transactionHash, {
+              blockNumber: BigInt(receipt.blockNumber),
+              status: 'reverted',
+            })
+          }
+        }
+        return result
+      },
+    } as ReturnType<Transport>
+  }
 }
 
 /**
@@ -4674,11 +4779,16 @@ declare namespace Inclusion {
  * for any other credential.
  */
 function pushedHash(serialized: string) {
-  const { payload } = Credential.deserialize<{
-    hash?: Hex.Hex | undefined
-    type: string
-  }>(serialized)
-  return payload.type === 'hash' ? payload.hash : undefined
+  try {
+    // The payer serialized the credential itself. A challenge can make it larger than mppx decodes,
+    // so this reads only the payload.
+    const { payload } = JSON.parse(
+      Base64.toString(serialized.slice(serialized.indexOf(' ') + 1)),
+    ) as { payload: { hash?: Hex.Hex | undefined; type: string } }
+    return payload.type === 'hash' ? payload.hash : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -4709,6 +4819,33 @@ function transaction(serialized: string) {
   } catch {
     return undefined
   }
+}
+
+/**
+ * Throws for a body of `init` that reads once, since the paid retry would throw, or send no body,
+ * after the payment.
+ */
+function assertRepeatable(body: unknown) {
+  if (readsOnce(body))
+    throw new TypeError(
+      'Unrepeatable body: the paid retry sends the body again, and a stream or an iterator reads once. Pass a string, a `Blob`, or a `Request`.',
+    )
+}
+
+/**
+ * Returns whether a body of `init` reads once: a stream, or an async iterable, such as a generator
+ * or a Node stream, which the `fetch` of Node and of Workers takes too.
+ */
+function readsOnce(body: unknown) {
+  if (typeof body !== 'object' || body === null) return false
+  // A `Blob` reads again, also one that carries more members.
+  if (typeof Blob !== 'undefined' && body instanceof Blob) return false
+  // The shape decides, since a stream of a polyfill, of another realm, or of React Native fails
+  // `instanceof`.
+  if (typeof (body as { getReader?: unknown }).getReader === 'function')
+    return true
+  // An async iterable can return one shared iterator for each read, which nothing tells apart.
+  return Symbol.asyncIterator in body
 }
 
 /**
@@ -4764,16 +4901,11 @@ function repeatable(
 }
 
 /**
- * Returns whether a request can send again. mppx sends a copy of a `Request`, so only a stream that
- * a request read, or a `Request` that the app read, cannot.
+ * Returns whether a request can send again. mppx sends a copy of a `Request`, so only a body of
+ * `init` that reads once, or a `Request` that the app read, cannot.
  */
 function resendable(input: RequestInfo | URL, init?: { body?: unknown }) {
-  return (
-    // React Native has no global `ReadableStream`, so the shape of the body decides.
-    typeof (init?.body as Partial<ReadableStream> | null | undefined)
-      ?.getReader !== 'function' &&
-    !(input instanceof Request && input.bodyUsed)
-  )
+  return !readsOnce(init?.body) && !(input instanceof Request && input.bodyUsed)
 }
 
 /**

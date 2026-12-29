@@ -1913,8 +1913,8 @@ export declare namespace headers {
      */
     nonce?: string | undefined
     /**
-     * Whether `nonce` comes from a refusal of the API that the call answers, so the sessions keep it
-     * for later calls. Absent for a nonce that the caller held before, which can be older than the
+     * Whether `nonce` comes from a refusal or a redirect of the API that the call answers, so the
+     * sessions keep it for later calls. Absent for a nonce that the caller held before, which can be older than the
      * kept one.
      */
     refusedNonce?: true | undefined

@@ -173,6 +173,48 @@ test.describe('session', () => {
     })
   })
 
+  test('reports to the error boundary a module of the saved account that does not load, and restores the session at the next page load', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    const before = await enter(page, { code, email })
+    // Only a saved session that holds an account loads the module at a restore.
+    expect(before.account).toMatch(/^0x[0-9a-fA-F]{40}$/)
+    // The app imports a part of the module statically, whose file the page preloads. The build gives
+    // the import on demand a file of its own.
+    const html = await (await page.request.get(url)).text()
+    const files = (file: URL) =>
+      file.pathname.startsWith('/assets/TempoAccount-') &&
+      !html.includes(file.pathname)
+
+    await test.step('shows the failed import, not the sign-in, while the file does not load', async () => {
+      const aborted: string[] = []
+      await page.route(files, (route) => {
+        aborted.push(new URL(route.request().url()).pathname)
+        return route.abort()
+      })
+      await page.reload()
+
+      await expect.poll(() => aborted.length).toBeGreaterThan(0)
+      await expect(page.locator('#failure')).toContainText('TypeError')
+      await capture('import failed')
+    })
+
+    await test.step('shows the saved session after a reload once the file loads', async () => {
+      await page.unroute(files)
+      await page.reload()
+
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
+      expect((await Playwright.run(page, { name: 'Session' })).value).toEqual(
+        before,
+      )
+      await capture('restored')
+    })
+  })
+
   test('sets the session hint at a sign-in and a restore, and expires it at a sign-out and at a load without a session', async ({
     capture,
     code,
@@ -528,6 +570,127 @@ test.describe('session', () => {
     })
   })
 
+  test('lets one tab delete the default store while another holds a session, and a new tab load', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    await page.goto(passive)
+    await enter(page, { code, email })
+    const tab = await context.newPage()
+    await tab.goto(passive)
+    await expect(tab.locator('#status')).toHaveText('signedIn')
+
+    await test.step('deletes the database while the tabs stay open', async () => {
+      const outcome = await tab.evaluate(
+        () =>
+          new Promise<string>((resolve) => {
+            const request = indexedDB.deleteDatabase('tempo-id')
+            request.onsuccess = () => resolve('deleted')
+          }),
+      )
+
+      expect.soft(outcome).toBe('deleted')
+      await capture('deleted', tab)
+    })
+
+    await test.step('shows a new tab signed out, since the store holds no session', async () => {
+      const next = await context.newPage()
+      await next.goto(passive)
+
+      await expect(next.locator('#status')).toHaveText('signedOut')
+      await capture('new tab', next)
+    })
+
+    await test.step('saves the next sign-in of an open tab, which a reload restores', async () => {
+      await Playwright.run(page, { name: 'Sign out' })
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await page.bringToFront()
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.approve(await Playwright.dialog(page))
+      expect((await Playwright.outcome(page, { name: 'Sign in' })).state).toBe(
+        'fulfilled',
+      )
+      await page.reload()
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      await capture('restored')
+    })
+  })
+
+  test('keeps the default store of every tab while it holds the DPoP key of the `dpop` plugin', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    const tab = await context.newPage()
+    await tab.goto(`${passive}&dpop=plugin`)
+    await expect(tab.locator('#status')).toHaveText('signedOut')
+    await page.bringToFront()
+    await page.goto(passive)
+    await enter(page, { code, email })
+
+    await test.step('waits for the open tabs', async () => {
+      const outcome = await page.evaluate(
+        () =>
+          new Promise<string>((resolve) => {
+            const request = indexedDB.deleteDatabase('tempo-id')
+            request.onblocked = () => resolve('blocked')
+            request.onsuccess = () => resolve('deleted')
+          }),
+      )
+
+      expect(outcome).toBe('blocked')
+      await capture('blocked')
+    })
+
+    await test.step('signs a tab without the plugin out meanwhile', async () => {
+      await Playwright.run(page, { name: 'Sign out' })
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await capture('signed out')
+    })
+  })
+
+  test('keeps the default store while it holds an owner key of the `local` plugin', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(passive)
+    await enter(page, { code, email })
+
+    const outcome = await page.evaluate(async () => {
+      // The page has no `local` plugin, so the test writes the entry that the plugin keeps.
+      const database = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('tempo-id')
+        request.onerror = () => reject(request.error)
+        request.onsuccess = () => resolve(request.result)
+      })
+      await new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction('store', 'readwrite')
+        transaction.objectStore('store').put({}, 'tempo-id:local:"app"')
+        transaction.oncomplete = () => resolve()
+        transaction.onabort = () => reject(transaction.error)
+      })
+      database.close()
+      return await new Promise<string>((resolve) => {
+        const request = indexedDB.deleteDatabase('tempo-id')
+        request.onblocked = () => resolve('blocked')
+        request.onsuccess = () => resolve('deleted')
+      })
+    })
+
+    expect(outcome).toBe('blocked')
+    await capture('blocked')
+  })
+
   test('ends the browser’s Tempo ID session with `everywhere`, and the session of another app with it', async ({
     capture,
     code,
@@ -687,6 +850,57 @@ test.describe('session', () => {
       )
       expect(requests).toEqual([])
       await capture('user info')
+    })
+  })
+
+  test('sends a relative request to the base URL of the document, and to no other origin', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+    const requests: string[] = []
+    await page.route('**/notes', (route) => {
+      requests.push(route.request().url())
+      return route.fulfill({ status: 204 })
+    })
+    /** Sends the request of a page whose `<base>` names `href`. */
+    const send = async (href: string) => {
+      await page.evaluate((href) => {
+        document.querySelector('base')?.remove()
+        const base = document.createElement('base')
+        base.href = href
+        document.head.append(base)
+      }, href)
+      return await Playwright.run(page, { name: 'Send a relative request' })
+    }
+
+    await test.step('resolves the URL against a base URL of the page’s origin', async () => {
+      expect((await send('/nested/')).state).toBe('fulfilled')
+      expect(requests.splice(0)).toEqual([`${Apps.web.url}/nested/notes`])
+      await capture('own origin')
+    })
+
+    await test.step('resolves the URL against the page for a base URL of another origin', async () => {
+      expect((await send('https://cdn.example.com/assets/')).state).toBe(
+        'fulfilled',
+      )
+      expect(requests.splice(0)).toEqual([new URL('notes', url).href])
+      await capture('another origin')
+    })
+
+    await test.step('resolves the URL against the page beside an element named `baseURI`', async () => {
+      await page.evaluate(() => {
+        const image = document.createElement('img')
+        image.name = 'baseURI'
+        document.body.append(image)
+      })
+
+      expect((await send('/nested/')).state).toBe('fulfilled')
+      expect(requests).toEqual([new URL('notes', url).href])
+      await capture('named element')
     })
   })
 

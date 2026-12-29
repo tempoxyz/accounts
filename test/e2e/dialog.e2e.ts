@@ -1341,6 +1341,111 @@ test.describe('dialog', () => {
     })
   })
 
+  test('deletes the item of a sign-in whose page closed, once the item expired', async ({
+    capture,
+    page,
+  }) => {
+    /** Runs `fn` on the store's items of dialogs, and returns the count of items before it. */
+    const items = (age: boolean) =>
+      page.evaluate(
+        (age) =>
+          new Promise<number>((resolve, reject) => {
+            const opened = indexedDB.open('tempo-id')
+            opened.onerror = () => reject(opened.error)
+            opened.onsuccess = () => {
+              const transaction = opened.result.transaction(
+                'store',
+                'readwrite',
+              )
+              const store = transaction.objectStore('store')
+              const range = IDBKeyRange.bound(
+                'tempo-id:dialog:',
+                'tempo-id:dialog:\uffff',
+              )
+              const keys = store.getAllKeys(range)
+              keys.onsuccess = () => {
+                if (age) for (const key of keys.result) store.put(1, key)
+              }
+              transaction.oncomplete = () => {
+                opened.result.close()
+                resolve(keys.result.length)
+              }
+              transaction.onabort = () => reject(transaction.error)
+            }
+          }),
+        age,
+      )
+
+    await page.goto(`${url}?default=1`)
+
+    await test.step('leaves the item of each sign-in that a page load ends', async () => {
+      for (let count = 0; count < 2; count++) {
+        await Playwright.start(page, { name: 'Sign in' })
+        await Playwright.dialog(page)
+        await capture(`sign-in ${count + 1}`)
+        await page.reload()
+      }
+      // The page writes an expiry of the past, as a day after the page load.
+      expect(await items(true)).toBe(2)
+      await capture('reloaded')
+    })
+
+    await test.step('holds only its own item at the next sign-in', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.dialog(page)
+      expect(await items(false)).toBe(1)
+      await capture('next sign-in')
+    })
+
+    await test.step('holds no item once the sign-in ends', async () => {
+      await page.keyboard.press('Escape')
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        { state: 'rejected', value: closed },
+      )
+      await expect.poll(() => items(false)).toBe(0)
+      await capture('closed')
+    })
+  })
+
+  test('rejects an access key without limits before the dialog or a popup shows, and sends no request', async ({
+    capture,
+    context,
+    page,
+  }) => {
+    const popups: string[] = []
+    context.on('page', (popup) => popups.push(popup.url()))
+    const requests: string[] = []
+    context.on('request', (request) => {
+      const { pathname } = new URL(request.url())
+      if (['/i/embed/request', '/oauth2/authorize'].includes(pathname))
+        requests.push(pathname)
+    })
+    await page.goto(
+      Web.url({
+        accessKey: { expiry: '1d' },
+        default: '1',
+        path: Apps.web.paths.dialog,
+      }),
+    )
+
+    for (const name of ['Sign in', 'Sign in in a popup'])
+      await test.step(`rejects "${name}" with the reason`, async () => {
+        expect(await Playwright.run(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'invalid_authorization_details',
+            name: 'Accounts.RequestError',
+            reason: 'missing_permissions',
+            status: 0,
+          },
+        })
+        await Playwright.uncovered(page)
+        await capture(name)
+      })
+
+    expect({ popups, requests }).toEqual({ popups: [], requests: [] })
+  })
+
   test('centers the dialog on a page whose CSS reset removes every margin', async ({
     capture,
     page,

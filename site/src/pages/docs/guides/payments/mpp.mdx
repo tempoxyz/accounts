@@ -398,6 +398,47 @@ export const accounts = Accounts.create({
 })
 ```
 
+### Upload a file
+
+Pass a `Blob`, such as the `File` of an input, as the body, since <SourceLink name="mpp.fetch" path="src/mpp/index.ts">`accounts.fetch`</SourceLink> sends it again with the credential.
+
+:::code-group
+
+```tsx [Upload.tsx]
+import { accounts } from './tempo.config.js'
+
+export function Upload() {
+  return (
+    <input
+      onChange={async (event) => {
+        const file = event.target.files?.[0]
+        if (!file) return
+        await accounts.fetch('/api/upload', { body: file, method: 'POST' }) // [!code hl]
+      }}
+      type="file"
+    />
+  )
+}
+```
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { mpp } from 'accounts/mpp'
+import { react } from 'accounts/react'
+
+export const accounts = Accounts.create({
+  // Each sign-in requests an access key that spends up to 1 OUSD for a day.
+  accessKey: () => ({
+    expiry: '1d',
+    limits: [{ limit: '1', token: 'ousd' }],
+  }),
+  chain: 'testnet',
+  plugins: [mpp(), react()],
+})
+```
+
+:::
+
 ### Broadcast each charge
 
 <SourceLink name="mpp.mode" path="src/mpp/index.ts">`mode: 'push'`</SourceLink> has the app broadcast each charge's transaction, in place of the endpoint. The credential then names the transaction's hash.
