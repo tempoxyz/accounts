@@ -20,7 +20,19 @@ import * as Api from './Api.js'
 import * as Callback from './Callback.js'
 import * as InternalSession from './Session.js'
 import { authorizeUrl } from './Request.js'
+import * as StoreValue from './StoreValue.js'
 import * as Verifier from './Verifier.js'
+
+/** A failed session read from the store, distinct from a fault in the app's signer. */
+export class StoreReadError extends Error {
+  override readonly name = 'BackendSessions.StoreReadError'
+
+  constructor(cause: unknown) {
+    super('The store could not read the session. Retry the request later.', {
+      cause,
+    })
+  }
+}
 
 /**
  * A session of a backend's user from a Tempo ID sign-in, as `get` returns it. The `backend`
@@ -314,7 +326,16 @@ export function create(
    * Reads the stored session of `id`, of any owner, as {@link parse} returns it.
    */
   async function entry(id: string): Promise<Stored | undefined> {
-    return parse(id, await store.getItem(sessionKey(id)))
+    const value = await (async () => {
+      try {
+        return await store.getItem(sessionKey(id))
+      } catch (error) {
+        // A retry cannot repair invalid JSON. Let the host handle the corrupt entry.
+        if (error instanceof StoreValue.InvalidValueError) throw error
+        throw new StoreReadError(error)
+      }
+    })()
+    return parse(id, value)
   }
 
   /**
@@ -1163,10 +1184,14 @@ export function create(
       // `end` of the ID deletes it, also in another process. The challenge names it, so `take`
       // writes none.
       const challenge: StoredChallenge = { ...options.challenge, signIn: true }
-      await Promise.all([
-        store.setItem(challengeKey(options), challenge, { expiresAt }),
-        store.setItem(signInKey(store, options.id), signInEntry, { expiresAt }),
-      ])
+      await starting(() =>
+        Promise.all([
+          store.setItem(challengeKey(options), challenge, { expiresAt }),
+          store.setItem(signInKey(store, options.id), signInEntry, {
+            expiresAt,
+          }),
+        ]),
+      )
     },
     async link(options) {
       const { id, sid } = options
@@ -1325,9 +1350,11 @@ export function create(
         : pendingLifetime
       const stored: StoredPending = { createdAt, lifetime, pending }
       // A redirect that never returns leaves this entry, so a store that expires entries deletes it.
-      await store.setItem(pendingKey(id), stored, {
-        expiresAt: createdAt + lifetime,
-      })
+      await starting(() =>
+        store.setItem(pendingKey(id), stored, {
+          expiresAt: createdAt + lifetime,
+        }),
+      )
       return { id, ...(options.prompt ? { prompt: options.prompt } : {}), url }
     },
   }
@@ -1433,7 +1460,8 @@ export declare namespace create {
      * challenge of a SIWE sign-in, or with `name`, an approval of the session. A SIWE sign-in also
      * stores the sign-in in progress under `id` until the same expiry: under the key of the session,
      * which `save` replaces, or if `store` has no `update`, under a key of its own, so `save`
-     * writes the session's key once.
+     * writes the session's key once. A failed write of a SIWE sign-in throws `Accounts.RequestError`
+     * `temporarily_unavailable` with status 503.
      */
     issue: (options: issue.Options) => Promise<void>
     /**
@@ -1461,7 +1489,8 @@ export declare namespace create {
      * Starts a redirect sign-in, and stores its pending state with an `expiresAt` 10 minutes later,
      * which `complete` also checks. Returns the session ID to set in the browser's cookie, and the
      * URL to redirect to. Throws `Accounts.RequestError` with `invalid_request` and the `field` `id`,
-     * before any request, for an `id` that is no session ID.
+     * before any request, for an `id` that is no session ID, and with `temporarily_unavailable` and
+     * status 503 for a failed write of the sign-in.
      */
     start: (options?: start.Options) => Promise<start.ReturnType>
     /**
@@ -1556,7 +1585,8 @@ export declare namespace unlink {
 
 /**
  * Returns whether `error` is the refusal of `complete` for a failed store call before the sign-in
- * is spent, which keeps the sign-in in progress.
+ * is spent, which keeps the sign-in in progress, or of `start` or `issue` for a failed write of the
+ * sign-in, which starts none.
  *
  * @example
  * ```ts
@@ -1583,15 +1613,34 @@ function spending<value>(promise: Promise<value>): Promise<value> {
 }
 
 /**
+ * Runs `write`, the store's write of a sign-in that starts. Its failure, also a synchronous throw,
+ * becomes the refusal that {@link unspent} reads, since no sign-in is in progress to spend.
+ */
+async function starting(write: () => Promise<unknown>) {
+  try {
+    await write()
+  } catch (error) {
+    throw unavailable(error, {
+      message:
+        'Store unavailable: the store kept no sign-in. Start the sign-in again later.',
+    })
+  }
+}
+
+/**
  * Returns the refusal of a failed store call before a sign-in is spent: `temporarily_unavailable`
  * with status 503. Tempo ID's refusals of a callback have status 0, and those of its code exchange
- * sign in, so the status and `signedIn` set it apart.
+ * sign in, so the status and `signedIn` set it apart. `message` defaults to the failure of a callback.
  */
-function unavailable(error: unknown) {
+function unavailable(
+  error: unknown,
+  options: { message?: string | undefined } = {},
+) {
   return new RequestError({
     cause: error,
     code: 'temporarily_unavailable',
     message:
+      options.message ??
       'Store unavailable: the store failed before the sign-in was spent. Retry the callback.',
     status: 503,
   })
