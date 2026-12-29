@@ -735,12 +735,11 @@ export function passkey(options: passkey.Options = {}) {
           // `credentialId` name the passkeys alone.
           const fixed =
             parameters.select === true || parameters.credentialId !== undefined
-          // An expired session signs no one in, so the read that empties it changes no user.
+          // A session whose access key expired stays the user's once a read empties it, so an expiry
+          // changes no user.
           const subject = () => {
-            const session = context.session.get()
-            return session && !Session.expired(session)
-              ? Session.subject(session)
-              : undefined
+            const session = context.session.get() ?? context.session.renewing()
+            return session ? Session.subject(session) : undefined
           }
           const request = (
             available: boolean | Promise<boolean>,
@@ -754,8 +753,7 @@ export function passkey(options: passkey.Options = {}) {
             // page. Its user signed in before the request, so the options stay. An update yields to
             // any change of the session but that load, so a sign-in before it still counts.
             const loading = context.session.change({ update: true })
-            const unsubscribe = context.session.subscribe(() => {
-              unsubscribe()
+            void context.session.preload().then(() => {
               if (!loading.overtaken()) requested = subject()
             })
             // The change commits nothing. It reports a sign-out since the request, here or in

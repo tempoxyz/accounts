@@ -324,6 +324,12 @@ export type Context = {
      */
     onSignOut: (listener: () => void) => () => void
     /**
+     * Reads the stored session once, as `load` does, and leaves the status as it is, so a page stays
+     * `pending` until its own `session.get`. It shares a read that runs. Never rejects, and after a
+     * failed read the next `load` reads again.
+     */
+    preload: () => Promise<void>
+    /**
      * Resolves once every `session.get` and `authorize` call that runs now settles, with whether
      * one ran. A call that starts before the last one settles also counts. Resolves at once with
      * `false` without one. Never rejects.
@@ -458,16 +464,6 @@ export type Context = {
      * reads its saved session, and while a sign-in runs.
      */
     status: Status
-    /**
-     * Calls `listener` with each new session and the one before it, also with the stored session once
-     * it loads. An expired session counts as none. Returns the function that unsubscribes.
-     */
-    subscribe: (
-      listener: (
-        session: Session.Any | undefined,
-        previous: Session.Any | undefined,
-      ) => void,
-    ) => () => void
     /**
      * Deletes the stored signed-out mark, as a sign-in does, for a sign-in that leaves the page,
      * such as `redirect.login`. The instance keeps its own copy until the page leaves. Never rejects.

@@ -1217,6 +1217,8 @@ describe('passkey', () => {
     prepares: 'after' | 'before'
     /** Whether another user signs in before the click. Defaults to `false`. */
     switches?: boolean | undefined
+    /** Whether the access key expires before the click. Defaults to `false`. */
+    waits?: boolean | undefined
   }) {
     const paths: string[] = []
     const store = Store.memory()
@@ -1297,6 +1299,10 @@ describe('passkey', () => {
     const session = await accounts.session.get()
     await expect.poll(() => paths.length).toBe(1)
     if (options.switches) await accounts.test.commit('user_2')
+    if (options.waits)
+      await expect
+        .poll(() => accounts.session.status.get().status, { timeout: 5_000 })
+        .toBe('signedOut')
     const error = await prepared.signIn().catch((error: Error) => error.name)
     return { error, paths, user: session?.user?.id }
   }
@@ -1323,6 +1329,19 @@ describe('passkey', () => {
           "/v1/auth/passkey/options",
         ],
         "user": undefined,
+      }
+    `)
+  })
+
+  test('prepare keeps its options at signIn once the access key of the session expires after the request', async () => {
+    expect(await returning({ expiresIn: 2, prepares: 'after', waits: true }))
+      .toMatchInlineSnapshot(`
+      {
+        "error": "AbortError",
+        "paths": [
+          "/v1/auth/passkey/options",
+        ],
+        "user": "user_1",
       }
     `)
   })
