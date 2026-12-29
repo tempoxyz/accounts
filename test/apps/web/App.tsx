@@ -19,6 +19,7 @@
  * | `clientId`         | Another app of `Apps.registrations`, in place of the build's                    |
  * | `deposit`          | The options of the "Deposit" and "Preload the deposit page" controls, as JSON   |
  * | `dpop=1`           | A DPoP key binds the tokens. `Dpop.ts` keeps the key between page loads         |
+ * | `dpop=plugin`      | The `dpop` plugin keeps the DPoP key in the instance's default store            |
  * | `expiry`           | The expiry of each access key, such as `10s`. Defaults to `1d`                  |
  * | `funding`          | The amount that the page's "Sign in" control needs in the account, as JSON      |
  * | `hint=1`           | The instance keeps the session hint in the `tempo_session` cookie               |
@@ -47,7 +48,7 @@ import {
   Store,
 } from 'accounts'
 import * as Internal from 'accounts/internal'
-import { viem } from 'accounts/plugins'
+import { dpop, viem } from 'accounts/plugins'
 import { react } from 'accounts/react'
 import { Json } from 'ox'
 import * as React from 'react'
@@ -254,6 +255,9 @@ export async function options() {
     chain: tempoLocalnet.id,
     clientId: query.get('clientId') ?? import.meta.env.VITE_CLIENT_ID,
     ...(query.get('dpop') === '1' ? { dpop: await Dpop.load() } : {}),
+    ...(query.get('dpop') === 'plugin'
+      ? { dpop: (await dpop()).config?.().dpop }
+      : {}),
     ...(query.get('hint') === '1' ? { hint: { cookie: true as const } } : {}),
     ...(query.get('instanceResource')
       ? { resource: query.get('instanceResource')! }

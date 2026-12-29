@@ -11,6 +11,8 @@ export function create(): create.ReturnType {
   // connection refuses every transaction. The store also closes it for another page that deletes the
   // database. A closed or failed connection opens again at the next request.
   let database: Promise<IDBDatabase> | undefined
+  // Whether the page holds a value that later saves depend on, as `hold` describes.
+  let held = false
 
   /** Returns the open connection, or opens one. */
   function open() {
@@ -27,6 +29,7 @@ export function create(): create.ReturnType {
         // A deletion waits until every connection closes, and each later `open`, such as a new
         // tab's, waits for the deletion. The transactions that started still complete.
         connection.onversionchange = () => {
+          if (held) return
           release()
           connection.close()
         }
@@ -75,6 +78,9 @@ export function create(): create.ReturnType {
 
   return {
     getItem: (key) => run('readonly', (objectStore) => objectStore.get(key)),
+    hold() {
+      held = true
+    },
     async removeIf(key, fn) {
       // The delete runs in the transaction of the read. The browser runs readwrite transactions
       // whose scopes overlap one at a time, also those of other tabs, so no write lands between.
@@ -97,6 +103,12 @@ export function create(): create.ReturnType {
 
 export declare namespace create {
   type ReturnType = Store & {
+    /**
+     * Keeps the connection open while another page deletes the database, so the deletion waits for
+     * this page. The `dpop` plugin calls it, since the page holds the stored DPoP key. After a
+     * deletion, a new database would keep the page's next tokens without the DPoP key that binds them.
+     */
+    hold: () => void
     /**
      * Reads the value at `key`, and deletes it in the same transaction when `fn` returns `true`,
      * so a write of another tab lands before the read or after the deletion.

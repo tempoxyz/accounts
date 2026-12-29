@@ -494,6 +494,42 @@ test.describe('session', () => {
     })
   })
 
+  test('keeps the default store of a tab with the `dpop` plugin until the tab closes', async ({
+    capture,
+    context,
+    page,
+  }) => {
+    const tab = await context.newPage()
+    await tab.goto(`${passive}&dpop=plugin`)
+    await expect(tab.locator('#status')).toHaveText('signedOut')
+    await page.goto(passive)
+    await expect(page.locator('#status')).toHaveText('signedOut')
+
+    await test.step('waits for the open tab', async () => {
+      const outcome = await page.evaluate(
+        () =>
+          new Promise<string>((resolve) => {
+            const request = indexedDB.deleteDatabase('tempo-id')
+            request.onblocked = () => resolve('blocked')
+            request.onsuccess = () => {
+              document.title = 'deleted'
+              resolve('deleted')
+            }
+          }),
+      )
+
+      expect(outcome).toBe('blocked')
+      await capture('blocked')
+    })
+
+    await test.step('deletes the database once the tab closes', async () => {
+      await tab.close()
+
+      await expect(page).toHaveTitle('deleted')
+      await capture('deleted')
+    })
+  })
+
   test('ends the browser’s Tempo ID session with `everywhere`, and the session of another app with it', async ({
     capture,
     code,

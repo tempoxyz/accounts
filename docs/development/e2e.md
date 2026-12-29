@@ -10,7 +10,7 @@ The session suite sends a `Blob` from an iframe with a DPoP proof. If the API re
 
 The session suite also checks how long a page keeps each instance alive. It drops 20 instances on one memory store and asks Chromium to collect them. No session channel should keep a dropped instance alive.
 
-The session suite also deletes the default store's database in one tab while another tab holds a session. The deletion waits for no open tab, and a new tab shows the sign-in.
+The session suite also deletes the default store's database in one tab while another tab holds a session. The deletion waits for no open tab, and a new tab shows the sign-in. Beside the `dpop` plugin, the deletion waits until the tab closes, since the tab holds the stored DPoP key.
 
 Chromium provides `WeakRef`. The test in `src/stores/Memory.test.ts` runs workerd without it and checks that an instance can restore a session without a listener.
 

@@ -76,6 +76,8 @@ const key = 'tempo-id:dpop'
 export async function dpop(options: dpop.Options = {}) {
   Dpop.supported()
   const store = DefaultStore.get(options.store)
+  // The page holds the DPoP key for its lifetime, so no other page deletes the stored one meanwhile.
+  DefaultStore.indexedDbOf(options.store)?.hold()
   // A stored DPoP key passes only as an instance of `CryptoKey`. Without the global, a store that
   // keeps the DPoP key could write the key as `{}`, and each launch would bind a new key that no
   // restored session refreshes. Another store, or none, keeps no DPoP key, so its DPoP key lasts as
