@@ -17800,6 +17800,50 @@ describe('signOut', () => {
       `)
     })
 
+    test('sends no logout with `everywhere` after a sign-in of another user during the revocation, which holds the Tempo ID session, and sets its session', async () => {
+      const result = await run({
+        everywhere: true,
+        held: '/oauth2/revoke',
+        status: 200,
+      })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+          ],
+          "session": "user_2",
+          "statuses": [
+            "signedOut",
+            "signedIn user_2",
+          ],
+        }
+      `)
+    })
+
+    test('sends the logout with `everywhere` after a sign-in without tokens during the revocation, which holds no Tempo ID session, and sets its session', async () => {
+      const result = await run({
+        everywhere: true,
+        held: '/oauth2/revoke',
+        kind: 'local',
+        status: 200,
+      })
+
+      expect(result).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout",
+          ],
+          "session": "0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326",
+          "statuses": [
+            "signedOut",
+            "signedIn",
+          ],
+        }
+      `)
+    })
+
     test('sets the session after a logout with `everywhere` that Tempo ID refused, which ended no session', async () => {
       const result = await run({
         everywhere: true,
