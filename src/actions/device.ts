@@ -161,41 +161,23 @@ export async function authorize<
     Object.assign(new Error('The code request was aborted.'), {
       name: 'AbortError',
     })
-  const response = await (auth.fetch ?? fetch)(
-    new URL('/device/code', auth.url),
-    {
-      body,
-      headers: { ...Api.formHeaders },
-      method: 'POST',
-      // A redirect would post the request to another origin, and each poll refuses it.
-      redirect: 'manual',
-      signal: options.signal ?? null,
-    },
-  ).catch((error: unknown) => {
-    if (options.signal?.aborted) throw aborted()
-    throw new RequestError({
-      cause: error,
-      code: 'server_error',
-      message:
-        'The code request received no response. Check the connection, and request a new code.',
-      status: 0,
-    })
-  })
-  const code = await Api.json<{
+  const { code, status } = await requestCode<{
     device_code: string
     expires_in: number
     interval?: number | undefined
     user_code: string
     verification_uri: string
     verification_uri_complete: string
-  }>(response).catch((error: unknown) => {
-    // An abort while the body arrives fails the read of the body, which is no network failure.
-    if (options.signal?.aborted) throw aborted()
-    throw error
+  }>(auth, {
+    aborted,
+    body,
+    message:
+      'The code request received no response. Check the connection, and request a new code.',
+    signal: options.signal,
   })
   DeviceResponse.check(code, {
     fields: ['device_code', 'user_code', 'verification_uri'],
-    status: response.status,
+    status,
   })
 
   // Each wait shares the expiry, including the time that the app spends in `onCode`.
@@ -208,7 +190,8 @@ export async function authorize<
   // The interval and the backoff that each wait of the grant shares, so a wait that follows an
   // aborted one keeps them. RFC 8628 §3.5 adds 5 seconds at each `slow_down`, for each later poll.
   let interval = interval_code
-  // Doubles at each transient failure in a row, and returns to 1 once a poll is answered.
+  // Doubles at each transient failure in a row, up to `backoffLimit`, and returns to 1 once a poll is
+  // answered.
   let backoff = 1
   // When the code response arrived, or the last poll left or settled, on the monotonic clock. Each
   // wait counts from it, so the time in `onCode` counts toward the interval, and a wait that starts
@@ -313,10 +296,11 @@ export async function authorize<
         .catch((error: unknown) => {
           // A failure after an approval keeps its error, so the caller still empties the session.
           if (error instanceof RequestError && error.signedIn) throw error
-          // A rate limit, a server error, or a request without a response doubles the wait until a
-          // poll is answered, since the code stays valid. A later wait keeps it, also after an abort.
-          // A poll that the code's expiry ended doubles nothing, since the wait ends.
-          if (transient(error) && !expiry.signal.aborted) backoff *= 2
+          // A rate limit, a server error, or a request without a response doubles the wait, up to the
+          // limit, until a poll is answered, since the code stays valid. A later wait keeps it, also
+          // after an abort. A poll that the code's expiry ended doubles nothing, since the wait ends.
+          if (transient(error) && !expiry.signal.aborted)
+            backoff = Math.min(backoff * 2, backoffLimit)
           if (signal?.aborted) throw aborted()
           // A refusal keeps its error, also at the code's expiry. An expiry after the handover names
           // its receipt, as the wait's own expiry does.
@@ -537,7 +521,7 @@ export declare namespace authorize {
     scope?: string | undefined
     /**
      * Aborts the code request, and rejects with the signal's reason. Absent, the code request ends
-     * only with its response.
+     * with its response, or after 25 seconds without it.
      */
     signal?: AbortSignal | undefined
   }
@@ -585,10 +569,12 @@ export declare namespace authorize {
      * A monotonic clock times the interval, so a step of the wall clock moves no poll. A later wait
      * of the grant keeps the backoff and each `slow_down`.
      *
-     * A poll that fails with a network error, a rate limit, or a server error doubles the wait
-     * until a poll is answered. The poll continues until the code expires. A poll without a response
-     * by the expiry ends then, and the wait throws `expired_token`. If `options.signal` aborts,
-     * it sends no further poll. A poll in flight finishes, and an approval that it carries resolves.
+     * A poll that fails with a network error, a rate limit, or a server error doubles the wait, up
+     * to 8 intervals, until a poll is answered. The poll continues until the code expires. A poll
+     * without its response and body for 25 seconds, such as on a connection that died, fails with
+     * a network error. A poll without a response by the expiry ends then, and the wait throws
+     * `expired_token`. If `options.signal` aborts, it sends no further poll. A poll in flight
+     * finishes, and an approval that it carries resolves.
      */
     wait: (options?: wait.Options) => Promise<Authorized<chainId, hasAccessKey>>
   }
@@ -608,8 +594,8 @@ export declare namespace authorize {
  * payment reads the guest account's balance until the funds arrive or the code expires.
  *
  * @throws {RequestError} When Tempo ID refuses the code request, or with `server_error` and status 0
- *   when it receives no response. A malformed `funding` throws `invalid_field` with status 0, before
- *   any request.
+ *   when it receives no response and body within 25 seconds. A malformed `funding` throws
+ *   `invalid_field` with status 0, before any request.
  * @throws {RequestError} With `server_error` and the HTTP response status, when the code response holds no user
  *   code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `upstream_unavailable` and status 503 when Tempo ID cannot read the
@@ -645,40 +631,22 @@ export async function fund(
       : Object.assign(new Error('The funding code request was aborted.'), {
           name: 'AbortError',
         })
-  const response = await (auth.fetch ?? fetch)(
-    new URL('/device/code', auth.url),
-    {
-      body,
-      headers: { ...Api.formHeaders },
-      method: 'POST',
-      // A redirect would post the request to another origin.
-      redirect: 'manual',
-      signal: options.signal ?? null,
-    },
-  ).catch((error: unknown) => {
-    if (options.signal?.aborted) throw aborted()
-    throw new RequestError({
-      cause: error,
-      code: 'server_error',
-      message:
-        'The funding code request received no response. Check the connection, and request a new code.',
-      status: 0,
-    })
-  })
-  const code = await Api.json<{
+  const { code, status } = await requestCode<{
     expires_in: number
     interval?: number | undefined
     user_code: string
     verification_uri: string
     verification_uri_complete: string
-  }>(response).catch((error: unknown) => {
-    // An abort while the body arrives fails the read of the body, which is no network failure.
-    if (options.signal?.aborted) throw aborted()
-    throw error
+  }>(auth, {
+    aborted,
+    body,
+    message:
+      'The funding code request received no response. Check the connection, and request a new code.',
+    signal: options.signal,
   })
   DeviceResponse.check(code, {
     fields: ['user_code', 'verification_uri'],
-    status: response.status,
+    status,
   })
   return {
     expiresIn: code.expires_in,
@@ -846,6 +814,75 @@ export declare namespace poll {
 }
 
 /**
+ * Requests a code from Tempo ID's device authorization endpoint (RFC 8628 §3.1), and returns it with the
+ * status of its response. A request without its response and body within `Api.deviceCodeTimeout` throws
+ * the error of a request without a response. An abort of `options.signal` rejects with
+ * `options.aborted()`.
+ */
+async function requestCode<code>(
+  auth: Config,
+  options: requestCode.Options,
+): Promise<requestCode.ReturnType<code>> {
+  const { aborted, body, message, signal } = options
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller, which also
+  // covers the response's body.
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  if (signal?.aborted) abort()
+  signal?.addEventListener('abort', abort, { once: true })
+  const timer = setTimeout(abort, Api.deviceCodeTimeout)
+  const unanswered = (error: unknown) =>
+    new RequestError({ cause: error, code: 'server_error', message, status: 0 })
+  try {
+    const response = await (auth.fetch ?? fetch)(
+      new URL('/device/code', auth.url),
+      {
+        body,
+        headers: { ...Api.formHeaders },
+        method: 'POST',
+        // A redirect would post the request to another origin.
+        redirect: 'manual',
+        signal: controller.signal,
+      },
+    ).catch((error: unknown) => {
+      if (signal?.aborted) throw aborted()
+      throw unanswered(error)
+    })
+    const code = await Api.json<code>(response).catch((error: unknown) => {
+      // An abort while the body arrives fails the read of the body, which is no network failure.
+      if (signal?.aborted) throw aborted()
+      // An aborted body reads as empty, so a refusal would keep the status of its headers.
+      if (controller.signal.aborted) throw unanswered(error)
+      throw error
+    })
+    return { code, status: response.status }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', abort)
+  }
+}
+
+declare namespace requestCode {
+  type Options = {
+    /** Returns the error of an abort of `signal`. */
+    aborted: () => unknown
+    /** The form of the request. */
+    body: URLSearchParams
+    /** The message of the error for a request without a response: the fault, then the fix. */
+    message: string
+    /** Aborts the request. Absent, only the deadline ends it. */
+    signal?: AbortSignal | undefined
+  }
+
+  type ReturnType<code> = {
+    /** The JSON of the response, which the caller checks. */
+    code: code
+    /** The HTTP status of the response. */
+    status: number
+  }
+}
+
+/**
  * Sends one poll (RFC 8628 §3.4), and maps the token endpoint's answer. `authorization_pending` and
  * `slow_down` return `pending` (§3.5). A denial, an expiry, and a code that the grant cannot redeem
  * throw with a CLI's message.
@@ -857,10 +894,26 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
   const { accessKey: resolved, claim, deviceCode, onSend, signal } = options
   // The pending claim of a `claim_pending` refusal, which only a poll with `claim` returns.
   let pending: Claim.Pending | undefined
-  const body = await Api.token(answered(auth, { onSend, signal }), {
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
+  // at the fetch, and covers the response's body too.
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const config = answered(auth, {
+    controller,
+    onSend() {
+      onSend?.()
+      timer = setTimeout(() => controller.abort(), Api.pollTimeout)
+    },
+    signal,
+  })
+  const response = Api.token(config, {
     device_code: deviceCode,
     grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-  }).catch((error: unknown) => {
+  }).finally(() => clearTimeout(timer))
+  const body = await response.catch((error: unknown) => {
+    // An aborted body reads as empty, so a refusal would keep the status of its headers. The poll has
+    // no answer, so the code stays valid, as after a poll without a response.
+    if (controller.signal.aborted) throw unanswered(error)
     if (!(error instanceof RequestError) || transient(error)) throw error
     if (error.code === 'authorization_pending' || error.code === 'slow_down')
       return error.code
@@ -1026,32 +1079,25 @@ function bounded<value>(
  * Returns `auth` with a `fetch` that throws `RequestError` with status 0 for a poll without a response,
  * such as offline. Only a fetch that rejects is a poll without a response. `options.signal` aborts
  * the wait for the response. Once the response arrives, the poll is answered, so the read of its body
- * continues, and an approval that it carries reaches the caller.
+ * continues until `options.controller` aborts, and an approval that it carries reaches the caller.
  */
-function answered(auth: Config, options: answered.Options = {}): Config {
-  const { onSend, signal } = options
+function answered(auth: Config, options: answered.Options): Config {
+  const { controller, onSend, signal } = options
   return {
     ...auth,
     fetch: ((input, init) => {
-      const controller = signal ? new AbortController() : undefined
       onSend?.()
       // A fetch that throws at once, such as at a fault in its own setup, keeps its error.
-      const response = (auth.fetch ?? fetch)(
-        input,
-        controller ? { ...init, signal: controller.signal } : init,
-      )
-      const abort = () => controller?.abort()
+      const response = (auth.fetch ?? fetch)(input, {
+        ...init,
+        signal: controller.signal,
+      })
+      const abort = () => controller.abort()
       if (signal?.aborted) abort()
       signal?.addEventListener('abort', abort, { once: true })
       return response
         .catch((error: unknown) => {
-          throw new RequestError({
-            cause: error,
-            code: 'server_error',
-            message:
-              'The poll received no response. Check the connection, and poll again.',
-            status: 0,
-          })
+          throw unanswered(error)
         })
         .finally(() => signal?.removeEventListener('abort', abort))
     }) satisfies typeof fetch,
@@ -1060,11 +1106,28 @@ function answered(auth: Config, options: answered.Options = {}): Config {
 
 declare namespace answered {
   type Options = {
+    /** Aborts each request of the poll, and the read of its response's body. */
+    controller: AbortController
     /** Runs as each request leaves. */
     onSend?: (() => void) | undefined
     /** Aborts the wait for each response of the poll. Absent, a request ends only with its response. */
     signal?: AbortSignal | undefined
   }
+}
+
+/**
+ * Returns the error of a poll without a response or its body, whose `cause` is the platform's error.
+ * An error that already has status 0 stays.
+ */
+function unanswered(error: unknown): RequestError {
+  if (error instanceof RequestError && error.status === 0) return error
+  return new RequestError({
+    cause: error,
+    code: 'server_error',
+    message:
+      'The poll received no response. Check the connection, and poll again.',
+    status: 0,
+  })
 }
 
 /**
@@ -1079,6 +1142,12 @@ function copy<value>(value: value): value {
     ) as value
   return value
 }
+
+/**
+ * The most intervals that a poll waits after a failed one. Without a limit, the wait grows with the
+ * outage, so a code that the user approves after a long outage can expire before the next poll.
+ */
+const backoffLimit = 8
 
 /** The message of each RFC 8628 error that ends the poll, as a CLI shows it. */
 const messages = {

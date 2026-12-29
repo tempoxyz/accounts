@@ -6,6 +6,14 @@
  */
 import { Base64, Bytes } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
+import {
+  type ActorRefFrom,
+  assign,
+  createActor,
+  fromPromise,
+  setup,
+  type SnapshotFrom,
+} from 'xstate'
 import * as AccessKey from './AccessKey.js'
 import * as RedirectActions from '../actions/redirect.js'
 import * as Actions from './Actions.js'
@@ -18,9 +26,23 @@ import type { Store } from '../Store.js'
 import * as TempoAccount from './TempoAccount.js'
 import * as Api from './Api.js'
 import * as Callback from './Callback.js'
+import * as Clock from './Clock.js'
 import * as InternalSession from './Session.js'
+import * as Lock from './Lock.js'
 import { authorizeUrl } from './Request.js'
+import * as StoreValue from './StoreValue.js'
 import * as Verifier from './Verifier.js'
+
+/** A failed session read from the store, distinct from a fault in the app's signer. */
+export class StoreReadError extends Error {
+  override readonly name = 'BackendSessions.StoreReadError'
+
+  constructor(cause: unknown) {
+    super('The store could not read the session. Retry the request later.', {
+      cause,
+    })
+  }
+}
 
 /**
  * A session of a backend's user from a Tempo ID sign-in, as `get` returns it. The `backend`
@@ -132,6 +154,9 @@ export function operations() {
   // rewrites the index, so each waits for the one before it. The store's `lock` also orders the
   // writes of other instances on `store`.
   const indexing = new Map<string, Promise<unknown>>()
+  // The DPoP nonce that each API's last refusal named, by origin, so the proofs of later calls hold
+  // it. A Durable Object keeps it between the instances that a Worker creates in each request.
+  const nonces = new Map<string, string>()
 
   return {
     completing,
@@ -139,6 +164,7 @@ export function operations() {
     endingIssuedAt,
     endingSid,
     indexing,
+    nonces,
     refreshes,
     revoked,
     saving,
@@ -156,7 +182,8 @@ export function operations() {
  * replicas that share `store` need session affinity, so each session reaches one process, since
  * `end` orders itself only against the refreshes of its own instance. If `store` has `lock`, as
  * `Store.file`, `Store.memory`, and `Store.redis` do, the instances on `store` refresh a session one
- * at a time, so they send one refresh, and writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
+ * at a time, so they send one refresh. With `shared`, a waiting instance on a non-private store
+ * returns the refreshed session without the lock. Writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
  * lands only over the index it read, so no session drops out either. A refresh then writes its
  * tokens only over the session it read, so an `end` of another process keeps the session ended.
  * Without either, instances that share `store` can lose a `link` that runs at the same time as another write to the same index, so
@@ -185,6 +212,7 @@ export function create(
     endingIssuedAt,
     endingSid,
     indexing,
+    nonces,
     refreshes,
     revoked,
     saving,
@@ -314,7 +342,16 @@ export function create(
    * Reads the stored session of `id`, of any owner, as {@link parse} returns it.
    */
   async function entry(id: string): Promise<Stored | undefined> {
-    return parse(id, await store.getItem(sessionKey(id)))
+    const value = await (async () => {
+      try {
+        return await store.getItem(sessionKey(id))
+      } catch (error) {
+        // A retry cannot repair invalid JSON. Let the host handle the corrupt entry.
+        if (error instanceof StoreValue.InvalidValueError) throw error
+        throw new StoreReadError(error)
+      }
+    })()
+    return parse(id, value)
   }
 
   /**
@@ -350,22 +387,82 @@ export function create(
    * Refreshes the session under the store's `lock`, so instances on the store, such as processes on
    * one `Store.file`, send one refresh: the later reads the tokens of the first, and sends none. If
    * the lock rejects before the refresh, such as a folder that refuses the lock file, the refresh
-   * runs without it.
+   * runs without it. On a shared store, a call that waits for the lock also reads the session, as
+   * {@link machines.wait} describes. It leaves the wait once another instance refreshed the session,
+   * so the waiting calls return together, and take no lock in turn. An expired lease cannot prove
+   * that a refresh token remains unused. A later request could resend it outside the replay window,
+   * so the lock in memory has no lease. In workerd, the request of a hold can disappear, so a call
+   * waits at most {@link lockTimeout}, and then rejects without a refresh. The session stays for the
+   * next request.
    */
   async function exclusive(id: string, refused?: string) {
     // Without the lock, another process that shares the store can refresh the session meanwhile.
     const alone = !shared
     if (!store.lock) return refresh(id, { alone, refused })
-    let started = false
-    return await store
-      .lock(refreshKey(id), () => {
-        started = true
-        return refresh(id, { alone: true, refused })
-      })
-      .catch((error: unknown) => {
-        if (started) throw error
-        return refresh(id, { alone, refused })
-      })
+    // The store takes a signal, which the machine aborts.
+    const waiting = new AbortController()
+    const timeout = Lock.workerd()
+      ? AbortSignal.timeout(lockTimeout)
+      : undefined
+    // The last read of the wait. The machine drops its result once the call holds the lock.
+    let reading: Promise<Stored | undefined> | undefined
+    const wait = createActor(
+      machines.wait.provide({
+        actions: { leave: () => waiting.abort() },
+        actors: {
+          read: fromPromise(() => {
+            reading = (async () => {
+              const stored = await read(id)
+              if (!stored || !usable(stored)) return undefined
+              if (stored.method !== 'siwe' && stored.accessToken === refused)
+                return undefined
+              return stored
+            })()
+            return reading
+          }),
+        },
+      }),
+      // Private stores such as Store.file can decode the entire file for each read. Wait for the lock instead.
+      { clock: Clock.unref, input: { shared: shared && !store.private } },
+    ).start()
+    try {
+      // The call returns once the store's wait settles. An attempt in flight at the abort can still
+      // take the lock, and a Worker that already answered its request would never release it.
+      return await store.lock(
+        refreshKey(id),
+        () => {
+          wait.send({ type: 'hold.start' })
+          return refresh(id, { alone: true, refused })
+        },
+        {
+          signal: timeout
+            ? AbortSignal.any([waiting.signal, timeout])
+            : waiting.signal,
+        },
+      )
+    } catch (error) {
+      const snapshot = wait.getSnapshot()
+      if (snapshot.matches('held')) throw error
+      if (snapshot.context.session) return snapshot.context.session
+      // The holder can still send the refresh token, so this call sends none. The status keeps the
+      // session, and marks a failure that can pass at the next request.
+      if (timeout?.aborted)
+        throw new RequestError({
+          cause: error,
+          code: 'temporarily_unavailable',
+          message:
+            'Session unavailable: another request did not finish its refresh. Send the request again.',
+          status: 408,
+        })
+      // The refresh needs no more reads of the wait.
+      wait.stop()
+      return await refresh(id, { alone, refused })
+    } finally {
+      wait.stop()
+      // The request can close its client once the call returns, so no read outlasts it. The read ran
+      // beside the refresh, so it settled long before in most calls.
+      await reading?.catch(() => undefined)
+    }
   }
 
   /**
@@ -454,27 +551,73 @@ export function create(
   async function exchange(options: {
     alone: boolean
     id: string
+    readAt: number
     refreshToken: string
+    stored: StoredTempoId
   }) {
-    const { alone, id, refreshToken } = options
+    const { alone, id, readAt, refreshToken } = options
     // The start of the first fetch, which can start the replay window. A change of the system's time
-    // never moves it.
-    let sentAt: number | undefined
+    // never moves it. A send that ended without a recorded outcome, such as at a reset of a Durable
+    // Object, started the window earlier, while that window is open.
+    let sentAt = (() => {
+      const { refreshSentAt } = options.stored
+      if (refreshSentAt === undefined) return undefined
+      const age = Math.max(Date.now() - refreshSentAt, 0)
+      return age > InternalSession.replayWindow
+        ? undefined
+        : performance.now() - age
+    })()
+    let interrupted = sentAt !== undefined
     let refusal: RequestError | undefined
     let unanswered: RequestError | undefined
+    // Whether this refresh wrote the time of its first send, which stays only without an outcome.
+    let recorded = false
     const changed = Symbol('changed')
     const expired = (at: number) =>
       sentAt !== undefined && at - sentAt > InternalSession.replayWindow
+
+    /**
+     * Drops the time of the first send once Tempo ID answered it without a rotation, or no request
+     * went out, so the next refresh reads no interrupted send. A failed write changes nothing else.
+     */
+    async function settled() {
+      if (!recorded || unanswered) return
+      const { refreshSentAt: _, ...next } = options.stored
+      await replace(id, {
+        matches: (current) => refreshTokenOf(current) === refreshToken,
+        next,
+      }).catch(() => undefined)
+    }
 
     for (const delay of resendDelays) {
       let dispatchedAt: number | undefined
       const result = await Api.refresh(auth, {
         // Another process can end or replace the session before a resend, which revokes the token.
         // The read follows the client assertion, so a slow signer hides no such change. A failed
-        // read shows none, so the resend goes.
+        // read shows none, so the resend goes. The first send of a store that no other process shares
+        // records its time first, so a refresh after a restart finds a send without an outcome. A
+        // shared store takes no such write, since a refusal there goes again anyway. It reads the
+        // store again only if the refresh stalled since its read, such as in a slow signer or a
+        // paused process, since the lease of its lock can then end, and another process can rotate
+        // the token.
         async prepare() {
-          if (sentAt === undefined) return
-          const stored = await read(id).then(
+          if (
+            sentAt === undefined &&
+            shared &&
+            performance.now() - readAt <= InternalSession.replayWindow
+          )
+            return
+          const records = sentAt === undefined && !shared
+          if (records) recorded = true
+          const stored = await (
+            records
+              ? replace(id, {
+                  matches: (current) =>
+                    refreshTokenOf(current) === refreshToken,
+                  next: { ...options.stored, refreshSentAt: Date.now() },
+                })
+              : read(id)
+          ).then(
             (current) => ({ current }),
             () => undefined,
           )
@@ -486,7 +629,14 @@ export function create(
           // A slow client assertion or read of a resend can pass the window, so the check runs at
           // the fetch.
           const now = performance.now()
-          if (expired(now)) throw unanswered ?? refusal
+          if (expired(now)) {
+            const failure = unanswered ?? refusal
+            if (failure) throw failure
+            // The window of the interrupted send closed before this refresh sent anything, so the
+            // token goes once, as without a record of that send.
+            interrupted = false
+            sentAt = undefined
+          }
           sentAt ??= now
           dispatchedAt = now
           // Every send waits until one deadline after the first fetch, so a stalled send settles.
@@ -512,16 +662,20 @@ export function create(
       if (error === refusal) return { tokens: undefined }
       // An attempt that sent no request, such as one whose client assertion failed, goes once. A
       // refusal before it rotated nothing, so only an unanswered send leaves the outcome unknown.
-      if (dispatchedAt === undefined && !unanswered) return { unsent: error }
+      if (dispatchedAt === undefined && !unanswered) {
+        await settled()
+        return { unsent: error }
+      }
       if (dispatchedAt === undefined || !(error instanceof RequestError))
         throw unanswered ?? error
       // A server error carries no answer, also with `invalid_grant`.
       const refuses = keeps(error) && error.code === 'invalid_grant'
       if (!keeps(error)) unanswered = error
-      // Tempo ID refuses the token while its rotation runs: one of an unanswered send, or one of
-      // another process that shares the store. Without either, a refusal is final.
+      // Tempo ID refuses the token while its rotation runs: one of an unanswered send, one of an
+      // interrupted send, or one of another process that shares the store. Without any, a refusal is
+      // final.
       const resend = refuses
-        ? !!unanswered || (shared && !refusal)
+        ? !!unanswered || interrupted || (shared && !refusal)
         : alone && !!unanswered && transient(error)
       if (refuses) refusal = error
       if (
@@ -530,6 +684,7 @@ export function create(
         expired(performance.now() + delay)
       ) {
         if (refuses) return { tokens: undefined }
+        await settled()
         throw unanswered ?? error
       }
       await new Promise((resolve) => setTimeout(resolve, delay))
@@ -559,6 +714,7 @@ export function create(
       return refresh(id, { alone, attempt: attempt + 1, refused })
     }
 
+    const readAt = performance.now()
     const stored = await read(id)
     if (!stored) return stored
     // A SIWE session holds no tokens, so it ends at its expiry.
@@ -587,10 +743,27 @@ export function create(
       if (!refreshToken) return undefined
       const sent = unknown.has(refreshToken) || revoked.has(refreshToken)
       revoked.delete(refreshToken)
-      if (!sent) await Api.revoke(auth, { refreshToken }).catch(() => undefined)
+      if (!sent) {
+        const revoking = Api.revoke(auth, { refreshToken }).catch(
+          () => undefined,
+        )
+        // The store holds no session any more, so with `defer`, neither the read nor the refresh lock
+        // waits for the answer. Without it, a runtime that stops at the response, such as a Worker,
+        // would cancel the revocation, so the read waits.
+        const defer = auth.keySet?.defer
+        if (!defer) {
+          await revoking
+          return undefined
+        }
+        // An app's `defer` can throw, such as outside a request, and the revocation still runs.
+        try {
+          defer(revoking)
+        } catch {}
+      }
       return undefined
     }
-    if (fresh(stored) && stored.accessToken !== refused) return stored
+    const rejected = stored.accessToken === refused && !stored.renewed
+    if (fresh(stored) && !rejected) return stored
     const { refreshToken } = stored
     // Without a refresh token, the session lasts until its access token expires.
     if (!refreshToken && stored.expiresAt > Date.now()) return stored
@@ -634,7 +807,7 @@ export function create(
     unknown.add(refreshToken)
     const outcome = await (async () => {
       try {
-        return await exchange({ alone, id, refreshToken })
+        return await exchange({ alone, id, readAt, refreshToken, stored })
       } catch (error) {
         // Any other refusal returns before a rotation, so the session stays for the next request.
         if (error instanceof RequestError && keeps(error)) {
@@ -679,7 +852,7 @@ export function create(
     }
 
     const { idToken: _, ...rest } = tokens
-    const { renewed: __, ...base } = stored
+    const { refreshSentAt: __, renewed: ___, ...base } = stored
     // If the write fails, store still holds the rotated token, which `unknown` keeps unsent.
     // A session of an earlier release records its owner from here on. The ID token names the user's
     // role in the organization now, which only the user keeps.
@@ -688,7 +861,7 @@ export function create(
       ...rest,
       owner,
       user: Api.refreshed(base.user, tokens),
-      ...(refused === undefined ? {} : { renewed: true }),
+      ...(rejected ? { renewed: true } : {}),
     })
     unknown.delete(refreshToken)
     return next
@@ -727,12 +900,12 @@ export function create(
 
     // The map entry is set before the refresh's first await, so every later read shares it, and a
     // save or a callback that starts later waits for it.
+    // The first read can lag the replica that holds the refused token. Check each later read too.
     const refreshing =
       refreshes.get(id) ??
-      (renewable(stored)
-        ? exclusive(id, refused ? options.refused : undefined)
-        : expire(id)
-      ).finally(() => refreshes.delete(id))
+      (renewable(stored) ? exclusive(id, options.refused) : expire(id)).finally(
+        () => refreshes.delete(id),
+      )
     refreshes.set(id, refreshing)
     const next = await refreshing
     return next && view(next, id)
@@ -1142,10 +1315,16 @@ export function create(
       if (!session || session.method === 'siwe') return undefined
       // Every API refuses a token that another DPoP key binds, so the request goes unsent.
       Api.checkBound(auth, { accessToken: session.accessToken })
+      // Only the nonce of a refusal replaces the kept one, since a caller's own copy can be older. A
+      // request to Tempo ID names no nonce of an app's API, also at the same origin.
+      const { origin } = new URL(options.url)
+      if (options.nonce !== undefined && options.refusedNonce)
+        nonces.set(origin, options.nonce)
       return Api.tokenHeaders(auth, {
         accessToken: session.accessToken,
         method: options.method,
-        nonce: options.nonce,
+        nonce:
+          options.nonce ?? (options.tempoId ? undefined : nonces.get(origin)),
         tempoId: options.tempoId,
         url: options.url,
       })
@@ -1163,10 +1342,14 @@ export function create(
       // `end` of the ID deletes it, also in another process. The challenge names it, so `take`
       // writes none.
       const challenge: StoredChallenge = { ...options.challenge, signIn: true }
-      await Promise.all([
-        store.setItem(challengeKey(options), challenge, { expiresAt }),
-        store.setItem(signInKey(store, options.id), signInEntry, { expiresAt }),
-      ])
+      await starting(() =>
+        Promise.all([
+          store.setItem(challengeKey(options), challenge, { expiresAt }),
+          store.setItem(signInKey(store, options.id), signInEntry, {
+            expiresAt,
+          }),
+        ]),
+      )
     },
     async link(options) {
       const { id, sid } = options
@@ -1325,9 +1508,11 @@ export function create(
         : pendingLifetime
       const stored: StoredPending = { createdAt, lifetime, pending }
       // A redirect that never returns leaves this entry, so a store that expires entries deletes it.
-      await store.setItem(pendingKey(id), stored, {
-        expiresAt: createdAt + lifetime,
-      })
+      await starting(() =>
+        store.setItem(pendingKey(id), stored, {
+          expiresAt: createdAt + lifetime,
+        }),
+      )
       return { id, ...(options.prompt ? { prompt: options.prompt } : {}), url }
     },
   }
@@ -1406,16 +1591,22 @@ export declare namespace create {
     /**
      * Returns the session, after a refresh if its access token expires within 30 seconds. A SIWE
      * session returns until its expiry, without a refresh. Instances on a store with `lock` refresh
-     * one at a time through it, so they send one refresh. With
+     * one at a time through it, so they send one refresh. With `shared` on a non-private store, a
+     * waiter returns the session once another instance refreshed it, without a hold of its own. On
+     * Cloudflare Workers, a call that waits 40 seconds for another refresh throws
+     * `temporarily_unavailable` with status 408, and keeps the session. With
      * `shared`, a refresh that Tempo ID refuses with `invalid_grant` goes once more after one second,
      * since another process can refresh the same token at once. A session whose access key
-     * expired ends without a refresh, and returns `undefined`. If `clientAssertion`
+     * expired ends without a refresh, and returns `undefined`. With `keySet.defer`, it
+     * returns before Tempo ID answers the revocation of its refresh token. If `clientAssertion`
      * or the DPoP proof fails before Tempo ID may have rotated the token, the call rejects with its
      * error and keeps the session. An `Accounts.RequestError` of it becomes the `cause` of a plain
      * error, except one with status 408 or 429. A refresh
      * without a response, or with a server error, goes again after one and three more seconds, since
      * Tempo ID replays the tokens of a rotation for 30 seconds. If none is answered, the session ends
-     * and the call throws, since a later send would revoke the app's refresh tokens. With `shared` and
+     * and the call throws, since a later send would revoke the app's refresh tokens. Without `shared`,
+     * the store records when a refresh sends the token. If the process restarts before the answer, a
+     * refresh within 20 seconds sends a refused token again after one and three more seconds. With `shared` and
      * a store without `lock`, the session ends without a resend, since another process can have
      * rotated the token earlier.
      */
@@ -1423,6 +1614,8 @@ export declare namespace create {
     /**
      * Returns the headers that send the session's access token to `url` with `method`, after a
      * refresh if necessary: a `DPoP` proof with the key that bound the token, or a Bearer token.
+     * The sessions keep the last `nonce` that a call with `refusedNonce` passed for each origin in
+     * memory, for the proofs of later calls to an app's API.
      * Returns `undefined` without a session, and for a SIWE session, which holds no access token.
      */
     headers: (
@@ -1433,7 +1626,8 @@ export declare namespace create {
      * challenge of a SIWE sign-in, or with `name`, an approval of the session. A SIWE sign-in also
      * stores the sign-in in progress under `id` until the same expiry: under the key of the session,
      * which `save` replaces, or if `store` has no `update`, under a key of its own, so `save`
-     * writes the session's key once.
+     * writes the session's key once. A failed write of a SIWE sign-in throws `Accounts.RequestError`
+     * `temporarily_unavailable` with status 503.
      */
     issue: (options: issue.Options) => Promise<void>
     /**
@@ -1461,7 +1655,8 @@ export declare namespace create {
      * Starts a redirect sign-in, and stores its pending state with an `expiresAt` 10 minutes later,
      * which `complete` also checks. Returns the session ID to set in the browser's cookie, and the
      * URL to redirect to. Throws `Accounts.RequestError` with `invalid_request` and the `field` `id`,
-     * before any request, for an `id` that is no session ID.
+     * before any request, for an `id` that is no session ID, and with `temporarily_unavailable` and
+     * status 503 for a failed write of the sign-in.
      */
     start: (options?: start.Options) => Promise<start.ReturnType>
     /**
@@ -1556,7 +1751,8 @@ export declare namespace unlink {
 
 /**
  * Returns whether `error` is the refusal of `complete` for a failed store call before the sign-in
- * is spent, which keeps the sign-in in progress.
+ * is spent, which keeps the sign-in in progress, or of `start` or `issue` for a failed write of the
+ * sign-in, which starts none.
  *
  * @example
  * ```ts
@@ -1583,15 +1779,34 @@ function spending<value>(promise: Promise<value>): Promise<value> {
 }
 
 /**
+ * Runs `write`, the store's write of a sign-in that starts. Its failure, also a synchronous throw,
+ * becomes the refusal that {@link unspent} reads, since no sign-in is in progress to spend.
+ */
+async function starting(write: () => Promise<unknown>) {
+  try {
+    await write()
+  } catch (error) {
+    throw unavailable(error, {
+      message:
+        'Store unavailable: the store kept no sign-in. Start the sign-in again later.',
+    })
+  }
+}
+
+/**
  * Returns the refusal of a failed store call before a sign-in is spent: `temporarily_unavailable`
  * with status 503. Tempo ID's refusals of a callback have status 0, and those of its code exchange
- * sign in, so the status and `signedIn` set it apart.
+ * sign in, so the status and `signedIn` set it apart. `message` defaults to the failure of a callback.
  */
-function unavailable(error: unknown) {
+function unavailable(
+  error: unknown,
+  options: { message?: string | undefined } = {},
+) {
   return new RequestError({
     cause: error,
     code: 'temporarily_unavailable',
     message:
+      options.message ??
       'Store unavailable: the store failed before the sign-in was spent. Retry the callback.',
     status: 503,
   })
@@ -1693,9 +1908,16 @@ export declare namespace headers {
     method: string
     /**
      * The API's nonce, from the `DPoP-Nonce` header of its `use_dpop_nonce` refusal (RFC 9449
-     * §9), which the DPoP proof names. Absent for an API that requires no nonce.
+     * §9), which the DPoP proof names. Absent, the proof names the nonce that the sessions keep for
+     * the origin of `url`, or none. A proof for `tempoId` names no kept nonce.
      */
     nonce?: string | undefined
+    /**
+     * Whether `nonce` comes from a refusal of the API that the call answers, so the sessions keep it
+     * for later calls. Absent for a nonce that the caller held before, which can be older than the
+     * kept one.
+     */
+    refusedNonce?: true | undefined
     /**
      * The request goes to a route of Tempo ID, such as the one of `backend.disconnect`. The DPoP
      * proof then names the URL's path at Tempo ID's issuer. Absent for an app's own API.
@@ -1795,8 +2017,23 @@ export declare namespace start {
 /** Unpadded URL-safe Base64 for session IDs. */
 const base64url = { pad: false, url: true } as const
 
+/**
+ * How long a request in workerd waits for the refresh of another request, in milliseconds. It is
+ * longer than `refreshTimeout` in `Api.ts` and the lease of a crashed replica's lock in a database.
+ */
+const lockTimeout = 40_000
+
 /** Maximum comparisons before a session expiry defers to a later request. */
 const expiryAttempts = 3
+
+/** The time before each of the first reads of a call that waits for the refresh lock, in milliseconds. */
+const waitInterval = 50
+
+/** The longest time between two reads of a call that waits for the refresh lock, in milliseconds. */
+const waitIntervalLimit = 1_000
+
+/** The count of reads of a call that waits for the refresh lock before the time between them grows. */
+const waitReads = 4
 
 /**
  * The waits before each resend of a refresh that Tempo ID did not answer, in milliseconds, all within
@@ -1876,6 +2113,12 @@ type StoredTempoId = Omit<BackendSession, 'account' | 'id' | 'method'> & {
   owner?: Owner | undefined
   /** Exchanges for new tokens, and rotates on each refresh. Absent without `offline_access`. */
   refreshToken?: string | undefined
+  /**
+   * When a refresh first sent the refresh token, in milliseconds. A refresh writes it before the
+   * send, and the outcome drops it, so it stays only after a send without a recorded outcome.
+   * Absent before the first refresh, and in a store that other processes share.
+   */
+  refreshSentAt?: number | undefined
   /**
    * Whether a refresh for an access token that an API refused issued the access token. An API that
    * refuses it too refuses it for another reason, such as its audience, so its refusal starts no
@@ -2134,9 +2377,10 @@ function viewTempoId(stored: StoredTempoId, id: string): BackendSession {
     account,
     method: _,
     owner: __,
-    refreshToken: ___,
-    renewed: ____,
-    tag: _____,
+    refreshSentAt: ___,
+    refreshToken: ____,
+    renewed: _____,
+    tag: ______,
     ...session
   } = stored
   return {
@@ -2378,4 +2622,130 @@ function signInKey(store: Store, id: string) {
 /** Returns whether `value`, the store's entry under {@link signInKey}, is a sign-in in progress. */
 function signingIn(value: unknown): value is StoredSignIn {
   return (value as { signIn?: unknown } | null | undefined)?.signIn === true
+}
+
+export namespace machines {
+  /**
+   * The machine of one call that waits for the lock of a refresh. While it waits on a shared store,
+   * it reads the session each 50 ms four times, since most refreshes end by then. It then doubles the
+   * time before each later read up to one second, so a long wait, such as for the lock of a crashed
+   * process, sends few reads.
+   *
+   * | State       | Meaning                                                                  |
+   * | ----------- | ------------------------------------------------------------------------ |
+   * | `waiting`   | The call waits for the lock, and the interval of the next read runs.     |
+   * | `reading`   | The call waits for the lock, and a read of the session runs.             |
+   * | `refreshed` | Another instance refreshed the session, so the call leaves the wait.     |
+   * | `held`      | The call holds the lock, and reads and refreshes the session itself.     |
+   */
+  export const wait = setup({
+    actions: {
+      /** Holds the session that another instance refreshed. */
+      adopt: assign((_args, params: { session: Stored | undefined }) => ({
+        session: params.session,
+      })),
+      /** Counts a read. */
+      count: assign((args) => ({ reads: args.context.reads + 1 })),
+      /** Ends the wait for the lock. `create` provides it. */
+      leave: () => {},
+    },
+    actors: {
+      /** Reads the session, and returns it once another instance refreshed it. `create` provides it. */
+      read: fromPromise<Stored | undefined>(() => Promise.resolve(undefined)),
+    },
+    delays: {
+      /** The time before the next read. */
+      interval: (args) =>
+        Math.min(
+          waitInterval * 2 ** Math.max(args.context.reads - waitReads + 1, 0),
+          waitIntervalLimit,
+        ),
+    },
+    guards: {
+      /** Whether the read returned a session that another instance refreshed. */
+      refreshed: (_args, params: { session: Stored | undefined }) =>
+        params.session !== undefined,
+      /** Whether other instances can refresh the session. */
+      shared: (args) => args.context.shared,
+    },
+    types: {
+      context: {} as wait.Context,
+      events: {} as wait.Event,
+      input: {} as wait.Input,
+    },
+  }).createMachine({
+    context: (args) => ({
+      reads: 0,
+      session: undefined,
+      shared: args.input.shared,
+    }),
+    id: 'wait',
+    initial: 'waiting',
+    states: {
+      held: {},
+      reading: {
+        entry: 'count',
+        invoke: {
+          id: 'read',
+          onDone: [
+            {
+              actions: [
+                {
+                  params: (args) => ({ session: args.event.output }),
+                  type: 'adopt',
+                },
+                'leave',
+              ],
+              guard: {
+                params: (args) => ({ session: args.event.output }),
+                type: 'refreshed',
+              },
+              target: 'refreshed',
+            },
+            { target: 'waiting' },
+          ],
+          // The call keeps waiting for the lock, whose hold reports the error of its own read.
+          onError: { target: 'waiting' },
+          src: 'read',
+        },
+        on: { 'hold.start': { target: 'held' } },
+      },
+      // A store that ignores the signal can still run the hold.
+      refreshed: { on: { 'hold.start': { target: 'held' } } },
+      waiting: {
+        after: { interval: { guard: 'shared', target: 'reading' } },
+        on: { 'hold.start': { target: 'held' } },
+      },
+    },
+  })
+
+  export declare namespace wait {
+    /** The machine's context. */
+    type Context = {
+      /** The count of reads that started. */
+      reads: number
+      /** The session that another instance refreshed. Absent until a read returns it. */
+      session: Stored | undefined
+      /** Whether other instances can refresh the session. */
+      shared: boolean
+    }
+
+    /** An event of a wait. */
+    type Event = {
+      /** The store took the lock for the call, and runs its refresh. */
+      type: 'hold.start'
+    }
+
+    /** The input of the machine. */
+    type Input = {
+      /** Whether other instances can refresh the session. */
+      shared: boolean
+    }
+
+    /** A running machine. */
+    type Actor = ActorRefFrom<typeof wait>
+
+    /** A snapshot of the machine. */
+    type Snapshot = SnapshotFrom<typeof wait>
+  }
 }

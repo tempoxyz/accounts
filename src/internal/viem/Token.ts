@@ -21,7 +21,11 @@ import {
 import { waitForTransactionReceipt } from 'viem/actions'
 import { Abis, Actions as ViemActions } from 'viem/tempo'
 import { tokens } from 'viem/tokens'
-import { type Config, SignedOutError } from '../../Accounts.js'
+import {
+  AccessKeyRequiredError,
+  type Config,
+  SignedOutError,
+} from '../../Accounts.js'
 import * as Permissions from '../../Permissions.js'
 import type * as Plugin from '../../Plugin.js'
 import type * as Session from '../../Session.js'
@@ -207,8 +211,11 @@ export declare namespace memo {
  * Returns the Tempo Account of the session that Tempo ID's payment page pays from on
  * `options.chainId`: the account of the access key on the chain, or the session's account on the
  * instance's chain. A sign-in through a dialog or a redirect reads no account, and an account's
- * address can differ by chain, so one request reads the rest. Returns `undefined` without a
- * session, and for a session that names no account on the chain.
+ * address can differ by chain, so one request reads the rest.
+ *
+ * @throws {AccessKeyRequiredError} For a signed-in user without a Tempo Account, which a sign-in
+ *   with an access key creates.
+ * @throws {SignedOutError} Without a session, also once a sign-out ends it during the read.
  *
  * @example
  * ```ts
@@ -218,17 +225,20 @@ export declare namespace memo {
 export async function payer(
   context: Plugin.Context,
   options: payer.Options,
-): Promise<Address.Address | undefined> {
+): Promise<Address.Address> {
   const { chainId } = options
   const session = context.session.get()
-  if (!session) return undefined
+  if (!session) throw new SignedOutError()
 
   const held =
     accessKeyOn(session, { chainId })?.account ??
     (chainId === context.chain.get() ? session.account?.address : undefined)
   if (held) return held
   const Core = await import('../Core.js')
-  return (await Core.getAccount(context, { chainId }))?.address
+  const account = await Core.getAccount(context, { chainId })
+  if (account) return account.address
+  if (context.session.get()) throw new AccessKeyRequiredError()
+  throw new SignedOutError()
 }
 
 export declare namespace payer {
@@ -243,7 +253,8 @@ export declare namespace payer {
  * `token.transfer` does, and returns the transaction's hash. The page opens as
  * `Actions.account.pay` opens it, so the call belongs in a click handler.
  *
- * @throws {SignedOutError} For a session whose account `options.account` does not return.
+ * @throws {AccessKeyRequiredError} For a signed-in user without a Tempo Account.
+ * @throws {SignedOutError} Once a sign-out ends the session during the read of its account.
  * @throws {RequestError} `access_denied` when the user rejects the payment.
  *
  * @example
@@ -278,7 +289,8 @@ export declare namespace transfer {
  * `token.transferSync` does. The payment page returns the hash alone, so one request reads the
  * receipt.
  *
- * @throws {SignedOutError} For a session whose account `options.account` does not return.
+ * @throws {AccessKeyRequiredError} For a signed-in user without a Tempo Account.
+ * @throws {SignedOutError} Once a sign-out ends the session during the read of its account.
  * @throws {RequestError} `access_denied` when the user rejects the payment.
  *
  * @example
@@ -324,11 +336,8 @@ export async function transferSync(
 
 /** The options of each action: the payer, the instance's configuration, and Viem's parameters. */
 type Options = {
-  /**
-   * Returns the Tempo Account that pays on the client's chain, or `undefined` for a session that
-   * names none.
-   */
-  account: () => Promise<Address.Address | undefined>
+  /** Returns the Tempo Account that pays on the client's chain, as {@link payer} does. */
+  account: () => Promise<Address.Address>
   /** The instance's configuration, which opens the payment page. */
   config: Config
   /** Viem's parameters of the action. */
@@ -379,7 +388,6 @@ async function transfer_remote(
     Hex | undefined,
   ]
   const account = await options.account()
-  if (!account) throw new SignedOutError()
 
   const sent = memo({ memo: parameters.memo, padded })
   const AccountActions = await import('../../actions/account.js')
