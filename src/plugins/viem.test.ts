@@ -4145,6 +4145,235 @@ describe('viem', () => {
     expect(pending).toMatchInlineSnapshot(`undefined`)
   })
 
+  describe('a first transfer of the whole limit', () => {
+    /**
+     * Sends `amount` with an access key of a limit of 1, and returns the outcome and the
+     * transactions that the node received. The node fills each transaction, as a Tempo node does
+     * for a transfer whose fee the limit lacks.
+     */
+    async function send(options: {
+      amount: bigint
+      /** Whether the fill, not the request, holds the key authorization. */
+      attached?: boolean
+      chain?: typeof tempo
+      feeToken?: `0x${string}` | undefined
+      filledChain?: `0x${string}`
+      /** Whether the node answers the read of a token. Defaults to `true`. */
+      metadata?: boolean
+      /** The fee token of the fee manager, for a fill that names none and an access key of two limits. */
+      preferred?: `0x${string}`
+      registered?: boolean | undefined
+      requested?: `0x${string}`
+      sponsored?: boolean | undefined
+      zero?: boolean
+    }) {
+      const { amount, feeToken, registered, sponsored = false } = options
+      const other = '0x20c0000000000000000000000000000000000001' as const
+      const token = '0x20c0000000000000000000000000000000000000' as const
+      const session = Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          limits: [
+            { limit: 1_000_000n, token },
+            ...(feeToken ? [{ limit: 1_000_000n, token: feeToken }] : []),
+            ...(options.preferred ? [{ limit: 1_000_000n, token: other }] : []),
+          ],
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      const sent: string[] = []
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({ store: Store.memory() }),
+          viem({
+            chain: options.chain,
+            transport: payTransport({
+              authorization: options.attached
+                ? session.accessKey!.keyAuthorization
+                : undefined,
+              feeToken,
+              filledChain: options.filledChain,
+              metadata: options.metadata,
+              preferred: options.preferred,
+              sent,
+              sponsored,
+            }),
+          }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+      const client = accounts.viem({ session })
+      if (registered)
+        await (
+          client.account as Account.AccessKeyAccount
+        ).keyAuthorizationManager!.remove({
+          accessKey: KeyAuthorization.fromRpc(
+            session.accessKey!.keyAuthorization,
+          ).address,
+          address: session.accessKey!.account,
+          chainId: 4217,
+        })
+
+      const outcome = await Actions.token
+        .transferSync(client, {
+          amount,
+          ...(options.requested && { feeToken: options.requested }),
+          ...(options.zero && { maxFeePerGas: 0n, maxPriorityFeePerGas: 0n }),
+          to: '0x0000000000000000000000000000000000000001',
+          token,
+        })
+        .then(
+          (result) => result.receipt.status,
+          (error: BaseError) =>
+            (
+              error.walk((cause) =>
+                /ChainMismatch|Exceeded|Reverted/.test((cause as Error).name),
+              ) ?? error
+            ).name,
+        )
+      return {
+        outcome,
+        sends: sent.filter((method) => method === 'eth_sendRawTransactionSync')
+          .length,
+      }
+    }
+
+    test('rejects with the spent limit before the send, since the limit also pays the fee', async () => {
+      expect(await send({ amount: 1_000_000n })).toMatchInlineSnapshot(`
+        {
+          "outcome": "AccessKeySpendingLimitExceededError",
+          "sends": 0,
+        }
+      `)
+    })
+
+    test('checks the key authorization that the fill attaches', async () => {
+      const result = await send({
+        amount: 1_000_000n,
+        attached: true,
+        registered: true,
+      })
+      expect(result.sends).toMatchInlineSnapshot(`0`)
+    })
+
+    test('reads the fee token of the account if several limits can pay the fee and no request names one', async () => {
+      const sends: Record<string, number> = {}
+      for (const [name, preferred] of [
+        ['other', '0x20c0000000000000000000000000000000000001'],
+        ['transferred', '0x20c0000000000000000000000000000000000000'],
+        ['unset', '0x0000000000000000000000000000000000000000'],
+      ] as const)
+        sends[name] = (await send({ amount: 1_000_000n, preferred })).sends
+
+      expect(sends).toMatchInlineSnapshot(`
+        {
+          "other": 1,
+          "transferred": 0,
+          "unset": 0,
+        }
+      `)
+    })
+
+    test('keeps the fee token of the account if the read of the transferred token fails', async () => {
+      const sends: Record<string, number> = {}
+      for (const [name, preferred] of [
+        ['transferred', '0x20c0000000000000000000000000000000000000'],
+        ['unset', '0x0000000000000000000000000000000000000000'],
+      ] as const)
+        sends[name] = (
+          await send({ amount: 1_000_000n, metadata: false, preferred })
+        ).sends
+
+      expect(sends).toMatchInlineSnapshot(`
+        {
+          "transferred": 0,
+          "unset": 1,
+        }
+      `)
+    })
+
+    test('uses the requested fee token instead of the unsigned fill token', async () => {
+      const result = await send({
+        amount: 1_000_000n,
+        feeToken: '0x20c0000000000000000000000000000000000001',
+        requested: '0x20c0000000000000000000000000000000000000',
+      })
+      expect(result.sends).toMatchInlineSnapshot(`0`)
+    })
+
+    test('keeps a zero fee cap despite positive fill defaults', async () => {
+      const result = await send({ amount: 1_000_000n, zero: true })
+      expect(result.sends).toMatchInlineSnapshot(`1`)
+    })
+
+    test('reports a chain mismatch before the spending limit', async () => {
+      const result = await send({ amount: 1_000_000n, filledChain: '0xa5bf' })
+      expect(result.outcome).toMatchInlineSnapshot(`"ChainMismatchError"`)
+      expect(result.sends).toMatchInlineSnapshot(`0`)
+    })
+
+    test('uses the fee token of the final chain hook', async () => {
+      const [prepare, phases] = tempo.prepareTransactionRequest
+      const result = await send({
+        amount: 1_000_000n,
+        chain: {
+          ...tempo,
+          prepareTransactionRequest: [
+            async (request, args) => {
+              const prepared = await prepare(request, args)
+              if (!prepared || args.phase !== 'afterFillParameters')
+                return prepared
+              return {
+                ...prepared,
+                feeToken: '0x20c0000000000000000000000000000000000001',
+              }
+            },
+            phases,
+          ],
+        },
+      })
+      expect(result.sends).toMatchInlineSnapshot(`1`)
+    })
+
+    test('sends an amount below the limit, whose fee the limit can hold', async () => {
+      const { sends } = await send({ amount: 999_999n })
+
+      expect(sends).toMatchInlineSnapshot(`1`)
+    })
+
+    test('sends the whole limit when a fee payer or another token pays the fee', async () => {
+      expect(await send({ amount: 1_000_000n, sponsored: true }))
+        .toMatchInlineSnapshot(`
+        {
+          "outcome": "success",
+          "sends": 1,
+        }
+      `)
+      expect(
+        await send({
+          amount: 1_000_000n,
+          feeToken: '0x20c0000000000000000000000000000000000001',
+        }),
+      ).toMatchInlineSnapshot(`
+        {
+          "outcome": "success",
+          "sends": 1,
+        }
+      `)
+    })
+
+    test('sends the whole limit of an access key that the chain holds, whose limit an update can raise', async () => {
+      const { sends } = await send({ amount: 1_000_000n, registered: true })
+
+      expect(sends).toMatchInlineSnapshot(`1`)
+    })
+  })
+
   test('keeps the registration mark of an access key after a payment above the balance, so the next fill attaches no key authorization', async () => {
     const store = Store.memory()
     const token = Tokens.ousd(4217).address
@@ -6895,8 +7124,16 @@ function payTransport(options: {
   accepted?: boolean | undefined
   /** Receives the calldata of each call that the node receives. */
   data?: string[] | undefined
+  /** The key authorization that the fill attaches. */
+  authorization?: object | undefined
   /** The fee token that the fill names. */
   feeToken?: string | undefined
+  /** The chain ID of the fill. Defaults to mainnet. */
+  filledChain?: `0x${string}` | undefined
+  /** Whether the node answers the read of a token. Defaults to `true`. */
+  metadata?: boolean | undefined
+  /** The fee token of the fee manager. Absent, the node answers no read of it or of a token. */
+  preferred?: `0x${string}` | undefined
   sent: string[]
   sponsored: boolean
 }) {
@@ -6912,14 +7149,37 @@ function payTransport(options: {
       if (first !== `0x${'11'.repeat(32)}`) return null
       return receipt(undefined)
     }
+    if (args.method === 'eth_call' && options.preferred) {
+      if ((first as { to?: string }).to)
+        return `0x${options.preferred.slice(2).padStart(64, '0')}`
+      if (options.metadata === false)
+        throw new Error('the node answers no read of a token')
+      // The deployless multicall of a token's metadata. A string result also decodes as each
+      // numeric field.
+      return encodeFunctionResult({
+        abi: multicall3Abi,
+        functionName: 'aggregate3',
+        result: Array.from({ length: 6 }, () => ({
+          returnData: encodeFunctionResult({
+            abi: Abis.tip20,
+            functionName: 'currency',
+            result: 'USD',
+          }),
+          success: true,
+        })),
+      })
+    }
     if (args.method === 'eth_fillTransaction') {
       const request = first as Record<string, unknown>
       return {
         raw: '0x',
         tx: {
           ...request,
-          chainId: '0x1079',
+          chainId: options.filledChain ?? '0x1079',
           ...(feeToken ? { feeToken } : {}),
+          ...(options.authorization
+            ? { keyAuthorization: options.authorization }
+            : {}),
           ...(sponsored
             ? {
                 feePayerSignature: {

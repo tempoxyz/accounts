@@ -9,6 +9,24 @@ import type * as Session from '../Session.js'
 import * as Api from './Api.js'
 import * as InternalSession from './Session.js'
 import * as SiteStorage from './SiteStorage.js'
+
+/** Returns whether the browser reports no connection for a fresh attempt with its own fetch. */
+export function offline(
+  config: Pick<Plugin.Context['config'], 'fetch'>,
+  options: offline.Options,
+) {
+  return !config.fetch && options.online === false && !options.sent
+}
+
+export declare namespace offline {
+  type Options = {
+    /** The browser's network hint. Absent on some platforms. */
+    online: boolean | undefined
+    /** Whether an earlier attempt could have rotated the token. */
+    sent: boolean
+  }
+}
+
 /**
  * Refreshes the session's tokens with its refresh token, saves them, and returns the session.
  * Returns `undefined` without a session or without a refresh token. With `margin`, returns the
@@ -20,8 +38,11 @@ import * as SiteStorage from './SiteStorage.js'
  * without a request when it holds another refresh token. If a sign-out in this instance empties the
  * session while the call reads the store, the call sends no request and returns the instance's
  * session.
+ * If the process stopped between the writes of a rotation and of its session, the call sends the
+ * recorded successor of the saved refresh token. It does so where the lock serializes every refresh.
  * If the session's access keys expire while the refresh runs, the session empties for renewal, the
  * new refresh token is revoked, and the call returns `undefined`.
+ * Without a custom fetch, an offline browser skips a fresh attempt but still retries an unanswered send.
  */
 export async function refresh(
   context: Plugin.Context,
@@ -69,12 +90,34 @@ export async function refresh(
       first ? loaded : context.session.reload({ rotations: read }),
       read,
     ])
+    const locks = !!SiteStorage.locks()
+    // Only a browser's Web Locks span every context on the store: its pages and workers, which
+    // also hold IndexedDB. Node's span the threads of one process only.
+    const spansContexts = typeof indexedDB !== 'undefined' && locks
+    // Whether the lock serializes every refresh of the store's token, so no other context rotates it
+    // while this refresh holds the lock.
+    const serialized =
+      spansContexts ||
+      (context.config.store?.local === true &&
+        (locks || !!context.config.store.lock))
+    // A process can stop between the writes of a rotation and of its session, such as an app that the
+    // device ends. The session then holds the rotated refresh token, whose resend counts as a reuse.
+    // The rotations hold its successor, which the refresh sends instead. The lock shows that no other
+    // context still saves the session of that successor, so a store's lock that rejected shows nothing.
+    const successor =
+      serialized && (locks || hold.store) && current?.refreshToken
+        ? await context.session.successor({
+            entries: rotations,
+            refreshToken: current.refreshToken,
+          })
+        : undefined
     // A sign-out in this instance can empty the session after the read returned it. The refresh
     // then sends no request, since each change below starts after that sign-out, and its commit
     // would set the session again. No step from here to the start of a change waits.
     if (signedOut()) return context.session.get()
     const refreshToken = current?.refreshToken
     if (!current || !refreshToken) return undefined
+    const sent = successor ?? refreshToken
     // The reads end together, so a change in this instance, such as a sign-in, can commit after the
     // read of the session. The refresh then returns its session, and sends no request.
     if (context.session.get()?.refreshToken !== refreshToken)
@@ -164,14 +207,10 @@ export async function refresh(
       hold,
       locked: true,
       rotations: reread,
-      sent: refreshToken,
+      sent,
       update: true,
     })
     const latest = await reread
-    const locks = !!SiteStorage.locks()
-    // Only a browser's Web Locks span every context on the store: its pages and workers, which
-    // also hold IndexedDB. Node's span the threads of one process only.
-    const spansContexts = typeof indexedDB !== 'undefined' && locks
     // A local store, such as `Store.memory`, has no context outside the process, so a lock there
     // serializes every refresh of its token, and a refusal is final too. Without Web Locks, such as
     // in React Native, the store's own lock serializes them. A store that outlives the process, such
@@ -182,7 +221,7 @@ export async function refresh(
     // while its check shows that no other process took it over or ran without it, since such a
     // process can rotate the token at once. A lock without a check, such as the lease of
     // `Store.redis`, keeps the retry.
-    const sentDigest = Hash.sha256(Bytes.fromString(refreshToken), {
+    const sentDigest = Hash.sha256(Bytes.fromString(sent), {
       as: 'Hex',
     })
     // The pending rotation of the sent token that another refresh recorded, such as another tab's,
@@ -191,22 +230,24 @@ export async function refresh(
       (entry) => entry.from === sentDigest && !entry.to,
     )
     const pending = !latest || !!joined
+    // Whether no rotation that the store records can still run at Tempo ID. An example is a refresh
+    // that an earlier launch of an app sent hours ago without an answer: past `rotationSettle`, its
+    // refusal is final. The age of a record counts only under a lock that this call holds. If the
+    // store's lock rejected, its holder can send the token at once.
+    const settled =
+      !!latest &&
+      (!joined ||
+        ((locks || hold.store) && Date.now() - joined.at > rotationSettle))
     // A call that waited for the lock behind another context's retries shares a window from its
     // own start, so calls that start together on one store end together, while each still retries
     // its own unanswered send. A call that got the lock at once keeps its full retry schedule, also
     // after an earlier failed refresh or a pending rotation from another clock.
     const deadline =
       !!joined && waited >= retryDelays[0] ? startedAt + retryWindow : undefined
-    // Whether the lock serializes every refresh of the store's token, so no other context rotates it
-    // while this refresh holds the lock.
-    const serialized =
-      spansContexts ||
-      (context.config.store?.local === true &&
-        (locks || !!context.config.store.lock))
     const final =
       spansContexts ||
       (context.config.store?.local === true &&
-        !pending &&
+        settled &&
         (locks || !!context.config.store.lock))
     // The check of the store's lock, where a refusal under it can be final.
     const check = !final && !pending && hold.store ? hold.check : undefined
@@ -378,7 +419,7 @@ export async function refresh(
               )
                 throw late
             },
-        refreshToken,
+        refreshToken: sent,
         sent() {
           const start = windowStart()
           if (
@@ -425,6 +466,23 @@ export async function refresh(
     // `invalid_client`, so no attempt rotated the token.
     let rotatedNothing = true
     const tokens = await (async () => {
+      // A custom fetch can reach the server without the browser's network. A failed read of the
+      // rotations leaves a prior send possible, so the retries stay in that case too.
+      // Without a lock that serializes every refresh of the store, another context can also record
+      // its send after the read.
+      const sent = !latest || earlier !== undefined || !serialized
+      if (
+        offline(context.config, { online: globalThis.navigator?.onLine, sent })
+      ) {
+        // The refresh sent nothing, so a sign-out that overtook it still revokes the refresh token.
+        await change.withdraw()
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            'The browser is offline, so the refresh receives no response. Check the connection, then refresh again.',
+          status: 0,
+        })
+      }
       for (const delay of retryDelays) {
         const result = await send().then(
           (tokens) => ({ tokens }),
@@ -687,6 +745,13 @@ const resendWindow = 10_000
  * rotated token returns the same tokens.
  */
 const retryWindow = 15_000
+
+/**
+ * The milliseconds after the record of a pending rotation in which Tempo ID can still rotate its
+ * token. The last send follows the record by at most `replayWindow`, 20 seconds, and the rest leaves
+ * Tempo ID time to answer it.
+ */
+const rotationSettle = 60_000
 
 /**
  * Returns whether a request failed without Tempo ID's answer: a network error, or a server error. A
