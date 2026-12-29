@@ -3,7 +3,7 @@
  * build them, the requests to Tempo ID that carry a secret, and the read of a challenge signature
  * from Tempo ID's response, and the refusal of a token response without an access token or a
  * lifetime, or of a key authorization that does not parse, or of an account that is no address, and
- * the refusal of an access token by an API response.
+ * the refusal of an access token by an API response, and the media type of each form request.
  * @module
  */
 import * as Http from 'node:http'
@@ -11,12 +11,14 @@ import type { AddressInfo } from 'node:net'
 import * as Vm from 'node:vm'
 import { decodeJwt, exportJWK, generateKeyPair } from 'jose'
 import { Address, Base64, Hex, Secp256k1, Signature } from 'ox'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import { createActor } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
 import * as Polyfill from 'whatwg-fetch'
 import * as Accounts from '../Accounts.js'
 import type { RequestError } from '../Accounts.js'
+import * as DeviceActions from '../actions/device.js'
+import * as OauthActions from '../actions/oauth.js'
 import * as Api from './Api.js'
 import { machines } from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
@@ -276,7 +278,307 @@ describe('challengeSignature', () => {
   })
 })
 
+describe('answered', () => {
+  test('refuses a redirect without waiting for its body and bounds requests even when fetch drops the signal', async () => {
+    const closed: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/stall') return
+      if (request.url === '/redirect')
+        response.writeHead(302, { location: '/stall' })
+      if (request.url === '/body')
+        response.on('close', () => closed.push('body'))
+      response.write('{')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const auth = Accounts.from({
+      clientId: 'client_1',
+      fetch: (input, init) => fetch(input, { ...init, signal: null }),
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    })
+    const timed = Api.answered(auth, { message: 'No response.', timeout: 1000 })
+
+    try {
+      const errors = await Promise.all(
+        ['/redirect', '/stall', '/body'].map((path) =>
+          Api.post(timed, path, { json: {} })
+            .then(Api.json)
+            .catch((error: RequestError) => [error.code, error.status]),
+        ),
+      )
+
+      // Check the connection before teardown, which closes every request.
+      await expect.poll(() => closed, { timeout: 2000 }).toContain('body')
+      expect(errors).toMatchInlineSnapshot(`
+        [
+          [
+            "redirect_refused",
+            0,
+          ],
+          [
+            "server_error",
+            0,
+          ],
+          [
+            "server_error",
+            0,
+          ],
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  test('returns a response whose body is a Node stream, and bounds the wait for it', async () => {
+    const body = { text: 'a'.repeat(100_000) }
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      response.writeHead(200, { 'tempo-id-signed-in': 'true' })
+      if (request.url === '/stall') response.write('{')
+      else response.end(JSON.stringify(body))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    // Returns the shape of a fetch on Node streams, whose body has no `getReader`.
+    const nodeFetch = async (input: string | URL | Request) => {
+      const message = await new Promise<Http.IncomingMessage>((resolve) =>
+        Http.get(String(input), resolve),
+      )
+      let used = false
+      return {
+        body: message,
+        headers: new Headers(message.headers as Record<string, string>),
+        ok: true,
+        status: message.statusCode,
+        async text() {
+          if (used) throw new TypeError('body used already')
+          used = true
+          let text = ''
+          for await (const chunk of message) text += chunk
+          return text
+        },
+        type: 'default',
+      } as unknown as Response
+    }
+    const auth = Accounts.from({
+      clientId: 'client_1',
+      fetch: nodeFetch,
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    })
+    const timed = Api.answered(auth, { message: 'No response.', timeout: 1000 })
+
+    try {
+      const answered = await Api.post(timed, '/', { json: {} })
+      expect(answered.headers.get('Tempo-Id-Signed-In')).toMatchInlineSnapshot(
+        `"true"`,
+      )
+      expect(
+        (await Api.json<typeof body>(answered)).text.length,
+      ).toMatchInlineSnapshot(`100000`)
+
+      const stalled = await Api.post(timed, '/stall', { json: {} })
+      expect(stalled.headers.get('Tempo-Id-Signed-In')).toMatchInlineSnapshot(
+        `"true"`,
+      )
+      const error = await Api.json(stalled).catch((error: unknown) => error)
+      if (!(error instanceof Accounts.RequestError)) throw error
+      expect([error.code, error.status]).toMatchInlineSnapshot(`
+        [
+          "server_error",
+          0,
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  test('keeps the status and the headers of a refusal whose body does not arrive, for a web stream and a Node stream', async () => {
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      response.writeHead(429, { 'tempo-id-signed-in': 'true' })
+      response.write('{', () => {
+        if (request.url === '/drop') response.socket?.destroy()
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    // Returns the shape of a fetch on Node streams, whose body has no `getReader`.
+    const nodeFetch = async (input: string | URL | Request) => {
+      const response = await fetch(input)
+      return {
+        body: {},
+        headers: response.headers,
+        ok: response.ok,
+        status: response.status,
+        text: () => response.text(),
+        type: 'default',
+      } as unknown as Response
+    }
+    const read = async (fetch: typeof globalThis.fetch, path: string) => {
+      const auth = Accounts.from({ clientId: 'client_1', fetch, url })
+      const timed = Api.answered(auth, {
+        message: 'No response.',
+        timeout: 500,
+      })
+      const response = await Api.post(timed, path, { json: {} })
+      const error = await Api.json(response).catch((error: unknown) => error)
+      if (!(error instanceof Accounts.RequestError)) throw error
+      return [error.status, response.headers.get('Tempo-Id-Signed-In')]
+    }
+
+    try {
+      expect({
+        node: await read(nodeFetch, '/drop'),
+        nodeStalled: await read(nodeFetch, '/stall'),
+        web: await read(fetch, '/drop'),
+        webStalled: await read(fetch, '/stall'),
+      }).toMatchInlineSnapshot(`
+        {
+          "node": [
+            429,
+            "true",
+          ],
+          "nodeStalled": [
+            429,
+            "true",
+          ],
+          "web": [
+            429,
+            "true",
+          ],
+          "webStalled": [
+            429,
+            "true",
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  test('ends the body of a response that arrives as the timeout aborts the request', async () => {
+    let canceled = 0
+    const auth = Accounts.from({
+      clientId: 'client_1',
+      fetch: (_, init) =>
+        new Promise((resolve) => {
+          init!.signal!.addEventListener('abort', () =>
+            resolve(
+              new Response(
+                new ReadableStream({
+                  cancel() {
+                    canceled++
+                  },
+                }),
+              ),
+            ),
+          )
+        }),
+      url: 'http://127.0.0.1:1',
+    })
+    const timed = Api.answered(auth, { message: 'No response.', timeout: 50 })
+
+    const error = await Api.post(timed, '/', { json: {} })
+      .then(Api.json)
+      .catch((error: unknown) => error)
+
+    if (!(error instanceof Accounts.RequestError)) throw error
+    expect([error.code, error.status]).toMatchInlineSnapshot(`
+      [
+        "server_error",
+        0,
+      ]
+    `)
+    expect(canceled).toMatchInlineSnapshot(`1`)
+  })
+})
+
+describe('formHeaders', () => {
+  test('names the media type of each form request and isolates in-place header edits', async () => {
+    const leaks: string[] = []
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      requests.push(
+        [request.url, request.headers['content-type'] ?? 'none'].join(' '),
+      )
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token',
+          active: false,
+          device_code: 'device-code',
+          expires_in: 60,
+          request_uri: 'urn:ietf:params:oauth:request_uri:1',
+          user_code: 'ABCD-EFGH',
+          verification_uri: 'https://id.tempo.xyz/device',
+          verification_uri_complete:
+            'https://id.tempo.xyz/device?code=ABCD-EFGH',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.close()
+    })
+    const auth = Accounts.from({
+      clientId: 'client_1',
+      // The fetch of Expo encodes the form to bytes, and OkHttp sends only the headers of the call.
+      fetch: (input, init) => {
+        if (new Headers(init?.headers).has('x-trace')) leaks.push(String(input))
+        if (init?.headers) Object.assign(init.headers, { 'x-trace': 'trace' })
+        return fetch(input, {
+          ...init,
+          body: new TextEncoder().encode(String(init?.body)),
+        })
+      },
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    })
+
+    await Api.par(auth, () => new URLSearchParams({ response_type: 'code' }))
+    await Api.token(auth, { code: 'code', grant_type: 'authorization_code' })
+    await Api.refresh(auth, { refreshToken: 'refresh-token' })
+    await Api.revoke(auth, { refreshToken: 'refresh-token' })
+    await DeviceActions.authorize(auth, { accessKey: undefined })
+    await DeviceActions.fund(auth, {
+      chainId: 1337,
+      funding: { amount: '1', currency: 'USD' },
+      guest: 'guest',
+    })
+    await OauthActions.introspect(auth, { token: 'access-token' })
+
+    expect(leaks).toMatchInlineSnapshot(`[]`)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "/oauth2/par application/x-www-form-urlencoded;charset=UTF-8",
+        "/oauth2/token application/x-www-form-urlencoded;charset=UTF-8",
+        "/oauth2/token application/x-www-form-urlencoded;charset=UTF-8",
+        "/oauth2/revoke application/x-www-form-urlencoded;charset=UTF-8",
+        "/device/code application/x-www-form-urlencoded;charset=UTF-8",
+        "/device/code application/x-www-form-urlencoded;charset=UTF-8",
+        "/oauth2/introspect application/x-www-form-urlencoded;charset=UTF-8",
+      ]
+    `)
+  })
+})
+
 describe('json', () => {
+  test('refuses a copied redirect response while its body has not ended', async () => {
+    // The other branch stays unread, so the cancel of this one never settles.
+    const response = new Response(new ReadableStream(), { status: 302 })
+    response.clone()
+
+    const error = await Api.json(response).catch((error: unknown) => error)
+
+    if (!(error instanceof Accounts.RequestError)) throw error
+    expect(error.code).toMatchInlineSnapshot(`"redirect_refused"`)
+  })
+
   test('throws server_error for a success response without JSON, and quotes none of the body', async () => {
     const response = new Response('<!doctype html><title>Gateway</title>', {
       headers: { 'content-type': 'text/html' },
@@ -401,6 +703,79 @@ describe('json', () => {
     `)
   })
 
+  test("names the reason and the organization of the token endpoint's refusal for an organization, and keeps any other refusal as it is", async () => {
+    const organization = 'org_7Hq2LmN9pR4sT6vW8xY0zA1b'
+    const required = `SSO required: ${organization} requires sign-in through its SSO provider. Sign in through the organization SSO provider.`
+    const bodies = [
+      {
+        error: 'invalid_grant',
+        error_description: `Organization app access required: ${organization} holds no access to app_1. Ask a Tempo ID admin to grant the organization access.`,
+      },
+      { error: 'invalid_grant', error_description: required },
+      { error: 'invalid_grant', error_description: 'invalid refresh token' },
+      { error: 'invalid_grant' },
+      { error: 'invalid_request', error_description: required },
+      {
+        error: 'invalid_grant',
+        error_description: required,
+        reason: 'invalid_code',
+      },
+    ]
+
+    const errors = await Promise.all(
+      bodies.map((body) => {
+        const auth = Accounts.from({
+          clientId: 'client_1',
+          fetch: () => Promise.resolve(Response.json(body, { status: 400 })),
+        })
+        return Api.refresh(auth, { refreshToken: 'refresh-token' }).catch(
+          (error: unknown) => error,
+        ) as Promise<RequestError>
+      }),
+    )
+
+    expect(
+      errors.map((error) => [
+        error.reason,
+        error.field,
+        error.meta?.organization,
+      ]),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "organization_app_access_required",
+          "organization",
+          "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+        ],
+        [
+          "sso_required",
+          "organization",
+          "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+        ],
+        [
+          undefined,
+          undefined,
+          undefined,
+        ],
+        [
+          undefined,
+          undefined,
+          undefined,
+        ],
+        [
+          undefined,
+          undefined,
+          undefined,
+        ],
+        [
+          "invalid_code",
+          undefined,
+          undefined,
+        ],
+      ]
+    `)
+  })
+
   test('throws the refusal of an error response without JSON', async () => {
     const response = new Response('Forbidden', { status: 403 })
 
@@ -409,6 +784,44 @@ describe('json', () => {
     expect(error).toMatchInlineSnapshot(
       `[Accounts.RequestError: Request failed with status 403.]`,
     )
+  })
+
+  test('throws server_error, and names the status, for a gateway error whose body holds no OAuth error code', async () => {
+    const errors = await Promise.all(
+      [
+        { error: { code: '502', message: 'Bad gateway' } },
+        { error: 502, error_description: { text: 'Bad gateway' } },
+        { message: 'Bad gateway' },
+      ].map((body) =>
+        Api.json(Response.json(body, { status: 502 })).catch(
+          ({ code, message, status }: RequestError) => ({
+            code,
+            message,
+            status,
+          }),
+        ),
+      ),
+    )
+
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        {
+          "code": "server_error",
+          "message": "Request failed with status 502.",
+          "status": 502,
+        },
+        {
+          "code": "server_error",
+          "message": "Request failed with status 502.",
+          "status": 502,
+        },
+        {
+          "code": "server_error",
+          "message": "Request failed with status 502.",
+          "status": 502,
+        },
+      ]
+    `)
   })
 })
 
@@ -693,6 +1106,12 @@ describe('resendable', () => {
   test('rejects a stream even with the tag of an ArrayBuffer', () => {
     const body = new ReadableStream()
     Object.defineProperty(body, Symbol.toStringTag, { value: 'ArrayBuffer' })
+
+    expect(Api.resendable(body)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('rejects a `Response`, whose `arrayBuffer` reads once', () => {
+    const body = new Response('note') as unknown as BodyInit
 
     expect(Api.resendable(body)).toMatchInlineSnapshot(`false`)
   })
@@ -1497,25 +1916,54 @@ describe('machines.refusal', () => {
   const first = Symbol('first')
   const second = Symbol('second')
 
+  /** Returns the start of the check `check` of the token of `digest`, which expires at 1,000. */
+  const start = (check: symbol, digest: string) =>
+    ({
+      check,
+      digest,
+      expiresAt: 1_000,
+      sessionId: 'session-1',
+      type: 'check.start',
+    }) as const
+
+  /** Returns the token of `digest` after the refused token expired. */
+  const token = (digest: string) => ({
+    digest,
+    now: 1_000,
+    sessionId: 'session-1',
+  })
+
   test('records the refusal of the token of a check, until the API answers that token with a success', () => {
     const actor = createActor(machines.refusal).start()
 
-    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send(start(first, '0x1'))
     actor.send({ check: first, type: 'check.refused' })
     const refused = actor.getSnapshot()
-    actor.send({ digest: '0x2', type: 'token.accepted' })
+    actor.send({
+      current: false,
+      digest: '0x2',
+      sessionId: undefined,
+      type: 'token.accepted',
+    })
     const other = actor.getSnapshot().value
-    actor.send({ digest: '0x1', type: 'token.accepted' })
+    actor.send({
+      current: false,
+      digest: '0x1',
+      sessionId: undefined,
+      type: 'token.accepted',
+    })
 
     expect(refused.value).toMatchInlineSnapshot(`"refused"`)
-    expect(machines.refuses(refused, '0x1')).toBe(true)
-    expect(machines.refuses(refused, '0x2')).toBe(false)
+    expect(machines.refuses(refused, token('0x1'))).toBe(true)
+    expect(machines.refuses(refused, token('0x2'))).toBe(false)
     expect(other).toMatchInlineSnapshot(`"refused"`)
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
     expect(actor.getSnapshot().context).toMatchInlineSnapshot(`
       {
         "checks": [],
         "digest": undefined,
+        "expiresAt": undefined,
+        "sessionId": undefined,
       }
     `)
   })
@@ -1523,8 +1971,13 @@ describe('machines.refusal', () => {
   test('records nothing for a check that ends after a success of its token', () => {
     const actor = createActor(machines.refusal).start()
 
-    actor.send({ check: first, digest: '0x1', type: 'check.start' })
-    actor.send({ digest: '0x1', type: 'token.accepted' })
+    actor.send(start(first, '0x1'))
+    actor.send({
+      current: false,
+      digest: '0x1',
+      sessionId: undefined,
+      type: 'token.accepted',
+    })
     actor.send({ check: first, type: 'check.refused' })
 
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
@@ -1533,50 +1986,130 @@ describe('machines.refusal', () => {
   test('records only the latest check, when an earlier check ends after it started', () => {
     const actor = createActor(machines.refusal).start()
 
-    actor.send({ check: first, digest: '0x1', type: 'check.start' })
-    actor.send({ check: second, digest: '0x2', type: 'check.start' })
+    actor.send(start(first, '0x1'))
+    actor.send(start(second, '0x2'))
     actor.send({ check: first, type: 'check.refused' })
     const late = actor.getSnapshot().value
     actor.send({ check: second, type: 'check.refused' })
 
     expect(late).toMatchInlineSnapshot(`"checking"`)
-    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(false)
-    expect(machines.refuses(actor.getSnapshot(), '0x2')).toBe(true)
+    expect(machines.refuses(actor.getSnapshot(), token('0x1'))).toBe(false)
+    expect(machines.refuses(actor.getSnapshot(), token('0x2'))).toBe(true)
   })
 
   test('records the refusal that one check of a token finds, when another check of that token found none', () => {
     const actor = createActor(machines.refusal).start()
 
-    actor.send({ check: first, digest: '0x1', type: 'check.start' })
-    actor.send({ check: second, digest: '0x1', type: 'check.start' })
+    actor.send(start(first, '0x1'))
+    actor.send(start(second, '0x1'))
     actor.send({ check: second, type: 'check.ended' })
     const pending = actor.getSnapshot().value
     actor.send({ check: first, type: 'check.refused' })
 
     expect(pending).toMatchInlineSnapshot(`"checking"`)
-    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(true)
+    expect(machines.refuses(actor.getSnapshot(), token('0x1'))).toBe(true)
   })
 
   test('keeps the refusal of a token, when a later check of that token finds none', () => {
     const actor = createActor(machines.refusal).start()
 
-    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send(start(first, '0x1'))
     actor.send({ check: first, type: 'check.refused' })
-    actor.send({ check: second, digest: '0x1', type: 'check.start' })
+    actor.send(start(second, '0x1'))
     actor.send({ check: second, type: 'check.ended' })
 
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"refused"`)
-    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(true)
+    expect(machines.refuses(actor.getSnapshot(), token('0x1'))).toBe(true)
   })
 
   test('records nothing for a check that found no refusal', () => {
     const actor = createActor(machines.refusal).start()
 
-    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send(start(first, '0x1'))
     actor.send({ check: first, type: 'check.ended' })
 
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
-    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(false)
+    expect(machines.refuses(actor.getSnapshot(), token('0x1'))).toBe(false)
+  })
+
+  for (const { expected, name, options } of [
+    {
+      expected: true,
+      name: 'the refused token after its expiry',
+      options: { digest: '0x1', now: 1_000, sessionId: 'session-1' },
+    },
+    {
+      expected: true,
+      name: 'a later token of the session before the expiry of the refused token',
+      options: { digest: '0x2', now: 999, sessionId: 'session-1' },
+    },
+    {
+      expected: false,
+      name: 'a later token of the session at the expiry of the refused token',
+      options: { digest: '0x2', now: 1_000, sessionId: 'session-1' },
+    },
+    {
+      expected: false,
+      name: 'a token of another session',
+      options: { digest: '0x2', now: 999, sessionId: 'session-2' },
+    },
+  ] satisfies readonly {
+    expected: boolean
+    name: string
+    options: machines.refuses.Options
+  }[])
+    test(`refuses returns ${expected} for ${name}`, () => {
+      const actor = createActor(machines.refusal).start()
+
+      actor.send(start(first, '0x1'))
+      actor.send({ check: first, type: 'check.refused' })
+
+      expect(machines.refuses(actor.getSnapshot(), options)).toBe(expected)
+    })
+
+  test('refuses no other token without a session ID, when the refused token holds none', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ ...start(first, '0x1'), sessionId: undefined })
+    actor.send({ check: first, type: 'check.refused' })
+
+    expect(
+      machines.refuses(actor.getSnapshot(), {
+        digest: '0x2',
+        now: 999,
+        sessionId: undefined,
+      }),
+    ).toBe(false)
+  })
+
+  test('clears the refusal at a success of another token of its session, which the session no longer holds', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send(start(first, '0x1'))
+    actor.send({ check: first, type: 'check.refused' })
+    actor.send({
+      current: false,
+      digest: '0x2',
+      sessionId: 'session-1',
+      type: 'token.accepted',
+    })
+
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
+  })
+
+  test("clears the refusal at a success of the session's current token, which replaced the refused token", () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send(start(first, '0x1'))
+    actor.send({ check: first, type: 'check.refused' })
+    actor.send({
+      current: true,
+      digest: '0x2',
+      sessionId: undefined,
+      type: 'token.accepted',
+    })
+
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
   })
 
   test('reaches every state along its shortest paths, handles every event type, and ends in no transient state', () => {
@@ -1625,12 +2158,16 @@ describe('machines.refusal', () => {
       snapshot.context.checks.includes(second)
         ? []
         : snapshot.context.checks.includes(first)
-          ? [
-              { check: second, digest: '0x1', type: 'check.start' },
-              { check: second, digest: '0x2', type: 'check.start' },
-            ]
-          : [{ check: first, digest: '0x1', type: 'check.start' }],
-    'token.accepted': () => [{ digest: '0x1', type: 'token.accepted' }],
+          ? [start(second, '0x1'), start(second, '0x2')]
+          : [start(first, '0x1')],
+    'token.accepted': () => [
+      {
+        current: false,
+        digest: '0x1',
+        sessionId: undefined,
+        type: 'token.accepted',
+      },
+    ],
   }
 
   /** The traversal of the machine's graph. */

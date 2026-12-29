@@ -37,6 +37,9 @@ const methods = new Set([
   'relay_saveKeyAuthorization',
 ])
 
+/** The bytes that can precede a JSON value: white space, and those of a byte order mark. */
+const blanks = new Set([0x09, 0x0a, 0x0d, 0x20, 0xbb, 0xbf, 0xef])
+
 /** The longest `jti` of a DPoP proof that the route accepts, in characters. */
 const maxProofIdSize = 256
 
@@ -98,9 +101,12 @@ export function create(options: create.Options): Handler.Handler {
     const relay = Relay.create(
       relayOptions as Extract<Relay.create.Options, { client: unknown }>,
     )
-    // Viem's fill names no chain, so each request relays on the route's chain at that request.
     return Handler.from({
-      fetch: (request) => relay.fetch(request, { chainId: chainId() }),
+      async fetch(request) {
+        // Viem answers other methods with 405 without a chain lookup.
+        if (request.method !== 'POST') return relay.fetch(request)
+        return relay.fetch(request, { chainId: chainId() })
+      },
     })
   })()
   if (!verifier) return route
@@ -539,9 +545,54 @@ function tooLarge() {
 }
 
 /**
+ * Returns the body of `response` as a stream if its first byte after white space starts a JSON
+ * object or array, as each JSON-RPC response does, or `undefined`. Reads only up to that byte, and at
+ * most `maxBodySize` bytes of white space, so a response of any size still streams through. Cancels
+ * the body of any other response, and at `signal`, so an API that stops sending holds no connection.
+ */
+async function jsonBody(response: Response, options: { signal: AbortSignal }) {
+  const { signal } = options
+  const reader = response.body?.getReader()
+  if (!reader) return undefined
+
+  // A cancel settles only once the source ends, so the refusal does not wait for it.
+  const cancel = () => void reader.cancel().catch(() => undefined)
+  if (signal.aborted) cancel()
+  signal.addEventListener('abort', cancel, { once: true })
+  const chunks: Uint8Array[] = []
+  try {
+    for (let size = 0; size <= maxBodySize;) {
+      const chunk = await reader.read().catch(() => undefined)
+      if (!chunk || chunk.done) return undefined
+      chunks.push(chunk.value)
+      size += chunk.value.byteLength
+      const first = chunk.value.find((byte: number) => !blanks.has(byte))
+      if (first === undefined) continue
+      // The bytes of `{` and `[`.
+      if (first !== 0x7b && first !== 0x5b) break
+      return new ReadableStream<Uint8Array>({
+        cancel: (reason) => reader.cancel(reason),
+        async pull(controller) {
+          const read = chunks.shift()
+          if (read) return controller.enqueue(read)
+          const { done, value } = await reader.read()
+          if (done) controller.close()
+          else controller.enqueue(value)
+        },
+      })
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
+  cancel()
+  return undefined
+}
+
+/**
  * Returns the handler of the Tempo API mode, which forwards each request of at most `maxBodySize`
  * bytes with the API key. A redirect of the Tempo API receives no request, and the route answers
- * it with 503.
+ * it with 503. A response without JSON, such as the error page of a gateway, also becomes a 503. If
+ * its status is a 4xx, such as a gateway's 429, it keeps the status.
  */
 function tempoApi(options: create.Options.TempoApi): Handler.Handler {
   const { apiKey, apiUrl = 'https://api.tempo.xyz', chainId } = options
@@ -589,8 +640,37 @@ function tempoApi(options: create.Options.TempoApi): Handler.Handler {
         })
       }
       const retryAfter = response.headers.get('retry-after')
+      // The API answers in JSON, so any other body can be the error page of a gateway in front of it.
+      // A 204 has no body.
+      const relayed =
+        response.status === 204
+          ? null
+          : await jsonBody(response, { signal: request.signal })
+      if (relayed === undefined) {
+        const fault = `the API at \`apiUrl\` answered ${response.status} with no JSON.`
+        if (response.status === 429)
+          return failure({
+            headers: retryAfter ? { 'retry-after': retryAfter } : undefined,
+            message: `Too many requests: ${fault} Retry later.`,
+            reason: 'rate_limited',
+            status: 429,
+          })
+        if (response.status >= 400 && response.status < 500)
+          return failure({
+            message: `Sponsor refused the request: ${fault} Set \`apiUrl\` to the URL that serves the API itself, or allow the request at the gateway in front of it.`,
+            reason: 'unexpected',
+            status: response.status,
+          })
+        // The refusal leaves out the `Retry-After` of the page, since Viem waits for all of it before
+        // each retry, and a gateway can name hours.
+        return failure({
+          message: `Sponsor unavailable: ${fault} Retry later, or set \`apiUrl\` to the URL that serves the API itself.`,
+          reason: 'temporarily_unavailable',
+          status: 503,
+        })
+      }
       // A Node `fetch` decodes a compressed body, so the response forwards none of its encoding.
-      return new Response(response.body, {
+      return new Response(relayed, {
         headers: {
           'content-type': 'application/json',
           // Viem's transport waits this long before it sends a refused request again.

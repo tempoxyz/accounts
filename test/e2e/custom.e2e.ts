@@ -238,6 +238,54 @@ test.describe('custom', () => {
     })
   })
 
+  test('rejects a code request and a sign-in without a response after 25 seconds, then signs in with the same form', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await page.getByLabel('Email').fill(email)
+    await page.clock.install()
+
+    for (const { name, path } of [
+      { name: 'Send code', path: '/v1/auth/code' },
+      { name: 'Sign in', path: '/v1/auth/code/verify' },
+    ])
+      await test.step(`rejects "${name}" once its request times out`, async () => {
+        // Tempo ID accepts the request, and never answers it, as over a stalled connection.
+        await page.route(`${TempoId.url}${path}`, () => {})
+        const request = page.waitForRequest(`${TempoId.url}${path}`)
+        await Playwright.start(page, { name })
+        await request
+        await page.clock.runFor(25_000)
+
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'server_error',
+            name: 'Accounts.RequestError',
+            status: 0,
+          },
+        })
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await capture(`${name} timed out`)
+
+        await page.unroute(`${TempoId.url}${path}`)
+        if (name === 'Sign in') return
+        expect((await Playwright.run(page, { name })).state).toBe('fulfilled')
+        await page.getByLabel('Code', { exact: true }).fill(await code(email))
+      })
+
+    await test.step('signs in with the code, which no request spent', async () => {
+      const session = await Playwright.run(page, { name: 'Sign in' })
+
+      expect(session).toMatchObject({ state: 'fulfilled', value: { email } })
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('signed in')
+    })
+  })
+
   test.describe('passkeys', () => {
     test('registers a passkey account for a new user, then signs in with it, and sends OUSD', async ({
       authenticator,
@@ -335,6 +383,108 @@ test.describe('custom', () => {
       })
     })
 
+    test('registers a passkey without an access key, whose account on the chain of the instance signs in with no upgrade, and sends OUSD', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      await test.step('signs in with an emailed code, which creates no account', async () => {
+        await page.goto(Web.url({ clientId: Apps.web.clientIdSign }))
+        const session = await Playwright.signIn_custom(page, {
+          code,
+          email,
+          name: 'Sign in without an access key',
+        })
+
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: { account: null, email },
+        })
+        await capture('signed in without an account')
+      })
+
+      const { address } =
+        await test.step('registers a passkey, and returns the address of its account', async () => {
+          const registered = await Playwright.run(page, {
+            name: 'Register a passkey',
+          })
+
+          expect(registered.state).toBe('fulfilled')
+          await capture('registered a passkey')
+          return registered.value as { address: `0x${string}` }
+        })
+
+      await test.step('signs in with the passkey, whose access key acts for that account', async () => {
+        const session = await Playwright.run(page, {
+          name: 'Sign in with a passkey',
+        })
+
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: {
+            key: { account: address, chainId: Chain.chain.id },
+            upgradeAvailable: false,
+          },
+        })
+        await capture('signed in with the passkey')
+      })
+
+      await test.step('sends OUSD from the account with the access key', async () => {
+        await Chain.fund({ address })
+
+        await sent(page)
+        await capture('sent')
+      })
+    })
+
+    for (const user of ['new', 'returning'] as const)
+      test(`throws SupersededError with no passkey prompt when a sign-out completes during the emailed-code sign-in of a ${user} user`, async ({
+        authenticator,
+        capture,
+        code,
+        email,
+        page,
+      }) => {
+        if (user === 'returning') {
+          await Web.enroll(page, { authenticator, capture, code, email })
+          await Playwright.run(page, { name: 'Sign out everywhere' })
+        } else await page.goto(url)
+        await page.getByLabel('Email').fill(email)
+        await Playwright.run(page, { name: 'Send code' })
+        await page.getByLabel('Code', { exact: true }).fill(await code(email))
+        const before = await authenticator.credentials()
+        const requests = record(page)
+        // Holds the sign-in's response until the sign-out completes.
+        const held = Promise.withResolvers<void>()
+        await page.route(
+          `${TempoId.url}/v1/auth/code/verify`,
+          async (route) => {
+            const response = await route.fetch()
+            await held.promise
+            await route.fulfill({ response })
+          },
+        )
+
+        await test.step('rejects the sign-in that the sign-out overtook, with no prompt', async () => {
+          await Playwright.start(page, { name: 'Sign in' })
+          await expect.poll(() => requests.length).toBe(1)
+          await Playwright.run(page, { name: 'Sign out' })
+          held.resolve()
+          const result = await Playwright.outcome(page, { name: 'Sign in' })
+
+          expect(result).toMatchObject({
+            state: 'rejected',
+            value: { name: 'Accounts.SupersededError' },
+          })
+          expect(requests).toEqual(['POST /v1/auth/code/verify'])
+          // No passkey was created, and none signed.
+          expect(await authenticator.credentials()).toEqual(before)
+          await expect(page.locator('#status')).toHaveText('signedOut')
+          await capture('rejected with no prompt')
+        })
+      })
+
     test('rejects a second passkey on an authenticator that holds the user’s passkey, and keeps the session', async ({
       authenticator,
       capture,
@@ -375,6 +525,61 @@ test.describe('custom', () => {
         })
         await expect(page.locator('#status')).toHaveText('signedIn')
         await capture('session of the email')
+      })
+    })
+
+    test('signs in from the passkey button while an autofill sign-in waits, which ends the autofill', async ({
+      authenticator,
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const passkey = await Web.enroll(page, {
+        authenticator,
+        capture,
+        code,
+        email,
+      })
+
+      await test.step('starts an autofill sign-in, which waits for the user', async () => {
+        await Playwright.run(page, { name: 'Sign out everywhere' })
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await authenticator.presence(false)
+        await Promise.all([
+          page.waitForResponse(
+            (response) =>
+              new URL(response.url()).pathname === '/v1/auth/passkey/options',
+          ),
+          Playwright.run(page, { name: 'Start an autofill sign-in' }),
+        ])
+        await capture('autofill waits')
+      })
+
+      await test.step('signs in from the button', async () => {
+        await authenticator.presence(true)
+        const session = await Playwright.run(page, {
+          name: 'Sign in with a passkey',
+        })
+
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: { email, key: { account: passkey.account } },
+        })
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await capture('signed in from the button')
+      })
+
+      await test.step('ends the autofill sign-in with an `AbortError`', async () => {
+        const autofill = await Playwright.run(page, {
+          name: 'Autofill sign-in',
+        })
+
+        expect(autofill).toMatchObject({
+          state: 'rejected',
+          value: { name: 'AbortError' },
+        })
+        await capture('autofill ended')
       })
     })
 
@@ -572,6 +777,92 @@ test.describe('custom', () => {
       })
     })
 
+    test('rejects a passkey sign-in and a registration of an offline browser with server_error, then sends its request once the browser is online, also through a sign-in prepared offline', async ({
+      authenticator,
+      capture,
+      context,
+      errors,
+      page,
+    }) => {
+      const refused = {
+        state: 'rejected',
+        value: {
+          code: 'server_error',
+          message:
+            'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.',
+          name: 'Accounts.RequestError',
+          status: 0,
+        },
+      }
+      const requests = ceremonies(page)
+      await page.goto(url)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      // The page loaded no script of the passkey flow, which the first call loads.
+      await context.setOffline(true)
+
+      await test.step('refuses the sign-in', async () => {
+        expect(
+          await Playwright.run(page, { name: 'Sign in with a passkey' }),
+        ).toMatchObject(refused)
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await capture('sign-in refused')
+      })
+
+      await test.step('refuses the registration', async () => {
+        expect(
+          await Playwright.run(page, { name: 'Register a passkey' }),
+        ).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'server_error',
+            message:
+              'The browser is offline, so the registration receives no response. Check the connection, then try again.',
+            name: 'Accounts.RequestError',
+            status: 0,
+          },
+        })
+        await capture('registration refused')
+      })
+
+      await test.step('prepares a sign-in with no uncaught error, and refuses it', async () => {
+        expect(
+          await Playwright.run(page, { name: 'Prepare a passkey sign-in' }),
+        ).toEqual({ state: 'fulfilled', value: { available: false } })
+        expect(
+          await Playwright.run(page, {
+            name: 'Sign in with the prepared passkey',
+          }),
+        ).toMatchObject(refused)
+        // The browser logs only the loads that failed offline.
+        expect(
+          errors
+            .splice(0)
+            .filter((error) => !error.includes('ERR_INTERNET_DISCONNECTED')),
+        ).toEqual([])
+        expect(requests).toEqual([])
+        await capture('prepared sign-in refused')
+      })
+
+      await test.step('requests the options of each sign-in once the browser is online', async () => {
+        await context.setOffline(false)
+        // Without a passkey, each ceremony ends as a closed prompt.
+        expect(await authenticator.credentials()).toEqual([])
+
+        for (const name of [
+          'Sign in with the prepared passkey',
+          'Sign in with a passkey',
+        ]) {
+          requests.splice(0)
+          expect(await Playwright.run(page, { name })).toMatchObject({
+            state: 'rejected',
+            value: closed,
+          })
+          expect(requests).toEqual(['POST /v1/auth/passkey/options'])
+        }
+        await capture('requested online')
+      })
+    })
+
     test('rejects a passkey sign-in that the authenticator refuses, then signs in once it verifies the user', async ({
       authenticator,
       capture,
@@ -734,6 +1025,95 @@ test.describe('custom', () => {
         })
       })
     }
+
+    test('registers a passkey for the user of the session, not with the options of a sign-in whose user another tab replaced', async ({
+      authenticator,
+      capture,
+      code,
+      context,
+      email,
+      page,
+    }) => {
+      await Web.enroll(page, { authenticator, capture, code, email })
+      const other = email.replace('@', '+other@')
+
+      await test.step('receives the registration options with the next sign-in', async () => {
+        await Playwright.run(page, { name: 'Sign out everywhere' })
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        const session = await Playwright.signIn_custom(page, {
+          code,
+          email,
+          name: 'Sign in for a passkey registration',
+        })
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: { email, registration: true },
+        })
+        await capture('received the options')
+      })
+
+      await test.step('signs another user in, in a second tab', async () => {
+        const second = await context.newPage()
+        await second.goto(url)
+        await Playwright.run(second, { name: 'Sign out everywhere' })
+        const session = await Playwright.signIn_custom(second, {
+          code,
+          email: other,
+        })
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: { email: other },
+        })
+        await capture('signed another user in', second)
+        await second.close()
+      })
+
+      await test.step('requests the options of the other user, and registers the passkey', async () => {
+        await expect
+          .poll(async () => {
+            const session = await Playwright.run(page, { name: 'Session' })
+            return session.value?.email
+          })
+          .toBe(other)
+        // Tempo ID excludes the user's passkeys, so the authenticator drops them first.
+        const passkeys = await authenticator.credentials()
+        await page.evaluate(
+          (ids) =>
+            Promise.all(
+              ids.map((credentialId) =>
+                PublicKeyCredential.signalUnknownCredential({
+                  credentialId,
+                  rpId: 'localhost',
+                }),
+              ),
+            ),
+          passkeys.map(({ id }) =>
+            Buffer.from(id, 'base64').toString('base64url'),
+          ),
+        )
+        await expect.poll(() => authenticator.credentials()).toEqual([])
+        const requests: string[] = []
+        page.on('request', (request) => {
+          const { origin, pathname } = new URL(request.url())
+          if (
+            origin === TempoId.url &&
+            pathname.startsWith('/v1/account/passkey')
+          )
+            requests.push(`${request.method()} ${pathname}`)
+        })
+        const passkey = await Playwright.run(page, {
+          name: 'Register a passkey',
+        })
+
+        expect(passkey).toMatchObject({ state: 'fulfilled' })
+        expect(requests).toEqual([
+          'POST /v1/account/passkey/options',
+          'POST /v1/account/passkey/verify',
+        ])
+        expect(await authenticator.credentials()).toHaveLength(1)
+        await capture('registered the passkey')
+      })
+    })
 
     test('refuses a passkey registration with an access key for an app without `tempo-id:sign`', async ({
       authenticator,

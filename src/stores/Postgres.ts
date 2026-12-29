@@ -7,6 +7,7 @@ import { createActor } from 'xstate'
 import * as Broadcast from '../internal/Broadcast.js'
 import * as Clock from '../internal/Clock.js'
 import * as Lock from '../internal/Lock.js'
+import * as Signal from '../internal/Signal.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import type * as Store from '../Store.js'
 import * as Redis from './Redis.js'
@@ -36,17 +37,21 @@ class LockLostError extends Error {
  * `delete … returning`, so replicas that share the table take each value once. `update` writes only
  * if the row still holds the value it read, so replicas that share the table write the logout
  * index of a `sid` without losing each other's sessions, in a read and a write. `lock` holds a
- * row with a 30-second lease on the database's clock, and renews the lease each 10 seconds while the
- * hold runs, until the lease ends 120 seconds after the hold starts. So replicas that share the
+ * row with a 27-second lease on the database's clock, and renews the lease each 9 seconds while the
+ * hold runs, until the lease ends 117 seconds after the hold starts. So replicas that share the
  * table refresh a session's token once, also when the refresh outlasts the lease. The holds of a key
  * on the stores of one `client` and table wait in memory, so each sends one attempt, and only a hold
- * that waits for another replica sends one each 10 milliseconds. If an attempt gets no answer within
+ * that waits for another replica sends more. Its pause before each further attempt is a twentieth of
+ * its wait so far, from 10 to 100 milliseconds. If an attempt gets no answer within
  * 1 second, the next hold sends its own. `lock` passes
  * `fn` a check, which reads the lease in one write on the primary, and throws once the hold lost it.
  * `lock` then runs `fn` again under a new hold, up to 3 holds in all, and then rejects with the
  * check's error. A refusal of a refresh token under a hold whose check passes is final while the
  * table holds the refresh's own record of the pending rotation, so the refresh sends no retry. A crashed
- * holder's lock expires within 30 seconds, and a hung holder's at about 120 seconds. The instances on
+ * holder's lock expires within 27 seconds, and a hung holder's at about 117 seconds. If the holder
+ * crashed after Tempo ID answered its refresh within 9 seconds, the next refresh thus still receives
+ * the new tokens, which Tempo ID returns again for 30 seconds. A slower answer renews the lease, so
+ * the lock can outlast them. The instances on
  * one table hear each other's saved changes in memory through `connect`, also through another store
  * of the same `client`, so a sign-out empties the session of every such instance in the process at
  * once. An instance in another process reads the sign-out from the table at its next refresh.
@@ -170,6 +175,7 @@ export function create(
     // Each hold writes a token of its own, so a holder whose lease expired deletes no lock that
     // another replica took since.
     const token = crypto.randomUUID()
+    const waiting = performance.now()
     while (true) {
       // A waiter that gave up takes no lock, and sends no further attempt.
       options.signal?.throwIfAborted()
@@ -202,7 +208,18 @@ export function create(
       // another replica. A hold whose turn ended sends no further attempt, since the next hold
       // sends its own.
       if (!options.renew(attemptLease)) return { type: 'turn.lost' }
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      // Keep the process alive only while the hold still waits for another attempt.
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Signal.abortable(
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, pause(performance.now() - waiting))
+          }),
+          { signal: options.signal },
+        )
+      } finally {
+        clearTimeout(timer)
+      }
     }
     // An attempt in flight at the abort can still take the lock, which then goes back at once, so
     // a waiter that gave up runs no fn and holds no lock.
@@ -222,7 +239,7 @@ export function create(
     // Each renewal caps the lease at the deadline of the hold, and extends only a live lease, both
     // on the database's clock when the query runs. So a renewal that waits for a pooled connection
     // or a row lock neither passes the deadline nor revives an expired lease, and the lock of a
-    // hold that never settles expires at about 120 seconds.
+    // hold that never settles expires at about 117 seconds.
     const renewal = createActor(
       Redis.machines.renewal.provide({
         actions: {
@@ -453,9 +470,13 @@ export function create(
 
 /**
  * How long a hold of `lock` keeps the lock without a renewal, in milliseconds, unless it releases
- * it first. A holder renews it each third of the lease while its `fn` runs.
+ * it first. A holder renews it each third of the lease while its `fn` runs. The lease is longer
+ * than `refreshTimeout` in `Api.ts`, so no other replica sends the token of a refresh in flight, also if
+ * each renewal fails. It is shorter than the 30 seconds in which a rotated token returns the same
+ * tokens, so a refresh that waited for the lock of a holder that crashed before its first renewal
+ * still recovers them.
  */
-const lease = 30_000
+const lease = 27_000
 
 /**
  * Milliseconds after the start of a hold past which no renewal extends its lease, so a hold whose
@@ -480,6 +501,16 @@ type HoldOutcome<result> =
  * the attempt of the hold before them, after which the next hold sends an attempt of its own.
  */
 const attemptLease = 1_000
+
+/**
+ * Returns the milliseconds until the next attempt of a hold that has waited `waited` milliseconds
+ * for another replica. The pause is a twentieth of the wait, so it adds at most about 5 % to a wait.
+ * It stays between 10 and 100 milliseconds, so a short wait ends at once, and a long wait, such as
+ * for the lease of a crashed replica, sends few queries.
+ */
+function pause(waited: number) {
+  return Math.min(Math.max(waited / 20, 10), 100)
+}
 
 /**
  * The property of a client that holds the memory of each of its tables, by the quoted table name.
