@@ -1260,6 +1260,26 @@ describe('machines.session', () => {
   })
 
   describe('ending', () => {
+    test('keeps the ended refresh token when an unknown rotation names no successor', () => {
+      const stored = Session.from({
+        ...renewed,
+        expiresAt: 1,
+        refreshToken: undefined,
+      })
+
+      const result = machines.ending({
+        before: renewed,
+        current: other,
+        failed: false,
+        local: renewed,
+        stored,
+        successor: () => undefined,
+      })
+
+      expect(result.session?.refreshToken).toMatchInlineSnapshot(`"renewed"`)
+      expect(result.empty).toMatchInlineSnapshot(`false`)
+    })
+
     test("ends the later tokens that another context's refresh saved after the sign-out, and empties the store", () => {
       const later = Session.from({
         ...renewed,
@@ -1273,6 +1293,25 @@ describe('machines.session', () => {
         failed: false,
         local: renewed,
         stored: later,
+      })
+
+      expect(result).toEqual({ empty: true, kept: false, session: later })
+    })
+
+    test("ends the tokens that the rotations name in place of the ended session's, also with an earlier expiry", () => {
+      const later = Session.from({
+        ...renewed,
+        expiresAt: renewed.expiresAt - 1,
+        refreshToken: 'r3',
+      })
+
+      const result = machines.ending({
+        before: renewed,
+        current: undefined,
+        failed: false,
+        local: renewed,
+        stored: later,
+        successor: () => 'r3',
       })
 
       expect(result).toEqual({ empty: true, kept: false, session: later })
@@ -6753,6 +6792,58 @@ describe('create', () => {
       }
     `)
   }, 30_000)
+
+  test("sends no revocation of another context's refresh of a token that a disconnection revoked", async () => {
+    const name = 'tempo-id:session'
+    const backing = Store.memory()
+    const revoked: (string | undefined)[] = []
+    const session = (refreshToken: string, expiresAt: number) =>
+      Session.from({
+        accessToken: `access-${refreshToken}`,
+        expiresAt,
+        refreshToken,
+        user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+      })
+    const now = Date.now()
+    let signingOut = false
+    const tab = create({
+      chainId: () => 42431,
+      enabled: true,
+      name,
+      signOut(session) {
+        if (session) revoked.push(session.refreshToken)
+        return Promise.resolve()
+      },
+      store: Store.from({
+        ...backing,
+        async setItem(key, value, options) {
+          await backing.setItem(key, value, options)
+          if (key !== name || !signingOut) return
+          signingOut = false
+          // Another context's refresh saves its tokens right after the sign-out's empty write.
+          await backing.setItem(name, {
+            state: { session: session('r1', now + 7_200_000) },
+            version: 0,
+          })
+        },
+      }),
+    })
+    await tab.change({ signIn: true }).commit(session('r0', now + 3_600_000))
+
+    // The refresh records its rotation before it saves its tokens.
+    await backing.setItem(`${name}:rotated`, [
+      {
+        at: now,
+        from: Hash.sha256(Bytes.fromString('r0'), { as: 'Hex' }),
+        to: 'r1',
+      },
+    ])
+    signingOut = true
+    await tab.signOut({ revoked: 'r0' })
+
+    expect(revoked).toMatchInlineSnapshot(`[]`)
+    expect(await tab.stored()).toMatchInlineSnapshot(`undefined`)
+  })
 
   test("reads the rotations beside the session at another instance's refresh, and takes no lock to revoke the rotated refresh token", async () => {
     const name =

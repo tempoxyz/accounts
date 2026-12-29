@@ -3936,13 +3936,11 @@ export function create(options: create.Options): create.ReturnType {
         emptied.then(async (failed) => ({ failed, stored: await read() })),
         unanswered.read(),
         revoked.read(),
-        unsaved || deferredSuccessors.size > 0
-          ? rotations.read({
-              onError: (error) => {
-                deferredReadError ??= error
-              },
-            })
-          : undefined,
+        rotations.read({
+          onError: (error) => {
+            deferredReadError ??= error
+          },
+        }),
       ])
       // After a failed write, another context without a shared channel, such as another process, can
       // have rotated the instance's token and signed out. A revocation of a rotated token counts as a
@@ -3982,6 +3980,8 @@ export function create(options: create.Options): create.ReturnType {
         failed: unsaved,
         local,
         stored,
+        successor: (token) =>
+          entries ? rotations.successor(entries, token) : undefined,
       })
       // The store then holds the instance's session again, or none.
       if (ending.empty)
@@ -4003,8 +4003,13 @@ export function create(options: create.Options): create.ReturnType {
       // A refresh token that Tempo ID revoked already, such as at a disconnection, needs no
       // revocation. It still enters the store's revoked digests, so another context that holds it
       // sends no revocation of it, which would count as a reuse.
+      // So does the token that another context's refresh rotated the revoked one to.
       const known =
-        !!ended?.refreshToken && ended.refreshToken === options.revoked
+        !!ended?.refreshToken &&
+        !!options.revoked &&
+        (ended.refreshToken === options.revoked ||
+          (!!entries &&
+            rotations.last(entries, options.revoked) === ended.refreshToken))
       const stale =
         unsaved && ended === local && !revocable(ended?.refreshToken)
       // Another tab's logout since the instance obtained its session can have revoked its tokens,
@@ -4017,14 +4022,27 @@ export function create(options: create.Options): create.ReturnType {
           obtained: { ended: endedLogouts, remote: logouts },
           starts: [...remotes.values()],
         })
-      const revoking =
-        known ||
-        stale ||
-        loggedOut ||
-        (ended?.refreshToken && rotated.has(ended.refreshToken)) ||
-        revoked.has(digests, ended)
-          ? undefined
-          : ended
+      const revoking = (() => {
+        if (
+          known ||
+          stale ||
+          loggedOut ||
+          (ended?.refreshToken && rotated.has(ended.refreshToken)) ||
+          revoked.has(digests, ended)
+        )
+          return undefined
+        if (!ended?.refreshToken || !entries) return ended
+        // Another context's refresh can save its new tokens between the sign-out's read of the store
+        // and its empty write, which erases them. The refresh records its rotation under the lock, so
+        // the sign-out revokes the token that replaced the one it read.
+        // A later rotation that is pending leaves its new token unknown. The sign-out then revokes the
+        // last token that the rotations name, as for a session whose own rotation is pending, so no
+        // sign-out resolves without a revocation.
+        const live = rotations.last(entries, ended.refreshToken)
+        if (live === ended.refreshToken) return ended
+        if (revoked.has(digests, { refreshToken: live })) return undefined
+        return { ...ended, refreshToken: live }
+      })()
       // The revocations of earlier sign-outs without an answer run beside this one.
       // A token that the revoked digests hold received its answer, though its entry stayed, such as
       // after a failed write, so it is sent no more.
@@ -6286,7 +6304,7 @@ export namespace machines {
   export function ending(
     options: machines.ending.Options,
   ): machines.ending.ReturnType {
-    const { before, current, failed, local, stored } = options
+    const { before, current, failed, local, stored, successor } = options
     // After a failed write, an empty store can be a save that the store refused, such as a sign-in's,
     // so the instance's session ends. A stored session still ends as the newer one, since the
     // sign-out empties the store and no other context revokes it.
@@ -6322,7 +6340,10 @@ export namespace machines {
       Session.subject(stored) === Session.subject(ended) &&
       accessKeyIds(stored) === accessKeyIds(ended) &&
       stored.refreshToken !== ended.refreshToken &&
-      order(stored) >= order(ended)
+      (order(stored) >= order(ended) ||
+        (!!ended.refreshToken &&
+          !!stored.refreshToken &&
+          successor?.(ended.refreshToken) === stored.refreshToken))
     // A stored copy of the ended session's own tokens, such as one that another context saved again.
     const stale =
       held &&
@@ -6360,6 +6381,12 @@ export namespace machines {
       local: Session.Any | undefined
       /** The stored session once the sign-out holds the lock. */
       stored: Session.Any | undefined
+      /**
+       * Returns the refresh token that the recorded rotations name in place of `token`, `token`
+       * itself without a rotation, or `undefined` when they do not tell. Absent, only the order of
+       * the sessions shows a refresh of the ended one.
+       */
+      successor?: ((token: string) => string | undefined) | undefined
     }
 
     type ReturnType = {
