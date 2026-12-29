@@ -37,7 +37,8 @@ export function firstParty(auth: Config) {
  * Emails the user a sign-in code. The response is the same for every address.
  *
  * @throws {Accounts.RequestError} With `rejected` and status 400, when `clientId` names a third-party
- *   app, such as an origin. The call sends no request.
+ *   app, such as an origin. The call sends no request. With `server_error` and status 0, when the
+ *   request receives no response and body within 25 seconds.
  *
  * @example
  * ```ts
@@ -54,6 +55,7 @@ export async function sendCode(
   const offline = Api.answered(auth, {
     message:
       'The code request received no response. Check the connection, and request the code again.',
+    timeout: Api.emailTimeout,
   })
   await Api.json(await Api.post(offline, '/v1/auth/code', { json: options }))
 }

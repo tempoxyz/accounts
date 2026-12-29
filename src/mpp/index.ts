@@ -463,7 +463,8 @@ type Turn = {
  * Concurrent charges of one instance for an access key that the chain does not hold attach its key
  * authorization once: each later charge waits until the earlier one settles, then signs without it. A turn lasts
  * at most 5 seconds, then one waiting charge takes it, so an endpoint that stalls blocks no other
- * charge for longer. Instances on one `store` with `lock`, such as the processes of a server on
+ * charge for longer. An endpoint can settle a charge whose response then fails or is lost. The payer
+ * then reads the access key on the chain, so the next charge waits for no turn if the chain holds it. Instances on one `store` with `lock`, such as the processes of a server on
  * `Store.redis` or the instances of its requests on one `Store.memory`, take one turn through the
  * `viem` plugin's hold of the store's lock. If another instance registers the access key first, the
  * endpoint refuses the charge. The payer then reads the chain, and sends the request once more
@@ -1189,7 +1190,10 @@ export function mpp(options: mpp.Options = {}) {
               const subject = Session.subject(owner)
               resends.set(result, async () => {
                 const accessToken = await (charged
-                  ? read().catch(() => undefined)
+                  ? read(request.signal).catch((error: unknown) => {
+                      if (request.signal.aborted) throw error
+                      return undefined
+                    })
                   : read())
                 if (accessToken === undefined) return undefined
                 const latest = context.session.get()
@@ -2725,8 +2729,9 @@ function owns(
 
 /**
  * Returns whether mppx reads the request as an MCP call over HTTP: a JSON-RPC request with an ID in
- * the body, beside an `Mcp-Method` header or an `Accept` header of JSON and an event stream. Reads
- * the body of a copy, and only with one of these headers.
+ * the body, beside an `Mcp-Method` header or an `Accept` header of JSON and an event stream. A
+ * challenge can name `Accept` as the header of the credential, which then replaces the one that mppx
+ * reads, so the body alone decides. Reads the body of a copy, and only with one of these headers.
  */
 async function rpc(request: Request) {
   const accept = request.headers.get('accept')?.toLowerCase() ?? ''
@@ -2735,7 +2740,8 @@ async function rpc(request: Request) {
     !(
       accept.includes('application/json') &&
       accept.includes('text/event-stream')
-    )
+    ) &&
+    Credential.extractPaymentScheme(accept) === null
   )
     return false
   try {
@@ -3632,18 +3638,21 @@ function create(options: {
    * payer signs, so it records nothing.
    */
   function record(serialized: string) {
-    const credential = Credential.deserialize<{
-      signature?: string | undefined
-      type: string
-    }>(serialized)
-    if (
-      !keyed ||
-      credential.payload.type !== 'transaction' ||
-      !credential.payload.signature
-    )
-      return
+    const payload = (() => {
+      try {
+        return Credential.deserialize<{
+          signature?: string | undefined
+          type: string
+        }>(serialized).payload
+      } catch {
+        // A challenge can make the credential larger than the decoder accepts. The payment keeps its
+        // own outcome.
+        return undefined
+      }
+    })()
+    if (!keyed || payload?.type !== 'transaction' || !payload.signature) return
     const { accessKeyAddress, address } = keyed
-    landed(credential.payload.signature, async () => {
+    landed(payload.signature, async () => {
       const metadata = await Actions.accessKey.getMetadata(
         getClient({ chainId }),
         { accessKey: accessKeyAddress, account: address },
@@ -3723,6 +3732,9 @@ function create(options: {
         ),
       getBlockNumber(client, { cacheTime: 0 }).catch(() => undefined),
     ])
+    // The chain holds the access key, whichever transaction registered it, so the next charge attaches
+    // no key authorization, and waits for no turn.
+    if (registered) landed(signed.serialized, () => Promise.resolve(true))
     if (!registered || latest === undefined) return false
     // A missing receipt proves nothing, since the receipt read can reach a node behind the one of
     // the registration read. A log of the registration names its transaction on any node. Once the
@@ -3738,14 +3750,13 @@ function create(options: {
         latest >= registrationBlocks ? latest - registrationBlocks + 1n : 0n,
     }).catch(() => undefined)
     // A node can answer a malformed log, which proves nothing.
-    const other = logs?.some(
-      (log) =>
-        typeof log.transactionHash === 'string' &&
-        log.transactionHash.toLowerCase() !== signed.hash.toLowerCase(),
+    return (
+      logs?.some(
+        (log) =>
+          typeof log.transactionHash === 'string' &&
+          log.transactionHash.toLowerCase() !== signed.hash.toLowerCase(),
+      ) ?? false
     )
-    if (!other) return false
-    landed(signed.serialized, () => Promise.resolve(true))
-    return true
   }
 
   /**
@@ -4047,6 +4058,10 @@ function create(options: {
         .fetch(input, tracked)
         .catch(async (error: unknown) => {
           if (!call.sent) call.end?.()
+          // The endpoint can settle the charge before the response is lost, so the chain tells whether
+          // the transaction registered the access key. The next charge waits for that read, and not
+          // for the turn. Nothing awaits it here, so the rejection waits for no request.
+          else if (call.credential) record(call.credential)
           // Viem wraps the reason of an abort before a signature in its own error.
           const signal = SessionManager.signalOf(input, init)
           if (signal?.aborted && !call.sent) throw Signal.aborted(signal)
@@ -4079,15 +4094,13 @@ function create(options: {
       // Another instance on the store can register the access key while this charge carries its
       // key authorization, so the endpoint's broadcast fails. The first transaction never lands
       // then, so the charge sends once more, without the key authorization.
-      if (
+      const resends =
         !(init as { [resent]?: boolean | undefined } | undefined)?.[resent] &&
-        call.credential &&
         // A resend replays each payment of the request, so only a request that sent one credential
         // sends again.
         call.credentials === 1 &&
-        resendable(input, init) &&
-        (await superseded(call.credential))
-      ) {
+        resendable(input, init)
+      if (resends && call.credential && (await superseded(call.credential))) {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
         return created.fetch(input, {
@@ -4099,6 +4112,9 @@ function create(options: {
       // transaction lands and reverts, and the endpoint fails. The charge then rejects as one above
       // the limit that remains does before its signature.
       const limited = await reverted(receipt, call.charge)
+      // A request that cannot send again, such as one of a stream, read no registration above, so the
+      // next charge waits for this read, as after a lost response.
+      if (!resends && call.credential) record(call.credential)
       if (limited) {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
