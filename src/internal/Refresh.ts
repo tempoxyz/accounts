@@ -230,6 +230,14 @@ export async function refresh(
       (entry) => entry.from === sentDigest && !entry.to,
     )
     const pending = !latest || !!joined
+    // Whether no rotation that the store records can still run at Tempo ID. An example is a refresh
+    // that an earlier launch of an app sent hours ago without an answer: past `rotationSettle`, its
+    // refusal is final. The age of a record counts only under a lock that this call holds. If the
+    // store's lock rejected, its holder can send the token at once.
+    const settled =
+      !!latest &&
+      (!joined ||
+        ((locks || hold.store) && Date.now() - joined.at > rotationSettle))
     // A call that waited for the lock behind another context's retries shares a window from its
     // own start, so calls that start together on one store end together, while each still retries
     // its own unanswered send. A call that got the lock at once keeps its full retry schedule, also
@@ -239,7 +247,7 @@ export async function refresh(
     const final =
       spansContexts ||
       (context.config.store?.local === true &&
-        !pending &&
+        settled &&
         (locks || !!context.config.store.lock))
     // The check of the store's lock, where a refusal under it can be final.
     const check = !final && !pending && hold.store ? hold.check : undefined
@@ -737,6 +745,13 @@ const resendWindow = 10_000
  * rotated token returns the same tokens.
  */
 const retryWindow = 15_000
+
+/**
+ * The milliseconds after the record of a pending rotation in which Tempo ID can still rotate its
+ * token. The last send follows the record by at most `replayWindow`, 20 seconds, and the rest leaves
+ * Tempo ID time to answer it.
+ */
+const rotationSettle = 60_000
 
 /**
  * Returns whether a request failed without Tempo ID's answer: a network error, or a server error. A

@@ -14533,6 +14533,162 @@ describe('session.refresh', () => {
       `)
   })
 
+  test('ends the session at the first refusal of a refresh token that an earlier launch sent without an answer, and sends it twice only within a minute of that send', async () => {
+    // Tempo ID refuses the refresh token, such as after a revocation while the app was closed.
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      requests.push(request.url!)
+      response.writeHead(400, { 'content-type': 'application/json' })
+      response.end('{"error":"invalid_grant"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    /** Refreshes in a launch whose store holds an unanswered refresh of `age` milliseconds ago. */
+    const relaunch = async (age: number) => {
+      requests.length = 0
+      const values = new Map<string, string>()
+      const store = DeviceStore.create({
+        deleteItemAsync(key) {
+          values.delete(key)
+          return Promise.resolve()
+        },
+        getItemAsync: (key) => Promise.resolve(values.get(key) ?? null),
+        setItemAsync(key, value) {
+          values.set(key, value)
+          return Promise.resolve()
+        },
+      })
+      const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
+      await Promise.all([
+        store.setItem(name, {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() - 1_000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        }),
+        store.setItem(`${name}:rotated`, [
+          {
+            at: Date.now() - age,
+            from: Hash.sha256(Bytes.fromString('refresh-token'), {
+              as: 'Hex',
+            }),
+            id: 'launch-1',
+            sentAt: Date.now() - age,
+          },
+        ]),
+      ])
+      const accounts = Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        store,
+        url,
+      })
+      const error = await accounts.session
+        .refresh()
+        .catch((error: unknown) => error)
+      return {
+        code: (error as Accounts.RequestError).code,
+        requests: requests.length,
+        status: accounts.session.status.get().status,
+      }
+    }
+
+    const hours = await relaunch(3_600_000)
+    const seconds = await relaunch(5_000)
+    server.close()
+
+    expect({ hours, seconds }).toMatchInlineSnapshot(`
+      {
+        "hours": {
+          "code": "invalid_grant",
+          "requests": 1,
+          "status": "signedOut",
+        },
+        "seconds": {
+          "code": "invalid_grant",
+          "requests": 2,
+          "status": "signedOut",
+        },
+      }
+    `)
+  })
+
+  test("sends a refused refresh token twice after an earlier launch's unanswered send when the store's lock rejects", async () => {
+    // The program runs without Web Locks, as in React Native, so only the store's lock serializes the
+    // refreshes. The store holds a send of an hour ago without an answer.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "import { Bytes, Hash } from 'ox'",
+          'const relaunch = async (lock) => {',
+          '  const requests = []',
+          '  const memory = Store.memory()',
+          '  const store = Store.from({ ...memory, ...(lock ? { lock } : {}) })',
+          '  const accounts = Accounts.create({',
+          '    chain: 1337,',
+          "    clientId: 'https://app.example.com',",
+          '    async fetch(input) {',
+          '      requests.push(new URL(String(input)).pathname)',
+          "      return Response.json({ error: 'invalid_grant' }, { status: 400 })",
+          '    },',
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  const name = \'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\'',
+          "  const from = Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' })",
+          '  const at = Date.now() - 3600000',
+          "  await store.setItem(name + ':rotated', [{ at, from, id: 'launch-1', sentAt: at }])",
+          '  await store.setItem(name, {',
+          "    state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() - 1000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '    version: 0,',
+          '  })',
+          '  await accounts.session.refresh().catch(() => undefined)',
+          '  return requests',
+          '}',
+          'const held = await relaunch()',
+          "const rejected = await relaunch(() => Promise.reject(new Error('The lock is busy.')))",
+          'console.log(JSON.stringify({ held, rejected }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module', '--no-experimental-global-navigator'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text },
+    )
+
+    expect(result.stderr).toMatchInlineSnapshot(`""`)
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "held": [
+          "/oauth2/token",
+        ],
+        "rejected": [
+          "/oauth2/token",
+          "/oauth2/token",
+        ],
+      }
+    `)
+  }, 20_000)
+
   test('sends one refresh for two instances on `Store.memory` in a runtime without Web Locks, such as React Native', async () => {
     // The program runs in Node without `navigator`, so no Web Lock serializes the refreshes, as in
     // React Native. `fetch` records each request, and answers the refresh with new tokens.
