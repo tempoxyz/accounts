@@ -14,6 +14,8 @@ import * as Path from 'node:path'
 import { Base64, PublicKey, Secp256k1 } from 'ox'
 import { Account } from 'viem/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
+import { createActor, fromCallback, waitFor } from 'xstate'
+import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
 import type * as Permissions from '../Permissions.js'
@@ -21,6 +23,7 @@ import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { redirect } from './index.js'
+import { machines } from './redirect.js'
 
 describe('redirect', () => {
   test('login answers a signed-out page request with the sign-in of the instance’s Tempo ID, and refuses outside a page without a request', () => {
@@ -3610,6 +3613,376 @@ describe('redirect', () => {
     `)
   })
 
+  test('a page redirect joins static permissions with the original nested values but resolves dynamic permissions per call', async () => {
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: `
+          import * as Fs from 'node:fs'
+          import * as Os from 'node:os'
+          import * as Path from 'node:path'
+          import * as Accounts from '../Accounts.ts'
+          import * as Store from '../Store.ts'
+          import { redirect } from './index.ts'
+
+          const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-redirect-'))
+          process.on('exit', () => Fs.rmSync(directory, { force: true, recursive: true }))
+          const requests = []
+          globalThis.document = { cookie: '' }
+          globalThis.window = globalThis
+          globalThis.location = {
+            assign(target) {
+              const params = new URL(target).searchParams
+              const authorization = JSON.parse(Buffer.from(params.get('key_authorization'), 'base64url').toString())
+              requests.push({
+                amount: params.get('funding_hint'),
+                limit: authorization.limits[0].limit,
+                resource: params.getAll('resource'),
+              })
+            },
+            href: 'https://app.example/',
+          }
+          const create = (accessKey) => Accounts.create({
+            accessKey,
+            chain: 42431,
+            clientId: 'example-web',
+            plugins: [redirect()],
+            redirectUri: 'https://app.example/callback',
+            store: Store.file(Path.join(directory, 'session.json')),
+          })
+          const options = () => ({
+            accessKey: { limits: [{ limit: 16n, token: 'ousd' }] },
+            funding: { amount: '10' },
+            resource: ['https://api.example/'],
+          })
+
+          let calls = 0
+          let limit = 48n
+          const accounts = create(() => {
+            calls++
+            return { limits: [{ limit, token: 'ousd' }] }
+          })
+          const input = options()
+          const first = accounts.redirect.signIn(input)
+          input.accessKey.limits[0].limit = 32n
+          input.funding.amount = '20'
+          input.resource[0] = 'https://other.example/'
+          await Promise.all([first, accounts.redirect.signIn(options())])
+
+          const dynamic = accounts.redirect.signIn()
+          const immediate = calls
+          await Promise.all([dynamic, accounts.redirect.signIn()])
+          limit = 64n
+          await accounts.redirect.signIn()
+
+          const fixed = create({ limits: [{ limit: 80n, token: 'ousd' }] })
+          await Promise.all([fixed.redirect.signIn(), fixed.redirect.signIn()])
+          console.log(JSON.stringify({ calls, immediate, requests }))
+          process.exit(0)
+        `,
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      {
+        encoding: 'utf8',
+        input: output.outputFiles[0]!.text,
+      },
+    )
+
+    expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "calls": 3,
+        "immediate": 0,
+        "requests": [
+          {
+            "amount": "10",
+            "limit": "0x10",
+            "resource": [
+              "https://api.example/",
+            ],
+          },
+          {
+            "amount": null,
+            "limit": "0x30",
+            "resource": [],
+          },
+          {
+            "amount": null,
+            "limit": "0x40",
+            "resource": [],
+          },
+          {
+            "amount": null,
+            "limit": "0x50",
+            "resource": [],
+          },
+        ],
+      }
+    `)
+  })
+
+  test('a page redirect reads its values on the restored chain, keeps them while it builds, and joins no request of other values', async () => {
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: `
+          import * as Accounts from '../Accounts.ts'
+          import * as Store from '../Store.ts'
+          import { redirect } from './index.ts'
+
+          const values = new Map()
+          const tab = new Map()
+          const listeners = []
+          let requests = []
+          globalThis.document = { cookie: '' }
+          globalThis.window = globalThis
+          globalThis.sessionStorage = {
+            getItem: (key) => tab.get(key) ?? null,
+            removeItem: (key) => { tab.delete(key) },
+            setItem: (key, value) => { tab.set(key, String(value)) },
+          }
+          globalThis.addEventListener = (type, listener, capture) => {
+            if (type === 'pageshow') listeners.push({ capture, listener })
+          }
+          globalThis.removeEventListener = (type, listener) => {
+            const index = listeners.findIndex((entry) => entry.listener === listener)
+            if (index !== -1) listeners.splice(index, 1)
+          }
+          globalThis.location = {
+            assign(target) {
+              const params = new URL(target).searchParams
+              const encoded = params.get('key_authorization')
+              const authorization = encoded && JSON.parse(Buffer.from(encoded, 'base64url').toString())
+              requests.push({
+                chain: authorization && Number(authorization.chainId),
+                hint: params.get('login_hint'),
+                limit: authorization && Number(authorization.limits[0].limit),
+                organization: params.get('organization'),
+                prompt: params.get('prompt'),
+                resource: params.getAll('resource'),
+              })
+            },
+            href: 'https://app.example/',
+          }
+          // The store holds each read of an email until the program resumes it.
+          const reads = []
+          let hold = false
+          const store = {
+            async getItem(key) {
+              const value = values.get(key)
+              if (hold && key.startsWith('tempo-id:login-hint:'))
+                await new Promise((resolve) => reads.push(resolve))
+              return value
+            },
+            async removeItem(key) { values.delete(key) },
+            async setItem(key, value) { values.set(key, value) },
+          }
+          const create = (options = {}, stored = []) => {
+            values.clear()
+            for (const [key, value] of stored) values.set(key, value)
+            tab.clear()
+            requests = []
+            return Accounts.create({
+              accessKey: { limits: [{ limit: 48n, token: 'ousd' }] },
+              chain: 42431,
+              clientId: 'example-web',
+              plugins: [redirect()],
+              redirectUri: 'https://app.example/callback',
+              store: Store.from(store),
+              url: 'http://127.0.0.1:9',
+              ...options,
+            })
+          }
+          const results = {}
+
+          // The app's getter names a lower limit on the chain that the store selects.
+          {
+            await create().switchChain({ chainId: 4217 })
+            const accounts = create({}, [...values])
+            await accounts.redirect.signIn({
+              accessKey: {
+                get limits() {
+                  return [{ limit: accounts.config.chainId === 4217 ? 10n : 100n, token: 'ousd' }]
+                },
+              },
+            })
+            results.getter = requests.map(({ chain, limit }) => ({ chain, limit }))
+          }
+
+          // The app switches the chain, and changes its resource, while the request builds.
+          {
+            const resource = ['https://a.example/']
+            const settled = []
+            const accounts = create({
+              accessKey: () => {
+                if (settled.length === 0)
+                  queueMicrotask(() => {
+                    resource[0] = 'https://b.example/'
+                    settled.push(accounts.switchChain({ chainId: 4217 }))
+                  })
+                return { limits: [{ limit: 48n, token: 'ousd' }] }
+              },
+              resource,
+            })
+            await accounts.redirect.signIn()
+            await Promise.all(settled)
+            results.building = {
+              requests: requests.map(({ chain, resource }) => ({ chain, resource })),
+              selected: accounts.config.chainId,
+            }
+          }
+
+          // A property that no enumeration lists still names the organization.
+          {
+            await create().redirect.signIn(
+              Object.defineProperty({ accessKey: false }, 'organization', { value: 'org_1' }),
+            )
+            results.organization = requests.map(({ organization }) => organization)
+          }
+
+          // A getter reads its value by the object that the app passed.
+          {
+            const organizations = new WeakMap()
+            const input = {
+              accessKey: false,
+              get organization() { return organizations.get(this) },
+            }
+            organizations.set(input, 'org_2')
+            await create().redirect.signIn(input)
+            results.receiver = requests.map(({ organization }) => organization)
+          }
+
+          // A getter of the email runs once, so calls with other emails join none.
+          {
+            const accounts = create()
+            for (const name of ['a', 'b']) {
+              let count = 0
+              await accounts.redirect.signIn({
+                accessKey: false,
+                get loginHint() { return name + ++count + '@example.com' },
+              })
+            }
+            results.emails = requests.map(({ hint }) => hint)
+          }
+
+          // A sign-in after a sign-out shares no read of the email from before it.
+          {
+            const accounts = create()
+            values.set('tempo-id:login-hint:["http://127.0.0.1:9","example-web"]', 'previous@example.com')
+            hold = true
+            const first = accounts.redirect.signIn({ accessKey: false })
+            while (reads.length < 1) await new Promise((resolve) => setImmediate(resolve))
+            await accounts.signOut()
+            const second = accounts.redirect.signIn({ accessKey: false })
+            await new Promise((resolve) => setImmediate(resolve))
+            hold = false
+            for (const resume of reads.splice(0)) resume()
+            await Promise.all([first, second])
+            results.hints = requests.map(({ hint }) => hint)
+          }
+
+          // A silent sign-in that leaves last displaces the interactive one.
+          {
+            const accounts = create()
+            await accounts.redirect.signIn({ accessKey: false })
+            await accounts.redirect.signIn({ prompt: 'none' })
+            await accounts.redirect.signIn({ accessKey: false })
+            results.displaced = requests.map(({ prompt }) => prompt)
+          }
+
+          // Only a return from the back-forward cache starts another request.
+          {
+            const accounts = create()
+            const show = (persisted) => {
+              for (const { capture, listener } of [...listeners])
+                if (capture) listener({ persisted })
+            }
+            const counts = []
+            for (const persisted of [undefined, false, true]) {
+              if (persisted !== undefined) show(persisted)
+              await accounts.redirect.signIn({ accessKey: false })
+              counts.push(requests.length)
+            }
+            results.returned = counts
+          }
+
+          console.log(JSON.stringify(results))
+          process.exit(0)
+        `,
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      {
+        encoding: 'utf8',
+        input: output.outputFiles[0]!.text,
+      },
+    )
+
+    expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "building": {
+          "requests": [
+            {
+              "chain": 42431,
+              "resource": [
+                "https://a.example/",
+              ],
+            },
+          ],
+          "selected": 4217,
+        },
+        "displaced": [
+          null,
+          "none",
+          null,
+        ],
+        "emails": [
+          "a1@example.com",
+          "b1@example.com",
+        ],
+        "getter": [
+          {
+            "chain": 4217,
+            "limit": 10,
+          },
+        ],
+        "hints": [
+          null,
+          null,
+        ],
+        "organization": [
+          "org_1",
+        ],
+        "receiver": [
+          "org_2",
+        ],
+        "returned": [
+          1,
+          1,
+          2,
+        ],
+      }
+    `)
+  })
+
   test('silent signIn shortens the throttle to a minute only when the pushed request fails, and keeps the hour mark when the store write fails after a pushed request succeeds', async () => {
     const directory = Fs.mkdtempSync(
       Path.join(Os.tmpdir(), 'accounts-redirect-'),
@@ -4290,3 +4663,153 @@ async function signedInStore(url: string) {
   })
   return store
 }
+
+describe('machines.leave', () => {
+  /** Starts the machine, and records the start and the stop of its watch of the page. */
+  function start(options: { joinInterval?: number; request?: string } = {}) {
+    const { joinInterval = 60_000, request = 'a' } = options
+    const effects: string[] = []
+    const actor = createActor(
+      machines.leave.provide({
+        actors: {
+          page: fromCallback<machines.leave.Event>(() => {
+            effects.push('page.start')
+            return () => effects.push('page.stop')
+          }),
+        },
+        delays: { joinInterval },
+      }),
+      { input: { request } },
+    ).start()
+    return { actor, effects }
+  }
+
+  test('settles, and stops the watch of the page, once the page stays or the sign-in fails', () => {
+    const results = (['page.stay', 'signIn.fail'] as const).map((type) => {
+      const { actor, effects } = start()
+      actor.send({ type })
+      return { effects, type, value: actor.getSnapshot().value }
+    })
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "effects": [
+            "page.start",
+            "page.stop",
+          ],
+          "type": "page.stay",
+          "value": "settled",
+        },
+        {
+          "effects": [
+            "page.start",
+            "page.stop",
+          ],
+          "type": "signIn.fail",
+          "value": "settled",
+        },
+      ]
+    `)
+  })
+
+  test('settles, and stops the watch of the page, after the interval', async () => {
+    const { actor, effects } = start({ joinInterval: 0 })
+    const before = actor.getSnapshot().value
+    await waitFor(actor, (snapshot) => snapshot.status === 'done')
+
+    expect(before).toMatchInlineSnapshot(`
+      {
+        "leaving": "pending",
+      }
+    `)
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"settled"`)
+    expect(effects).toMatchInlineSnapshot(`
+      [
+        "page.start",
+        "page.stop",
+      ]
+    `)
+  })
+
+  test('reaches every state along its shortest paths, and joins only while the page leaves', () => {
+    const events = {
+      'page.displace': { type: 'page.displace' },
+      'page.leave': { type: 'page.leave' },
+      'page.stay': { type: 'page.stay' },
+      'signIn.fail': { type: 'signIn.fail' },
+    } satisfies Record<machines.leave.Event['type'], machines.leave.Event>
+    const paths = getShortestPaths(machines.leave, {
+      events: Object.values(events),
+      input: { request: 'a' },
+    })
+
+    expect(
+      paths.map(({ state }) => ({
+        handled: Object.values(events).filter((event) => state.can(event))
+          .length,
+        joins: machines.joins(state, { request: 'a' }),
+        value: state.value,
+      })),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "handled": 3,
+          "joins": true,
+          "value": {
+            "leaving": "pending",
+          },
+        },
+        {
+          "handled": 3,
+          "joins": true,
+          "value": {
+            "leaving": "assigned",
+          },
+        },
+        {
+          "handled": 0,
+          "joins": false,
+          "value": "settled",
+        },
+      ]
+    `)
+  })
+
+  test('never joins during a sign-out or after another navigation displaced the request', () => {
+    const { actor } = start()
+    const pending = machines.joins(actor.getSnapshot(), {
+      request: 'a',
+      signingOut: true,
+    })
+    actor.send({ type: 'page.displace' })
+    const earlier = machines.joins(actor.getSnapshot(), { request: 'a' })
+    actor.send({ type: 'page.leave' })
+    actor.send({ type: 'page.displace' })
+
+    expect(pending).toMatchInlineSnapshot(`false`)
+    expect(earlier).toMatchInlineSnapshot(`true`)
+    expect(
+      machines.joins(actor.getSnapshot(), { request: 'a' }),
+    ).toMatchInlineSnapshot(`false`)
+  })
+
+  test.for([
+    { expected: true, held: 'a', name: 'the same request', request: 'a' },
+    { expected: false, held: 'a', name: 'another request', request: 'b' },
+    {
+      expected: false,
+      held: undefined,
+      name: 'a request that no sign-in joins',
+      request: undefined,
+    },
+  ])('joins: $name', (row) => {
+    const actor = createActor(machines.leave, {
+      input: { request: row.held },
+    }).start()
+    const joins = machines.joins(actor.getSnapshot(), { request: row.request })
+    actor.stop()
+
+    expect(joins).toBe(row.expected)
+  })
+})
