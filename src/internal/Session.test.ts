@@ -2350,6 +2350,18 @@ describe('machines.session', () => {
       ],
       ['no sign-out since the commit', { current: context(0) }, false],
       [
+        "another context's sign-out that erased the session",
+        {
+          commit: {
+            context: context(0),
+            erased: true,
+            obtained: { ended: 0, remote: 0 },
+          },
+          current: context(0),
+        },
+        true,
+      ],
+      [
         'a logout that runs',
         { current: context(1, { running: 1, started: 1 }) },
         true,
@@ -4505,6 +4517,123 @@ describe('machines.session', () => {
 })
 
 describe('create', () => {
+  for (const cause of [
+    'digest read failure',
+    ...(globalThis.navigator?.locks ? [] : ['missing shared lock']),
+    'reload',
+  ] as const)
+    test(`skips erased grant cleanup after a ${cause}`, async () => {
+      const name = 'tempo-id:session'
+      const backing = Store.memory()
+      const store =
+        cause === 'missing shared lock'
+          ? Store.from({ ...backing, lock: undefined })
+          : backing
+      const effects: string[] = []
+      const tab = create({
+        chainId: () => 42431,
+        enabled: true,
+        name,
+        signOut(session) {
+          if (session) effects.push('revoke')
+          return Promise.resolve()
+        },
+        store: Store.from({
+          ...store,
+          async getItem(key) {
+            if (cause === 'digest read failure' && key === `${name}:revoked`)
+              throw new Error('Unavailable digests')
+            return store.getItem(key)
+          },
+        }),
+      })
+      await tab.change({ signIn: true }).commit(
+        Session.from({
+          accessToken: 'access',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh',
+          user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+        }),
+      )
+
+      if (cause === 'reload') {
+        await store.removeItem(name)
+        await tab.reload()
+      } else {
+        if (cause !== 'digest read failure') await store.removeItem(name)
+        const other = create({
+          chainId: () => 42431,
+          enabled: true,
+          name,
+          async signOut(session, options) {
+            if (session) await options?.onRevoked?.()
+          },
+          store,
+        })
+        await other.signOut()
+      }
+      await expect.poll(() => tab.get()).toBeUndefined()
+      await tab.exclusive(() => Promise.resolve())
+
+      expect(effects).toMatchInlineSnapshot(`[]`)
+    })
+
+  test("revokes a sign-in's refresh token that another user's disconnection erases, and sends it again at the next sign-out when the store refuses the unanswered entry", async () => {
+    const name = 'tempo-id:session'
+    const store = Store.memory()
+    const sent: string[] = []
+    const tab = create({
+      chainId: () => 42431,
+      enabled: true,
+      name,
+      signOut(session, options) {
+        if (session) {
+          sent.push(`own ${session.refreshToken}`)
+          return Promise.reject(new Error('No response'))
+        }
+        for (const entry of options?.pending ?? [])
+          sent.push(`pending ${entry.refreshToken}`)
+        return Promise.resolve()
+      },
+      store: Store.from({
+        ...store,
+        async setItem(key, value, options) {
+          if (key === `${name}:unanswered`) throw new Error('Quota exceeded')
+          await store.setItem(key, value, options)
+        },
+      }),
+    })
+    await tab.change({ signIn: true }).commit(
+      Session.from({
+        accessToken: 'access',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh',
+        user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+      }),
+    )
+
+    // The disconnection revoked only its own user's tokens, and its sign-out never read the sign-in.
+    await store.removeItem(name)
+    const other = create({
+      chainId: () => 42431,
+      enabled: true,
+      name,
+      signOut: () => Promise.resolve(),
+      store,
+    })
+    await other.signOut({ revoked: 'another' })
+    await expect.poll(() => tab.get()).toBeUndefined()
+    await tab.exclusive(() => Promise.resolve())
+    await tab.signOut().catch(() => undefined)
+
+    expect(sent).toMatchInlineSnapshot(`
+      [
+        "own refresh",
+        "pending refresh",
+      ]
+    `)
+  })
+
   test('recognizes only a later sign-in after a failed session handoff', async () => {
     const name = 'tempo-id:session'
     const backing = Store.memory()
