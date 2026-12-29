@@ -107,6 +107,7 @@ export type Headless = {
  */
 export async function json<value = unknown>(
   response: Response,
+  options: { tokenEndpoint?: boolean | undefined } = {},
 ): Promise<value> {
   // A request to the issuer sets `redirect: 'manual'`, so a redirect ends it here. React
   // Native's `fetch` ignores the option and follows the redirect, so this check never runs there.
@@ -143,7 +144,8 @@ export async function json<value = unknown>(
       return undefined
     }
   })()
-  if (!response.ok) throw error(body ?? {}, { status: response.status })
+  if (!response.ok)
+    throw error(body ?? {}, { ...options, status: response.status })
   if (body === undefined)
     throw new RequestError({
       code: 'server_error',
@@ -219,23 +221,36 @@ export type ErrorBody = {
  * Returns a {@link RequestError} for an OAuth error response, or a refusal without a body. A gateway
  * in front of Tempo ID can answer with an object in `error`, such as `{ code, message }`. That is no
  * OAuth error code, so the refusal has `server_error`, and its message names the status.
+ *
+ * Only a refusal of the token endpoint, also one that Tempo ID's page posts to the dialog, infers an
+ * organization refusal from the description. Passkey
+ * registration relies on the absence of a reason to keep a credential after an uncertain failure.
  */
-export function error(body: Partial<ErrorBody>, options: { status: number }) {
+export function error(
+  body: Partial<ErrorBody>,
+  options: { status: number; tokenEndpoint?: boolean | undefined },
+) {
   const code = typeof body.error === 'string' ? body.error : undefined
   const description =
     typeof body.error_description === 'string'
       ? body.error_description
+      : undefined
+  const refusal =
+    options.tokenEndpoint &&
+    code === 'invalid_grant' &&
+    body.reason === undefined
+      ? Callback.organizationRefusal(description)
       : undefined
 
   return new RequestError({
     // A malformed claim, such as one without an ID, is dropped, so no submission follows it.
     claim: Claim.fromResponse(body.claim),
     code: code ?? 'server_error',
-    field: body.field,
+    field: body.field ?? refusal?.field,
     message:
       description ?? code ?? `Request failed with status ${options.status}.`,
-    meta: body.meta,
-    reason: body.reason,
+    meta: body.meta ?? refusal?.meta,
+    reason: body.reason ?? refusal?.reason,
     signedIn: body.signed_in === true,
     status: options.status,
     uri: body.error_uri,
@@ -318,7 +333,6 @@ export function answered(
               status: response.status,
             })
           // The read used the body, so the caller's read fails at once.
-          if (!response.ok) throw new Error('The response body did not arrive.')
           return response
         }
         const reader = response.clone().body!.getReader()
@@ -339,9 +353,8 @@ export function answered(
           signal.removeEventListener('abort', cancel)
           reader.releaseLock()
         }
-        // On success, json reports the canceled body with status 0. The caller still needs the
-        // sign-in header to recognize a spent code. A refusal would keep its HTTP status instead.
-        if (signal.aborted && !response.ok) throw Signal.aborted(signal)
+        // The caller's read of a canceled body fails at once. json then reports a success with status 0
+        // and a refusal with its HTTP status, and the caller still reads the sign-in header.
         return response
       } catch (error) {
         throw new RequestError({
@@ -1548,6 +1561,7 @@ export async function token(
       // another origin.
       redirect: 'manual',
     }),
+    { tokenEndpoint: true },
   )
   // A success response that is no object holds no tokens. Its read would throw a `TypeError`, which
   // a caller reports as a fault before the request. The refusal quotes none of the response.
@@ -1663,6 +1677,7 @@ export async function refresh(
           status: 0,
         })
       }),
+      { tokenEndpoint: true },
     )
     return tokens(response, { sentAt: dispatchedAt })
   } finally {

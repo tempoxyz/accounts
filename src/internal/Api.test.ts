@@ -395,6 +395,72 @@ describe('answered', () => {
     }
   })
 
+  test('keeps the status and the headers of a refusal whose body does not arrive, for a web stream and a Node stream', async () => {
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      response.writeHead(429, { 'tempo-id-signed-in': 'true' })
+      response.write('{', () => {
+        if (request.url === '/drop') response.socket?.destroy()
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    // Returns the shape of a fetch on Node streams, whose body has no `getReader`.
+    const nodeFetch = async (input: string | URL | Request) => {
+      const response = await fetch(input)
+      return {
+        body: {},
+        headers: response.headers,
+        ok: response.ok,
+        status: response.status,
+        text: () => response.text(),
+        type: 'default',
+      } as unknown as Response
+    }
+    const read = async (fetch: typeof globalThis.fetch, path: string) => {
+      const auth = Accounts.from({ clientId: 'client_1', fetch, url })
+      const timed = Api.answered(auth, {
+        message: 'No response.',
+        timeout: 500,
+      })
+      const response = await Api.post(timed, path, { json: {} })
+      const error = await Api.json(response).catch((error: unknown) => error)
+      if (!(error instanceof Accounts.RequestError)) throw error
+      return [error.status, response.headers.get('Tempo-Id-Signed-In')]
+    }
+
+    try {
+      expect({
+        node: await read(nodeFetch, '/drop'),
+        nodeStalled: await read(nodeFetch, '/stall'),
+        web: await read(fetch, '/drop'),
+        webStalled: await read(fetch, '/stall'),
+      }).toMatchInlineSnapshot(`
+        {
+          "node": [
+            429,
+            "true",
+          ],
+          "nodeStalled": [
+            429,
+            "true",
+          ],
+          "web": [
+            429,
+            "true",
+          ],
+          "webStalled": [
+            429,
+            "true",
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
   test('ends the body of a response that arrives as the timeout aborts the request', async () => {
     let canceled = 0
     const auth = Accounts.from({
@@ -633,6 +699,79 @@ describe('json', () => {
       [
         true,
         false,
+      ]
+    `)
+  })
+
+  test("names the reason and the organization of the token endpoint's refusal for an organization, and keeps any other refusal as it is", async () => {
+    const organization = 'org_7Hq2LmN9pR4sT6vW8xY0zA1b'
+    const required = `SSO required: ${organization} requires sign-in through its SSO provider. Sign in through the organization SSO provider.`
+    const bodies = [
+      {
+        error: 'invalid_grant',
+        error_description: `Organization app access required: ${organization} holds no access to app_1. Ask a Tempo ID admin to grant the organization access.`,
+      },
+      { error: 'invalid_grant', error_description: required },
+      { error: 'invalid_grant', error_description: 'invalid refresh token' },
+      { error: 'invalid_grant' },
+      { error: 'invalid_request', error_description: required },
+      {
+        error: 'invalid_grant',
+        error_description: required,
+        reason: 'invalid_code',
+      },
+    ]
+
+    const errors = await Promise.all(
+      bodies.map((body) => {
+        const auth = Accounts.from({
+          clientId: 'client_1',
+          fetch: () => Promise.resolve(Response.json(body, { status: 400 })),
+        })
+        return Api.refresh(auth, { refreshToken: 'refresh-token' }).catch(
+          (error: unknown) => error,
+        ) as Promise<RequestError>
+      }),
+    )
+
+    expect(
+      errors.map((error) => [
+        error.reason,
+        error.field,
+        error.meta?.organization,
+      ]),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "organization_app_access_required",
+          "organization",
+          "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+        ],
+        [
+          "sso_required",
+          "organization",
+          "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+        ],
+        [
+          undefined,
+          undefined,
+          undefined,
+        ],
+        [
+          undefined,
+          undefined,
+          undefined,
+        ],
+        [
+          undefined,
+          undefined,
+          undefined,
+        ],
+        [
+          "invalid_code",
+          undefined,
+          undefined,
+        ],
       ]
     `)
   })
