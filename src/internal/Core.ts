@@ -11,8 +11,10 @@ import * as Actions from './Actions.js'
 import { RequestError, SupersededError } from '../Accounts.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
+import * as Login from './Login.js'
 import * as Permissions from '../Permissions.js'
 import type * as Plugin from '../Plugin.js'
+import * as Renewal from './Renewal.js'
 import * as Request from './Request.js'
 import * as Session from '../Session.js'
 import * as InternalSession from './Session.js'
@@ -229,11 +231,31 @@ export async function runAuthorize(
         })
       : undefined
 
+  // With `skip`, the call runs no passkey prompt, so Tempo ID always refuses the renewal of an access
+  // key for an account that only passkeys own. The call refuses it before any request, so a restore
+  // shows the page's sign-in at once. A page that returns from Tempo ID's sign-in still sends the
+  // state of its handoff.
+  const prompted =
+    derived &&
+    parameters.passkey === 'skip' &&
+    Object.keys(Login.header(config.url)).length === 0 &&
+    !Renewal.headless({ accessKey: renewing!, session: renewed! })
+      ? new RequestError({
+          code: 'interaction_required',
+          field: 'accessKey',
+          message:
+            "Renewal refused: only the account's passkey signs the access key, and `passkey: 'skip'` runs no prompt. Sign in again.",
+          reason: 'webauthn_required',
+          status: 0,
+        })
+      : undefined
+  const refused = foreign ?? prompted
+
   // The access key may be absent, so the result may hold an access key or not.
   const result: Actions.authorize.ReturnType<number, boolean> | RequestError =
     await (
-      foreign
-        ? Promise.reject(foreign)
+      refused
+        ? Promise.reject(refused)
         : Actions.authorize(config, {
             accessKey:
               derived ??
