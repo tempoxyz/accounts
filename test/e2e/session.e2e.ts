@@ -173,6 +173,48 @@ test.describe('session', () => {
     })
   })
 
+  test('reports to the error boundary a module of the saved account that does not load, and restores the session at the next page load', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    const before = await enter(page, { code, email })
+    // Only a saved session that holds an account loads the module at a restore.
+    expect(before.account).toMatch(/^0x[0-9a-fA-F]{40}$/)
+    // The app imports a part of the module statically, whose file the page preloads. The build gives
+    // the import on demand a file of its own.
+    const html = await (await page.request.get(url)).text()
+    const files = (file: URL) =>
+      file.pathname.startsWith('/assets/TempoAccount-') &&
+      !html.includes(file.pathname)
+
+    await test.step('shows the failed import, not the sign-in, while the file does not load', async () => {
+      const aborted: string[] = []
+      await page.route(files, (route) => {
+        aborted.push(new URL(route.request().url()).pathname)
+        return route.abort()
+      })
+      await page.reload()
+
+      await expect.poll(() => aborted.length).toBeGreaterThan(0)
+      await expect(page.locator('#failure')).toContainText('TypeError')
+      await capture('import failed')
+    })
+
+    await test.step('shows the saved session after a reload once the file loads', async () => {
+      await page.unroute(files)
+      await page.reload()
+
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
+      expect((await Playwright.run(page, { name: 'Session' })).value).toEqual(
+        before,
+      )
+      await capture('restored')
+    })
+  })
+
   test('sets the session hint at a sign-in and a restore, and expires it at a sign-out and at a load without a session', async ({
     capture,
     code,
