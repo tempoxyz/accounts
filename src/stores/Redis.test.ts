@@ -892,6 +892,66 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: an abort during the pause leaves no timer that keeps the process alive, and a waiter whose signal another listener silenced sends no further attempt', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    await client.set('key:lock', 'other', 'PX', 60_000)
+    const timers = () =>
+      process.getActiveResourcesInfo().filter((type) => type === 'Timeout')
+        .length
+    const wait = async (options: { silenced: boolean }) => {
+      const controller = new AbortController()
+      // An earlier listener of the app can stop the event before the listener of the store.
+      if (options.silenced)
+        controller.signal.addEventListener('abort', (event) =>
+          event.stopImmediatePropagation(),
+        )
+      let attempts = 0
+      const store = Redis.create({
+        async sendCommand(args) {
+          const reply = await client.call(...(args as [string, ...string[]]))
+          // Abort on the next turn, after the refused attempt starts the pause.
+          if (args[0] === 'SET') {
+            attempts += 1
+            setImmediate(() => controller.abort(new Error('gave up')))
+          }
+          return reply
+        },
+      })
+      const before = timers()
+      const error = await store.lock!('key', () => Promise.resolve(), {
+        signal: controller.signal,
+      }).catch((error: Error) => error.message)
+      return { attempts, error, timers: timers() - before }
+    }
+
+    const aborted = await wait({ silenced: false })
+    const silenced = await wait({ silenced: true })
+    client.disconnect()
+    await container.stop()
+
+    expect({ aborted, silenced }).toMatchInlineSnapshot(`
+      {
+        "aborted": {
+          "attempts": 1,
+          "error": "gave up",
+          "timers": 0,
+        },
+        "silenced": {
+          "attempts": 1,
+          "error": "gave up",
+          "timers": 0,
+        },
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a lock that an attempt in flight takes after the abort goes back, and runs no fn', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)

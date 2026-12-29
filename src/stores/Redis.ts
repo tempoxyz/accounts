@@ -136,8 +136,6 @@ export function create(client: create.Client): Store.Store {
     // Each hold sets a token of its own, so a holder whose lease expired deletes no lock that
     // another replica took since.
     const token = crypto.randomUUID()
-    // A waiter that gave up takes no lock, and sends no further attempt.
-    options.signal?.throwIfAborted()
     // A failed attempt can still have taken the lock, such as one whose reply the connection lost,
     // so it gives the lock back before it rejects, and no later hold waits on its lease.
     const attempt = () =>
@@ -152,17 +150,26 @@ export function create(client: create.Client): Store.Store {
     const taken = await (async () => {
       const waiting = performance.now()
       while (true) {
+        // A waiter that gave up during the pause sends no further attempt.
+        options.signal?.throwIfAborted()
         const at = performance.now()
         if ((await attempt()) === 'OK') return at
         // The next attempt needs its full lease after the pause. Otherwise a slow reply lets a
         // second caller start a poll for the same lock.
         const delay = pause(performance.now() - waiting)
         options.renew(delay + attemptLease)
-        // An abort ends the pause at once, so a waiter that gave up sends no further attempt.
-        await Signal.abortable(
-          new Promise((resolve) => setTimeout(resolve, delay)),
-          { signal: options.signal },
-        )
+        // An abort ends the pause at once, and its timer, which would keep the process alive.
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          await Signal.abortable(
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, delay)
+            }),
+            { signal: options.signal },
+          )
+        } finally {
+          clearTimeout(timer)
+        }
       }
     })()
     // An attempt in flight at the abort can still take the lock, which then goes back at once, so a
