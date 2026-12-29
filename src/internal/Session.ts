@@ -18,7 +18,9 @@ import * as Session from '../Session.js'
 import type { Store } from '../Store.js'
 import * as AccessKeyMeta from './AccessKeyMeta.js'
 import * as Api from './Api.js'
+import * as Clock from './Clock.js'
 import * as Lock from './Lock.js'
+import * as SiteStorage from './SiteStorage.js'
 import * as StoreValue from './StoreValue.js'
 import type * as TempoAccount from './TempoAccount.js'
 
@@ -190,6 +192,8 @@ type Message = {
    * after it in another tab follows the sign-out. Absent from a message that states no time.
    */
   at?: number | undefined
+  /** Whether an ordinary sign-out can leave another tab's grant live. */
+  cleanup?: boolean | undefined
   /**
    * Whether the sign-out ends the Tempo ID session, whose logout revokes every tab's restore. The
    * logout starts after the message, and Tempo ID can refuse it, so the message ends no session that
@@ -393,7 +397,9 @@ export function create(options: create.Options): create.ReturnType {
   const localAccounts = new WeakSet<object>()
   const writes = store
     ? queue(store, {
-        getFn: options.getFn,
+        get getFn() {
+          return options.getFn
+        },
         guest: options.guest === true,
         local: localAccounts,
       })
@@ -417,12 +423,33 @@ export function create(options: create.Options): create.ReturnType {
     typeof BroadcastChannel !== 'undefined'
       ? new BroadcastChannel(`${name}:session`)
       : undefined
-  // The other tabs' logouts that counted, by ID: whether their refusal counted, and the count of
-  // other tabs' logouts once each started.
-  const remotes = new Map<string, { refused: boolean; remote: number }>()
+  // The other tabs' logouts that counted, by ID: whether their end arrived, whether their refusal
+  // counted, and the count of other tabs' logouts once each started.
+  const remotes = new Map<
+    string,
+    { ended: boolean; refused: boolean; remote: number }
+  >()
   // The IDs of the messages that the store's `connect` delivered on a page, whose copies the page's
   // channel delivers in a later task. Each copy drops its ID.
   const heard = new Set<string>()
+  /**
+   * Adopts the session of the sign-in that a sign-out here deferred, once that sign-out ended and
+   * the outcome of each logout since allows it.
+   */
+  function adoptDeferred() {
+    if (!actor) return
+    const deferred = machines.deferredSignIn(actor.getSnapshot(), {
+      starts: [...remotes.values()],
+    })
+    if (!deferred) return
+    if (deferred.settled) actor.send({ type: 'signIn.settle' })
+    // As for an immediate adoption, a store failure leaves the session unchanged.
+    void exclusive(() => adopt({ revoked: deferred.revoked, signOut: false }), {
+      local: true,
+    })
+      .then((hooks) => hooks?.())
+      .catch(() => undefined)
+  }
   // A sign-out applies at once, since the tab that signs out holds the lock through its logout
   // request, unless this instance runs a refresh. The refresh then reads the sign-out from the
   // store, and revokes its new tokens. Any other change waits for the lock. It then follows a
@@ -433,6 +460,9 @@ export function create(options: create.Options): create.ReturnType {
     const nonce = message?.nonce
     if (connected && nonce !== undefined) heard.add(nonce)
     else if (nonce !== undefined && heard.delete(nonce)) return
+    // An end whose start never arrived, such as before this instance existed, ends no other logout.
+    const ending = message?.logout ? remotes.get(message.id ?? '') : undefined
+    if (ending) ending.ended = true
     /** Returns whether the start or the refusal of the message's logout counts, and records it. */
     const tally = (refused: boolean) => {
       const id = message?.id
@@ -441,41 +471,61 @@ export function create(options: create.Options): create.ReturnType {
       // A start counts as the next logout of other tabs, which the event after the call counts.
       const remote = (actor?.getSnapshot().context.logouts.remote ?? 0) + 1
       if (counts && id !== undefined)
-        remotes.set(id, { refused, remote: entry?.remote ?? remote })
+        remotes.set(id, {
+          ended: entry?.ended ?? false,
+          refused,
+          remote: entry?.remote ?? remote,
+        })
       return counts
     }
     // A refusal changes no session, so it needs no read of the store.
     if (message?.refused) {
       if (tally(true)) actor?.send({ type: 'logout.remote_refuse' })
+      adoptDeferred()
       return
     }
     const options = {
       answered: message?.answered === true,
       at: message?.at,
+      cleanup: message?.cleanup === true,
       connected,
       everywhere: message?.everywhere === true,
       logout: message?.logout === true,
       signOut: message?.signOut === true,
     }
+    const update = message?.update === true && !options.signOut
+    const signIn = !options.signOut && !options.logout && !update
     // A sign-out here skips the adoption of the message, and reads the store again itself. The
     // message still ends the follow of the sign-ins that started during that sign-out.
+    const signingOut = actor?.getSnapshot().context.signingOut !== undefined
     if (
-      actor?.getSnapshot().context.signingOut &&
+      signingOut &&
       machines.interrupts({
         connected,
         connects: post !== undefined,
         everywhere: options.everywhere,
         local: store?.local,
         logout: options.logout,
-        update: message?.update === true && !options.signOut,
+        update,
       })
-    )
-      actor.send({ type: 'signOut.interrupt' })
+    ) {
+      actor?.send({ type: 'signOut.interrupt' })
+      // Another context can save its sign-in after the sign-out here read the store, so the adoption
+      // of that sign-in waits for the end of the sign-out.
+      if (signIn) actor?.send({ type: 'signIn.defer' })
+    }
     // Another tab's logout revokes the tokens of this tab's restore, as this tab's own does. Its end
     // or its refusal follows in a later message.
-    if (options.logout) actor?.send({ type: 'logout.remote_end' })
-    else if (options.everywhere && tally(false))
+    if (options.logout) {
+      actor?.send({ type: 'logout.remote_end' })
+      adoptDeferred()
+    } else if (options.everywhere && tally(false))
       actor?.send({ type: 'logout.remote' })
+    if (signIn) {
+      if (signingOut) return
+      // The adoption below reads the store's latest session, so it serves a deferred one too.
+      actor?.send({ type: 'signIn.settle' })
+    }
     // The plugins' hooks run after the lock releases, since a hook that takes the lock, such as
     // through `exclusive`, would otherwise wait for itself.
     void (async () => {
@@ -549,7 +599,18 @@ export function create(options: create.Options): create.ReturnType {
               writes
                 ?.save(name, args.context.session, args.context.grant.id)
                 .then(() => {
-                  broadcast({ at: Date.now(), everywhere, id, signOut, update })
+                  const cleanup =
+                    (args.event.type === 'signOut' ||
+                      args.event.type === 'signOut.empty') &&
+                    args.event.cleanup
+                  broadcast({
+                    at: Date.now(),
+                    cleanup,
+                    everywhere,
+                    id,
+                    signOut,
+                    update,
+                  })
                 })
                 .catch(() => undefined)
             },
@@ -628,11 +689,17 @@ export function create(options: create.Options): create.ReturnType {
   // The read of `replaceLapsed` in progress, and the version it started at, which a load at the same
   // version shares.
   let lapsed: { run: Promise<void>; version: number } | undefined
+  // When the latest read of the store that the instance took in started, by `performance.now()`, so a
+  // `reload` after a read of the same call reads nothing more. Other reads, such as a revocation's,
+  // only compare the stored session, so they leave it.
+  let reconciled = Number.NEGATIVE_INFINITY
   // The run of `load` in progress that empties an expired session under the lock, and that session,
   // which an overlapping load of the same session shares.
   let emptying: { run: Promise<unknown>; session: Session.Any } | undefined
   // Deferred `onSignIn` hooks collected per active `exclusive` hold, run once the lock releases.
   const deferred = new WeakMap<Hold, Array<() => Promise<void>>>()
+  // The write of the signed-out mark in progress, which the next one waits for.
+  let markWrite: Promise<void> | undefined
   // The read of `signedOut` in progress for a marked instance, which overlapping calls share.
   let marking: Promise<void> | undefined
   // The last mark of a run without the store's lock that a hold read, and when this instance first
@@ -660,12 +727,19 @@ export function create(options: create.Options): create.ReturnType {
 
   /** Runs the read of {`link replaceLapsed} that started at version `started`. */
   async function replace(started: number) {
-    const record = await readRecord()
+    const at = Clock.now()
+    let read: 'failed' | 'succeeded' = 'succeeded'
+    const record = await readRecord({
+      onError() {
+        read = 'failed'
+      },
+    })
     const stored = record?.session
     // Another user's session, or the same user's for another Tempo Account, valid or expired, is a
     // sign-in, which overtakes a restore that started before it, as in another tab's message.
     const signIn = machines.switches({ current: context().renewing, stored })
     if (context().version !== started) return
+    if (read === 'succeeded') reconciled = Math.max(reconciled, at)
     // The authorizations in progress read the store, so their later loads read it no more.
     actor!.send({ type: 'lapsed.checked' })
     if (!writes || !stored) return
@@ -800,6 +874,7 @@ export function create(options: create.Options): create.ReturnType {
       return Promise.resolve(undefined)
     }
     hydrating = (async () => {
+      const at = Clock.now()
       // The stored chain selection loads beside the session, so the session selects the access
       // key of the instance's chain. After a failed read of the selection, the chain can still
       // change, so the session stays as the store holds it.
@@ -815,12 +890,14 @@ export function create(options: create.Options): create.ReturnType {
         ),
         chainLoaded(),
       ])
-      // Only a failed read of the store rejects. A record that the library cannot decode holds no
-      // session, as before any save, and the next read tries again.
-      const stored = await (async () => {
+      // A failed load of the account's module says nothing about the record, so it rejects as a
+      // failed read of the store does. A record that the library cannot decode holds no session, as
+      // before any save, and the next read tries again.
+      const module = await writes.storage.load(read?.value)
+      const stored = (() => {
         if (!read) return 'undecodable' as const
         try {
-          return await writes.storage.decode(read.value)
+          return writes.storage.decode(read.value, module)
         } catch {
           return 'undecodable' as const
         }
@@ -839,6 +916,8 @@ export function create(options: create.Options): create.ReturnType {
         session,
         type: 'hydrate',
       })
+      // A change since the start, such as a sign-in, kept the read out.
+      if (context().version === 0) reconciled = Math.max(reconciled, at)
       hydrating = 'read'
       return stored
     })()
@@ -891,8 +970,7 @@ export function create(options: create.Options): create.ReturnType {
       local?: boolean | undefined
     } = {},
   ): Promise<value> {
-    const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
-      ?.locks
+    const locks = SiteStorage.locks()
     const counts = options.counted !== false
     let hooks: Array<() => Promise<void>> | undefined
     let entered = false
@@ -1017,7 +1095,8 @@ export function create(options: create.Options): create.ReturnType {
       )
     // Without a `lock` of the store's own, the lock in memory orders only this process's runs.
     if (!locks) return finish(lock(key, unheld))
-    if (!store?.lock || store.local || options.local)
+    // A local store's lock orders callers across a change in the page's access to Web Locks.
+    if (!store?.lock || (options.local && !store.local))
       return finish(locks.request(`${name}:exclusive`, unheld))
     // Web Locks span one browser or one Node process only, so a shared store's own lock, such as
     // `Store.redis`'s, also serializes the runs of other processes, which then rotate its refresh
@@ -1044,15 +1123,19 @@ export function create(options: create.Options): create.ReturnType {
    * sign-out, another user's sign-in, or the same user's later tokens. An earlier copy, such as one
    * that a failed save left behind, never replaces the session. It writes nothing to the store.
    * With `options.hooks`, an adoption that `machines.signsIn` counts runs the plugins' hooks. An
-   * adoption revokes the refresh token that it drops, as {@link revokeDropped} describes.
+   * adoption revokes the refresh token that it drops, as {@link revokeDropped} describes. A read
+   * that the instance took in, and that started since `options.since`, covers the reload.
    */
   async function reload(
     options: {
       hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
+      since?: number | undefined
     } = {},
   ) {
     if (!actor) return undefined
+    if (options.since !== undefined && reconciled > options.since)
+      return context().session
     // The first read of the store, such as a page's preload beside its restore, holds the store's
     // latest copy, so the reload reads nothing more. A change before it keeps the second read.
     if ((await hydrate().catch(() => undefined)) && context().version === 0)
@@ -1063,6 +1146,7 @@ export function create(options: create.Options): create.ReturnType {
     // A sign-out here during the wait empties the session before its empty write reaches the store,
     // so the reload waits for that write too. The read then never returns the ended session.
     const started = await flushed()
+    const at = Clock.now()
     const [read, loaded] = await Promise.all([
       writes.storage.getItem(name),
       chainLoaded(),
@@ -1074,6 +1158,7 @@ export function create(options: create.Options): create.ReturnType {
     // another context saved after it, such as another tab's refresh of the session that ends.
     if (!machines.reloadable({ current: context(), version: started }))
       return current
+    reconciled = Math.max(reconciled, at)
     const adopt = (() => {
       // The store keeps a session that a refusal ended until the end takes the lock, so a reload
       // before it never sets the session again.
@@ -1099,6 +1184,7 @@ export function create(options: create.Options): create.ReturnType {
     // would overwrite a later refresh in another tab with its rotated token.
     if (!adopt) return current
     const since = obtained
+    const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
     const hidden = machines.lapsed(actor.getSnapshot())
     const session_ = machines.arranged({
@@ -1117,7 +1203,11 @@ export function create(options: create.Options): create.ReturnType {
       signIn: machines.switches({ current, stored: session_ }),
       type: 'adopt',
     })
-    revokeDropped(current, { read: options.rotations, since })
+    revokeDropped(current, {
+      obtained: logouts,
+      read: options.rotations,
+      since,
+    })
     // The plugins' hooks run as for another tab's message, only for a caller that commits no session
     // after the reload, since a commit runs them too. They run beside the reload, since a caller of
     // the reload can hold the lock that a hook takes.
@@ -1165,6 +1255,8 @@ export function create(options: create.Options): create.ReturnType {
     answered?: boolean | undefined
     /** When the other tab posted its message, in milliseconds since the epoch. */
     at?: number | undefined
+    /** Whether the sender requests cleanup of a grant that its sign-out missed. */
+    cleanup?: boolean | undefined
     /**
      * Whether the message came through the store's `connect`, from an instance on the same store. The
      * store then holds that instance's values too, so it counts as shared, not local.
@@ -1186,9 +1278,15 @@ export function create(options: create.Options): create.ReturnType {
      * empties the session.
      */
     marked?: boolean | undefined
+    /**
+     * Whether a logout can have revoked the tokens of the stored session, so only a session without
+     * tokens, such as the `local` plugin's, replaces the instance's.
+     */
+    revoked?: boolean | undefined
     signOut: boolean
   }): Promise<(() => Promise<void>) | undefined> {
-    // A sign-out in progress here reads the store again under the lock, and handles later saves.
+    // A sign-out in progress here reads the store again under the lock. The message of a sign-in,
+    // which can save after that read, waits for the end of the sign-out before it reaches here.
     if (!actor || !writes || context().signingOut) return undefined
     // The first read of the store that the message starts follows the save that the message
     // reports, so it holds the store's latest copy, and the adoption reads nothing more. A read that
@@ -1254,6 +1352,9 @@ export function create(options: create.Options): create.ReturnType {
       for (const overtaken of signIns)
         if (overtaken()) signIns.delete(overtaken)
         else signingIn = true
+      const since = obtained
+      const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
+      const local = machines.localGrant(actor.getSnapshot())
       // A logout that ended the Tempo ID session leaves no mark, as a sign-out with `everywhere` does.
       // One without an answer can leave the Tempo ID session, so it marks the instance as a sign-out
       // without `everywhere` does.
@@ -1261,6 +1362,9 @@ export function create(options: create.Options): create.ReturnType {
         marked: !options.everywhere && !(options.logout && options.answered),
         type: 'signOut.remote',
       })
+      // An empty read alone cannot distinguish a sign-out from a stale replica.
+      if (local && options.cleanup)
+        revokeErased(current, { obtained: logouts, since })
       if (options.logout && options.at !== undefined)
         remoteEnds.push({ at: options.at, signOuts: context().signOuts })
       // A local store still holds the session that the logout revoked, so the write empties it, and
@@ -1276,6 +1380,7 @@ export function create(options: create.Options): create.ReturnType {
     }
     if (options.logout || !read) return undefined
     const { stored } = read
+    if (options.revoked && stored && Session.tempoId(stored)) return undefined
     // A message that waited for the lock before a refusal reads the session that the refusal ended,
     // which the store keeps until the end of the refusal takes the lock after it.
     if (machines.refusing({ context: context(), stored })) return undefined
@@ -1302,6 +1407,7 @@ export function create(options: create.Options): create.ReturnType {
       stored,
     })
     const since = obtained
+    const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
     const hidden = machines.lapsed(actor.getSnapshot())
     actor.send({
@@ -1316,7 +1422,7 @@ export function create(options: create.Options): create.ReturnType {
       type: 'adopt',
     })
     // A session that the first read set came from the store too, so its drop revokes it as before.
-    revokeDropped(current, { read: listed, since })
+    revokeDropped(current, { obtained: logouts, read: listed, since })
     return machines.signsIn({ current: hidden ? undefined : held, session })
       ? () => runSignIn(session!)
       : undefined
@@ -1325,9 +1431,11 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * The refresh tokens of sign-outs whose revocation received no answer, such as on a device that was
    * offline. The sign-out empties the saved session, so only this entry holds them until the next
-   * sign-out revokes them. Reads and writes run under the lock. A read returns `undefined` when it
-   * fails, so the sign-out never replaces an entry that it could not read. A failed write keeps
-   * nothing, so the instance retains the tokens that no store holds then.
+   * sign-out revokes them. Outside a page, the entry also holds the token of a revocation in
+   * progress, since the process can end before the answer. Reads and writes run under the lock. A
+   * read returns `undefined` when it fails, so the sign-out never replaces an entry that it could
+   * not read. A failed write keeps nothing, so the instance retains the tokens that no store holds
+   * then.
    */
   const unanswered = {
     async read(options?: {
@@ -1354,7 +1462,7 @@ export function create(options: create.Options): create.ReturnType {
       tokens: readonly string[],
     ): Promise<readonly string[] | undefined> {
       const key = `${name}:unanswered`
-      const held = tokens.slice(-16)
+      const held = tokens.slice(-unansweredLimit)
       return (async () => {
         await (held.length === 0
           ? store?.removeItem(key)
@@ -1366,9 +1474,10 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * The refresh tokens that a context revoked, such as another tab, as SHA-256 digests. A second
-   * revocation counts as a reuse, which revokes the app's tokens on the user's other devices. Reads
-   * and writes run under the lock, so a run of the lock reads the digests once, and writes them once.
-   * A failed read returns none. A failed write marks nothing.
+   * revocation of a rotated token counts as a reuse, which can revoke the app's tokens on the user's
+   * other devices. One of a token that no refresh rotated ends nothing more. Reads and writes run
+   * under the lock, so a run of the lock reads the digests once, and writes them once. A failed read
+   * returns none. A failed write marks nothing.
    */
   const revoked = {
     /** Returns whether `digests` hold the refresh token of `session`. */
@@ -1381,8 +1490,11 @@ export function create(options: create.Options): create.ReturnType {
     },
     /** Reads the digests, or none when the read fails. */
     async read(): Promise<readonly string[]> {
-      const value = await (async () =>
-        store?.getItem(`${name}:revoked`))().catch(() => undefined)
+      return revoked.checked().catch(() => [])
+    },
+    /** Rejects on a failed read so another tab never repeats an unknown revocation. */
+    async checked(): Promise<readonly string[]> {
+      const value = await store?.getItem(`${name}:revoked`)
       return Array.isArray(value) ? value : []
     },
     // ponytail: the 32 latest digests, enough for a sign-out's own token, the 16 pending tokens of
@@ -1451,6 +1563,20 @@ export function create(options: create.Options): create.ReturnType {
         if (!entry) break
         token = entry.to
         if (token === undefined) break
+      }
+      return token
+    },
+    /**
+     * Returns the last refresh token that `entries` record for the lineage of `refreshToken`, also
+     * when its own rotation is pending or ended, or `refreshToken` itself without a completed one.
+     */
+    last(entries: readonly Rotation[], refreshToken: string) {
+      let token = refreshToken
+      for (const _ of entries) {
+        const from = digest(token)
+        const next = entries.find((entry) => entry.from === from)?.to
+        if (next === undefined) break
+        token = next
       }
       return token
     },
@@ -1646,11 +1772,13 @@ export function create(options: create.Options): create.ReturnType {
    * in the background. Two contexts that sign in at once can each save before the other's read, so
    * the later save overwrites a session that no sign-in revokes, and no store holds it. The
    * revocation skips a token that another context rotated into the stored session, or still keeps.
-   * An adopted sign-out drops no token: that sign-out revoked the stored tokens under the lock.
+   * It ignores an adopted sign-out, whose missed token {@link revokeErased} ends.
    */
   function revokeDropped(
     current: Session.Any | undefined,
     options: {
+      /** The counts of other tabs' logouts when the instance obtained `current`. */
+      obtained: machines.covered.Options['obtained']
       /**
        * The rotations that the caller read beside the store, such as a refresh that waited for
        * another context's refresh. Absent, the revocation reads them under the lock.
@@ -1660,7 +1788,7 @@ export function create(options: create.Options): create.ReturnType {
       since: number
     },
   ) {
-    const { read, since } = options
+    const { obtained, read, since } = options
     const refreshToken = current?.refreshToken
     if (!refreshToken) return
     // Without a stored session, `machines.adopts` keeps every token, so the revocation would only
@@ -1668,10 +1796,12 @@ export function create(options: create.Options): create.ReturnType {
     const session = context().session
     if (!session) return
     if (refreshToken === session.refreshToken) return
+    // A sign-out after the adoption can empty the store before the revocation reads it.
+    const commit = { context: context(), obtained, replacement: undefined }
     // A pending rotation names no successor, which matches a session without a refresh token, and its
     // refresh can withdraw it unsent. So a drop for such a session reads the rotations under the lock.
     if (!read || !session.refreshToken)
-      return void revokeReplaced(current, { since })
+      return void revokeReplaced(current, { commit, since })
     // Another context rotated the dropped token into the adopted session, so `revokeReplaced`
     // revokes nothing. The instance holds that session now, and a later drop of it revokes it.
     // A failed read reads them under the lock.
@@ -1682,8 +1812,36 @@ export function create(options: create.Options): create.ReturnType {
         rotations.successor(entries, refreshToken) === session.refreshToken
       )
         return
-      await revokeReplaced(current, { since })
+      await revokeReplaced(current, { commit, since })
     })()
+  }
+
+  /**
+   * Revokes the refresh token of `current`, a session that a sign-in here saved and another
+   * context's sign-out emptied, in the background, unless that sign-out ended it. A sign-out reads
+   * the store, then empties it without the lock, so it can erase a session that it never read. The
+   * check waits for the lock, which that sign-out holds while it revokes its own token.
+   */
+  function revokeErased(
+    current: Session.Any | undefined,
+    options: {
+      /** The counts of other tabs' logouts when the instance obtained `current`. */
+      obtained: machines.covered.Options['obtained']
+      /** When the instance obtained `current`, in milliseconds since the epoch. */
+      since: number
+    },
+  ) {
+    const { obtained, since } = options
+    if (!current?.refreshToken) return
+    void revokeReplaced(current, {
+      commit: {
+        context: context(),
+        erased: true,
+        obtained,
+        replacement: undefined,
+      },
+      since,
+    })
   }
 
   /**
@@ -1713,10 +1871,12 @@ export function create(options: create.Options): create.ReturnType {
     const { refreshToken } = session
     if (!refreshToken) return
     await exclusive(
-      async () => {
+      async (hold) => {
         if (rotated.has(refreshToken)) return
+        // Only a shared lock orders the digest read after the other tab's revocation.
+        if (commit?.erased && !hold.store && !SiteStorage.locks()) return
         const [digests, entries, record, earlier] = await Promise.all([
-          revoked.read(),
+          commit?.erased ? revoked.checked() : revoked.read(),
           rotations.read(),
           // A failed read resolves with undefined, unlike a read of an empty store.
           (async () => ({
@@ -1736,6 +1896,8 @@ export function create(options: create.Options): create.ReturnType {
         if (live === refreshToken && machines.lacks({ entries, since })) return
         if (live === stored?.refreshToken) return
         if (revoked.has(digests, { refreshToken: live })) return
+        // The sign-out that emptied the session received no answer, so the next one sends the token.
+        if (commit?.erased && earlier?.includes(live)) return
         // Another context can still hold the token, or the successor that it rotated the token to. It
         // adopts the stored session only as `newer` decides. Otherwise it keeps the token, and a
         // revocation of it counts as a reuse at its next refresh. After a sign-out, the store holds no
@@ -1785,6 +1947,10 @@ export function create(options: create.Options): create.ReturnType {
           await revoked.write(digests, [live])
           return
         }
+        // The sign-out that erased the session holds no copy of the token, so a store that refuses the
+        // entry leaves it in this instance.
+        if (failed && commit?.erased)
+          return await retain(live, { logouts: commit.obtained.remote })
         if (failed && earlier)
           await unanswered.write([
             ...earlier.filter((token) => token !== live),
@@ -2057,8 +2223,7 @@ export function create(options: create.Options): create.ReturnType {
             options.queued ? unanswered.read({ onError }) : undefined,
           ])
           const spansContexts =
-            typeof indexedDB !== 'undefined' &&
-            !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+            typeof indexedDB !== 'undefined' && !!SiteStorage.locks()
           const decision = machines.revokesExpired({
             digest: digest(refreshToken),
             digests,
@@ -2196,17 +2361,22 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Writes the signed-out mark to the store, or deletes it with the mark of any logout in progress,
    * such as at a sign-in. The caller sets the instance's own copy at once, before the write. A
-   * failed write fails nothing.
+   * failed write fails nothing. A store can apply two pending writes in either order, so each write
+   * waits for the one before it.
    */
   async function mark(value: boolean) {
     const key = `${name}:signed-out`
-    await Promise.all([
-      (async () =>
-        value ? store?.setItem(key, true) : store?.removeItem(key))().catch(
-        () => undefined,
-      ),
-      value ? undefined : unmark(),
-    ])
+    const previous = markWrite
+    const write = (async () => {
+      if (previous) await previous
+      await (value ? store?.setItem(key, true) : store?.removeItem(key))
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        if (markWrite === write) markWrite = undefined
+      })
+    markWrite = write
+    await Promise.all([write, value ? undefined : unmark()])
   }
 
   /**
@@ -2382,8 +2552,7 @@ export function create(options: create.Options): create.ReturnType {
    * authorization, through its Web Lock, such as another tab's restore. It reads no store.
    */
   async function contended() {
-    const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
-      ?.locks
+    const locks = SiteStorage.locks()
     if (!locks || !writes) return false
     const { held = [], pending = [] } = await locks.query()
     return [...held, ...pending].some(
@@ -2403,8 +2572,7 @@ export function create(options: create.Options): create.ReturnType {
     fn: () => Promise<value>,
     options: { contended?: boolean | undefined } = {},
   ): Promise<value> {
-    const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
-      ?.locks
+    const locks = SiteStorage.locks()
     if (!locks || !writes) return fn()
     const key = `${name}:authorize`
     return locks.request(key, { ifAvailable: true }, async (held) => {
@@ -2481,6 +2649,9 @@ export function create(options: create.Options): create.ReturnType {
       }
       // The next authorization renews the expired session, and the status shows it while one runs.
       set(undefined, { renewing: latest })
+      // Another context can sign in right after the empty write, so the read before it covers no
+      // later reload.
+      reconciled = Number.NEGATIVE_INFINITY
       // The read covers the authorizations in progress, so their later loads read the store no more.
       actor.send({ type: 'lapsed.checked' })
       await writes?.flush()
@@ -2496,6 +2667,43 @@ export function create(options: create.Options): create.ReturnType {
     // beside a renewal, so the renewal waits for no round trip, and it rejects nothing.
     void revokeExpired(result.expired)
     return undefined
+  }
+
+  /** Resolves whether the instance or its store holds a signed-out mark. Never rejects. */
+  async function signedOut() {
+    if (!actor && markedLocal) return true
+    // Another context on the store can sign in after the sign-out here, and its message can come
+    // late, or never outside a page. An adopted session clears the instance's copy of the mark.
+    if (actor && context().marked) {
+      // A sign-out here ends the stored session, and its end can need the lock that the caller
+      // holds, so the call waits for no sign-out.
+      if (context().signingOut) return true
+      // Overlapping calls share one read, so the hooks run once for the session that it adopts.
+      marking ??= (async () => {
+        // The read adopts the stored session as another tab's message does. A sign-out that starts
+        // during the read overtakes it, and a failed read keeps the mark, so the call never rejects.
+        const hooks = await adopt({ marked: true, signOut: false }).catch(
+          () => undefined,
+        )
+        // The plugins' hooks run beside the call, since a caller can hold the lock that a hook takes.
+        void (async () => hooks?.())().catch(() => undefined)
+      })().finally(() => {
+        marking = undefined
+      })
+      await marking
+      return context().marked
+    }
+    const marks = await Promise.all(
+      [`${name}:signed-out`, `${name}:signed-out:logout`].map((key) =>
+        (async () => store?.getItem(key))().then(
+          (value) => value === true || typeof value === 'string',
+          () => false,
+        ),
+      ),
+    )
+    // A logout in progress marks the store with its ID, as does a logout outside a browser after
+    // its end.
+    return marks.includes(true)
   }
 
   return {
@@ -2731,8 +2939,7 @@ export function create(options: create.Options): create.ReturnType {
           // A browser's Web Locks span every context on the store, and the refresh holds them, so
           // no other context received the new token, also after a failed read of the rotations.
           const spansContexts =
-            typeof indexedDB !== 'undefined' &&
-            !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+            typeof indexedDB !== 'undefined' && !!SiteStorage.locks()
           const shared = machines.shares({
             digest: digest(received),
             digests,
@@ -2913,11 +3120,7 @@ export function create(options: create.Options): create.ReturnType {
                           : undefined
                         const spansContexts =
                           typeof indexedDB !== 'undefined' &&
-                          !!(
-                            globalThis.navigator as
-                              | { locks?: unknown }
-                              | undefined
-                          )?.locks
+                          !!SiteStorage.locks()
                         const decision =
                           kept.refreshToken &&
                           machines.restored({
@@ -3317,8 +3520,7 @@ export function create(options: create.Options): create.ReturnType {
             // Without that serialization or a conditional write, another context's record can be
             // lost, so the record is contested.
             const spansContexts =
-              typeof indexedDB !== 'undefined' &&
-              !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+              typeof indexedDB !== 'undefined' && !!SiteStorage.locks()
             const contested =
               atomic && !store.update && (store.local === true || spansContexts)
                 ? known === undefined ||
@@ -3385,9 +3587,7 @@ export function create(options: create.Options): create.ReturnType {
           }
           // Without a conditional write, clear only where the lock spans every context on the store.
           // Elsewhere another process can save a completed rotation between the read and the write.
-          const locks = !!(
-            globalThis.navigator as { locks?: unknown } | undefined
-          )?.locks
+          const locks = !!SiteStorage.locks()
           const exclusiveStore =
             (typeof indexedDB !== 'undefined' && locks) ||
             (store.local === true && (locks || !!store.lock))
@@ -3437,6 +3637,13 @@ export function create(options: create.Options): create.ReturnType {
             await store.setItem(`${name}:rotated`, next).catch(() => undefined)
         },
       }
+    },
+    async declined() {
+      if (!actor) return false
+      const snapshot = actor.getSnapshot()
+      if (machines.declined(snapshot)) return true
+      const starts = [...remotes.values()]
+      return machines.departing(snapshot, { starts }) && (await signedOut())
     },
     async delegate(fn) {
       if (!actor) return await fn()
@@ -3499,6 +3706,16 @@ export function create(options: create.Options): create.ReturnType {
         if (hydrating === attempt) hydrating = undefined
       })
     },
+    preflight() {
+      if (!actor) return () => {}
+      let ended = false
+      actor.send({ type: 'preflight.start' })
+      return () => {
+        if (ended) return
+        ended = true
+        actor.send({ type: 'preflight.end' })
+      }
+    },
     async read(fn) {
       if (!actor) return await fn()
       actor.send({ type: 'read.start' })
@@ -3520,9 +3737,7 @@ export function create(options: create.Options): create.ReturnType {
         .catch(() => false)
     },
     async contended() {
-      const locks = (
-        globalThis.navigator as { locks?: LockManager } | undefined
-      )?.locks
+      const locks = SiteStorage.locks()
       if (!locks || !writes || authorizations.size > 0) return false
       // A query that rejects counts as no other authorization, so the read goes on.
       const { held = [] } = await locks.query().catch(() => ({ held: [] }))
@@ -3534,13 +3749,28 @@ export function create(options: create.Options): create.ReturnType {
     async stored() {
       if (!writes) return undefined
       // A record that the library cannot decode holds no session, as hydration reads it. Only a
-      // failed read of the store rejects.
+      // failed read of the store, or a failed load of the account's module, rejects.
       const value = await writes.storage.read(name).catch((error: unknown) => {
         if (error instanceof StoreValue.InvalidValueError) return undefined
         throw error
       })
-      const decoded = await writes.storage.decode(value).catch(() => undefined)
-      return decoded?.session
+      const module = await writes.storage.load(value)
+      try {
+        return writes.storage.decode(value, module)?.session
+      } catch {
+        return undefined
+      }
+    },
+    async successor(options) {
+      const { entries, refreshToken } = options
+      const last = entries
+        ? rotations.last(entries, refreshToken)
+        : refreshToken
+      if (last === refreshToken) return refreshToken
+      // A sign-out that failed to empty the store can still queue the token for its revocation, so a
+      // refresh with it would sign the user in again.
+      const queued = await unanswered.read()
+      return !queued || queued.includes(last) ? refreshToken : last
     },
     renewing: () => actor?.getSnapshot().context.renewing,
     rotations: (options = {}) =>
@@ -3550,41 +3780,7 @@ export function create(options: create.Options): create.ReturnType {
       await Promise.all(authorizations)
       return true
     },
-    async signedOut() {
-      if (!actor && markedLocal) return true
-      // Another context on the store can sign in after the sign-out here, and its message can come
-      // late, or never outside a page. An adopted session clears the instance's copy of the mark.
-      if (actor && context().marked) {
-        // A sign-out here ends the stored session, and its end can need the lock that the caller
-        // holds, so the call waits for no sign-out.
-        if (context().signingOut) return true
-        // Overlapping calls share one read, so the hooks run once for the session that it adopts.
-        marking ??= (async () => {
-          // The read adopts the stored session as another tab's message does. A sign-out that starts
-          // during the read overtakes it, and a failed read keeps the mark, so the call never rejects.
-          const hooks = await adopt({ marked: true, signOut: false }).catch(
-            () => undefined,
-          )
-          // The plugins' hooks run beside the call, since a caller can hold the lock that a hook takes.
-          void (async () => hooks?.())().catch(() => undefined)
-        })().finally(() => {
-          marking = undefined
-        })
-        await marking
-        return context().marked
-      }
-      const marks = await Promise.all(
-        [`${name}:signed-out`, `${name}:signed-out:logout`].map((key) =>
-          (async () => store?.getItem(key))().then(
-            (value) => value === true || typeof value === 'string',
-            () => false,
-          ),
-        ),
-      )
-      // A logout in progress marks the store with its ID, as does a logout outside a browser after
-      // its end.
-      return marks.includes(true)
-    },
+    signedOut,
     signOut(options = {}) {
       // A sign-out in progress ends the session that this call ends too, unless a change followed
       // it, such as a sign-in. That session then ends in a sign-out of its own, after the first.
@@ -3630,6 +3826,7 @@ export function create(options: create.Options): create.ReturnType {
         let signInUrl: string | undefined
         await Promise.all([
           end({
+            cleanup: !everywhere,
             everywhere,
             logout,
             onSignInUrl: (url) => {
@@ -3661,6 +3858,7 @@ export function create(options: create.Options): create.ReturnType {
       })().finally(() => {
         // Each run follows the one before it, so the runs finish in the order that they started.
         actor?.send({ everywhere, type: 'signOut.finish' })
+        adoptDeferred()
         if (latest === run) latest = undefined
       })
       latest = run
@@ -3688,9 +3886,7 @@ export function create(options: create.Options): create.ReturnType {
     unmark: () => mark(false),
     unread: () => !!actor && hydrating === undefined && context().version === 0,
     async waitAuthorization() {
-      const locks = (
-        globalThis.navigator as { locks?: LockManager } | undefined
-      )?.locks
+      const locks = SiteStorage.locks()
       if (!locks || !writes) return context().session
       const signal = AbortSignal.timeout(authorizeWait)
       // The lock is granted once the other authorization ends, which commits its session to the
@@ -3708,6 +3904,7 @@ export function create(options: create.Options): create.ReturnType {
 
   /** Ends the session: at once in this instance, then at Tempo ID under the refresh lock. */
   async function end(options: {
+    cleanup: boolean
     everywhere: boolean
     /** The ID of the logout of a sign-out with `everywhere`, which its messages name. */
     logout?: string | undefined
@@ -3757,7 +3954,8 @@ export function create(options: create.Options): create.ReturnType {
     // The time before the logout, which the message of its end names, as the sign-out's own does.
     const at = Date.now()
     // The session empties at once, also while a refresh in another tab holds the lock.
-    actor?.send({ logout: options.logout, type: 'signOut' })
+    const { cleanup, logout } = options
+    actor?.send({ cleanup, logout, type: 'signOut' })
     const ownSignIns = actor ? context().signIns : 0
     const deferredRotated =
       deferredSuccessors.size > 0 ? new Set(rotated.keys()) : undefined
@@ -3770,7 +3968,7 @@ export function create(options: create.Options): create.ReturnType {
     // token after the sign-out, so the store is read and emptied again.
     // Whether the logout can have revoked the Tempo ID session's tokens, which its end reported.
     let reported = false
-    await exclusive(async () => {
+    await exclusive(async (hold) => {
       // The empty session saves first, so the store holds another context's session only when that
       // context saved it after the sign-out. After a failed save, the store holds this instance's
       // earlier copy, or a newer one that another context saved since.
@@ -3781,13 +3979,11 @@ export function create(options: create.Options): create.ReturnType {
         emptied.then(async (failed) => ({ failed, stored: await read() })),
         unanswered.read(),
         revoked.read(),
-        unsaved || deferredSuccessors.size > 0
-          ? rotations.read({
-              onError: (error) => {
-                deferredReadError ??= error
-              },
-            })
-          : undefined,
+        rotations.read({
+          onError: (error) => {
+            deferredReadError ??= error
+          },
+        }),
       ])
       // After a failed write, another context without a shared channel, such as another process, can
       // have rotated the instance's token and signed out. A revocation of a rotated token counts as a
@@ -3827,13 +4023,15 @@ export function create(options: create.Options): create.ReturnType {
         failed: unsaved,
         local,
         stored,
+        successor: (token) =>
+          entries ? rotations.successor(entries, token) : undefined,
       })
       // The store then holds the instance's session again, or none.
       if (ending.empty)
         actor?.send(
           current
             ? { type: 'save' }
-            : { logout: options.logout, type: 'signOut.empty' },
+            : { cleanup, logout, type: 'signOut.empty' },
         )
 
       // A failed save still ends the server session and revokes the refresh token. Its error wins
@@ -3848,8 +4046,13 @@ export function create(options: create.Options): create.ReturnType {
       // A refresh token that Tempo ID revoked already, such as at a disconnection, needs no
       // revocation. It still enters the store's revoked digests, so another context that holds it
       // sends no revocation of it, which would count as a reuse.
+      // So does the token that another context's refresh rotated the revoked one to.
       const known =
-        !!ended?.refreshToken && ended.refreshToken === options.revoked
+        !!ended?.refreshToken &&
+        !!options.revoked &&
+        (ended.refreshToken === options.revoked ||
+          (!!entries &&
+            rotations.last(entries, options.revoked) === ended.refreshToken))
       const stale =
         unsaved && ended === local && !revocable(ended?.refreshToken)
       // Another tab's logout since the instance obtained its session can have revoked its tokens,
@@ -3862,14 +4065,27 @@ export function create(options: create.Options): create.ReturnType {
           obtained: { ended: endedLogouts, remote: logouts },
           starts: [...remotes.values()],
         })
-      const revoking =
-        known ||
-        stale ||
-        loggedOut ||
-        (ended?.refreshToken && rotated.has(ended.refreshToken)) ||
-        revoked.has(digests, ended)
-          ? undefined
-          : ended
+      const revoking = (() => {
+        if (
+          known ||
+          stale ||
+          loggedOut ||
+          (ended?.refreshToken && rotated.has(ended.refreshToken)) ||
+          revoked.has(digests, ended)
+        )
+          return undefined
+        if (!ended?.refreshToken || !entries) return ended
+        // Another context's refresh can save its new tokens between the sign-out's read of the store
+        // and its empty write, which erases them. The refresh records its rotation under the lock, so
+        // the sign-out revokes the token that replaced the one it read.
+        // A later rotation that is pending leaves its new token unknown. The sign-out then revokes the
+        // last token that the rotations name, as for a session whose own rotation is pending, so no
+        // sign-out resolves without a revocation.
+        const live = rotations.last(entries, ended.refreshToken)
+        if (live === ended.refreshToken) return ended
+        if (revoked.has(digests, { refreshToken: live })) return undefined
+        return { ...ended, refreshToken: live }
+      })()
       // The revocations of earlier sign-outs without an answer run beside this one.
       // A token that the revoked digests hold received its answer, though its entry stayed, such as
       // after a failed write, so it is sent no more.
@@ -3895,8 +4111,7 @@ export function create(options: create.Options): create.ReturnType {
       if (deferredSuccessors.size > 0) {
         const now = actor ? context() : undefined
         const spansContexts =
-          typeof indexedDB !== 'undefined' &&
-          !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+          typeof indexedDB !== 'undefined' && !!SiteStorage.locks()
         for (const [token, meta] of deferredSuccessors) {
           if (
             token === revoking?.refreshToken ||
@@ -3976,7 +4191,25 @@ export function create(options: create.Options): create.ReturnType {
       const answered = new Set<string>()
       // The errors of the pending revocations without an answer, by token.
       const errors = new Map<string, unknown>()
-      const signedOut = await settle(
+      // Outside a page, a process that ends during the revocation, such as a CLI at Ctrl+C, runs no
+      // step after it, and the store no longer holds the session. The entry thus takes the token as
+      // the request starts, so the next sign-out sends it again. A repeat of a revocation that reached
+      // Tempo ID ends only the grant that the first one ended, since no refresh rotated the token. The
+      // write runs beside the request, so it adds no round. A page's request outlives the unload
+      // instead.
+      // Without a lock that serializes the sign-outs on the store, another process can replace the entry
+      // meanwhile, so the token enters it only after the revocation.
+      const serialized = hold.store || store?.local === true
+      const ahead = machines.ahead({
+        entry: earlier,
+        // The last empty write counts, since a second one that succeeds erases what the first one left.
+        erased: !(ending.empty ? saved : failed),
+        page: !!Api.page(),
+        pending,
+        serialized,
+        token: revoking?.refreshToken,
+      })
+      const signingOut = settle(
         signOut(revoking, {
           // A later sign-in in this instance owns the Tempo ID session, so the sign-out then ends no
           // logout. The revocations run first, and a sign-in can commit during them, so the decision
@@ -4024,6 +4257,10 @@ export function create(options: create.Options): create.ReturnType {
           keepalive,
         }),
       )
+      const [signedOut, recorded] = await Promise.all([
+        signingOut,
+        ahead && unanswered.write(ahead),
+      ])
       if (actor && deferredSuccessors.size > 0) {
         const after = context()
         for (const [token, meta] of deferredSuccessors) {
@@ -4076,13 +4313,20 @@ export function create(options: create.Options): create.ReturnType {
             dropped = written !== undefined
             return written
           }
-          if (entry!.length > 0 || live.length > 0) {
-            const written = await unanswered.write(live)
-            dropped = written !== undefined
-            return written
+          // The entry can hold the live tokens already, such as after a write ahead of a revocation
+          // that received no answer. Without a lock that serializes the store's sign-outs, another
+          // process can have replaced the entry since, so the live tokens are written again.
+          const holds = recorded ?? entry ?? []
+          if (
+            machines.sameTokens(holds, live) &&
+            (live.length === 0 || serialized)
+          ) {
+            dropped = true
+            return holds
           }
-          dropped = true
-          return []
+          const written = await unanswered.write(live)
+          dropped = written !== undefined
+          return written
         })(),
       ])
       // The live tokens that no store holds stay in this instance until the entry holds them: the
@@ -4346,6 +4590,13 @@ export declare namespace create {
      */
     contended: () => Promise<boolean>
     /**
+     * Resolves whether a sign-out stops an authorization of the instance, so a call with
+     * `reauthorize` holds no status. It reads the store only while the logout of another tab that
+     * signed the instance out can still run, since only the store holds the mark of that logout.
+     * Never rejects.
+     */
+    declined: () => Promise<boolean>
+    /**
      * Runs `fn`, a callback inside an authorization, such as a function `reauthorize` or a plugin's
      * `restore` hook. While it runs, `idle` excludes that authorization because `fn` can await
      * even a read that started before the callback.
@@ -4426,6 +4677,13 @@ export declare namespace create {
       retry?: boolean | undefined
     }) => Promise<void>
     /**
+     * Starts the reads before a callback that can authorize, such as a `restore` hook, and returns
+     * the function that ends them, once. A read of the access token without a session waits for
+     * them, and then for the authorization that the callback started before their end. The status
+     * stays as it is.
+     */
+    preflight: () => () => void
+    /**
      * Runs `fn`, a `session.get` or `authorize` call, holding off a status subscription's initial
      * load from synchronous entry until `fn` settles. If `fn` settles without loading the session,
      * any deferred subscription load runs then.
@@ -4450,6 +4708,17 @@ export declare namespace create {
      */
     stored: () => Promise<Session.Any | undefined>
     /**
+     * Returns the last refresh token that `entries` record for the lineage of `refreshToken`.
+     * Resolves `refreshToken` itself without a completed rotation. So it does when the store queues
+     * the last one for the next sign-out, or fails to show its queue. Never rejects.
+     */
+    successor: (options: {
+      /** The store's refresh token rotations, or `undefined` after a failed read. */
+      entries: readonly Rotation[] | undefined
+      /** The refresh token of the stored session. */
+      refreshToken: string
+    }) => Promise<string>
+    /**
      * Reads the stored session again, and returns the session. Sets the stored session when it is
      * the same user's with other tokens, such as after another tab's refresh. With `hooks`, an
      * adoption in place of no session, or another user's, runs the plugins' `afterSignIn` hooks,
@@ -4468,6 +4737,11 @@ export declare namespace create {
        * revokes nothing, and takes no lock. Absent, the adoption reads them under the lock.
        */
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
+      /**
+       * The `performance.now()` at the start of the caller's call. If the instance took in a read of
+       * the store that started since then, the reload reads nothing more. Absent, the reload reads.
+       */
+      since?: number | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * Moves the access keys of the kept session whose access key expired to `chainId`, as a switch of
@@ -4581,6 +4855,9 @@ const markLife = 86_400_000
 
 /** The number of rotations that the store keeps. */
 const rotationLimit = 8
+
+/** The number of unanswered revocations that the store keeps. */
+const unansweredLimit = 16
 
 /**
  * The most milliseconds after the first attempt's fetch in which a refresh sends the token again
@@ -4748,10 +5025,10 @@ async function toSaved(
 }
 
 /** Returns the session from the form that the store keeps. */
-async function fromSaved(
+function fromSaved(
   saved: Saved['state']['session'],
-  options: TempoAccount.deserialize.Options = {},
-): Promise<Session.Any | undefined> {
+  options: fromSaved.Options = {},
+): Session.Any | undefined {
   if (!saved) return undefined
   // A session that an earlier release saved names `accessKey` as `key`, and `accessKeys` as `keys`.
   const {
@@ -4766,9 +5043,7 @@ async function fromSaved(
   const accessKey = rest.accessKey ?? earlierAccessKey
   const accessKeys = rest.accessKeys ?? earlierAccessKeys
   const deserialized = account
-    ? (await import('./TempoAccount.js')).deserialize(account, {
-        getFn: options.getFn,
-      })
+    ? options.module?.deserialize(account, { getFn: options.getFn })
     : undefined
   return Session.from({
     ...(rest as Omit<Session.Any, 'account'>),
@@ -4776,6 +5051,13 @@ async function fromSaved(
     ...(accessKeys ? { accessKeys } : {}),
     ...(deserialized ? { account: deserialized } : {}),
   } as Session.Any)
+}
+
+declare namespace fromSaved {
+  type Options = TempoAccount.deserialize.Options & {
+    /** The module that rebuilds the account. Needed for a session that holds one. */
+    module?: typeof TempoAccount | undefined
+  }
 }
 
 /**
@@ -4948,10 +5230,19 @@ function queue(store: Store, options: queue.Options = {}) {
   }
 
   const storage = {
-    /** Decodes a value that `read` returns. Throws for a record that holds no valid session. */
-    async decode(value: Saved | null | undefined) {
+    /**
+     * Decodes a value that `read` returns, with the module that `load` returns for it. Throws for
+     * a record that holds no valid session.
+     */
+    decode(
+      value: Saved | null | undefined,
+      module: typeof TempoAccount | undefined,
+    ) {
       if (value == null) return undefined
-      const session = await fromSaved(value.state?.session, options)
+      const session = fromSaved(value.state?.session, {
+        getFn: options.getFn,
+        module,
+      })
       // An instance without `guest` reads a guest session that another configuration saved as
       // signed out, so its session never holds a kind that its type excludes.
       if (session && Session.guest(session) && !options.guest)
@@ -4966,12 +5257,36 @@ function queue(store: Store, options: queue.Options = {}) {
     },
     /** Reads the stored session. A custom store may return `null` for a missing item. */
     async getItem(name: string) {
-      const value = (await store.getItem(name)) as Saved | null | undefined
-      return await storage.decode(value)
+      const value = storage.snapshot(await store.getItem(name))
+      return storage.decode(value, await storage.load(value))
     },
-    /** Reads the saved value, without a decode. */
+    /**
+     * Returns the module that `decode` rebuilds the account of `value` with, and tries once more after
+     * a failure. Rejects when it does not load, such as on a page whose connection dropped, which
+     * `decode` alone cannot tell from an invalid record.
+     */
+    async load(value: Saved | null | undefined) {
+      if (!value?.state?.session?.account) return undefined
+      return await import('./TempoAccount.js').catch(
+        () => import('./TempoAccount.js'),
+      )
+    },
+    /** Reads the saved value without decoding it. */
     async read(name: string) {
-      return (await store.getItem(name)) as Saved | null | undefined
+      return storage.snapshot(await store.getItem(name))
+    },
+    /**
+     * Snapshot the grant and session fields before the module check. A store can share the record
+     * by reference, so a later change must not alter the account or tokens that `decode` reads.
+     */
+    snapshot(record: unknown) {
+      const value = record as Saved | null | undefined
+      if (value == null) return value
+      const { grantId, session } = value.state ?? {}
+      return {
+        state: { grantId, session: session && { ...session } },
+        version: value.version,
+      }
     },
   }
 
@@ -5072,6 +5387,20 @@ export namespace machines {
       })),
       /** Records that a subscription deferred its initial load while a read was in progress. */
       defer: assign({ deferred: true }),
+      /**
+       * Records another context's sign-in that a sign-out here defers. A logout of this instance that
+       * ended since the sign-out started can have revoked its tokens, although its save came later.
+       */
+      deferSignIn: assign((args) => {
+        const { logouts, preceding } = args.context
+        return {
+          arrival: {
+            ...logouts,
+            succeeded: preceding?.succeeded ?? logouts.succeeded,
+            unknown: preceding?.unknown ?? logouts.unknown,
+          },
+        }
+      }),
       /** Counts a callback that started inside an authorization. */
       delegate: assign((args) => ({
         delegations: args.context.delegations + 1,
@@ -5215,6 +5544,8 @@ export namespace machines {
                   runs,
                 }
               : undefined,
+          // A logout of the run that ended revokes no sign-in that arrives during a later run.
+          preceding: runs > 0 ? logouts : undefined,
         }
       }),
       /**
@@ -5314,6 +5645,8 @@ export namespace machines {
       resume: () => {},
       /** Saves `context.session` to the store. `Session.ts` provides it. */
       save: () => {},
+      /** Ends the wait of another context's sign-in that a sign-out here deferred. */
+      settleSignIn: assign({ arrival: undefined }),
       /** Sets the session, and counts the change, and the sign-in when it is one. */
       set: assign((args) => {
         assertEvent(args.event, 'set')
@@ -5342,6 +5675,8 @@ export namespace machines {
         const { logouts, signingOut } = args.context
         const { everywhere } = args.event
         return {
+          // The run reads the store again, so it ends the session of a deferred sign-in too.
+          arrival: undefined,
           logouts: everywhere
             ? {
                 ...logouts,
@@ -5351,6 +5686,7 @@ export namespace machines {
             : logouts,
           interrupts: args.context.interrupts + 1,
           marked: !everywhere,
+          preceding: signingOut ? args.context.preceding : logouts,
           signingOut: {
             everywhere,
             pending: (signingOut?.pending ?? 0) + 1,
@@ -5413,13 +5749,13 @@ export namespace machines {
       /**
        * Whether a sign-out joins the one in progress. It joins a run that has not emptied the
        * session yet, whose emptying overtakes every change before it, and otherwise only while no
-       * change followed that sign-out, such as a sign-in. A call with `everywhere` never joins one
-       * without it.
+       * change followed that sign-out, such as a sign-in here or in another context. A call with
+       * `everywhere` never joins one without it.
        */
       joins: (args) => {
         assertEvent(args.event, 'signOut.join')
-        const { signedOut, signingOut, version } = args.context
-        if (!signingOut) return false
+        const { arrival, signedOut, signingOut, version } = args.context
+        if (!signingOut || arrival) return false
         if (signingOut.pending === 0 && signedOut !== version) return false
         return signingOut.everywhere || !args.event.everywhere
       },
@@ -5456,6 +5792,7 @@ export namespace machines {
   }).createMachine({
     context: {
       adopted: false,
+      arrival: undefined,
       authorizations: 0,
       checked: undefined,
       cleared: 0,
@@ -5478,6 +5815,7 @@ export namespace machines {
       },
       marked: false,
       moved: undefined,
+      preceding: undefined,
       preflights: 0,
       reads: 0,
       refusals: 0,
@@ -5545,6 +5883,8 @@ export namespace machines {
         { actions: 'set', guard: 'saved', target: '.settling' },
         { actions: ['set', 'save'], target: '.settling' },
       ],
+      'signIn.defer': { actions: 'deferSignIn' },
+      'signIn.settle': { actions: 'settleSignIn' },
       'signInHooks.end': { actions: 'signInHooksEnd' },
       'signInHooks.start': { actions: 'signInHooksStart' },
       signOut: { actions: ['signOut', 'advance', 'save'], target: '.settling' },
@@ -5590,6 +5930,12 @@ export namespace machines {
        * the start.
        */
       adopted: boolean
+      /**
+       * The counts of logouts that another context's sign-in follows, which arrived during a sign-out
+       * here and waits for its adoption. A later count can have revoked the tokens of that sign-in.
+       * `undefined` while none waits.
+       */
+      arrival: Context['logouts'] | undefined
       /** The number of authorizations in progress, which hold the status at `pending` or `reauthorizing`. */
       authorizations: number
       /**
@@ -5614,6 +5960,11 @@ export namespace machines {
        * it too.
        */
       moved: number | undefined
+      /**
+       * The counts of logouts before the current sign-out run started. `undefined` while no sign-out
+       * runs.
+       */
+      preceding: Context['logouts'] | undefined
       /**
        * The number of authorizations whose `before` runs, before the authorization starts. A read
        * without a session waits for them, and they hold no status.
@@ -5933,12 +6284,16 @@ export namespace machines {
           type: 'signInHooks.start'
         }
       | {
+          /** Whether another tab should check for an erased grant. */
+          cleanup?: boolean | undefined
           /** The ID of the sign-out's logout, for a sign-out with `everywhere`. */
           logout?: string | undefined
           /** A sign-out emptied the session, and overtakes every change that started before it. */
           type: 'signOut'
         }
       | {
+          /** Whether another tab should check for an erased grant. */
+          cleanup?: boolean | undefined
           /** The ID of the sign-out's logout, for a sign-out with `everywhere`. */
           logout?: string | undefined
           /** A sign-out emptied the store again, after another context saved the session it ended. */
@@ -5986,6 +6341,17 @@ export namespace machines {
           type: 'signOut.interrupt'
         }
       | {
+          /**
+           * A message of another context's sign-in arrived while a sign-out of this instance ran, which
+           * can have read the store before that sign-in's save.
+           */
+          type: 'signIn.defer'
+        }
+      | {
+          /** The adoption of a deferred sign-in started, or a later one took its place. */
+          type: 'signIn.settle'
+        }
+      | {
           /** Whether the run ends the Tempo ID session too. */
           everywhere: boolean
           /** A sign-out run started, which follows the run before it. */
@@ -6002,7 +6368,7 @@ export namespace machines {
   /**
    * Returns whether a read of another tab's save, which started at `version`, still applies: no
    * change completed during the read, and no sign-out runs here. A sign-out reads the store again
-   * under the lock, and handles later saves.
+   * under the lock, and the message of a sign-in waits for its end.
    */
   export function adoptable(
     options: machines.adoptable.Options,
@@ -6063,7 +6429,7 @@ export namespace machines {
   export function ending(
     options: machines.ending.Options,
   ): machines.ending.ReturnType {
-    const { before, current, failed, local, stored } = options
+    const { before, current, failed, local, stored, successor } = options
     // After a failed write, an empty store can be a save that the store refused, such as a sign-in's,
     // so the instance's session ends. A stored session still ends as the newer one, since the
     // sign-out empties the store and no other context revokes it.
@@ -6099,7 +6465,10 @@ export namespace machines {
       Session.subject(stored) === Session.subject(ended) &&
       accessKeyIds(stored) === accessKeyIds(ended) &&
       stored.refreshToken !== ended.refreshToken &&
-      order(stored) >= order(ended)
+      (order(stored) >= order(ended) ||
+        (!!ended.refreshToken &&
+          !!stored.refreshToken &&
+          successor?.(ended.refreshToken) === stored.refreshToken))
     // A stored copy of the ended session's own tokens, such as one that another context saved again.
     const stale =
       held &&
@@ -6137,6 +6506,12 @@ export namespace machines {
       local: Session.Any | undefined
       /** The stored session once the sign-out holds the lock. */
       stored: Session.Any | undefined
+      /**
+       * Returns the refresh token that the recorded rotations name in place of `token`, `token`
+       * itself without a rotation, or `undefined` when they do not tell. Absent, only the order of
+       * the sessions shows a refresh of the ended one.
+       */
+      successor?: ((token: string) => string | undefined) | undefined
     }
 
     type ReturnType = {
@@ -6166,7 +6541,7 @@ export namespace machines {
    * | ------------------------------------------------------------- | ------- |
    * | The caller names no commit                                    | `false` |
    * | The store holds a session, or its read failed                 | `false` |
-   * | No sign-out started                                           | `false` |
+   * | No sign-out started, and none erased the session              | `false` |
    * | A logout can have revoked the token, as {@link restored} says | `false` |
    * | One before the commit can have, as {@link covered} says       | `false` |
    * | A disconnection revoked the token with the same user's others | `false` |
@@ -6179,7 +6554,7 @@ export namespace machines {
     if (!commit) return false
     if (!emptied) return false
     const { context: started, obtained } = commit
-    if (current.signOuts === started.signOuts) return false
+    if (!commit.erased && current.signOuts === started.signOuts) return false
     if (machines.restored({ current, started, starts })) return false
     if (disconnected) return false
     return !machines.covered({ current: current.logouts, obtained, starts })
@@ -6192,6 +6567,11 @@ export namespace machines {
         | {
             /** The instance's context at the commit. */
             context: session.Context
+            /**
+             * Whether another context's sign-out emptied the session, so no sign-out follows.
+             * Defaults to `false`.
+             */
+            erased?: boolean | undefined
             /** The counts of other tabs' logouts when the instance obtained the replaced session. */
             obtained: machines.covered.Options['obtained']
           }
@@ -6359,6 +6739,58 @@ export namespace machines {
     }
 
     type ReturnType = string[]
+  }
+
+  /**
+   * Returns the tokens that the unanswered entry holds while a sign-out's revocations run, or
+   * `undefined` for a sign-out that leaves the entry as it is until their answers.
+   *
+   * | The sign-out                                                        | Entry                 |
+   * | ------------------------------------------------------------------- | --------------------- |
+   * | On a page, whose request outlives the unload                        | unchanged             |
+   * | Read no entry, which a write would replace                          | unchanged             |
+   * | Failed to erase the session, which the next sign-out then ends      | unchanged             |
+   * | Revokes no session, so each pending token has its place already     | unchanged             |
+   * | On a store without a lock that serializes its sign-outs             | unchanged             |
+   * | Would evict a pending token before its revocation answers           | unchanged             |
+   * | Otherwise, such as a CLI's                                          | `pending` and `token` |
+   */
+  export function ahead(
+    options: machines.ahead.Options,
+  ): machines.ahead.ReturnType {
+    const { entry, erased, page, pending, serialized, token } = options
+    if (page || !erased || !serialized) return undefined
+    if (!entry || !token) return undefined
+    if (pending.length >= unansweredLimit) return undefined
+    return [...pending, token]
+  }
+
+  export declare namespace ahead {
+    type Options = {
+      /** The tokens that the unanswered entry holds, or `undefined` after a failed read. */
+      entry: readonly string[] | undefined
+      /** Whether the store took the empty session. */
+      erased: boolean
+      /** Whether the sign-out runs on a page or in a browser worker. */
+      page: boolean
+      /** The tokens of earlier sign-outs that this sign-out sends again. */
+      pending: readonly string[]
+      /** Whether a lock serializes every sign-out on the store. */
+      serialized: boolean
+      /** The refresh token of the session that the sign-out revokes. */
+      token: string | undefined
+    }
+
+    type ReturnType = readonly string[] | undefined
+  }
+
+  /** Returns whether `tokens` and `others` hold the same refresh tokens in the same order. */
+  export function sameTokens(
+    tokens: readonly string[],
+    others: readonly string[],
+  ): boolean {
+    if (tokens.length !== others.length) return false
+    return tokens.every((token, index) => token === others[index])
   }
 
   /**
@@ -6556,6 +6988,64 @@ export namespace machines {
     }
 
     type ReturnType = boolean
+  }
+
+  /**
+   * Returns how the instance adopts the sign-in of another context that a sign-out here deferred, or
+   * `undefined` while none waits or a sign-out runs. A session without tokens, such as the `local`
+   * plugin's, never waits for a logout, which revokes none of it.
+   *
+   * | Since the sign-in                                         | `revoked` | `settled` |
+   * | --------------------------------------------------------- | --------- | --------- |
+   * | No logout started or ended                                | `false`   | `true`    |
+   * | Tempo ID refused each logout                              | `false`   | `true`    |
+   * | A logout here or of another tab can have ended it         | `true`    | `true`    |
+   * | Another tab's logout, whose refusal can still come, started | `true`  | `false`   |
+   */
+  export function deferredSignIn(
+    snapshot: machines.session.Snapshot,
+    options: machines.deferredSignIn.Options,
+  ): machines.deferredSignIn.ReturnType {
+    const { context } = snapshot
+    const { arrival, logouts, signingOut } = context
+    if (!arrival || signingOut) return undefined
+    const { starts } = options
+    const revoked =
+      machines.restored({
+        current: context,
+        started: { ...context, logouts: arrival },
+        starts,
+      }) !== false
+    // An outcome of this instance's logout, or the end of another tab's, is final.
+    const final =
+      logouts.ended !== arrival.ended ||
+      logouts.succeeded !== arrival.succeeded ||
+      logouts.unknown !== arrival.unknown
+    const awaited = machines.covered({
+      current: logouts,
+      obtained: arrival,
+      starts,
+    })
+    return { revoked, settled: final || !awaited }
+  }
+
+  export declare namespace deferredSignIn {
+    type Options = {
+      /**
+       * The other tabs' logouts whose messages named an ID: whether their refusal counted, and the
+       * count of other tabs' logouts once each started.
+       */
+      starts: machines.covered.Options['starts']
+    }
+
+    type ReturnType =
+      | {
+          /** Whether a logout can have revoked the tokens of the sign-in's session. */
+          revoked: boolean
+          /** Whether no later message changes `revoked`, so the sign-in waits no more. */
+          settled: boolean
+        }
+      | undefined
   }
 
   /**
@@ -7421,7 +7911,11 @@ export namespace machines {
     return snapshot.context.exclusives > 0 && snapshot.context.signInHooks > 0
   }
 
-  /** Returns the grant after adoption. For records without an identifier, only an account switch proves a new grant. */
+  /**
+   * Returns the grant after adoption. For records without an identifier, only an account switch
+   * proves a new grant. Any other such record keeps the version and the source in a new object,
+   * since it can still be a sign-in, so {@link updated} reports no kept grant.
+   */
   export function storedGrant(
     context: Pick<session.Context, 'grant' | 'version'>,
     id: string | undefined,
@@ -7431,7 +7925,7 @@ export namespace machines {
     if (id !== undefined && id === current.id) return current
     if (switched || id !== undefined)
       return { id, source: 'adopted', version: context.version + 1 }
-    return id === current.id ? current : { ...current, id }
+    return { ...current, id }
   }
 
   /** Returns whether this instance committed the held grant rather than adopting another instance's permissions. */
@@ -7446,6 +7940,20 @@ export namespace machines {
   ) {
     const grant = snapshot.context.grant
     return grant.version > started.context.version ? grant.source : undefined
+  }
+
+  /**
+   * Returns whether the last change kept `grant`, the grant before it, such as a token refresh, also
+   * one that another tab saved. A sign-in, a sign-out, and the restore of an earlier grant return
+   * `false`. So does a session that another context saved without a grant identifier, since it can
+   * be a sign-in of the same account.
+   */
+  export function updated(
+    snapshot: session.Snapshot,
+    grant: session.Context['grant'] | undefined,
+  ) {
+    const { grant: held, session } = snapshot.context
+    return session !== undefined && held === grant
   }
 
   /**
@@ -7624,12 +8132,39 @@ export namespace machines {
   }
 
   /**
-   * Returns whether `snapshot` is `signedOut` after a sign-out without `everywhere` in this
-   * instance or in another tab, so a call with `reauthorize` authorizes nothing and holds no
-   * status. It reads no store, so another tab's mark still applies inside the authorization.
+   * Returns whether `snapshot` is `signedOut` during a sign-out of this instance, or after one
+   * without `everywhere` in this instance or in another tab, so a call with `reauthorize`
+   * authorizes nothing and holds no status. It reads no store, so the mark of another tab's logout
+   * applies through {@link departing}.
    */
   export function declined(snapshot: machines.session.Snapshot) {
-    return snapshot.matches('signedOut') && snapshot.context.marked
+    const { marked, signingOut } = snapshot.context
+    return snapshot.matches('signedOut') && (marked || signingOut !== undefined)
+  }
+
+  /**
+   * Returns whether `snapshot` is `signedOut` since a sign-out whose logout another tab can still
+   * run, so the store can hold the mark of that logout. A tab that closes during its logout reports
+   * no end, so only the store's mark decides. A tab of an earlier version names no ID, so its logout
+   * never counts.
+   */
+  export function departing(
+    snapshot: machines.session.Snapshot,
+    options: machines.departing.Options,
+  ) {
+    const { signedOut, version } = snapshot.context
+    if (!snapshot.matches('signedOut') || signedOut !== version) return false
+    return options.starts.some((start) => !start.ended && !start.refused)
+  }
+
+  export declare namespace departing {
+    type Options = {
+      /**
+       * The other tabs' logouts whose start arrived with an ID: whether their end arrived, and
+       * whether their refusal counted.
+       */
+      starts: readonly { ended: boolean; refused: boolean }[]
+    }
   }
 
   /**

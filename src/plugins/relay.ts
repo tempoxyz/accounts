@@ -9,7 +9,7 @@ import type * as Accounts from '../Accounts.js'
 import * as AccessToken from '../AccessToken.js'
 import type * as Handler from '../internal/Handler.js'
 import * as RelayHandler from '../internal/handlers/Relay.js'
-import { settings } from '../internal/ViemSettings.js'
+import * as ViemSettings from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
 import { viem } from './viem.js'
 
@@ -128,7 +128,7 @@ export function relay(options: relay.Options) {
   // instance's payments with the access key, as the hook of a `viem` plugin in `plugins` does.
   const viems = new WeakMap<Plugin.Context, ReturnType<typeof viem>>()
 
-  return Plugin.from({
+  const plugin = Plugin.from({
     extend(instance: Accounts.Accounts, context: Plugin.Context) {
       // The instance's `viem` plugin, or one of the plugin's own, whose members the plugin adds.
       const held = (instance as unknown as { viem?: viem.Namespace }).viem
@@ -136,7 +136,7 @@ export function relay(options: relay.Options) {
       if (added) viems.set(context, added)
       const client = held ?? (added!.actions!(context) as viem.Namespace)
       const { chain: chainOf, rpc } = client[
-        settings as never
+        ViemSettings.settings as never
       ] as unknown as viem.Settings
       // The instance's chain is read at each request, so the route follows `switchChain`.
       const chainId = () => options.chainId ?? instance.config.chainId
@@ -217,6 +217,8 @@ export function relay(options: relay.Options) {
     },
     id: 'relay',
   })
+  // The hook only forwards to the `viem` plugin's own, so a payment can retry through it.
+  return Object.assign(plugin, { [ViemSettings.pay]: plugin.hooks?.pay })
 }
 
 export declare namespace relay {
@@ -362,8 +364,11 @@ export declare namespace relay {
      * `temporarily_unavailable`.
      * In the Tempo API mode, an unreachable Tempo API also returns 503 with the reason
      * `temporarily_unavailable`, as does a redirect of the Tempo API, which receives no request
-     * and no API key. The DPoP proof of a DPoP token verifies against `url`, or `request.url`
-     * without it.
+     * and no API key. A response of the Tempo API without JSON, such as the error page of a
+     * gateway, returns the same 503 and reason. A 429 without JSON keeps its status and
+     * `Retry-After`, with the reason `rate_limited`, and another 4xx keeps its status, with the
+     * reason `unexpected`. The DPoP proof of a DPoP token verifies against
+     * `url`, or `request.url` without it.
      * @throws {Error} When a `POST` reaches the Viem relay and the `viem` plugin lacks a definition for `chainId`.
      *   Return the chain's definition as the `viem` plugin's `chain`.
      */

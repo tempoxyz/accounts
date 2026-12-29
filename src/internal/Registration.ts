@@ -9,6 +9,7 @@ import type { Types } from 'ox/webauthn'
 import { Account } from 'viem/tempo'
 import type { Config } from '../Accounts.js'
 import * as Api from './Api.js'
+import * as Headless from './Headless.js'
 
 /** The options of a registration, which one registration uses. */
 export type Registration = {
@@ -160,12 +161,13 @@ export async function request(
   const { authorize, chain, sessionId } = options
   const requestedAt = Date.now()
   const requested = await Api.json<Omit<Registration, 'expiresAt'>>(
-    await Api.post(auth, '/v1/account/passkey/options', {
+    await Headless.send(auth, {
       json: {
         ...(authorize ? { authorize } : {}),
         ...(chain === undefined ? {} : { chain }),
         ...(sessionId ? { session_id: sessionId } : {}),
       },
+      path: '/v1/account/passkey/options',
     }),
   )
   return from(requested, { requestedAt })
