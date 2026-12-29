@@ -15,6 +15,7 @@ import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as WorkersKv from '../stores/WorkersKv.js'
 import * as BackendSessions from './BackendSessions.js'
+import * as Dpop from './Dpop.js'
 
 describe('BackendSessions.create', () => {
   test('keeps a session ended that another replica ends at a logout token while a refresh of it reads the store', async () => {
@@ -1572,6 +1573,62 @@ describe('BackendSessions.issuedAt', () => {
     expect(
       BackendSessions.issuedAt(`e30.${'='.repeat(100_000)}e30.signature`),
     ).toMatchInlineSnapshot(`undefined`)
+  })
+})
+
+describe('headers', () => {
+  test('keeps the nonce of the last refusal, past an older nonce that a caller held, and names none in a proof for Tempo ID at the same origin', async () => {
+    const { privateKey } = await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const dpop = await Dpop.fromJwk(
+      await crypto.subtle.exportKey('jwk', privateKey),
+    )
+    const encode = (value: unknown) =>
+      Buffer.from(JSON.stringify(value)).toString('base64url')
+    const url = 'http://127.0.0.1:9'
+    const { config } = Accounts.create({ clientId: 'app', dpop, url })
+    const sessions = BackendSessions.create(config, { store: Store.memory() })
+    const { id } = await sessions.save({
+      session: Session.from({
+        accessToken: `${encode({ alg: 'none' })}.${encode({ cnf: { jkt: Dpop.thumbprint(dpop) } })}.signature`,
+        expiresAt: Date.now() + 3_600_000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+    const nonce = async (
+      options: Partial<Parameters<typeof sessions.headers>[0]> = {},
+    ) => {
+      const headers = await sessions.headers({
+        id,
+        method: 'POST',
+        url: `${url}/path`,
+        ...options,
+      })
+      const proof = new Headers(headers).get('dpop')!.split('.')[1]!
+      const claims = JSON.parse(Buffer.from(proof, 'base64url').toString()) as {
+        nonce?: string | undefined
+      }
+      return claims.nonce ?? null
+    }
+
+    expect({
+      first: await nonce(),
+      refusal: await nonce({ nonce: 'nonce-2', refusedNonce: true }),
+      held: await nonce({ nonce: 'nonce-1' }),
+      later: await nonce(),
+      tempoId: await nonce({ tempoId: true }),
+    }).toMatchInlineSnapshot(`
+      {
+        "first": null,
+        "held": "nonce-1",
+        "later": "nonce-2",
+        "refusal": "nonce-2",
+        "tempoId": null,
+      }
+    `)
   })
 })
 

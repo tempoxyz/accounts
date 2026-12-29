@@ -420,6 +420,7 @@ export function backend(options: backend.Options) {
               method,
               nonce: options.nonce ?? nonces.get(url.origin),
               refused: options.refused,
+              ...(options.nonce === undefined ? {} : { refusedNonce: true }),
               url: url.href,
             })
             // An adapter can name the headers in any case, such as `DPoP`, so the call reads them
@@ -686,8 +687,8 @@ export function backend(options: backend.Options) {
          *   a decimal string above 0 with at most 18 digits and 18 decimals, a currency that is not three capital letters, or an empty
          *   token.
          * @throws {Accounts.RequestError} With `server_error` and status 0, when the instance
-         *   pushes its requests and `POST /oauth2/par` receives no response, such as offline. With
-         *   `invalid_request` and the `field` `id`, before any request, for an `id` that is not 1
+         *   pushes its requests and `POST /oauth2/par` receives no response and body within 25
+         *   seconds, such as offline. With `invalid_request` and the `field` `id`, before any request, for an `id` that is not 1
          *   to 128 characters of `A-Z`, `a-z`, `0-9`, `-`, and `_`.
          *
          * @example
