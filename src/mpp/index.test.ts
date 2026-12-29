@@ -16,7 +16,7 @@ import * as Http from 'node:http'
 import type * as Net from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import type * as Stream from 'node:stream'
+import * as Stream from 'node:stream'
 import { Address, Base64, Bytes, Hash, type Hex, Secp256k1 } from 'ox'
 import { KeyAuthorization, TempoAddress, TxEnvelopeTempo } from 'ox/tempo'
 import {
@@ -563,15 +563,9 @@ describe('mpp', () => {
           return Promise.reject(new TypeError('fetch failed'))
         return Promise.resolve(new Response('failed', { status: 500 }))
       }) as typeof globalThis.fetch
-      // A stream cannot send again, so the payer checks its failure as it checks a lost response.
-      const init = {
-        body: new Blob(['hello']).stream(),
-        duplex: 'half',
-        method: 'POST',
-      }
       return await instance({ fetch })
         .mpp({ session: session({ expiry: 3600 }) })
-        .fetch('https://mpp.test/proof', init)
+        .fetch('https://mpp.test/proof', { body: 'hello', method: 'POST' })
         .then(
           (response) => response.text(),
           (error: unknown) => error,
@@ -1463,6 +1457,218 @@ describe('mpp', () => {
       'Invalid session chain ID',
     )
     expect(fetch).toHaveBeenCalledOnce()
+  })
+
+  test.each([
+    {
+      body: () => new Blob(['upload']).stream(),
+      name: 'ReadableStream',
+    },
+    {
+      body: () =>
+        (async function* () {
+          yield await Promise.resolve(Bytes.fromString('upload'))
+        })(),
+      name: 'async generator',
+    },
+    {
+      body: () => Stream.Readable.from([Bytes.fromString('upload')]),
+      name: 'Node stream',
+    },
+    {
+      body: () => {
+        const shared = (async function* () {
+          yield await Promise.resolve(Bytes.fromString('upload'))
+        })()
+        return { [Symbol.asyncIterator]: () => shared }
+      },
+      name: 'async iterable of one shared iterator',
+    },
+  ])(
+    'refuses a charge before the access key signs for a $name body, which reads once',
+    async (options) => {
+      const endpoint = server({ amount: '1' })
+      const methods: string[] = []
+      const node = fill()
+      const payer = instance({
+        fetch: endpoint.fetch,
+        transport: (parameters) => {
+          const transport = node(parameters)
+          return {
+            ...transport,
+            request: (request) => {
+              methods.push(request.method)
+              return transport.request(request)
+            },
+          } as typeof transport
+        },
+      }).mpp({ mode: 'push', session: session({ expiry: 3600 }) })
+
+      const error = await payer
+        .fetch('https://mpp.test/upload', {
+          body: options.body() as unknown as ReadableStream,
+          duplex: 'half',
+          method: 'POST',
+        } as RequestInit)
+        .catch((error: unknown) => error)
+
+      expect({ error, methods, paid: endpoint.credentials })
+        .toMatchInlineSnapshot(`
+          {
+            "error": [TypeError: Unrepeatable body: the paid retry sends the body again, and a stream or an iterator reads once. Pass a string, a \`Blob\`, or a \`Request\`.],
+            "methods": [],
+            "paid": [
+              false,
+            ],
+          }
+        `)
+    },
+  )
+
+  test('signs a charge for a `Blob` body that carries a `getReader` member, which reads again', async () => {
+    const endpoint = server({ amount: '1' })
+    const methods: string[] = []
+    const node = fill()
+    const payer = instance({
+      fetch: endpoint.fetch,
+      transport: (parameters) => {
+        const transport = node(parameters)
+        return {
+          ...transport,
+          request: (request) => {
+            methods.push(request.method)
+            return transport.request(request)
+          },
+        } as typeof transport
+      },
+    }).mpp({ mode: 'push', session: session({ expiry: 3600 }) })
+
+    const error = await payer
+      .fetch('https://mpp.test/upload', {
+        body: Object.assign(new Blob(['upload']), { getReader: () => {} }),
+        method: 'POST',
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+
+    expect({
+      refused: error instanceof TypeError,
+      signed: methods.length > 0,
+    }).toMatchInlineSnapshot(`
+      {
+        "refused": false,
+        "signed": true,
+      }
+    `)
+  })
+
+  test('sends a request whose body is a stream to an endpoint that asks for no payment', async () => {
+    const payer = instance({
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) =>
+        new Response(
+          await new Request(input, init).text(),
+        )) as typeof globalThis.fetch,
+    }).mpp({ session: session({ expiry: 3600 }) })
+
+    const response = await payer.fetch('https://mpp.test/upload', {
+      body: new Blob(['upload']).stream(),
+      duplex: 'half',
+      method: 'POST',
+    } as RequestInit)
+
+    expect(await response.text()).toMatchInlineSnapshot(`"upload"`)
+  })
+
+  test('refuses a session offer before the access key signs for a request whose body reads once', async () => {
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'upload',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        sessionProtocol: 'v2',
+        suggestedDeposit: '5',
+        unitType: 'request',
+      },
+    })
+    const bodies: string[] = []
+    const manager = instance({
+      fetch: async (input, init) => {
+        bodies.push(await new Request(input, init).text())
+        return new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+          status: 402,
+        })
+      },
+      transport: fill(),
+    })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .session()
+
+    const error = await manager
+      .fetch('https://mpp.test/upload', {
+        body: Stream.Readable.from([
+          Bytes.fromString('upload'),
+        ]) as unknown as ReadableStream,
+        duplex: 'half',
+        method: 'POST',
+      } as RequestInit)
+      .catch((error: unknown) => error)
+
+    expect({ bodies, error }).toMatchInlineSnapshot(`
+      {
+        "bodies": [
+          "upload",
+        ],
+        "error": [TypeError: Unrepeatable body: the paid retry sends the body again, and a stream or an iterator reads once. Pass a string, a \`Blob\`, or a \`Request\`.],
+      }
+    `)
+  })
+
+  test('rejects a request whose body reads once with mpp.ChainError for a session offer on another chain', async () => {
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'upload',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 4217,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        sessionProtocol: 'v2',
+        suggestedDeposit: '5',
+        unitType: 'request',
+      },
+    })
+    const manager = instance({
+      fetch: async (input, init) => {
+        await new Request(input, init).text()
+        return new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+          status: 402,
+        })
+      },
+      transport: fill(),
+    })
+      .mpp({ session: session({ expiry: 3600 }) })
+      .session()
+
+    const error = await manager
+      .fetch('https://mpp.test/upload', {
+        body: Stream.Readable.from([
+          Bytes.fromString('upload'),
+        ]) as unknown as ReadableStream,
+        duplex: 'half',
+        method: 'POST',
+      } as RequestInit)
+      .catch((error: unknown) => error)
+
+    expect((error as Error).name).toMatchInlineSnapshot(`"mpp.ChainError"`)
   })
 
   test('translates chain refusals raised during SSE iteration', async () => {
@@ -9419,7 +9625,6 @@ describe('mpp', () => {
     { limited: false, lost: false },
     { concurrent: true, limited: false, lost: true },
     { concurrent: true, limited: false, lost: false },
-    { limited: false, lost: false, stream: true },
   ])(
     'sends the next charge at once, without the key authorization, after a charge that registered the access key and whose response failed: %j',
     async (options) => {
@@ -10297,8 +10502,6 @@ async function registration(options: {
   other: boolean
   /** Whether the `_meta` of the tool call holds a credential of the app. */
   own?: boolean | undefined
-  /** Whether the body of the first request is a stream, which cannot send again. */
-  stream?: boolean | undefined
   /** How the MCP tool answers a failure of the endpoint. Absent, the payer sends a `fetch`. */
   tool?: 'error' | 'result' | undefined
 }) {
@@ -10509,16 +10712,7 @@ async function registration(options: {
     return { calls, credentials, ranges, status }
   }
   const first = payer
-    .fetch(
-      'http://mpp.test/paid',
-      options.stream
-        ? ({
-            body: new Blob(['hello']).stream(),
-            duplex: 'half',
-            method: 'POST',
-          } as RequestInit)
-        : undefined,
-    )
+    .fetch('http://mpp.test/paid')
     .catch((error: unknown) => error)
   const beside = options.concurrent
     ? payer.fetch('http://mpp.test/paid')
