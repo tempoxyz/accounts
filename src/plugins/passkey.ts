@@ -123,13 +123,15 @@ export function passkey(options: passkey.Options = {}) {
       }
 
       // An account that the session restores, or that another action reads, signs through the instance's
-      // `getFn`, so its prompt ends an autofill one too. Without `getFn` or a browser's credentials,
-      // the instance runs no ceremony, so it keeps none.
-      if (getFn || globalThis.navigator?.credentials)
+      // `getFn`, so its prompt ends an autofill one too. The instance's own `getFn` can differ from the
+      // plugin's. Without `getFn` or a browser's credentials, the instance runs no ceremony, so it
+      // keeps none.
+      const instanceGetFn = config.getFn
+      if (instanceGetFn || globalThis.navigator?.credentials)
         config.getFn = async (parameters) => {
           endAutofill()
-          return getFn
-            ? await getFn(parameters)
+          return instanceGetFn
+            ? await instanceGetFn(parameters)
             : ((await navigator.credentials.get(parameters as never)) as never)
         }
 

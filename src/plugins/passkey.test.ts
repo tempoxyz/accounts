@@ -3621,6 +3621,28 @@ describe('passkey', () => {
       expect(ends.length).toMatchInlineSnapshot(`1`)
     })
 
+    test('keeps the `getFn` of the instance where the plugin holds another one', async () => {
+      const prompts: string[] = []
+      const prompt = (name: string) => () => {
+        prompts.push(name)
+        return Promise.reject(new Error('The prompt closed.'))
+      }
+      const accounts = Accounts.create({
+        clientId: 'https://app.example.com',
+        getFn: prompt('instance'),
+        plugins: [passkey({ getFn: prompt('plugin') })],
+        store: Store.memory(),
+      })
+
+      await accounts.config.getFn!({}).catch(() => undefined)
+
+      expect(prompts).toMatchInlineSnapshot(`
+        [
+          "instance",
+        ]
+      `)
+    })
+
     test('ends an autofill sign-in once the account of a restored session signs', async () => {
       const store = Store.memory()
       const signals: (AbortSignal | undefined)[] = []
