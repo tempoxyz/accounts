@@ -96,6 +96,12 @@ export type Plugin<
          * such as to complete a redirect's callback through `context.session.change()`.
          */
         restore?: ((context: Context) => Promise<void>) | undefined
+        /**
+         * Runs in the call of `signOut`, before the first `beforeSignOut` hook, so the wait of
+         * another plugin's hook never delays it. It starts work, such as a write to the store, and
+         * returns without a wait. A throw skips the remaining hooks, as one of `beforeSignOut` does. The plugin's `beforeSignOut` waits for that work.
+         */
+        signOutStart?: ((context: Context) => void) | undefined
       }
     | undefined
   /**
@@ -400,6 +406,17 @@ export type Context = {
      * a record that the library cannot decode. Rejects only when the store's read fails.
      */
     stored: () => Promise<Session.Any | undefined>
+    /**
+     * Returns the last refresh token that `entries` record for the lineage of `refreshToken`.
+     * Resolves `refreshToken` itself without a completed rotation. So it does when the store queues
+     * the last one for the next sign-out, or fails to show its queue. Never rejects.
+     */
+    successor: (options: {
+      /** The store's refresh token rotations, or `undefined` after a failed read. */
+      entries: readonly Rotation[] | undefined
+      /** The refresh token of the stored session. */
+      refreshToken: string
+    }) => Promise<string>
     /**
      * Reads the store's refresh token rotations, which a change with `sent` takes as its
      * `rotations`, so the read runs beside the read of the token. Resolves `undefined` when the

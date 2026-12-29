@@ -56,6 +56,7 @@ import * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
 import * as FeeAllowance from '../internal/FeeAllowance.js'
 import * as Charge from '../internal/mpp/Charge.js'
+import * as Deposit from '../internal/mpp/Deposit.js'
 import * as Init from '../internal/mpp/Init.js'
 import * as Payer from '../internal/mpp/Payer.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
@@ -171,10 +172,13 @@ export class ConfigurableAccountError extends Error {
  * charge that the page does not pay throws it. Its `amount` and `token` name the charge that a new
  * access key pays, such as for a sign-in with `permissions`. If the token also pays network fees,
  * the new limit covers `amount` and the fees. `limit` describes only the current access key.
+ *
+ * A session manager throws it for the deposit of its channel, once the chain refuses the deposit for
+ * the access key's limit. Its `amount` and `token` then name the deposit.
  */
 export class LimitError extends Error {
   override readonly name = 'mpp.LimitError'
-  /** The charge's amount, in the units of its token. */
+  /** The amount of the charge or the deposit, in the units of its token. */
   readonly amount: string
   /**
    * The access key's limit of the token that is left, in its units. Absent if the access key holds
@@ -182,14 +186,15 @@ export class LimitError extends Error {
    * limit pays only network fees, or `updateLimit` raised a limit that the access key spent.
    */
   readonly limit: string | undefined
-  /** The charge's token. */
+  /** The token of the charge or the deposit. */
   readonly token: Address.Address
 
   constructor(options: LimitError.Options) {
+    const payment = options.intent === 'session' ? 'deposit' : 'charge'
     super(
       options.limit === undefined
-        ? `The charge is in token ${options.token}, of which the access key holds no limit that a charge spends. Sign in with an access key whose limits name the token.`
-        : `The charge of ${options.amount} exceeds the access key's limit of ${options.limit} left for token ${options.token}. Sign in with an access key whose limit covers the charge.`,
+        ? `The ${payment} is in token ${options.token}, of which the access key holds no limit that a ${payment} spends. Sign in with an access key whose limits name the token.`
+        : `The ${payment} of ${options.amount} exceeds the access key's limit of ${options.limit} left for token ${options.token}. Sign in with an access key whose limit covers the ${payment}.`,
       options.cause === undefined ? undefined : { cause: options.cause },
     )
     this.amount = options.amount
@@ -200,17 +205,19 @@ export class LimitError extends Error {
 
 export declare namespace LimitError {
   type Options = {
-    /** The charge's amount, in the units of its token. */
+    /** The amount of the charge or the deposit, in the units of its token. */
     amount: string
-    /** The chain's refusal of the charge. Absent for a charge that the payer refuses before it signs. */
+    /** The chain's refusal of the payment. Absent for a charge that the payer refuses before it signs. */
     cause?: unknown
+    /** The intent of the challenge. Defaults to `'charge'`. */
+    intent?: 'charge' | 'session' | undefined
     /**
      * The access key's limit of the token that is left, in its units. Absent if the access key holds
      * no limit of the token that a charge spends: the signed limits do not name the token, its signed
      * limit pays only network fees, or `updateLimit` raised a limit that the access key spent.
      */
     limit?: string | undefined
-    /** The charge's token. */
+    /** The token of the charge or the deposit. */
     token: Address.Address
   }
 }
@@ -546,6 +553,8 @@ export function mpp(options: mpp.Options = {}) {
       // clients of a fixed session, whose relay route receives no access token, have keys of their own.
       const clients = new Map<string, Client<Transport, Chain>>()
       const requestClients = new WeakMap<AbortSignal, typeof clients>()
+      // The deposits of the session managers' transactions that the node refused.
+      const deposits = Deposit.create()
       // The payers of each access key, one for each setting of the charges.
       const payers = new WeakMap<AccessKey.AccessKey, Map<string, mpp.Payer>>()
       // The node's refusal of a charge of each access key that the chain holds revoked, with the
@@ -808,7 +817,13 @@ export function mpp(options: mpp.Options = {}) {
         const client = createClient({
           chain: settled(chain),
           transport: retry.transport(
-            registrations.watch(transport(chainId, { token }), chainId, signal),
+            deposits.transport(
+              registrations.watch(
+                transport(chainId, { token }),
+                chainId,
+                signal,
+              ),
+            ),
           ),
         }).extend(() => ({ getChainId: () => Promise.resolve(chain.id) }))
         cache.set(key, client)
@@ -1308,6 +1323,7 @@ export function mpp(options: mpp.Options = {}) {
             address: overrides.account,
             chainId,
             classify: retry.classify,
+            depositOf: deposits.of,
             fees: [],
             fetch,
             getClient,
@@ -1354,6 +1370,7 @@ export function mpp(options: mpp.Options = {}) {
             address: account.address,
             chainId: instance.config.chainId,
             classify: retry.classify,
+            depositOf: deposits.of,
             fees: [],
             fetch,
             getClient,
@@ -1403,6 +1420,7 @@ export function mpp(options: mpp.Options = {}) {
             address: undefined,
             chainId,
             classify: retry.classify,
+            depositOf: deposits.of,
             fees: [],
             fetch: fetch_identity,
             getClient,
@@ -1612,6 +1630,7 @@ export function mpp(options: mpp.Options = {}) {
               address: account.address,
               chainId,
               classify: retry.classify,
+              depositOf: deposits.of,
               fees,
               fetch: fetch_identity,
               getClient: getClient_payer,
@@ -1655,6 +1674,7 @@ export function mpp(options: mpp.Options = {}) {
             address: account.address,
             chainId,
             classify: retry.classify,
+            depositOf: deposits.of,
             fees,
             fetch: fetch_identity,
             getClient: getClient_payer,
@@ -2593,6 +2613,11 @@ export declare namespace mpp {
      *   the balance, with the refusal as `cause`, as for `fetch`. A stream of `sse` throws it
      *   from its iterator for an automatic top-up. For an automatic top-up of `ws`, mppx closes
      *   the WebSocket instead.
+     * @throws {LimitError} For a request, stream, or top-up whose deposit the node refuses for the
+     *   access key's limit, with the refusal as `cause`, after a read of the access key and
+     *   the limit that is left. A stream of `sse` throws it from its iterator for an automatic top-up. For an automatic top-up
+     *   of `ws`, mppx closes the WebSocket instead. A deposit that `autoSwap` swaps into receives the
+     *   chain's own error.
      * @throws {ChainError} For a session challenge on another chain than the payer's, except during `close()`.
      * @throws {RangeError} If `allowedChainIds` excludes the payer's chain.
      * @throws {TypeError} If every session offer names a malformed chain ID.
@@ -3132,6 +3157,11 @@ function create(options: {
   classify: (error: unknown) => Retry.Failure | undefined
   clientId: string | undefined
   /**
+   * Returns the deposit of a session's transaction that the node refused with `error`, or
+   * `undefined` for any other error.
+   */
+  depositOf: (error: unknown) => Deposit.Deposit | undefined
+  /**
    * The limits of the access key that pay only network fees, as `FeeAllowance.of` returns them. A
    * charge in the token of one needs a limit that the chain raised.
    */
@@ -3196,6 +3226,7 @@ function create(options: {
     chainId,
     classify,
     clientId,
+    depositOf,
     fetch,
     getClient,
     identity,
@@ -3897,18 +3928,20 @@ function create(options: {
   }
 
   /**
-   * Returns {@link LimitError} for the chain's refusal of a charge within the signed limits that the
-   * spent limit does not cover, with the limit that is left. Only a refusal reads the limit, so a
-   * charge that the chain takes sends no more requests. With `options.mark`, the read of the access
-   * key runs in the same round, and marks an error whose access key the chain holds with part of the
-   * limit spent, so a retry reads the chain no more. Returns `undefined` for any other error, and
-   * after a failed read of the limit.
+   * Returns {@link LimitError} for the chain's refusal of a charge within the signed limits, or of a
+   * channel's deposit, that the spent limit does not cover, with the limit that is left. Only a
+   * refusal reads the limit, so a payment that the chain takes sends no more requests. With
+   * `options.mark`, or for a deposit, the read of the access key runs in the same round, and marks an
+   * error whose access key the chain holds with part of the limit spent, so a retry reads the chain no more.
+   * Returns `undefined` for any other error, and after a failed read of the limit.
    */
   async function spent(
     error: unknown,
     options: {
       /** The amount and token of the refused charge. Absent before the charge's challenge. */
       charge: { amount: bigint; token: Address.Address } | undefined
+      /** The intent of the refused payment. Defaults to `'charge'`. */
+      intent?: 'charge' | 'session' | undefined
       /** Whether the read of the limit reads the access key too, for a retry of `limit`. */
       mark: boolean
     },
@@ -3928,7 +3961,7 @@ function create(options: {
       account: keyed.address,
     }
     const [metadata, read] = await Promise.all([
-      options.mark
+      options.mark || options.intent === 'session'
         ? Actions.accessKey
             .getMetadata(client, parameters)
             .catch(() => undefined)
@@ -3937,24 +3970,62 @@ function create(options: {
         .getRemainingLimit(client, { ...parameters, token: charge.token })
         .catch(() => undefined),
     ])
-    // A limit that covers the charge refused another spend, such as network fees in the token.
-    if (!read || read.remaining >= charge.amount) return undefined
-    const limited = new LimitError({
-      amount: formatUnits(charge.amount, 6),
-      cause: error,
-      limit: formatUnits(read.remaining, 6),
-      token: charge.token,
-    })
+    if (!read) return undefined
     const signed = limits?.find((entry) =>
       Address.isEqual(entry.token, charge.token),
     )
+    // The chain reads 0 for an access key that it does not hold, which registers with its signed
+    // limits. A charge above a signed limit rejects before its fill, so only a deposit reads this.
+    const remaining = await (async () => {
+      if (options.intent !== 'session' || read.remaining > 0n)
+        return read.remaining
+      // Without the access key, a limit of 0 can be a spent one or the one of an unheld access key.
+      if (!metadata) return undefined
+      const left = () =>
+        Actions.accessKey
+          .getRemainingLimit(client, { ...parameters, token: charge.token })
+          .then(
+            (value) => value.remaining,
+            () => undefined,
+          )
+      if (Address.isEqual(metadata.address, keyed.accessKeyAddress)) {
+        if (!signed) return 0n
+        // The access key can register between the two reads. The chain holds it by now, so another read
+        // returns what is left of its limit. If that read fails, the first one stands.
+        return (await left()) ?? read.remaining
+      }
+      const limit = BigInt(signed?.limit ?? 0)
+      if (limit < charge.amount) return limit
+      // The signed limit covers the refused deposit, so the access key can have registered and spent
+      // its limit since the first read of it. Only then another round reads both again.
+      const [latest, remaining] = await Promise.all([
+        Actions.accessKey
+          .getMetadata(client, parameters)
+          .catch(() => undefined),
+        left(),
+      ])
+      return latest && Address.isEqual(latest.address, keyed.accessKeyAddress)
+        ? remaining
+        : limit
+    })()
+    if (remaining === undefined) return undefined
+    // A limit that covers the charge refused another spend, such as network fees in the token.
+    if (remaining >= charge.amount) return undefined
+    const limited = new LimitError({
+      amount: formatUnits(charge.amount, 6),
+      cause: error,
+      intent: options.intent,
+      // The chain reads 0 for a token that no limit names.
+      limit: signed || remaining > 0n ? formatUnits(remaining, 6) : undefined,
+      token: charge.token,
+    })
     // The chain registers an access key that it does not hold with its signed limits, so only an
     // access key that it holds can have spent part of a limit.
     if (
       signed &&
       metadata &&
       Address.isEqual(metadata.address, keyed.accessKeyAddress) &&
-      read.remaining < BigInt(signed.limit)
+      remaining < BigInt(signed.limit)
     )
       Object.defineProperty(limited, limitSpent, {
         value: keyed.accessKeyAddress,
@@ -4335,10 +4406,15 @@ function create(options: {
       }
       // mppx exposes chain-policy failures as plain errors; preserve all other failures. The node's
       // refusal of a channel's deposit for the balance names what the account lacks, since the
-      // deposit is one transfer. Only the node's refusal, which the transport marks, counts.
+      // deposit is one transfer. Its refusal for the access key's limit names no amount, so the
+      // amount comes from the refused transaction. Only the node's refusal, which the transport
+      // marks, counts.
       // Each request, stream, and top-up rejects here, also the iteration of a stream, so a refusal of
       // the access key rejects as for `fetch`.
-      const refused = (error: unknown): never => {
+      const refused = async (
+        error: unknown,
+        options: { signal?: AbortSignal | null | undefined } = {},
+      ): Promise<never> => {
         const requested =
           error instanceof Error &&
           /^Chain ID not allowed: (\d+)\.$/.exec(error.message)?.[1]
@@ -4355,7 +4431,18 @@ function create(options: {
             cause: error,
             token: failure.token,
           })
-        throw accessKeyRequired(error)
+        const limited =
+          failure?.kind === 'limit'
+            ? await Signal.abortable(
+                spent(error, {
+                  charge: depositOf(error),
+                  intent: 'session',
+                  mark: false,
+                }),
+                { signal: options.signal ?? undefined },
+              )
+            : undefined
+        throw limited ?? accessKeyRequired(error)
       }
       const manager = tempo.session.manager({
         ...(autoSwap !== undefined ? { autoSwap } : {}),
@@ -4375,7 +4462,10 @@ function create(options: {
         fetch: {
           value: (input: RequestInfo | URL, init?: RequestInit) => {
             const options = orderedInit(init)
-            return manager.fetch(input, options).catch(refused)
+            const signal = SessionManager.signalOf(input, init)
+            return manager
+              .fetch(input, options)
+              .catch((error: unknown) => refused(error, { signal }))
           },
         },
         sse: {
@@ -4384,6 +4474,7 @@ function create(options: {
             init?: Parameters<mpp.SessionManager['sse']>[1],
           ) => {
             const options = orderedInit(init)
+            const signal = SessionManager.signalOf(input, init)
             return manager
               .sse(input, options)
               .then((stream) =>
@@ -4391,11 +4482,11 @@ function create(options: {
                   try {
                     yield* stream
                   } catch (error) {
-                    refused(error)
+                    await refused(error, { signal })
                   }
                 })(),
               )
-              .catch(refused)
+              .catch((error: unknown) => refused(error, { signal }))
           },
         },
         topUp: {
@@ -4404,7 +4495,11 @@ function create(options: {
         },
         ws: {
           value: (...args: Parameters<mpp.SessionManager['ws']>) =>
-            manager.ws(...args).catch(refused),
+            manager
+              .ws(...args)
+              .catch((error: unknown) =>
+                refused(error, { signal: args[1]?.signal }),
+              ),
         },
       }) as mpp.SessionManager
     },
