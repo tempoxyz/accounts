@@ -323,7 +323,8 @@ export declare namespace RetryClosedError {
  * limit of the fee token must also hold 0.1 for the fee: `feeToken` or the chain's, else the payment's token if
  * it is a `USD` stablecoin other than MACH. A sponsoring `transport` counts as
  * no relay. Outside a page, the access key sends any amount below the whole limit, also up to it
- * with `relay`, a `transport`, or a fee token of another limit. With the `device` plugin, it also sends an amount
+ * with `relay`, a `transport`, or a fee token of another limit. If the `relay` route refuses to pay
+ * the fee, a payment of the whole limit sends no transaction. With the `device` plugin, it also sends an amount
  * above the limit, and the retry of the spent limit raises it. A transfer that the chain reverts
  * since its fee spent the rest of the limit, such as one of the whole limit, retries in the same way.
  *
@@ -4231,7 +4232,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
            * the transfer sends once again. Defaults to `false`.
            */
           raises?: boolean | undefined
-          /** Whether a fee payer must sign the fill before the transfer sends. Defaults to `false`. */
+          /**
+           * Whether a fee payer must sign the fill before the transfer sends. On a page, a fill that
+           * none signs returns `undefined`. Defaults to `false`.
+           */
           sponsored?: boolean | undefined
           /** The transfer of `payment` that `Token.payable` returned. */
           transfer: Token.payable.ReturnType
@@ -4286,6 +4290,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   suffix.length % 2 ? `0x0${suffix.slice(2)}` : suffix,
                 ])
               : call.data
+            // On a page, the payment page takes a payment that the preparation refuses for a low
+            // balance. A deposit and a second send would need another check of the fee payer.
             const prepared = await client.prepareTransactionRequest({
               calls: [{ ...call, data }],
             } as never)
@@ -4302,6 +4308,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 relayed: false,
               })
             ) {
+              // On a page, the payment page takes a payment that no fee payer signs.
+              if (page) return undefined
               const AccountActions = await import('../actions/account.js')
               throw new AccountActions.PageRequiredError({ payment: true })
             }
@@ -4511,7 +4519,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             ? Token.payable(session, { ...options, relayed: true })
             : undefined
         if (!chainOf(payment.chainId)) return undefined
-        if (transfer) return send(payment, { raises: options.raises, transfer })
+        // The relay route can refuse to pay the fee, such as above the limit of its `authorize`, and
+        // the sender then pays it. An amount that leaves the limit less than its fee allowance, 0.1
+        // on a page, thus sends only after a fill that a fee payer signs. With `raises`, the retry
+        // of the reverted transfer raises the limit, which it does only for a session of Tempo ID.
+        const held = context.session.get()
+        const raised = options.raises && !!held && Session.tempoId(held)
+        const sponsored =
+          relayed &&
+          !raised &&
+          !Token.payable(session, {
+            ...options,
+            raises: false,
+            relayed: false,
+          })
+        if (transfer)
+          return send(payment, {
+            raises: options.raises,
+            sponsored,
+            transfer,
+          })
         if (sponsors)
           return send(payment, { sponsored: true, transfer: sponsors })
         return undefined

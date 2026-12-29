@@ -1268,12 +1268,15 @@ export type Accounts<
      * includes the transfer. The account's owner signs on the page, and Tempo ID's sponsor pays the
      * network fee. With the `viem` plugin, the session's access key sends the transfer in place of
      * the page, if it signs on the chain, acts for the account, and its limits hold the amount. The
-     * access key's transaction pays its own fee, or the plugin's relay sponsors it. Its own fee
+     * access key's transaction pays its own fee, or the plugin's relay sponsors it. If the relay refuses
+     * to pay the fee, a payment that leaves the limit no fee opens the payment page, and sends nothing
+     * with the access key. Its own fee
      * spends the limit of the fee token, so a payment in the fee token or in a `USD` stablecoin other than MACH leaves 0.1 of its limit for the fee, on a page. In a frame, the
      * payment page loads in a hidden dialog while the access key's transfer runs, so a transfer that
      * lands shows no dialog. On a page, a transfer that the chain refuses for a low balance opens the
      * deposit page, unless the plugin's `retry` turns off `balance`, and the access key sends again
-     * once the deposit arrives. A close of the deposit page rejects with
+     * once the deposit arrives. A payment through a relay that leaves the limit no fee opens the payment page in
+     * its place, which offers the deposit too. A close of the deposit page rejects with
      * `Plugins.viem.RetryClosedError`. Outside a page, with the `device` plugin, a payment above the
      * access key's limit starts a device grant for an access key whose limit adds the amount, and the
      * access key sends again after the approval. So does a payment that the chain reverts since its fee
