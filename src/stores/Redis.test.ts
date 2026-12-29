@@ -806,6 +806,152 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: a hold that waits for another replica sends fewer attempts the longer it waits', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    let attempts = 0
+    const store = Redis.create({
+      sendCommand: (args) => {
+        if (args[0] === 'SET' && args.includes('NX')) attempts += 1
+        return client.call(...(args as [string, ...string[]]))
+      },
+    })
+    // Another replica holds the lock for 3 seconds, as at an endpoint that answers late.
+    await client.set('key:lock', 'other', 'PX', 3_000)
+
+    const started = performance.now()
+    const result = await store.lock!('key', () => Promise.resolve('taken'))
+    const waited = performance.now() - started
+    client.disconnect()
+    await container.stop()
+
+    expect({
+      // One attempt each 10 milliseconds sends more than 200.
+      few: attempts < 100,
+      result,
+      // The wait ends within a tenth of a second of the release, and the rest is the runner's.
+      soon: waited < 3_500,
+    }).toMatchInlineSnapshot(`
+      {
+        "few": true,
+        "result": "taken",
+        "soon": true,
+      }
+    `)
+  }, 120_000)
+
+  test('behavior: the poll pause leaves a full second for the next attempt', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    await client.set('key:lock', 'other', 'PX', 10_000)
+    const started = performance.now()
+    const order: string[] = []
+    const store = Redis.create({
+      async sendCommand(args) {
+        const at = performance.now()
+        const reply = await client.call(...(args as [string, ...string[]]))
+        // Once the pause reaches 100 ms, the next refusal takes 950 ms to reach the caller.
+        if (args[0] === 'SET' && reply === null && at - started >= 2_000) {
+          await client.del('key:lock')
+          await expect
+            .poll(() => performance.now() - at, { interval: 5, timeout: 2_000 })
+            .toBeGreaterThanOrEqual(950)
+        }
+        return reply
+      },
+    })
+
+    try {
+      await Promise.all(
+        ['first', 'second'].map((name) =>
+          store.lock!('key', () => Promise.resolve(order.push(name))),
+        ),
+      )
+    } finally {
+      client.disconnect()
+      await container.stop()
+    }
+
+    expect(order).toMatchInlineSnapshot(`
+      [
+        "first",
+        "second",
+      ]
+    `)
+  }, 120_000)
+
+  test('behavior: an abort during the pause leaves no timer that keeps the process alive, and a waiter whose signal another listener silenced sends no further attempt', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    await client.set('key:lock', 'other', 'PX', 60_000)
+    const timers = () =>
+      process.getActiveResourcesInfo().filter((type) => type === 'Timeout')
+        .length
+    const wait = async (options: { silenced: boolean }) => {
+      const controller = new AbortController()
+      // An earlier listener of the app can stop the event before the listener of the store.
+      if (options.silenced)
+        controller.signal.addEventListener('abort', (event) =>
+          event.stopImmediatePropagation(),
+        )
+      let attempts = 0
+      const store = Redis.create({
+        async sendCommand(args) {
+          const reply = await client.call(...(args as [string, ...string[]]))
+          // Abort on the next turn, after the refused attempt starts the pause.
+          if (args[0] === 'SET') {
+            attempts += 1
+            setImmediate(() => controller.abort(new Error('gave up')))
+          }
+          return reply
+        },
+      })
+      const before = timers()
+      const error = await store.lock!('key', () => Promise.resolve(), {
+        signal: controller.signal,
+      }).catch((error: Error) => error.message)
+      return { attempts, error, timers: timers() - before }
+    }
+
+    const aborted = await wait({ silenced: false })
+    const silenced = await wait({ silenced: true })
+    client.disconnect()
+    await container.stop()
+
+    expect({ aborted, silenced }).toMatchInlineSnapshot(`
+      {
+        "aborted": {
+          "attempts": 1,
+          "error": "gave up",
+          "timers": 0,
+        },
+        "silenced": {
+          "attempts": 1,
+          "error": "gave up",
+          "timers": 0,
+        },
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a lock that an attempt in flight takes after the abort goes back, and runs no fn', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)

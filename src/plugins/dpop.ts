@@ -5,6 +5,7 @@
  */
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as Dpop from '../internal/Dpop.js'
+import * as IndexedDb from '../internal/IndexedDb.js'
 import * as Plugin from '../Plugin.js'
 import type { Store } from '../Store.js'
 
@@ -12,7 +13,7 @@ import type { Store } from '../Store.js'
 const failed = Symbol('failed')
 
 /** The entry of the store that holds the DPoP key. */
-const key = 'tempo-id:dpop'
+const key = IndexedDb.dpopKey
 
 /**
  * Resolves with the plugin of a DPoP key, which sets the instance's `dpop`, so Tempo ID binds the
@@ -76,8 +77,6 @@ const key = 'tempo-id:dpop'
 export async function dpop(options: dpop.Options = {}) {
   Dpop.supported()
   const store = DefaultStore.get(options.store)
-  // The page holds the DPoP key for its lifetime, so no other page deletes the stored one meanwhile.
-  DefaultStore.indexedDbOf(options.store)?.hold()
   // A stored DPoP key passes only as an instance of `CryptoKey`. Without the global, a store that
   // keeps the DPoP key could write the key as `{}`, and each launch would bind a new key that no
   // restored session refreshes. Another store, or none, keeps no DPoP key, so its DPoP key lasts as

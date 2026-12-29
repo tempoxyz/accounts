@@ -365,8 +365,10 @@ export function backend(options: backend.Options) {
          * no access token, and sends no request. If the API requires a DPoP nonce, its
          * `use_dpop_nonce` refusal sends the request once more with a proof of the nonce. The
          * instance keeps the last nonce of each API origin, so later requests send it in their first
-         * proof. A redirect to another origin drops the access token. If the response has status 401
-         * and `WWW-Authenticate`
+         * proof. With `Sessions.durableObject`, the session's object keeps the nonce of each refusal
+         * too, so an instance that a Worker creates in each request also sends it in its first proof.
+         * A redirect to another origin drops the access token. If the response has status 401 and
+         * `WWW-Authenticate`
          * names `invalid_token`, such as after Tempo ID ended the user's session, the call refreshes
          * the session once. Without a challenge that holds an `error`, a JSON body whose `error` is
          * `invalid_token` refreshes it too. New tokens send the request again, if its body reads
@@ -418,6 +420,7 @@ export function backend(options: backend.Options) {
               method,
               nonce: options.nonce ?? nonces.get(url.origin),
               refused: options.refused,
+              ...(options.nonce === undefined ? {} : { refusedNonce: true }),
               url: url.href,
             })
             // An adapter can name the headers in any case, such as `DPoP`, so the call reads them
@@ -442,8 +445,12 @@ export function backend(options: backend.Options) {
             // redirect to another origin, the header names no nonce of the API.
             const names = 'dpop' in tokenHeaders && answered
             const next = names ? response.headers.get('dpop-nonce') : null
-            if (next && (nonces.has(url.origin) || Api.dpopNonce(response)))
-              nonces.set(url.origin, next)
+            // The sessions can add a nonce that an earlier instance learned, so the proof names it.
+            const required =
+              nonces.has(url.origin) ||
+              nonceOf(tokenHeaders.dpop ?? '') !== undefined ||
+              Api.dpopNonce(response) !== undefined
+            if (next && required) nonces.set(url.origin, next)
             return {
               nonce: names ? Api.dpopNonce(response) : undefined,
               response,
@@ -681,8 +688,10 @@ export function backend(options: backend.Options) {
          *   token.
          * @throws {Accounts.RequestError} With `server_error` and status 0, when the instance
          *   pushes its requests and `POST /oauth2/par` receives no response and body within 25
-         *   seconds, such as offline. With `invalid_request` and the `field` `id`, before any request, for an `id` that is not 1
-         *   to 128 characters of `A-Z`, `a-z`, `0-9`, `-`, and `_`.
+         *   seconds, such as offline. With `invalid_request` and the `field` `id`, before any request,
+         *   for an `id` that is not 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `-`, and `_`.
+         *   With `temporarily_unavailable`, status 503, and the store's error as `cause`, when the
+         *   store fails to keep the sign-in.
          *
          * @example
          * ```ts
