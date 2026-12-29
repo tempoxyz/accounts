@@ -12,6 +12,7 @@ import * as Api from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
 import * as Login from './Login.js'
 import { request } from './Request.js'
+import * as Signal from './Signal.js'
 import type { Tokens } from './Tokens.js'
 import * as User from './User.js'
 
@@ -505,12 +506,30 @@ export async function send(auth: Config, options: send.Options) {
       signal: controller.signal,
     })
     // The timer covers the body too. A body that fails here fails again for the caller's read, whose
-    // error names it.
-    await response
-      .clone()
-      .arrayBuffer()
-      .catch(() => undefined)
-    return response
+    // error names it. A transport can drop the abort once the headers arrived, such as Expo's on
+    // iOS, so the deadline ends this wait itself.
+    const read = await Signal.abortable(
+      response
+        .clone()
+        .arrayBuffer()
+        .then(
+          () => true,
+          () => true,
+        ),
+      { signal: controller.signal },
+    ).catch(() => false)
+    if (read) return response
+    if (response.ok)
+      throw new RequestError({
+        code: 'server_error',
+        message: Api.missingBody,
+        status: 0,
+      })
+    // A refusal keeps its HTTP status, as for a body that ended.
+    return new Response(null, {
+      headers: [...response.headers],
+      status: response.status,
+    })
   } catch (error) {
     // The abort is the deadline's, not the user's, so no `AbortError` leaves the call.
     if (!controller.signal.aborted || error instanceof RequestError) throw error
