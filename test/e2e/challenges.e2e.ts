@@ -39,7 +39,7 @@ const refused = {
   message:
     'Invalid request. `challenge`: Remove control and format characters, such as bidi overrides.',
   name: 'Accounts.RequestError',
-  reason: null,
+  reason: 'invalid_field',
   status: 0,
 }
 
