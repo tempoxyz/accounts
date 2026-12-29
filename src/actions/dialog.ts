@@ -933,7 +933,8 @@ async function authorize<
     early?.catch(() => {})
     // A failed challenge ends the call at once, without the write.
     const failed = message?.then(() => new Promise<never>(() => {}))
-    await prepare(written, ...(failed ? [failed] : []))
+    // The frame needs no item, so its dialog shows while the item writes.
+    if (!sheet || message) await prepare(written, ...(failed ? [failed] : []))
 
     // The channel opens before any popup navigates, so it receives the callback however fast the
     // popup returns.
@@ -962,14 +963,18 @@ async function authorize<
           origin: new URL(auth.url).origin,
         })
       if (early) early.then(resolve, reject)
-      else
-        sheet?.show({
+      else if (sheet) {
+        const target = sheet
+        const shown = target.show({
           onCallback: (callback, funding) => resolve({ callback, funding }),
           onClose: () => close?.(),
-          popupUrl,
           request,
           timeout,
         })
+        // The callback page of a popup that the dialog offers reads the item, so the popup opens
+        // only once a store holds it.
+        writing.then(() => target.arm({ id: shown, popupUrl }), reject)
+      }
     })
     if (popup) popup.location.href = popupUrl
     const { callback, funding } = await received
