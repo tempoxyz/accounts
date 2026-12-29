@@ -20,4 +20,19 @@ describe('Chains', () => {
   ] as const)('names the ID of %s as Viem does', (_, id, expected) => {
     expect(id).toBe(expected)
   })
+
+  test.each([
+    ['mainnet', true],
+    ['testnet', true],
+    [4217, true],
+    ['42431', true],
+    [1337, false],
+    [31318, false],
+    ['local', false],
+  ] as const)(
+    'builtIn returns whether %s is mainnet or testnet',
+    (chain, expected) => {
+      expect(Chains.builtIn(chain)).toBe(expected)
+    },
+  )
 })

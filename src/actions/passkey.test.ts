@@ -10,6 +10,7 @@ import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import type { Config, RequestError } from '../Accounts.js'
 import * as Dpop from '../internal/Dpop.js'
+import * as RegistrationOptions from '../internal/Registration.js'
 import * as Passkey from './passkey.js'
 
 const base64url = { pad: false, url: true } as const
@@ -257,6 +258,7 @@ describe('register', () => {
       {
         "bodies": [
           {
+            "chain": 42431,
             "session_id": "session_1",
           },
         ],
@@ -265,6 +267,153 @@ describe('register', () => {
         "status": 409,
       }
     `)
+  })
+
+  describe('without an access key', () => {
+    /** Registers on `auth`'s chain, and returns the chains, the ceremonies, and the result. */
+    async function run(
+      options: {
+        chain?: number | string | undefined
+        chainId?: number | undefined
+        /** The chains that the scripted Tempo ID does not list. */
+        unlisted?: readonly (number | string)[] | undefined
+        withRegistration?: boolean | undefined
+      } = {},
+    ) {
+      const { chain, chainId = 1337, unlisted = [] } = options
+      const { auth, createFn, getFn } = await setup()
+      const calls: string[] = []
+      const config = {
+        ...auth,
+        chainId,
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+          const { chain } = JSON.parse(String(init?.body)) as {
+            chain?: number | string | undefined
+          }
+          const step = new URL(String(input)).pathname.split('/').at(-1)
+          calls.push(`${step} ${chain ?? 'none'}`)
+          if (chain !== undefined && unlisted.includes(chain))
+            return Promise.resolve(
+              Response.json(
+                {
+                  error: 'invalid_request',
+                  error_description: 'Invalid request. No chain has the name.',
+                  field: 'chain',
+                  reason: 'invalid_field',
+                },
+                { status: 400 },
+              ),
+            )
+          return auth.fetch!(input, init)
+        }) as typeof globalThis.fetch,
+      } as Config
+      const registration = options.withRegistration
+        ? await RegistrationOptions.request(auth)
+        : undefined
+
+      const result = await Passkey.register(config, {
+        chain,
+        createFn: (() => {
+          calls.push('create')
+          return createFn()
+        }) as never,
+        getFn: (() => {
+          calls.push('get')
+          return getFn()
+        }) as never,
+        registration,
+      }).catch((error: unknown) => error as RequestError)
+      return {
+        calls,
+        ...('reason' in result ? { reason: result.reason } : {}),
+      }
+    }
+
+    test("names the instance's chain in both requests, so the passkey owns its account there", async () => {
+      expect(await run()).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "options 1337",
+            "create",
+            "get",
+            "verify 1337",
+          ],
+        }
+      `)
+    })
+
+    test('names `chain` in place of the chain of the instance', async () => {
+      expect(await run({ chain: 'testnet' })).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "options testnet",
+            "create",
+            "get",
+            "verify testnet",
+          ],
+        }
+      `)
+    })
+
+    test('throws the refusal of an unlisted `chain` before any prompt', async () => {
+      expect(await run({ chain: 'nowhere', unlisted: ['nowhere'] }))
+        .toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "options nowhere",
+          ],
+          "reason": "invalid_field",
+        }
+      `)
+    })
+
+    test('registers without a chain where Tempo ID does not list the chain of the instance', async () => {
+      expect(await run({ unlisted: [1337] })).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "options 1337",
+            "options none",
+            "create",
+            "get",
+            "verify none",
+          ],
+        }
+      `)
+    })
+
+    test("uses a sign-in's registration options on testnet, and requests its own on a chain that Tempo ID can refuse, unless it refuses the chain", async () => {
+      expect({
+        local: await run({ withRegistration: true }),
+        testnet: await run({ chainId: 42431, withRegistration: true }),
+        unlisted: await run({ unlisted: [1337], withRegistration: true }),
+      }).toMatchInlineSnapshot(`
+        {
+          "local": {
+            "calls": [
+              "options 1337",
+              "create",
+              "get",
+              "verify 1337",
+            ],
+          },
+          "testnet": {
+            "calls": [
+              "create",
+              "get",
+              "verify 42431",
+            ],
+          },
+          "unlisted": {
+            "calls": [
+              "options 1337",
+              "create",
+              "get",
+              "verify none",
+            ],
+          },
+        }
+      `)
+    })
   })
 
   test('reports supersession when the proof prompt closes after a sign-out', async () => {

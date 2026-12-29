@@ -383,6 +383,61 @@ test.describe('custom', () => {
       })
     })
 
+    test('registers a passkey without an access key, whose account on the chain of the instance signs in with no upgrade, and sends OUSD', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      await test.step('signs in with an emailed code, which creates no account', async () => {
+        await page.goto(Web.url({ clientId: Apps.web.clientIdSign }))
+        const session = await Playwright.signIn_custom(page, {
+          code,
+          email,
+          name: 'Sign in without an access key',
+        })
+
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: { account: null, email },
+        })
+        await capture('signed in without an account')
+      })
+
+      const { address } =
+        await test.step('registers a passkey, and returns the address of its account', async () => {
+          const registered = await Playwright.run(page, {
+            name: 'Register a passkey',
+          })
+
+          expect(registered.state).toBe('fulfilled')
+          await capture('registered a passkey')
+          return registered.value as { address: `0x${string}` }
+        })
+
+      await test.step('signs in with the passkey, whose access key acts for that account', async () => {
+        const session = await Playwright.run(page, {
+          name: 'Sign in with a passkey',
+        })
+
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: {
+            key: { account: address, chainId: Chain.chain.id },
+            upgradeAvailable: false,
+          },
+        })
+        await capture('signed in with the passkey')
+      })
+
+      await test.step('sends OUSD from the account with the access key', async () => {
+        await Chain.fund({ address })
+
+        await sent(page)
+        await capture('sent')
+      })
+    })
+
     for (const user of ['new', 'returning'] as const)
       test(`throws SupersededError with no passkey prompt when a sign-out completes during the emailed-code sign-in of a ${user} user`, async ({
         authenticator,
