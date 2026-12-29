@@ -15,6 +15,7 @@ import { rolldown } from 'vite/rolldown'
 import { parseAst } from 'vite/rolldown/parseAst'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as EmailActions from '../actions/email.js'
 import * as ClientId from '../internal/ClientId.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -237,6 +238,202 @@ describe('email', () => {
     } finally {
       await close()
     }
+  })
+
+  test.each([
+    {
+      requests: ['POST /v1/auth/passkey/options'],
+      sent: '/v1/auth/passkey/options',
+      user: 'user who links a passkey',
+    },
+    {
+      requests: ['POST /v1/auth/code/verify'],
+      sent: '/v1/auth/code/verify',
+      user: 'new user, whose first account is a passkey',
+    },
+    {
+      requests: ['POST /v1/auth/code/verify'],
+      sent: '/v1/auth/code/verify',
+      user: 'user whose passkey owns the account',
+    },
+  ])(
+    'signIn shows no passkey prompt, and sends no further request, after a sign-out completes during its request: $user',
+    async ({ requests: expected, sent, user }) => {
+      const challenge = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+      const assertion = {
+        options: { publicKey: { challenge, rpId: '127.0.0.1' } },
+      }
+      const creation = {
+        options: {
+          publicKey: {
+            challenge,
+            pubKeyCredParams: [{ alg: -7, type: 'public-key' }],
+            rp: { id: '127.0.0.1', name: 'Tempo ID' },
+            user: { displayName: 'User', id: 'dXNlcl8x', name: 'User' },
+          },
+        },
+        proof: assertion,
+        type: 'createOwner',
+      }
+      const verified = user.startsWith('new')
+        ? { next: creation, result: { type: 'signed_in' } }
+        : {
+            result: {
+              authorization: { next: { ...assertion, type: 'webAuthn' } },
+              type: 'authorization',
+            },
+          }
+      // Tempo ID holds the response of the first request until the sign-out completes.
+      const signedOut = Promise.withResolvers<void>()
+      const requests: string[] = []
+      const server = Http.createServer((request, response) => {
+        requests.push(`${request.method} ${request.url}`)
+        request.resume()
+        void signedOut.promise.then(() => {
+          response.setHeader('content-type', 'application/json')
+          if (request.url === '/v1/auth/passkey/options')
+            return response.end(JSON.stringify(assertion))
+          response.setHeader('tempo-id-signed-in', 'true')
+          response.end(JSON.stringify({ ...verified, user: { id: 'user_1' } }))
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      const { port } = server.address() as AddressInfo
+      const prompts: string[] = []
+      const prompt = (kind: string) => () => {
+        prompts.push(kind)
+        return Promise.reject(new Error('The user closed the prompt.'))
+      }
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        plugins: [email({ createFn: prompt('create'), getFn: prompt('get') })],
+        store: Store.memory(),
+        url: `http://127.0.0.1:${port}`,
+      })
+
+      try {
+        const signIn = accounts.email
+          .signIn({
+            accessKey: { expiry: '1h' },
+            code: '123456',
+            email: 'user@example.com',
+            ...(user.includes('links') ? { link: 'link' } : {}),
+          })
+          .catch((error: unknown) => error)
+        await expect
+          .poll(() => requests, { timeout: 5_000 })
+          .toEqual([`POST ${sent}`])
+        await accounts.signOut()
+        signedOut.resolve()
+        const error = await signIn
+
+        expect(error).toBeInstanceOf(Accounts.SupersededError)
+        expect({ prompts, requests }).toEqual({
+          prompts: [],
+          requests: expected,
+        })
+        expect(await accounts.session.get()).toMatchInlineSnapshot(`undefined`)
+      } finally {
+        server.closeAllConnections()
+        await new Promise((resolve) => server.close(resolve))
+      }
+    },
+  )
+
+  test('signIn reads no account after a sign-out completes while the code verifies', async () => {
+    const signedOut = Promise.withResolvers<void>()
+    const requests: string[] = []
+    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      request.resume()
+      response.setHeader('content-type', 'application/json')
+      if (request.url !== '/v1/auth/code/verify') return response.end('{}')
+      const payload = {
+        ...claims,
+        aud: 'tempo-example-web',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: url,
+      }
+      void signedOut.promise.then(() =>
+        response.end(
+          JSON.stringify({
+            result: {
+              authorization: {
+                tokens: {
+                  access_token: 'access-token',
+                  expires_in: 3600,
+                  id_token: `e30.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.c2ln`,
+                },
+                type: 'tokens',
+              },
+              type: 'authorization',
+            },
+            user: { id: claims.sub },
+          }),
+        ),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const accounts = Accounts.create({
+      accessKey: false,
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      plugins: [email()],
+      store: Store.memory(),
+      url,
+    })
+
+    try {
+      const signIn = accounts.email
+        .signIn({ code: '123456', email: claims.email })
+        .catch((error: Error) => error.name)
+      await expect.poll(() => requests.length).toBe(1)
+      await accounts.signOut()
+      signedOut.resolve()
+
+      expect(await signIn).toMatchInlineSnapshot(`"Accounts.SupersededError"`)
+      expect(requests).toMatchInlineSnapshot(`
+        [
+          "POST /v1/auth/code/verify",
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('Actions.email.signIn with a link sends no request once a change superseded it', async () => {
+    const requests: string[] = []
+    const error = await EmailActions.signIn(
+      Accounts.from({
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        fetch: (input) => {
+          requests.push(new URL(String(input)).pathname)
+          return Promise.resolve(Response.json({}))
+        },
+        redirectUri: 'https://app.example.com/',
+      }),
+      {
+        code: '123456',
+        email: 'user@example.com',
+        link: 'link',
+        superseded: () => true,
+      },
+    ).catch((error: Error) => error.name)
+
+    expect({ error, requests }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.SupersededError",
+        "requests": [],
+      }
+    `)
   })
 
   test('signIn throws RequestError with the status of the response, without signedIn, and keeps the session, when the success response without Tempo-Id-Signed-In holds no result', async () => {

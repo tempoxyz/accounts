@@ -383,6 +383,53 @@ test.describe('custom', () => {
       })
     })
 
+    for (const user of ['new', 'returning'] as const)
+      test(`throws SupersededError with no passkey prompt when a sign-out completes during the emailed-code sign-in of a ${user} user`, async ({
+        authenticator,
+        capture,
+        code,
+        email,
+        page,
+      }) => {
+        if (user === 'returning') {
+          await Web.enroll(page, { authenticator, capture, code, email })
+          await Playwright.run(page, { name: 'Sign out everywhere' })
+        } else await page.goto(url)
+        await page.getByLabel('Email').fill(email)
+        await Playwright.run(page, { name: 'Send code' })
+        await page.getByLabel('Code', { exact: true }).fill(await code(email))
+        const before = await authenticator.credentials()
+        const requests = record(page)
+        // Holds the sign-in's response until the sign-out completes.
+        const held = Promise.withResolvers<void>()
+        await page.route(
+          `${TempoId.url}/v1/auth/code/verify`,
+          async (route) => {
+            const response = await route.fetch()
+            await held.promise
+            await route.fulfill({ response })
+          },
+        )
+
+        await test.step('rejects the sign-in that the sign-out overtook, with no prompt', async () => {
+          await Playwright.start(page, { name: 'Sign in' })
+          await expect.poll(() => requests.length).toBe(1)
+          await Playwright.run(page, { name: 'Sign out' })
+          held.resolve()
+          const result = await Playwright.outcome(page, { name: 'Sign in' })
+
+          expect(result).toMatchObject({
+            state: 'rejected',
+            value: { name: 'Accounts.SupersededError' },
+          })
+          expect(requests).toEqual(['POST /v1/auth/code/verify'])
+          // No passkey was created, and none signed.
+          expect(await authenticator.credentials()).toEqual(before)
+          await expect(page.locator('#status')).toHaveText('signedOut')
+          await capture('rejected with no prompt')
+        })
+      })
+
     test('rejects a second passkey on an authenticator that holds the user’s passkey, and keeps the session', async ({
       authenticator,
       capture,
