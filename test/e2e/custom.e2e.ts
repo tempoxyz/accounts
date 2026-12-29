@@ -238,6 +238,54 @@ test.describe('custom', () => {
     })
   })
 
+  test('rejects a code request and a sign-in without a response after 25 seconds, then signs in with the same form', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await page.getByLabel('Email').fill(email)
+    await page.clock.install()
+
+    for (const { name, path } of [
+      { name: 'Send code', path: '/v1/auth/code' },
+      { name: 'Sign in', path: '/v1/auth/code/verify' },
+    ])
+      await test.step(`rejects "${name}" once its request times out`, async () => {
+        // Tempo ID accepts the request, and never answers it, as over a stalled connection.
+        await page.route(`${TempoId.url}${path}`, () => {})
+        const request = page.waitForRequest(`${TempoId.url}${path}`)
+        await Playwright.start(page, { name })
+        await request
+        await page.clock.runFor(25_000)
+
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'server_error',
+            name: 'Accounts.RequestError',
+            status: 0,
+          },
+        })
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await capture(`${name} timed out`)
+
+        await page.unroute(`${TempoId.url}${path}`)
+        if (name === 'Sign in') return
+        expect((await Playwright.run(page, { name })).state).toBe('fulfilled')
+        await page.getByLabel('Code', { exact: true }).fill(await code(email))
+      })
+
+    await test.step('signs in with the code, which no request spent', async () => {
+      const session = await Playwright.run(page, { name: 'Sign in' })
+
+      expect(session).toMatchObject({ state: 'fulfilled', value: { email } })
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('signed in')
+    })
+  })
+
   test.describe('passkeys', () => {
     test('registers a passkey account for a new user, then signs in with it, and sends OUSD', async ({
       authenticator,
@@ -335,6 +383,108 @@ test.describe('custom', () => {
       })
     })
 
+    test('registers a passkey without an access key, whose account on the chain of the instance signs in with no upgrade, and sends OUSD', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      await test.step('signs in with an emailed code, which creates no account', async () => {
+        await page.goto(Web.url({ clientId: Apps.web.clientIdSign }))
+        const session = await Playwright.signIn_custom(page, {
+          code,
+          email,
+          name: 'Sign in without an access key',
+        })
+
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: { account: null, email },
+        })
+        await capture('signed in without an account')
+      })
+
+      const { address } =
+        await test.step('registers a passkey, and returns the address of its account', async () => {
+          const registered = await Playwright.run(page, {
+            name: 'Register a passkey',
+          })
+
+          expect(registered.state).toBe('fulfilled')
+          await capture('registered a passkey')
+          return registered.value as { address: `0x${string}` }
+        })
+
+      await test.step('signs in with the passkey, whose access key acts for that account', async () => {
+        const session = await Playwright.run(page, {
+          name: 'Sign in with a passkey',
+        })
+
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: {
+            key: { account: address, chainId: Chain.chain.id },
+            upgradeAvailable: false,
+          },
+        })
+        await capture('signed in with the passkey')
+      })
+
+      await test.step('sends OUSD from the account with the access key', async () => {
+        await Chain.fund({ address })
+
+        await sent(page)
+        await capture('sent')
+      })
+    })
+
+    for (const user of ['new', 'returning'] as const)
+      test(`throws SupersededError with no passkey prompt when a sign-out completes during the emailed-code sign-in of a ${user} user`, async ({
+        authenticator,
+        capture,
+        code,
+        email,
+        page,
+      }) => {
+        if (user === 'returning') {
+          await Web.enroll(page, { authenticator, capture, code, email })
+          await Playwright.run(page, { name: 'Sign out everywhere' })
+        } else await page.goto(url)
+        await page.getByLabel('Email').fill(email)
+        await Playwright.run(page, { name: 'Send code' })
+        await page.getByLabel('Code', { exact: true }).fill(await code(email))
+        const before = await authenticator.credentials()
+        const requests = record(page)
+        // Holds the sign-in's response until the sign-out completes.
+        const held = Promise.withResolvers<void>()
+        await page.route(
+          `${TempoId.url}/v1/auth/code/verify`,
+          async (route) => {
+            const response = await route.fetch()
+            await held.promise
+            await route.fulfill({ response })
+          },
+        )
+
+        await test.step('rejects the sign-in that the sign-out overtook, with no prompt', async () => {
+          await Playwright.start(page, { name: 'Sign in' })
+          await expect.poll(() => requests.length).toBe(1)
+          await Playwright.run(page, { name: 'Sign out' })
+          held.resolve()
+          const result = await Playwright.outcome(page, { name: 'Sign in' })
+
+          expect(result).toMatchObject({
+            state: 'rejected',
+            value: { name: 'Accounts.SupersededError' },
+          })
+          expect(requests).toEqual(['POST /v1/auth/code/verify'])
+          // No passkey was created, and none signed.
+          expect(await authenticator.credentials()).toEqual(before)
+          await expect(page.locator('#status')).toHaveText('signedOut')
+          await capture('rejected with no prompt')
+        })
+      })
+
     test('rejects a second passkey on an authenticator that holds the user’s passkey, and keeps the session', async ({
       authenticator,
       capture,
@@ -375,6 +525,61 @@ test.describe('custom', () => {
         })
         await expect(page.locator('#status')).toHaveText('signedIn')
         await capture('session of the email')
+      })
+    })
+
+    test('signs in from the passkey button while an autofill sign-in waits, which ends the autofill', async ({
+      authenticator,
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const passkey = await Web.enroll(page, {
+        authenticator,
+        capture,
+        code,
+        email,
+      })
+
+      await test.step('starts an autofill sign-in, which waits for the user', async () => {
+        await Playwright.run(page, { name: 'Sign out everywhere' })
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await authenticator.presence(false)
+        await Promise.all([
+          page.waitForResponse(
+            (response) =>
+              new URL(response.url()).pathname === '/v1/auth/passkey/options',
+          ),
+          Playwright.run(page, { name: 'Start an autofill sign-in' }),
+        ])
+        await capture('autofill waits')
+      })
+
+      await test.step('signs in from the button', async () => {
+        await authenticator.presence(true)
+        const session = await Playwright.run(page, {
+          name: 'Sign in with a passkey',
+        })
+
+        expect(session).toMatchObject({
+          state: 'fulfilled',
+          value: { email, key: { account: passkey.account } },
+        })
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await capture('signed in from the button')
+      })
+
+      await test.step('ends the autofill sign-in with an `AbortError`', async () => {
+        const autofill = await Playwright.run(page, {
+          name: 'Autofill sign-in',
+        })
+
+        expect(autofill).toMatchObject({
+          state: 'rejected',
+          value: { name: 'AbortError' },
+        })
+        await capture('autofill ended')
       })
     })
 
