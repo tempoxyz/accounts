@@ -1176,6 +1176,98 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
+  test('behavior: ends the session without a revocation after its object resets during the end, and revokes a refresh token once, such as at a deployment', async () => {
+    const received = new Map(
+      ['refresh', 'sign-out'].map((token) => [
+        token,
+        Promise.withResolvers<void>(),
+      ]),
+    )
+    const sent: string[] = []
+    const server = Http.createServer((request, response) => {
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+      if (url.pathname === '/received') {
+        void received
+          .get(String(url.searchParams.get('token')))
+          ?.promise.then(() => response.end())
+        return
+      }
+      void Consumers.text(request).then((body) => {
+        const form = new URLSearchParams(body)
+        const token = String(form.get('token') ?? form.get('refresh_token'))
+        const entry = `${url.pathname} ${token}`
+        sent.push(entry)
+        received.get(token)?.resolve()
+        // The first request of each session stays unanswered, so the reset ends it. A sign-out
+        // sends its revocation once, since a second one counts as a reuse.
+        if (sent.filter((other) => other === entry).length === 1) return
+        response.setHeader('content-type', 'application/json')
+        response.end('{}')
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.closeAllConnections()
+      return new Promise<void>((resolve) => server.close(() => resolve()))
+    })
+    const { port } = server.address() as AddressInfo
+
+    const result = await run([
+      `const url = 'http://127.0.0.1:${port}'`,
+      'const worker = Accounts.create({',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      '  url,',
+      '})',
+      'const object = (id) => env.SESSIONS.getByName(JSON.stringify(["app", id]))',
+      'const interrupted = async (refreshToken, options) => {',
+      '  const session = { accessToken: "access-token", expiresAt: Date.now() + options.lifetime, refreshToken, user: { email: "user@example.com", id: "user_1" } }',
+      '  const { id } = await worker.backend.save({ session })',
+      '  const ending = options.end(id).catch((e) => `${e.name}: ${e.message}`)',
+      '  await fetch(`${url}/received?token=${refreshToken}`)',
+      '  await object(id).reset().catch(() => undefined)',
+      '  const result = await ending',
+      '  const key = `tempo-id:session:${id}`',
+      '  return { result, stored: (await object(id).getItem({ key })).value !== undefined }',
+      '}',
+      'const signOut = async (id) => {',
+      '  const headers = { cookie: `__Host-tempo-id.sid=${id}`, origin: "https://app.example.com" }',
+      '  const response = await worker.handler.fetch(new Request("https://app.example.com/api/auth/logout", { headers, method: "POST" }))',
+      '  return response.status',
+      '}',
+      // The end without a revocation waits for the refresh that the reset interrupts.
+      'const discard = async (id) => {',
+      '  void object(id).get({ id, tempoIdUrl: url }).catch(() => undefined)',
+      '  await worker.backend.end({ id, revoke: false })',
+      '  return "ended"',
+      '}',
+      'return Response.json({',
+      '  discard: await interrupted("refresh", { end: discard, lifetime: 0 }),',
+      '  signOut: await interrupted("sign-out", { end: signOut, lifetime: 3600000 }),',
+      '})',
+    ])
+
+    expect({ result, sent }).toMatchInlineSnapshot(`
+      {
+        "result": {
+          "discard": {
+            "result": "ended",
+            "stored": false,
+          },
+          "signOut": {
+            "result": 503,
+            "stored": true,
+          },
+        },
+        "sent": [
+          "/oauth2/token refresh",
+          "/oauth2/revoke sign-out",
+        ],
+      }
+    `)
+  })
+
   test('behavior: reads the session again after its object resets during the read, such as at a deployment', async () => {
     const sent: string[] = []
     const received = new Map(

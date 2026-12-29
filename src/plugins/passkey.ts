@@ -384,6 +384,7 @@ export function passkey(options: passkey.Options = {}) {
       return {
         /**
          * Returns whether a passkey sign-in runs on this page, from `GET /v1/realms`. Never rejects.
+         * Returns `false` when the response and its body do not arrive within 25 seconds.
          * Concurrent calls for the same `url` and `clientId`, such as the two effects of a React
          * StrictMode mount, share one request for up to 5 seconds after it starts, also with
          * `passkey.prepare`. A call for another `url` or `clientId` sends its own request.
@@ -478,10 +479,10 @@ export function passkey(options: passkey.Options = {}) {
          *     authorization, or one for another account or for another access key, whose refresh
          *     token the call revokes. Sign in with the new passkey.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
-         *   receives no response, such as offline. If the last request receives no response, Tempo
-         *   ID can hold the passkey, so the authenticator keeps it. A page of no first-party app
-         *   receives no CORS grant, so its options request also receives no response, and the
-         *   message names that cause.
+         *   receives no response, such as offline, or no response and body within 25 seconds. If the
+         *   last request receives no response, Tempo ID can hold the passkey, so the authenticator
+         *   keeps it. A page of no first-party app receives no CORS grant, so its options request
+         *   also receives no response, and the message names that cause.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out, or when another passkey prompt of the page is pending, such as at a
          *   second click. That prompt continues. The session does not change. While a prompt of this
@@ -931,10 +932,10 @@ export function passkey(options: passkey.Options = {}) {
          *   user is signed in, and `signedIn` is `true`: the call revokes the refresh token of its
          *   authorization, saves no new session, and empties the current one.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
-         *   receives no response, such as offline. Before the sign-in verifies, `signedIn` is
-         *   `false` and the session does not change. A page of no first-party app receives no
-         *   CORS grant, so its options request also receives no response, and the message names
-         *   that cause.
+         *   receives no response, such as offline, or no response and body within 25 seconds. The
+         *   time in a prompt never counts. Before the sign-in verifies, `signedIn` is `false` and
+         *   the session does not change. A page of no first-party app receives no CORS grant, so its
+         *   options request also receives no response, and the message names that cause.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out, or when another passkey prompt of the page is pending, such as at a
          *   second click. That prompt continues. The session does not change. This also applies to
@@ -1063,6 +1064,12 @@ export function passkey(options: passkey.Options = {}) {
                   const controller = new AbortController()
                   const abort = () => controller.abort(signal.reason)
                   signal.addEventListener('abort', abort, { once: true })
+                  // The request's own signal ends it at its deadline, also while its body arrives.
+                  init?.signal?.addEventListener(
+                    'abort',
+                    () => controller.abort(),
+                    { once: true },
+                  )
                   try {
                     return await (config.fetch ?? fetch)(input, {
                       ...init,
