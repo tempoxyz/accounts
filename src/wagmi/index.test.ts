@@ -3722,6 +3722,27 @@ describe('tempoId', () => {
     `)
   }, 10_000)
 
+  test('disconnects once when a renewal fails after a read emptied the expired session', async () => {
+    const { connector, events, instance } = await expiring({
+      owner: Secp256k1.randomPrivateKey(),
+    })
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+    const emptied = await connector.getAccounts()
+
+    const error = await instance.authorize().then(
+      () => undefined,
+      (error: Error) => error.name,
+    )
+
+    expect({ emptied, error, events }).toMatchInlineSnapshot(`
+      {
+        "emptied": [],
+        "error": "Accounts.RequestError",
+        "events": [],
+      }
+    `)
+  }, 10_000)
+
   test('refreshes once when Tempo ID refuses the live access token of the Tempo Account read at `connect`, on a local chain', async () => {
     const requests: string[] = []
     const server = await serve((request, response) => {
