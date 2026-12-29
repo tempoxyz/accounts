@@ -3490,9 +3490,13 @@ describe('tempoId', () => {
 
   /**
    * Returns a wagmi config whose session's access key expires in 2 seconds, and the events of wagmi,
-   * the session's status, and the provider after the expiry.
+   * the session's status, and the provider after the expiry. With `observe`, the app listens to the
+   * connector's `connect` before the expiry.
    */
-  async function expiring(options: { owner: `0x${string}` }) {
+  async function expiring(options: {
+    observe?: boolean
+    owner: `0x${string}`
+  }) {
     const store = await sessionStore({ expiresIn: 2, owner: options.owner })
     const config = createConfig({
       chains: [tempo],
@@ -3507,6 +3511,7 @@ describe('tempoId', () => {
     })
     await reconnect(config)
     const connector = config.connectors[0]!
+    if (options.observe) connector.emitter.on('connect', () => {})
     const instance = await connector.getInstance()
     const provider = (await connector.getProvider()) as {
       on: (
@@ -3562,6 +3567,42 @@ describe('tempoId', () => {
       }
     `)
   }, 10_000)
+
+  test("connects again when the same account's valid session replaces the expired one, with an app's connect listener", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const { config, connector, store } = await expiring({
+      observe: true,
+      owner,
+    })
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const expired = getConnection(config).status
+
+    // Another tab saves a valid session of the same account, which a later read adopts.
+    await store.setItem(key, await (await sessionStore({ owner })).getItem(key))
+    await connector.getAccounts()
+
+    await expect.poll(() => getConnection(config).status).toBe('connected')
+    expect(expired).toMatchInlineSnapshot(`"disconnected"`)
+  }, 10_000)
+
+  test("connects a sign-in of the instance after its sign-out ended the connection of wagmi's connect, with an app's connect listener", async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    connector.emitter.on('connect', () => {})
+    await connect(config, { connector, signIn } as never)
+    const instance = (await connector.getInstance()) as unknown as {
+      dialog: { signIn: () => Promise<unknown> }
+      signOut: () => Promise<void>
+    }
+    await instance.signOut()
+    const ended = getConnection(config).status
+
+    await instance.dialog.signIn()
+
+    await expect.poll(() => getConnection(config).status).toBe('connected')
+    expect(ended).toMatchInlineSnapshot(`"disconnected"`)
+  })
 
   test('disconnects once at the expiry when a renewal fails before a read empties the expired session', async () => {
     const key =
