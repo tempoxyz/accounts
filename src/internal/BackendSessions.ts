@@ -454,9 +454,10 @@ export function create(
   async function exchange(options: {
     alone: boolean
     id: string
+    readAt: number
     refreshToken: string
   }) {
-    const { alone, id, refreshToken } = options
+    const { alone, id, readAt, refreshToken } = options
     // The start of the first fetch, which can start the replay window. A change of the system's time
     // never moves it.
     let sentAt: number | undefined
@@ -471,9 +472,15 @@ export function create(
       const result = await Api.refresh(auth, {
         // Another process can end or replace the session before a resend, which revokes the token.
         // The read follows the client assertion, so a slow signer hides no such change. A failed
-        // read shows none, so the resend goes.
+        // read shows none, so the resend goes. The first send reads the store again only if the
+        // refresh stalled since its read, such as in a slow signer or a paused process, since the
+        // lease of its lock can then end, and another process can rotate the token.
         async prepare() {
-          if (sentAt === undefined) return
+          if (
+            sentAt === undefined &&
+            performance.now() - readAt <= InternalSession.replayWindow
+          )
+            return
           const stored = await read(id).then(
             (current) => ({ current }),
             () => undefined,
@@ -559,6 +566,7 @@ export function create(
       return refresh(id, { alone, attempt: attempt + 1, refused })
     }
 
+    const readAt = performance.now()
     const stored = await read(id)
     if (!stored) return stored
     // A SIWE session holds no tokens, so it ends at its expiry.
@@ -634,7 +642,7 @@ export function create(
     unknown.add(refreshToken)
     const outcome = await (async () => {
       try {
-        return await exchange({ alone, id, refreshToken })
+        return await exchange({ alone, id, readAt, refreshToken })
       } catch (error) {
         // Any other refusal returns before a rotation, so the session stays for the next request.
         if (error instanceof RequestError && keeps(error)) {
