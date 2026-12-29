@@ -1654,6 +1654,58 @@ describe('BackendSessions.create', () => {
     `)
   })
 
+  test('sends no refresh token that another replica rotated while the client assertion of the first send stalled past 20 seconds', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    const store = Store.memory()
+    const signing = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const { config } = Accounts.create({
+      async clientAssertion() {
+        signing.resolve()
+        await release.promise
+        return 'assertion'
+      },
+      clientId: 'app',
+      url: String(issuer.auth.url),
+    })
+    // The lease of a stalled replica's lock ends, so the lock orders neither replica.
+    const stalled = BackendSessions.create(config, {
+      shared: true,
+      store: remote(store),
+    })
+    const { id } = await expired(stalled)
+    const started = performance.now()
+
+    const reading = stalled.get({ id })
+    await signing.promise
+    const key = `tempo-id:session:${id}`
+    const stored = (await store.getItem(key)) as Record<string, unknown>
+    await store.setItem(key, {
+      ...stored,
+      accessToken: 'access-token-3',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-token-3',
+    })
+    await expect
+      .poll(() => performance.now() - started, {
+        interval: 500,
+        timeout: 30_000,
+      })
+      .toBeGreaterThan(21_000)
+    release.resolve()
+    const session = await reading
+
+    expect({
+      accessToken: session && 'accessToken' in session && session.accessToken,
+      sent: issuer.sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-3",
+        "sent": [],
+      }
+    `)
+  }, 40_000)
+
   test('ends the session at the deadline of its refresh when a resend stalls', async () => {
     const issuer = await rotating({ unanswered: ['503', 'stall'] })
     const sessions = BackendSessions.create(issuer.auth, {
