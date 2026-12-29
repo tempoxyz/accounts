@@ -646,6 +646,8 @@ export function create(options: create.Options): create.ReturnType {
   let emptying: { run: Promise<unknown>; session: Session.Any } | undefined
   // Deferred `onSignIn` hooks collected per active `exclusive` hold, run once the lock releases.
   const deferred = new WeakMap<Hold, Array<() => Promise<void>>>()
+  // The write of the signed-out mark in progress, which the next one waits for.
+  let markWrite: Promise<void> | undefined
   // The read of `signedOut` in progress for a marked instance, which overlapping calls share.
   let marking: Promise<void> | undefined
   // The last mark of a run without the store's lock that a hold read, and when this instance first
@@ -2208,17 +2210,22 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Writes the signed-out mark to the store, or deletes it with the mark of any logout in progress,
    * such as at a sign-in. The caller sets the instance's own copy at once, before the write. A
-   * failed write fails nothing.
+   * failed write fails nothing. A store can apply two pending writes in either order, so each write
+   * waits for the one before it.
    */
   async function mark(value: boolean) {
     const key = `${name}:signed-out`
-    await Promise.all([
-      (async () =>
-        value ? store?.setItem(key, true) : store?.removeItem(key))().catch(
-        () => undefined,
-      ),
-      value ? undefined : unmark(),
-    ])
+    const previous = markWrite
+    const write = (async () => {
+      if (previous) await previous
+      await (value ? store?.setItem(key, true) : store?.removeItem(key))
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        if (markWrite === write) markWrite = undefined
+      })
+    markWrite = write
+    await Promise.all([write, value ? undefined : unmark()])
   }
 
   /**
