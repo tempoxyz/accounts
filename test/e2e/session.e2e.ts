@@ -317,6 +317,89 @@ test.describe('session', () => {
     })
   })
 
+  test('rejects a refresh in a browser without a connection at once, and refreshes once the connection returns', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+    const requests = grants(page)
+
+    await test.step('rejects with server_error and status 0, and sends no request', async () => {
+      await context.setOffline(true)
+      await Playwright.start(page, { name: 'Refresh' })
+
+      expect(
+        await Playwright.outcome(page, { name: 'Refresh', timeout: 2_000 }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: {
+          code: 'server_error',
+          name: 'Accounts.RequestError',
+          status: 0,
+        },
+      })
+      expect(requests).toEqual([])
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('offline')
+    })
+
+    await test.step('rotates the tokens with one request after the connection returns', async () => {
+      await context.setOffline(false)
+
+      expect((await Playwright.run(page, { name: 'Refresh' })).state).toBe(
+        'fulfilled',
+      )
+      expect(requests).toEqual(['refresh_token'])
+      await capture('refreshed')
+    })
+  })
+
+  test('retries a refresh in a browser without a connection while an earlier send of the token has no answer', async ({
+    capture,
+    code,
+    context,
+    email,
+    errors,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+
+    await test.step('leaves a refresh without an answer at a reload', async () => {
+      const requests = grants(page)
+      // Tempo ID can have rotated the token of a request whose answer never arrives.
+      await page.route(tokenUrl, () => {})
+      await Playwright.start(page, { name: 'Refresh' })
+      await expect.poll(() => requests).toEqual(['refresh_token'])
+      await page.reload()
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await page.unroute(tokenUrl)
+      await capture('reloaded')
+    })
+
+    await test.step('refreshes once the connection returns between two attempts', async () => {
+      const requests = grants(page)
+      await context.setOffline(true)
+      await Playwright.start(page, { name: 'Refresh' })
+      await expect.poll(() => requests).toEqual(['refresh_token'])
+      await context.setOffline(false)
+
+      expect(
+        (await Playwright.outcome(page, { name: 'Refresh', timeout: 10_000 }))
+          .state,
+      ).toBe('fulfilled')
+      // The browser logs each attempt that failed offline.
+      expect(new Set(errors.splice(0))).toEqual(
+        new Set(['Failed to load resource: net::ERR_INTERNET_DISCONNECTED']),
+      )
+      await capture('recovered')
+    })
+  })
+
   test('ends the session at a refresh whose refresh token Tempo ID revoked', async ({
     capture,
     code,

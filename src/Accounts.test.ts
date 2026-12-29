@@ -14592,6 +14592,88 @@ describe('session.refresh', () => {
     `)
   }, 20_000)
 
+  test('revokes the refresh token at a sign-out that overtakes a refresh in an offline browser', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const body = new URLSearchParams(Buffer.concat(chunks).toString())
+        requests.push(`${request.url} ${body.get('token')}`)
+        response.end()
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    // The program runs in a process whose `navigator` reports no connection. Another context saved
+    // refreshed tokens, so the refresh reads the rotations twice. The sign-out runs at the second read.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "import { Bytes, Hash } from 'ox'",
+          "Object.defineProperty(navigator, 'onLine', { value: false })",
+          `const url = ${JSON.stringify(url)}`,
+          "const name = 'tempo-id:session:' + JSON.stringify([url, 'https://app.example.com', 1337])",
+          'const memory = Store.memory()',
+          'const save = (token, expiresAt) => memory.setItem(name, {',
+          "  state: { session: Session.from({ accessToken: 'access-' + token, expiresAt, refreshToken: token, user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          'let reads',
+          'let signingOut',
+          'const store = Store.from({',
+          '  ...memory,',
+          '  async getItem(key) {',
+          "    if (key === name + ':rotated' && reads !== undefined && ++reads === 2) {",
+          '      signingOut = accounts.signOut()',
+          "      while (accounts.session.status.get().status !== 'signedOut') await new Promise((resolve) => setImmediate(resolve))",
+          '    }',
+          '    return await memory.getItem(key)',
+          '  },',
+          '})',
+          "const accounts = Accounts.create({ chain: 1337, clientId: 'https://app.example.com', store, url })",
+          "await save('refresh-token', Date.now() + 1000)",
+          'await accounts.session.get()',
+          "await save('refresh-token-1', Date.now() + 2000)",
+          "await memory.setItem(name + ':rotated', [{ at: Date.now(), from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }), to: 'refresh-token-1' }])",
+          'reads = 0',
+          "const refreshed = await accounts.session.refresh().then(() => 'refreshed', (error) => error.name)",
+          'await signingOut',
+          'console.log(JSON.stringify({ reads: reads >= 2, refreshed }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const child = ChildProcess.spawn(process.execPath, ['--input-type=module'])
+    const lines: string[] = []
+    child.stdout.on('data', (chunk: Buffer) => lines.push(chunk.toString()))
+    child.stderr.on('data', (chunk: Buffer) => lines.push(chunk.toString()))
+    const closed = new Promise((resolve) => child.on('close', resolve))
+    child.stdin.end(output.outputFiles[0]!.text)
+    await closed
+    server.close()
+
+    expect({ output: lines.join(''), requests }).toMatchInlineSnapshot(`
+      {
+        "output": "{"reads":true,"refreshed":"Accounts.SupersededError"}
+      ",
+        "requests": [
+          "/oauth2/revoke refresh-token-1",
+        ],
+      }
+    `)
+  }, 20_000)
+
   test('keeps the retries of two instances on one store that refresh one token during an outage within the replay window of its first send', async () => {
     // Each send of the refresh token, in milliseconds since the epoch. The API answers none, as
     // during an outage, after 100 milliseconds.

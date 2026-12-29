@@ -9,6 +9,24 @@ import type * as Session from '../Session.js'
 import * as Api from './Api.js'
 import * as InternalSession from './Session.js'
 import * as SiteStorage from './SiteStorage.js'
+
+/** Returns whether the browser reports no connection for a fresh attempt with its own fetch. */
+export function offline(
+  config: Pick<Plugin.Context['config'], 'fetch'>,
+  options: offline.Options,
+) {
+  return !config.fetch && options.online === false && !options.sent
+}
+
+export declare namespace offline {
+  type Options = {
+    /** The browser's network hint. Absent on some platforms. */
+    online: boolean | undefined
+    /** Whether an earlier attempt could have rotated the token. */
+    sent: boolean
+  }
+}
+
 /**
  * Refreshes the session's tokens with its refresh token, saves them, and returns the session.
  * Returns `undefined` without a session or without a refresh token. With `margin`, returns the
@@ -22,6 +40,7 @@ import * as SiteStorage from './SiteStorage.js'
  * session.
  * If the session's access keys expire while the refresh runs, the session empties for renewal, the
  * new refresh token is revoked, and the call returns `undefined`.
+ * Without a custom fetch, an offline browser skips a fresh attempt but still retries an unanswered send.
  */
 export async function refresh(
   context: Plugin.Context,
@@ -425,6 +444,23 @@ export async function refresh(
     // `invalid_client`, so no attempt rotated the token.
     let rotatedNothing = true
     const tokens = await (async () => {
+      // A custom fetch can reach the server without the browser's network. A failed read of the
+      // rotations leaves a prior send possible, so the retries stay in that case too.
+      // Without a lock that serializes every refresh of the store, another context can also record
+      // its send after the read.
+      const sent = !latest || earlier !== undefined || !serialized
+      if (
+        offline(context.config, { online: globalThis.navigator?.onLine, sent })
+      ) {
+        // The refresh sent nothing, so a sign-out that overtook it still revokes the refresh token.
+        await change.withdraw()
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            'The browser is offline, so the refresh receives no response. Check the connection, then refresh again.',
+          status: 0,
+        })
+      }
       for (const delay of retryDelays) {
         const result = await send().then(
           (tokens) => ({ tokens }),

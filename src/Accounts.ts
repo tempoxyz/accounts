@@ -1670,8 +1670,10 @@ export type Accounts<
        *   - `unexpected`: An unexpected failure. Retry the request.
        * @throws {RequestError} With `server_error` and status 0, when no attempt receives a
        *   response, such as offline. The attempts wait for a response until 25 seconds after the
-       *   first, and the refresh sends no attempt more than 20 seconds after the first. The
-       *   session stays. Refresh again.
+       *   first, and the refresh sends no attempt more than 20 seconds after the first. An offline
+       *   browser skips a fresh attempt unless the app supplies `fetch`. An unanswered attempt
+       *   can still rotate the token, so the refresh retries it. The session stays.
+       *   Refresh again.
        * @throws {RequestError} With `server_error` and status 200, when the response holds no access
        *   token or no lifetime, such as a page of a proxy at `url`. The session stays.
        *
