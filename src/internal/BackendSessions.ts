@@ -370,16 +370,21 @@ export function create(
     if (!store.lock) return refresh(id, { alone, refused })
     // The store takes a signal, which the machine aborts.
     const waiting = new AbortController()
+    // The last read of the wait. The machine drops its result once the call holds the lock.
+    let reading: Promise<Stored | undefined> | undefined
     const wait = createActor(
       machines.wait.provide({
         actions: { leave: () => waiting.abort() },
         actors: {
-          read: fromPromise(async () => {
-            const stored = await read(id)
-            if (!stored || !usable(stored)) return undefined
-            if (stored.method !== 'siwe' && stored.accessToken === refused)
-              return undefined
-            return stored
+          read: fromPromise(() => {
+            reading = (async () => {
+              const stored = await read(id)
+              if (!stored || !usable(stored)) return undefined
+              if (stored.method !== 'siwe' && stored.accessToken === refused)
+                return undefined
+              return stored
+            })()
+            return reading
           }),
         },
       }),
@@ -406,6 +411,9 @@ export function create(
       return await refresh(id, { alone, refused })
     } finally {
       wait.stop()
+      // The request can close its client once the call returns, so no read outlasts it. The read ran
+      // beside the refresh, so it settled long before in most calls.
+      await reading?.catch(() => undefined)
     }
   }
 

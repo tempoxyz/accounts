@@ -1380,6 +1380,55 @@ describe('BackendSessions.create', () => {
     expect(reads).toMatchInlineSnapshot(`2`)
   })
 
+  test('returns after a read of the wait settles that the lock overtook', async () => {
+    const issuer = await rotating({ unanswered: [] })
+    const store = Store.memory()
+    const { id } = await expired(
+      BackendSessions.create(issuer.auth, { shared: true, store }),
+    )
+    const key = `tempo-id:session:${id}`
+    const polling = Promise.withResolvers<void>()
+    const answered = Promise.withResolvers<void>()
+    const events: string[] = []
+    let reads = 0
+    const waiter = BackendSessions.create(issuer.auth, {
+      shared: true,
+      store: {
+        ...store,
+        async getItem(name) {
+          const value = await store.getItem(name)
+          // The first read precedes the wait, and the second one runs during it.
+          if (name !== key || ++reads !== 2) return value
+          polling.resolve()
+          await answered.promise
+          events.push('read settled')
+          return value
+        },
+      },
+    })
+    let reading: Promise<unknown> | undefined
+
+    await store.lock!(`tempo-id:refresh:${id}`, async () => {
+      reading = waiter.get({ id }).then(() => events.push('returned'))
+      await polling.promise
+    })
+    await expect
+      .poll(async () => {
+        const stored = (await store.getItem(key)) as { accessToken: string }
+        return stored.accessToken
+      })
+      .toBe('access-token-2')
+    answered.resolve()
+    await reading
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "read settled",
+        "returned",
+      ]
+    `)
+  })
+
   test('rejects a refused token that replaces a stale first read during the lock wait', async () => {
     const issuer = await rotating({ unanswered: [] })
     const store = Store.memory()
