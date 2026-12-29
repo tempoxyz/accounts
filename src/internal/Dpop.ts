@@ -52,7 +52,8 @@ export type Dpop = {
   /**
    * `process` if no store keeps the DPoP key across runs, such as the `dpop` plugin's without a store,
    * or with `Store.memory`, outside a browser, so it lasts as long as the process. `Accounts.create` throws for it beside a store
-   * that keeps the session across runs, such as `Store.file`. Absent, the app keeps the DPoP key.
+   * that keeps the session across runs, such as `Store.file` or `Store.postgres`. Absent, the app
+   * keeps the DPoP key.
    */
   lifetime?: 'process' | undefined
   /** The private key, which signs each proof with ES256. */
