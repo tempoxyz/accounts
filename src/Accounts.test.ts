@@ -12989,20 +12989,31 @@ describe('session.get', () => {
     const accessKey = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890124',
     )
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
-    const store = Store.memory()
     const revoked: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const body = new URLSearchParams(Buffer.concat(chunks).toString())
+        revoked.push(body.get('token'))
+        response.end()
+      })
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    onTestFinished(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const name = `tempo-id:session:${JSON.stringify([url, 'https://app.example.com', 42431])}`
+    const store = Store.memory()
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
-      fetch(_, init) {
-        const body = new URLSearchParams(init?.body as URLSearchParams)
-        revoked.push(body.get('token'))
-        return Promise.resolve(new Response(null, { status: 200 }))
-      },
       store,
-      url: 'http://127.0.0.1:9',
+      url,
     })
     const keyAuthorization = await owner.signKeyAuthorization(
       { address: accessKey.address, type: 'secp256k1' },
