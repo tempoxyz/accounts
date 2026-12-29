@@ -44,10 +44,10 @@ import * as Refresh from './internal/Refresh.js'
 import * as DefaultStore from './internal/DefaultStore.js'
 // The request of `session.fetch` is small, so its first call loads no chunk.
 import * as Fetch from './internal/Fetch.js'
-import * as Hint from './internal/Hint.js'
 import * as Login from './internal/Login.js'
 import * as InstanceChain from './internal/InstanceChain.js'
 import * as InternalSession from './internal/Session.js'
+import * as SessionHint from './internal/SessionHint.js'
 import type * as KeySet from './internal/KeySet.js'
 import type * as Payment from './internal/Payment.js'
 import * as PaymentFields from './internal/PaymentFields.js'
@@ -60,8 +60,10 @@ import type { backend } from './plugins/backend.js'
 import type { viem } from './plugins/viem.js'
 import type * as React from './react/index.js'
 import * as Session from './Session.js'
+import * as Signal from './internal/Signal.js'
 import * as SignIn from './internal/SignIn.js'
 import * as SignOut from './internal/SignOut.js'
+import * as SiteStorage from './internal/SiteStorage.js'
 import type { Store } from './Store.js'
 import type * as TempoAccount from './internal/TempoAccount.js'
 
@@ -77,6 +79,8 @@ import type * as TempoAccount from './internal/TempoAccount.js'
  *   unless every access key of the session expired, which throws `Accounts.SignedOutError`.
  * - A payment of `accounts.pay` outside a page that the chain refuses, since it holds the access key
  *   revoked or expired, or does not hold it, with the chain's refusal as `cause`.
+ * - A charge of `accounts.fetch` or of a payer of `accounts.mpp` outside the access key's signed
+ *   limits, if a read finds the access key revoked before it signs, without a `cause`.
  * - A charge of `accounts.fetch`, or a payment of a payer of `accounts.mpp`, that the chain refuses,
  *   since it holds the access key revoked or expired, or does not hold it, with the chain's refusal
  *   as `cause`.
@@ -637,7 +641,8 @@ export type Config = {
    * `AccessToken.create`: a cache that instances share, and a function that keeps background work
    * running. A verifier with `cache` starts from its copy, such as in a new Worker isolate, and
    * fetches the set only without one. `defer` also keeps background writes of the `viem` plugin's
-   * access key registration marks running after a response; a synchronous throw from `defer` is
+   * access key registration marks running after a response, and the `backend` plugin's revocation of
+   * the refresh token of a session whose access key expired; a synchronous throw from `defer` is
    * ignored and leaves the work to run. `KeySet.cacheApi` of `accounts/cloudflare` returns the
    * capabilities of a Worker. Absent, each verifier keeps the set in memory, and leaves its
    * background fetches and writes to run.
@@ -695,10 +700,13 @@ export type Config = {
    * alone. A popup's item, which its callback page reads, also stays in IndexedDB, which every
    * window of the origin shares, as `dialog.callback` describes. If the browser closes the default
    * store's IndexedDB connection, such as when it deletes the site's data, the next read or write
-   * opens a new one. If the store refuses a sign-in's save, the sign-in rejects with the store's
-   * error, holds no session, and revokes its refresh token at `POST /oauth2/revoke`. In a browser, a
-   * store with `json`, such as `Store.redis`, cannot hold the access key that a sign-in generates,
-   * so that sign-in throws a `TypeError` before any request.
+   * opens a new one. Where the browser denies the page storage, such as for a user who blocks the
+   * site's data, the default is a `Store.memory()` of the instance, so the user can sign in, and a
+   * page load ends the session. The `local` plugin refuses that store, which would lose the owner
+   * key. If the store refuses a sign-in's save, the sign-in rejects with the store's error, holds no
+   * session, and revokes its refresh token at `POST /oauth2/revoke`. In a browser, a store with
+   * `json`, such as `Store.redis`, cannot hold the access key that a sign-in generates, so that
+   * sign-in throws a `TypeError` before any request.
    */
   store?: Store | undefined
   /**
@@ -1269,6 +1277,10 @@ export type Accounts<
      * chain refuses for the access key, such as for its scopes or a spent limit, or for a balance
      * that is still low after the deposit. Without `account`, the session's account on the chain pays. The
      * instance reads the stored session first, and Tempo ID only if the session holds no account.
+     * Outside a page, an instance without a session reads the store again, since another process on
+     * the store can sign in later. If only the Viem plugin handles payments, a revoked or expired
+     * access key triggers another read. The payment can then use a later access key of the same user and
+     * account. The plugin's `retry` turns that off with `false`, or with `accessKey: false`.
      * A third-party client ID, such as an origin, sends no read, and the payment page picks the
      * account. So does a session that signed in without a Tempo Account on an instance with
      * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request. So does a call with a session that `Session.expired` reports, such as one whose every access key expired, once no plugin sent the payment. Once no plugin sent the payment, a session without a live access key on the payment's chain throws {@link AccessKeyRequiredError}. Examples are a sign-in with `accessKey: false`, and an access key without its private key. On an instance without a `store`, the message of a call without a session names `session`.
@@ -1562,10 +1574,10 @@ export type Accounts<
        *
        * With `reauthorize`, a call that finds no session, or an expired one, authorizes the
        * browser's Tempo ID session, as `authorize` does, unless a sign-out without `everywhere`
-       * followed the last sign-in, since the Tempo ID session stays. A `signedOut` status then
-       * stays `signedOut` through the call. An authorization that runs already returns its session
-       * first, so the call sends no second one. Overlapping calls with `reauthorize: true` share
-       * one call, so they send one authorization, and each returns its session. A call with an
+       * followed the last sign-in, since the Tempo ID session stays, or the logout of one with
+       * `everywhere` runs. A `signedOut` status then stays `signedOut` through the call. An
+       * authorization that runs already returns its session first, so the call sends no second one.
+       * Overlapping calls with `reauthorize: true` share one call, so they send one authorization, and each returns its session. A call with an
        * object or a function runs its own authorization. `true` uses the instance's `accessKey`.
        * An object passes the parameters of `authorize`, and a function runs as the authorization.
        * The instance's own authorization runs no passkey prompt: it passes `passkey: 'skip'` unless
@@ -1636,7 +1648,9 @@ export type Accounts<
        *
        * @throws {RequestError} When the token endpoint refuses the request:
        *   - `invalid_grant`: The refresh token was revoked, expired, or used more than 30 seconds
-       *     earlier. Sign in again. This code carries no `reason`. In a browser, the lock
+       *     earlier. Sign in again. This code carries a `reason` only for a refusal of the session's
+       *     organization: `organization_app_access_required`, `organization_membership_required`,
+       *     or `sso_required`. In a browser, the lock
        *     serializes the refreshes of the store across every tab, so the first refusal throws.
        *     So does a lock in a process on a store of that process alone, such as `Store.memory`,
        *     also without Web Locks, as in React Native. So do the lock file of `Store.file` and
@@ -1658,8 +1672,10 @@ export type Accounts<
        *   - `unexpected`: An unexpected failure. Retry the request.
        * @throws {RequestError} With `server_error` and status 0, when no attempt receives a
        *   response, such as offline. The attempts wait for a response until 25 seconds after the
-       *   first, and the refresh sends no attempt more than 20 seconds after the first. The
-       *   session stays. Refresh again.
+       *   first, and the refresh sends no attempt more than 20 seconds after the first. An offline
+       *   browser skips a fresh attempt unless the app supplies `fetch`. An unanswered attempt
+       *   can still rotate the token, so the refresh retries it. The session stays.
+       *   Refresh again.
        * @throws {RequestError} With `server_error` and status 200, when the response holds no access
        *   token or no lifetime, such as a page of a proxy at `url`. The session stays.
        *
@@ -1767,10 +1783,12 @@ export type Accounts<
      * for an answer, so a sign-out behind a stalled refresh settles. On a page, both
      * reject only when no logout runs. The session stays empty in both cases. The store keeps the
      * refresh token of a revocation without an answer, and the next `signOut` revokes it beside
-     * its own. If that revocation receives no answer again, a `signOut` without a session, such as
-     * the retry, rejects too. A store that rejects its reads and writes, such as a Redis that is
-     * down, still holds the session, so the sign-out revokes the instance's refresh token, and
-     * rejects with the store's error.
+     * its own. Outside a page, a store that sets `local` or holds its `lock` also holds the token
+     * during the revocation. The next `signOut` then revokes the token of a process that ended
+     * meanwhile, such as at Ctrl+C. If the revocation receives no answer again, a `signOut` without
+     * a session, such as the retry, rejects too. A store that rejects its reads and writes, such as
+     * a Redis that is down, still holds the session, so the sign-out revokes the instance's refresh
+     * token, and rejects with the store's error.
      *
      * @throws {EverywhereNotAllowedError} For `everywhere` from an app that is not first-party.
      *   The call signs nothing out.
@@ -2134,6 +2152,9 @@ export function create<
   if (store_option === false) delete merged.store
   else if (store_option) merged.store = store_option
   else merged.store ??= CliStore.get(merged.clientId)
+  // Where the browser denies the page storage, the session lasts until the page unloads. Every
+  // reader of `config.store` then reads a store that sets `local`, as with `Store.memory`.
+  merged.store ??= SiteStorage.create()
   // A `private` store, such as `Store.file` or the `expo` preset's, keeps the session across runs,
   // and the tokens refresh only with the DPoP key that bound them. A DPoP key of the process, such as
   // the `dpop` plugin's without a store outside a browser, would leave the next run a session that
@@ -2340,7 +2361,10 @@ export function create<
   const session = InternalSession.create({
     chainId: chain.get,
     enabled,
-    getFn: config.getFn,
+    // A plugin's actions can replace `getFn`, so a restored session's account reads it late.
+    get getFn() {
+      return config.getFn
+    },
     guest: config.guest === true,
     loadChain: chain.load,
     name,
@@ -2516,22 +2540,32 @@ export function create<
   // A page reads the hint at startup, before the instance reads IndexedDB, which has no synchronous
   // read. A restore without a session, such as after an expired access key, removes it. An access
   // key that expires in an open page leaves its session in the instance and the store, so the hint
-  // stays for a next load that renews it, such as with `reauthorize`.
-  if (hint && typeof document !== 'undefined') {
-    const cookie = hint.cookie === true ? Hint.cookie : hint.cookie
+  // stays for a next load that renews it, such as with `reauthorize`. An instance that keeps no session
+  // has no hint.
+  const sessionHint =
+    hint && enabled && typeof document !== 'undefined'
+      ? SessionHint.create({
+          cookie: hint.cookie === true ? undefined : hint.cookie,
+          page: {
+            document,
+            load: String(performance.timeOrigin),
+            storage: () => sessionStorage,
+          },
+        })
+      : undefined
+  if (sessionHint) {
     session.status.subscribe((status) => {
-      if (status.status === 'signedIn')
-        document.cookie = Hint.serialize({ cookie })
+      if (status.status === 'signedIn') sessionHint.set()
       // A restore that finds the access key expired removes it too, as a read that empties the
       // session does, though the store keeps the session for a renewal.
       if (status.status === 'signedOut' && (!session.get() || session.lapsed()))
-        document.cookie = Hint.expire({ cookie })
+        sessionHint.remove()
     })
     // A sign-out or a read after that expiry empties the held session, and the status stays
     // `signedOut`, so no status change reports it.
     session.subscribe((current) => {
       if (!current && session.status.get().status === 'signedOut')
-        document.cookie = Hint.expire({ cookie })
+        sessionHint.remove()
     })
   }
 
@@ -2568,6 +2602,7 @@ export function create<
     },
     config,
     session: {
+      adoption: () => adoption,
       authorize: session.authorize,
       change: session.change,
       delegating: session.delegating,
@@ -2576,6 +2611,7 @@ export function create<
       ended: session.ended,
       exclusive: session.exclusive,
       get: session.get,
+      hint: sessionHint?.leave,
       // The stored chain loads beside the stored session, so a restored session reads its chain.
       load: async (options) => {
         const [loaded] = await Promise.all([
@@ -2642,6 +2678,7 @@ export function create<
       signOutVersion: signOuts.version,
       status: session.status,
       stored: session.stored,
+      successor: session.successor,
       unmark: session.unmark,
       unread: session.unread,
     },
@@ -3581,11 +3618,35 @@ export function create<
           if (!handed) reserved?.popup?.close()
         }
       }
+      /**
+       * Reads the stored session again outside a page, if no other instance on the store sends a
+       * message of its sign-in. A failed read keeps the instance's session.
+       */
+      const adopt = async () => {
+        if (typeof document !== 'undefined') return
+        if (DefaultStore.messaged(config.store)) return
+        if (parameters.signal?.aborted) throw aborted(parameters.signal)
+        await Signal.abortable(
+          context.session.reload({ hooks: true }).catch(() => undefined),
+          { signal: parameters.signal },
+        )
+      }
+      let restored: Promise<Session.Any | undefined> | undefined
+      /**
+       * Loads the stored session once for the payment. The reload takes the result of an unfinished
+       * first read, so only an instance that read the store earlier reads it again. The load then
+       * empties an expired session, and rejects with the error of a failed read.
+       */
+      const restore = () =>
+        (restored ??= (async () => {
+          if (!context.session.get()) await adopt()
+          return await context.session.load()
+        })())
       // A guest session's account pays on the page, which posts the transfer for its key pair to
       // sign. The reads are local, so the dialog or the popup opens with no request.
       if (config.guest && !fixed && parameters.account === undefined) {
         const cached = context.session.get()
-        const held = cached ?? (await context.session.load())
+        const held = cached ?? (await restore())
         if (offered?.overtaken()) throw new SupersededError()
         if (held && Session.guest(held)) {
           const { attempt: _attempt, ...rest } = parameters
@@ -3805,13 +3866,27 @@ export function create<
           return { ...paid, authError: error }
         }
       }
+      // A named account skips the read below, and outside a page only the stored session holds the
+      // access key that sends its payment. A failed read leaves the payment to the plugins, which can
+      // send it without the session.
+      if (
+        typeof document === 'undefined' &&
+        !fixed &&
+        parameters.account !== undefined &&
+        !context.session.get()
+      ) {
+        await restore().catch(() => undefined)
+        if (parameters.signal?.aborted) throw aborted(parameters.signal)
+      }
       const held = named() ?? parameters.account ?? own()
       const resolved = held
         ? { account: held, chainId: chainOf() }
         : await (async () => {
             // A stored session, such as on a server after a restart, holds the account, so the
-            // store read comes before a read of Tempo ID.
-            await context.session.load()
+            // store read comes before a read of Tempo ID. Another process on the store signs in
+            // without a message to this one, so an instance that read an empty store earlier reads it
+            // again.
+            await restore()
             const chainId = chainOf()
             const loaded = own()
             if (loaded) return { account: loaded, chainId }
@@ -3880,22 +3955,49 @@ export function create<
       }
       // Outside a page, only a plugin sends the payment, so an instance without one names that fix
       // rather than a sign-in, which would send nothing either.
-      if (
-        typeof document === 'undefined' &&
-        !plugins.some((plugin) => plugin.hooks?.pay)
-      ) {
+      const senders =
+        typeof document === 'undefined'
+          ? plugins.filter((plugin) => plugin.hooks?.pay)
+          : undefined
+      if (senders?.length === 0) {
         const AccountActions = await loadActions()
         throw new AccountActions.PageRequiredError({
           payment: true,
           sender: false,
         })
       }
+      // An app hook can reject after submission or switch the access key before Viem runs.
+      // Only the original Viem hook, also one that the `relay` or `wagmi` plugin forwards to, can
+      // retry a refusal without a second submission. Its `retry` option turns that off, and is read only
+      // after a refusal, since reading it runs the app's chain resolver.
+      const resends = (
+        (instance as { viem?: viem.Namespace }).viem?.[
+          ViemSettings.settings as never
+        ] as unknown as viem.Settings | undefined
+      )?.retry.resends
+      const retries =
+        !fixed &&
+        senders?.every(
+          (sender) =>
+            ViemSettings.pay in sender &&
+            sender[ViemSettings.pay] === sender.hooks?.pay,
+        )
+      const generation = signOuts.version()
+      const before = session.actor?.getSnapshot().context
+      const started = context.session.get()
       const attempt = send(0)
       // Reserve the popup before awaiting the lazy chunk only when no plugin send is in flight.
       const reserved =
         attempt === undefined
           ? PopupWindow.reserve(config, parameters)
           : undefined
+      /** Returns the access key of the session on the payment's chain. */
+      const keyOf = (
+        session: Pick<Session.Any, 'accessKey' | 'accessKeys'> | undefined,
+      ) =>
+        [session?.accessKey, ...(session?.accessKeys ?? [])].find(
+          (entry) => entry && Number(entry.chainId) === chainId,
+        )
       // Outside a page, no page takes a payment that no plugin sent. A session that `Session.expired`
       // reports, such as one whose every access key expired, is signed out, as its status shows. An
       // app's plugin can send any token, so only a payment that no plugin sent names `token`: an
@@ -3903,39 +4005,78 @@ export function create<
       // without a live access key on the payment's chain needs one, as its viem client and mpp payer
       // report. An access key without its private key, such as after a revocation, signs nothing,
       // so it is not live.
-      const settled =
-        typeof document === 'undefined'
-          ? (attempt ?? Promise.resolve(undefined)).then(async (sent) => {
-              if (sent) return sent
-              const current = context.session.get()
-              if (!fixed && current && Session.expired(current))
-                throw new SignedOutError()
-              const Payment = await import('./internal/Payment.js').catch(
-                (error: unknown) => Api.unloaded(error, { noun: 'payment' }),
-              )
-              Payment.token(parameters.token, { chainId })
-              const session = fixed ?? current
-              if (!session) return sent
-              const key = [
-                session.accessKey,
-                ...(session.accessKeys ?? []),
-              ].find((entry) => entry && Number(entry.chainId) === chainId)
-              if (
-                !key ||
-                !AccessKey_internal.held(key) ||
-                AccessKey_internal.expired(key) ||
-                key.account.toLowerCase() !== account.toLowerCase()
-              )
-                throw new AccessKeyRequiredError()
-              if (Payment.limited(key, { chainId, token: parameters.token }))
-                return sent
-              const AccountActions = await loadActions()
-              throw new AccountActions.PageRequiredError({
-                payment: true,
-                token: false,
-              })
-            })
-          : attempt
+      const settle = async (attempt: AccountActions.pay.Options['attempt']) => {
+        const sent = await attempt
+        if (sent) return sent
+        const current = context.session.get()
+        if (!fixed && current && Session.expired(current))
+          throw new SignedOutError()
+        const Payment = await import('./internal/Payment.js').catch(
+          (error: unknown) => Api.unloaded(error, { noun: 'payment' }),
+        )
+        Payment.token(parameters.token, { chainId })
+        const session = fixed ?? current
+        if (!session) return sent
+        const key = keyOf(session)
+        if (
+          !key ||
+          !AccessKey_internal.held(key) ||
+          AccessKey_internal.expired(key) ||
+          key.account.toLowerCase() !== account.toLowerCase()
+        )
+          throw new AccessKeyRequiredError()
+        if (Payment.limited(key, { chainId, token: parameters.token }))
+          return sent
+        const AccountActions = await loadActions()
+        throw new AccountActions.PageRequiredError({
+          payment: true,
+          token: false,
+        })
+      }
+      /**
+       * Settles the payment, and sends it once more with the access key that another process on the
+       * store signed in for. Only a payment that the revoked or expired access key could not send runs
+       * again, and only for the same user and account, without an observed sign-out meanwhile.
+       */
+      const resettle = async () => {
+        try {
+          return await settle(attempt)
+        } catch (error) {
+          if (
+            !retries ||
+            resends?.(chainId) === false ||
+            generation === undefined ||
+            generation !== signOuts.version() ||
+            !before ||
+            !started ||
+            !(
+              error instanceof AccessKeyRequiredError ||
+              error instanceof SignedOutError
+            )
+          )
+            throw error
+          await adopt()
+          const current = context.session.get()
+          const key = keyOf(current)
+          const after = session.actor?.getSnapshot().context
+          if (generation !== signOuts.version() || !after) throw error
+          if (
+            InternalSession.machines.ended({ current: after, started: before })
+          )
+            throw error
+          if (
+            !key ||
+            !Session.same(current, started) ||
+            key.account.toLowerCase() !== account.toLowerCase() ||
+            key.keyAuthorization.keyId.toLowerCase() ===
+              keyOf(started)?.keyAuthorization.keyId.toLowerCase()
+          )
+            throw error
+          if (parameters.signal?.aborted) throw aborted(parameters.signal)
+          return settle(send(0))
+        }
+      }
+      const settled = typeof document === 'undefined' ? resettle() : attempt
       // Attach a rejection handler synchronously before awaiting the lazy chunk so a fast plugin
       // rejection never triggers an unhandled rejection while `loadActions()` is in flight.
       settled?.catch(() => undefined)
@@ -4348,15 +4489,18 @@ export function create<
                 ? () => session.delegate(reauthorize)
                 : authorizeWith(false)
 
-            // A sign-out without `everywhere`, in this instance or in another tab, stops the
-            // authorization, so a signed-out instance holds no authorization, and its status stays
-            // `signedOut`. The check reads no store.
-            if (
-              session.actor !== undefined &&
-              InternalSession.machines.declined(session.actor.getSnapshot())
-            ) {
+            // A sign-out without `everywhere`, or one with it until its logout ends, stops the
+            // authorization, in this instance or in another tab. A signed-out instance then holds no
+            // authorization, and its status stays `signedOut`.
+            const declined = await session.declined()
+            if (declined) {
               await restore()
-              return await context.session.load()
+              // A logout can finish during a restore hook. Recheck before skipping the callback.
+              if (
+                typeof reauthorize !== 'function' ||
+                (await session.declined())
+              )
+                return await context.session.load()
             }
 
             // A session that an authorization in flight sets needs no second authorization.
@@ -4364,7 +4508,7 @@ export function create<
             // One authorization spans the restore, so the status shows no sign-out between the two.
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {
-              await restore(() => session.delegate(runRestore))
+              if (!declined) await restore(() => session.delegate(runRestore))
               // A page that returns from Tempo ID's sign-in holds the state of its handoff, and only
               // the authorization takes that sign-in's session. So it runs over a saved session and
               // the sign-out mark, or each load of the page would start the sign-in again.
@@ -4772,6 +4916,7 @@ export function create<
     signOuts.start()
     try {
       const before = (async () => {
+        for (const plugin of plugins) plugin.hooks?.signOutStart?.(context)
         for (const plugin of plugins)
           await plugin.hooks?.beforeSignOut?.(context)
       })()
@@ -4923,6 +5068,11 @@ export declare namespace create {
        * instance only for a returning visitor. `Hint.has` of `accounts/hint` reads it. A session in
        * IndexedDB has no synchronous read. In a browser, the instance sets the cookie for 30 days at
        * each sign-in or restore, and removes it at each sign-out, and when it reads no saved session.
+       * `redirect.signIn` without `open`, and `redirect.login` on a page, set a second cookie as they
+       * leave, whose name adds `_pending.` and an ID of the tab, and which `Hint.has` reads too. The page that Tempo ID
+       * returns to then loads the instance, and its `session.get` completes `redirect.signIn`. A return
+       * from `redirect.login` holds no code, so only `session.get({ reauthorize: true })` completes it.
+       * The return removes that cookie, and it lasts an hour at most.
        * An access key that expires in an open page keeps it, since the store keeps the session for a
        * next load that renews it, such as `session.get` with `reauthorize` or `useSession`. A next
        * load without a renewal empties the session and removes the cookie. The cookie holds only `1`, on the path `/`, and no token.

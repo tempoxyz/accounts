@@ -8,11 +8,14 @@ import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
 import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Base64, PublicKey, Secp256k1 } from 'ox'
 import { Account } from 'viem/tempo'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
+import { createActor, fromCallback, waitFor } from 'xstate'
+import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
 import type * as Permissions from '../Permissions.js'
@@ -20,6 +23,7 @@ import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { redirect } from './index.js'
+import { machines } from './redirect.js'
 
 describe('redirect', () => {
   test('login answers a signed-out page request with the sign-in of the instance’s Tempo ID, and refuses outside a page without a request', () => {
@@ -3180,6 +3184,296 @@ describe('redirect', () => {
     `)
   })
 
+  test('signIn that starts in the same handler as a signOut keeps its session after one without everywhere, and yields to one with everywhere and to a second signOut', async () => {
+    const claims = {
+      aud: 'example-mobile',
+      email: 'next@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      sub: 'user_2',
+    }
+    const requests: string[] = []
+    const revocations: string[] = []
+    const server = Http.createServer((request, response) => {
+      const { pathname } = new URL(request.url!, 'http://127.0.0.1')
+      requests.push(pathname)
+      response.setHeader('content-type', 'application/json')
+      if (pathname === '/oauth2/revoke') {
+        let body = ''
+        request.setEncoding('utf8')
+        request.on('data', (chunk: string) => {
+          body += chunk
+        })
+        request.on('end', () => {
+          const token = new URLSearchParams(body).get('token')
+          revocations.push(token === 'refresh-token' ? 'previous' : 'other')
+          response.end('{}')
+        })
+        return
+      }
+      if (pathname !== '/oauth2/token') return void response.end('{}')
+      const address = server.address() as AddressInfo
+      const idToken = `e30.${Base64.fromString(
+        JSON.stringify({ ...claims, iss: `http://127.0.0.1:${address.port}` }),
+        { pad: false, url: true },
+      )}.e30`
+      response.end(
+        JSON.stringify({
+          access_token: 'access-next',
+          expires_in: 3600,
+          id_token: idToken,
+          refresh_token: 'refresh-next',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+
+    const results: Record<string, unknown> = {}
+    for (const [name, { options, twice }] of Object.entries({
+      everywhere: { options: { everywhere: true }, twice: false },
+      local: { options: {}, twice: false },
+      twice: { options: {}, twice: true },
+    })) {
+      requests.length = 0
+      revocations.length = 0
+      const memory = Store.memory()
+      const opened = Promise.withResolvers<void>()
+      const read = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const key = `tempo-id:session:["${url}","example-mobile",42431]`
+      let reading = false
+      const store = Store.from({
+        ...memory,
+        async getItem(item) {
+          if (reading && item === key) {
+            read.resolve()
+            await resume.promise
+          }
+          return memory.getItem(item)
+        },
+      })
+      await store.setItem(key, {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: [
+          Plugin.from({
+            hooks: { beforeSignOut: () => opened.promise },
+            id: 'preset',
+          }),
+          redirect({
+            async open(sent) {
+              await read.promise
+              opened.resolve()
+              const state = new URL(sent).searchParams.get('state')
+              return `com.example.app:/callback?code=code&state=${state}`
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      reading = true
+      const signedOut = accounts.signOut(options)
+      const signedIn = accounts.redirect.signIn({ accessKey: false }).then(
+        (session) => session?.user?.email,
+        (error: Error) => error.name,
+      )
+      const second = twice ? accounts.signOut() : undefined
+      await opened.promise
+      resume.resolve()
+      const [result] = await Promise.all([signedIn, signedOut, second])
+
+      results[name] = {
+        flagged: !!(await store.getItem(
+          `tempo-id:signed-out:["${url}","example-mobile"]`,
+        )),
+        redeemed: requests.includes('/oauth2/token'),
+        result,
+        revocations: [...revocations],
+        session: (await accounts.session.get())?.user?.email,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "everywhere": {
+          "flagged": true,
+          "redeemed": false,
+          "result": "Accounts.SupersededError",
+          "revocations": [
+            "previous",
+          ],
+          "session": undefined,
+        },
+        "local": {
+          "flagged": false,
+          "redeemed": true,
+          "result": "next@example.com",
+          "revocations": [
+            "previous",
+          ],
+          "session": "next@example.com",
+        },
+        "twice": {
+          "flagged": true,
+          "redeemed": false,
+          "result": "Accounts.SupersededError",
+          "revocations": [
+            "previous",
+          ],
+          "session": undefined,
+        },
+      }
+    `)
+  })
+
+  test.each(['before', 'after'] as const)(
+    'signIn completes inside a beforeSignOut hook of a plugin %s redirect that waits for it',
+    async (order) => {
+      const url = await tokenServer()
+      const store = await signedInStore(url)
+      const result = Promise.withResolvers<string | undefined>()
+      const switcher = Plugin.from({
+        hooks: {
+          async beforeSignOut(context) {
+            await context.session.emptied()
+            const session = await accounts.redirect.signIn({ accessKey: false })
+            result.resolve(session?.user?.email)
+          },
+        },
+        id: 'switcher',
+      })
+      const plugin = redirect({
+        open: (sent) =>
+          Promise.resolve(
+            `com.example.app:/callback?code=code&state=${new URL(sent).searchParams.get('state')}`,
+          ),
+      })
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: order === 'before' ? [switcher, plugin] : [plugin, switcher],
+        redirectUri: 'com.example.app:/callback',
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      await accounts.signOut()
+
+      expect(await result.promise).toMatchInlineSnapshot(`"next@example.com"`)
+      expect(
+        await store.getItem(`tempo-id:signed-out:["${url}","example-mobile"]`),
+      ).toMatchInlineSnapshot(`undefined`)
+    },
+  )
+
+  test('signIn after a signOut joins no signIn from before it while the hook of an earlier plugin is pending', async () => {
+    const url = await tokenServer()
+    const store = await signedInStore(url)
+    const hook = Promise.withResolvers<void>()
+    const both = Promise.withResolvers<void>()
+    const prompts: (string | null)[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        Plugin.from({
+          hooks: { beforeSignOut: () => hook.promise },
+          id: 'pending',
+        }),
+        redirect({
+          async open(sent) {
+            const { searchParams } = new URL(sent)
+            prompts.push(searchParams.get('prompt'))
+            if (prompts.length === 2) both.resolve()
+            await both.promise
+            return `com.example.app:/callback?code=code&state=${searchParams.get('state')}`
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url,
+    })
+    await accounts.session.get()
+    const settle = (promise: ReturnType<typeof accounts.redirect.signIn>) =>
+      promise.then(
+        (session) => session?.user?.email,
+        (error: Error) => error.name,
+      )
+
+    const first = settle(accounts.redirect.signIn({ accessKey: false }))
+    const signedOut = accounts.signOut()
+    const second = settle(accounts.redirect.signIn({ accessKey: false }))
+    // A joined call opens no second browser, so its result ends the wait of the first one too.
+    void second.then(() => both.resolve())
+    await expect.poll(() => prompts.length).toBe(2)
+    const results = await Promise.all([first, second])
+    hook.resolve()
+    await signedOut
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "Accounts.SupersededError",
+        "next@example.com",
+      ]
+    `)
+    expect((await accounts.session.get())?.user?.email).toMatchInlineSnapshot(
+      `"next@example.com"`,
+    )
+  })
+
+  test('overlapping signOuts keep the flag of the last one when the store delays the first write', async () => {
+    const memory = Store.memory()
+    const key = 'tempo-id:signed-out:["http://127.0.0.1:9","example-mobile"]'
+    const flags: unknown[] = []
+    const held = Promise.withResolvers<void>()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [redirect({ open: () => Promise.resolve(undefined) })],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.from({
+        ...memory,
+        async setItem(item, value) {
+          if (item === key && flags.push(value) === 1) await held.promise
+          return memory.setItem(item, value)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const signedOut = Promise.all([accounts.signOut(), accounts.signOut()])
+    await expect.poll(() => flags.length).toBeGreaterThan(0)
+    held.resolve()
+    await signedOut
+
+    expect(flags.length).toMatchInlineSnapshot(`2`)
+    expect((await memory.getItem(key)) === flags[1]).toMatchInlineSnapshot(
+      `true`,
+    )
+  })
+
   test('redeems no code of a sign-in that a sign-out overtook while open was pending, and logs out again after one with everywhere only for a code', async () => {
     // Port 9 refuses each connection, so the sign-out completes offline, and a redemption fails.
     const url = 'http://127.0.0.1:9'
@@ -3315,6 +3609,376 @@ describe('redirect', () => {
         "path": "invalid_request 400 url: Invalid callback URL: it returns outside the redirect URI \`com.example.app:/callback\`. Resolve the callback at the redirect URI that \`open\` receives.",
         "scheme": "invalid_request 400 url: Invalid callback URL: it returns outside the redirect URI \`com.example.app:/callback\`. Resolve the callback at the redirect URI that \`open\` receives.",
         "web": "invalid_request 400 url: Invalid callback URL: it returns outside the redirect URI \`com.example.app:/callback\`. Resolve the callback at the redirect URI that \`open\` receives.",
+      }
+    `)
+  })
+
+  test('a page redirect joins static permissions with the original nested values but resolves dynamic permissions per call', async () => {
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: `
+          import * as Fs from 'node:fs'
+          import * as Os from 'node:os'
+          import * as Path from 'node:path'
+          import * as Accounts from '../Accounts.ts'
+          import * as Store from '../Store.ts'
+          import { redirect } from './index.ts'
+
+          const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-redirect-'))
+          process.on('exit', () => Fs.rmSync(directory, { force: true, recursive: true }))
+          const requests = []
+          globalThis.document = { cookie: '' }
+          globalThis.window = globalThis
+          globalThis.location = {
+            assign(target) {
+              const params = new URL(target).searchParams
+              const authorization = JSON.parse(Buffer.from(params.get('key_authorization'), 'base64url').toString())
+              requests.push({
+                amount: params.get('funding_hint'),
+                limit: authorization.limits[0].limit,
+                resource: params.getAll('resource'),
+              })
+            },
+            href: 'https://app.example/',
+          }
+          const create = (accessKey) => Accounts.create({
+            accessKey,
+            chain: 42431,
+            clientId: 'example-web',
+            plugins: [redirect()],
+            redirectUri: 'https://app.example/callback',
+            store: Store.file(Path.join(directory, 'session.json')),
+          })
+          const options = () => ({
+            accessKey: { limits: [{ limit: 16n, token: 'ousd' }] },
+            funding: { amount: '10' },
+            resource: ['https://api.example/'],
+          })
+
+          let calls = 0
+          let limit = 48n
+          const accounts = create(() => {
+            calls++
+            return { limits: [{ limit, token: 'ousd' }] }
+          })
+          const input = options()
+          const first = accounts.redirect.signIn(input)
+          input.accessKey.limits[0].limit = 32n
+          input.funding.amount = '20'
+          input.resource[0] = 'https://other.example/'
+          await Promise.all([first, accounts.redirect.signIn(options())])
+
+          const dynamic = accounts.redirect.signIn()
+          const immediate = calls
+          await Promise.all([dynamic, accounts.redirect.signIn()])
+          limit = 64n
+          await accounts.redirect.signIn()
+
+          const fixed = create({ limits: [{ limit: 80n, token: 'ousd' }] })
+          await Promise.all([fixed.redirect.signIn(), fixed.redirect.signIn()])
+          console.log(JSON.stringify({ calls, immediate, requests }))
+          process.exit(0)
+        `,
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      {
+        encoding: 'utf8',
+        input: output.outputFiles[0]!.text,
+      },
+    )
+
+    expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "calls": 3,
+        "immediate": 0,
+        "requests": [
+          {
+            "amount": "10",
+            "limit": "0x10",
+            "resource": [
+              "https://api.example/",
+            ],
+          },
+          {
+            "amount": null,
+            "limit": "0x30",
+            "resource": [],
+          },
+          {
+            "amount": null,
+            "limit": "0x40",
+            "resource": [],
+          },
+          {
+            "amount": null,
+            "limit": "0x50",
+            "resource": [],
+          },
+        ],
+      }
+    `)
+  })
+
+  test('a page redirect reads its values on the restored chain, keeps them while it builds, and joins no request of other values', async () => {
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: `
+          import * as Accounts from '../Accounts.ts'
+          import * as Store from '../Store.ts'
+          import { redirect } from './index.ts'
+
+          const values = new Map()
+          const tab = new Map()
+          const listeners = []
+          let requests = []
+          globalThis.document = { cookie: '' }
+          globalThis.window = globalThis
+          globalThis.sessionStorage = {
+            getItem: (key) => tab.get(key) ?? null,
+            removeItem: (key) => { tab.delete(key) },
+            setItem: (key, value) => { tab.set(key, String(value)) },
+          }
+          globalThis.addEventListener = (type, listener, capture) => {
+            if (type === 'pageshow') listeners.push({ capture, listener })
+          }
+          globalThis.removeEventListener = (type, listener) => {
+            const index = listeners.findIndex((entry) => entry.listener === listener)
+            if (index !== -1) listeners.splice(index, 1)
+          }
+          globalThis.location = {
+            assign(target) {
+              const params = new URL(target).searchParams
+              const encoded = params.get('key_authorization')
+              const authorization = encoded && JSON.parse(Buffer.from(encoded, 'base64url').toString())
+              requests.push({
+                chain: authorization && Number(authorization.chainId),
+                hint: params.get('login_hint'),
+                limit: authorization && Number(authorization.limits[0].limit),
+                organization: params.get('organization'),
+                prompt: params.get('prompt'),
+                resource: params.getAll('resource'),
+              })
+            },
+            href: 'https://app.example/',
+          }
+          // The store holds each read of an email until the program resumes it.
+          const reads = []
+          let hold = false
+          const store = {
+            async getItem(key) {
+              const value = values.get(key)
+              if (hold && key.startsWith('tempo-id:login-hint:'))
+                await new Promise((resolve) => reads.push(resolve))
+              return value
+            },
+            async removeItem(key) { values.delete(key) },
+            async setItem(key, value) { values.set(key, value) },
+          }
+          const create = (options = {}, stored = []) => {
+            values.clear()
+            for (const [key, value] of stored) values.set(key, value)
+            tab.clear()
+            requests = []
+            return Accounts.create({
+              accessKey: { limits: [{ limit: 48n, token: 'ousd' }] },
+              chain: 42431,
+              clientId: 'example-web',
+              plugins: [redirect()],
+              redirectUri: 'https://app.example/callback',
+              store: Store.from(store),
+              url: 'http://127.0.0.1:9',
+              ...options,
+            })
+          }
+          const results = {}
+
+          // The app's getter names a lower limit on the chain that the store selects.
+          {
+            await create().switchChain({ chainId: 4217 })
+            const accounts = create({}, [...values])
+            await accounts.redirect.signIn({
+              accessKey: {
+                get limits() {
+                  return [{ limit: accounts.config.chainId === 4217 ? 10n : 100n, token: 'ousd' }]
+                },
+              },
+            })
+            results.getter = requests.map(({ chain, limit }) => ({ chain, limit }))
+          }
+
+          // The app switches the chain, and changes its resource, while the request builds.
+          {
+            const resource = ['https://a.example/']
+            const settled = []
+            const accounts = create({
+              accessKey: () => {
+                if (settled.length === 0)
+                  queueMicrotask(() => {
+                    resource[0] = 'https://b.example/'
+                    settled.push(accounts.switchChain({ chainId: 4217 }))
+                  })
+                return { limits: [{ limit: 48n, token: 'ousd' }] }
+              },
+              resource,
+            })
+            await accounts.redirect.signIn()
+            await Promise.all(settled)
+            results.building = {
+              requests: requests.map(({ chain, resource }) => ({ chain, resource })),
+              selected: accounts.config.chainId,
+            }
+          }
+
+          // A property that no enumeration lists still names the organization.
+          {
+            await create().redirect.signIn(
+              Object.defineProperty({ accessKey: false }, 'organization', { value: 'org_1' }),
+            )
+            results.organization = requests.map(({ organization }) => organization)
+          }
+
+          // A getter reads its value by the object that the app passed.
+          {
+            const organizations = new WeakMap()
+            const input = {
+              accessKey: false,
+              get organization() { return organizations.get(this) },
+            }
+            organizations.set(input, 'org_2')
+            await create().redirect.signIn(input)
+            results.receiver = requests.map(({ organization }) => organization)
+          }
+
+          // A getter of the email runs once, so calls with other emails join none.
+          {
+            const accounts = create()
+            for (const name of ['a', 'b']) {
+              let count = 0
+              await accounts.redirect.signIn({
+                accessKey: false,
+                get loginHint() { return name + ++count + '@example.com' },
+              })
+            }
+            results.emails = requests.map(({ hint }) => hint)
+          }
+
+          // A sign-in after a sign-out shares no read of the email from before it.
+          {
+            const accounts = create()
+            values.set('tempo-id:login-hint:["http://127.0.0.1:9","example-web"]', 'previous@example.com')
+            hold = true
+            const first = accounts.redirect.signIn({ accessKey: false })
+            while (reads.length < 1) await new Promise((resolve) => setImmediate(resolve))
+            await accounts.signOut()
+            const second = accounts.redirect.signIn({ accessKey: false })
+            await new Promise((resolve) => setImmediate(resolve))
+            hold = false
+            for (const resume of reads.splice(0)) resume()
+            await Promise.all([first, second])
+            results.hints = requests.map(({ hint }) => hint)
+          }
+
+          // A silent sign-in that leaves last displaces the interactive one.
+          {
+            const accounts = create()
+            await accounts.redirect.signIn({ accessKey: false })
+            await accounts.redirect.signIn({ prompt: 'none' })
+            await accounts.redirect.signIn({ accessKey: false })
+            results.displaced = requests.map(({ prompt }) => prompt)
+          }
+
+          // Only a return from the back-forward cache starts another request.
+          {
+            const accounts = create()
+            const show = (persisted) => {
+              for (const { capture, listener } of [...listeners])
+                if (capture) listener({ persisted })
+            }
+            const counts = []
+            for (const persisted of [undefined, false, true]) {
+              if (persisted !== undefined) show(persisted)
+              await accounts.redirect.signIn({ accessKey: false })
+              counts.push(requests.length)
+            }
+            results.returned = counts
+          }
+
+          console.log(JSON.stringify(results))
+          process.exit(0)
+        `,
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      {
+        encoding: 'utf8',
+        input: output.outputFiles[0]!.text,
+      },
+    )
+
+    expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "building": {
+          "requests": [
+            {
+              "chain": 42431,
+              "resource": [
+                "https://a.example/",
+              ],
+            },
+          ],
+          "selected": 4217,
+        },
+        "displaced": [
+          null,
+          "none",
+          null,
+        ],
+        "emails": [
+          "a1@example.com",
+          "b1@example.com",
+        ],
+        "getter": [
+          {
+            "chain": 4217,
+            "limit": 10,
+          },
+        ],
+        "hints": [
+          null,
+          null,
+        ],
+        "organization": [
+          "org_1",
+        ],
+        "receiver": [
+          "org_2",
+        ],
+        "returned": [
+          1,
+          1,
+          2,
+        ],
       }
     `)
   })
@@ -3950,3 +4614,202 @@ type Opened = {
   /** The `redirect_uri` of the URL, or `null` without one. */
   redirectUri: string | null
 }
+
+/** Starts a server that redeems each code for the tokens of `next@example.com`. */
+async function tokenServer() {
+  const server = Http.createServer((request, response) => {
+    request.resume()
+    response.setHeader('content-type', 'application/json')
+    if (request.url !== '/oauth2/token') return void response.end('{}')
+    const { port } = server.address() as AddressInfo
+    const claims = {
+      aud: 'example-mobile',
+      email: 'next@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: `http://127.0.0.1:${port}`,
+      sub: 'user_2',
+    }
+    response.end(
+      JSON.stringify({
+        access_token: 'access-next',
+        expires_in: 3600,
+        id_token: `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`,
+        refresh_token: 'refresh-next',
+        token_type: 'Bearer',
+      }),
+    )
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+
+/** Returns a store that holds the session of `user@example.com` at the deployment of `url`. */
+async function signedInStore(url: string) {
+  const store = Store.memory()
+  await store.setItem(`tempo-id:session:["${url}","example-mobile",42431]`, {
+    state: {
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    },
+    version: 0,
+  })
+  return store
+}
+
+describe('machines.leave', () => {
+  /** Starts the machine, and records the start and the stop of its watch of the page. */
+  function start(options: { joinInterval?: number; request?: string } = {}) {
+    const { joinInterval = 60_000, request = 'a' } = options
+    const effects: string[] = []
+    const actor = createActor(
+      machines.leave.provide({
+        actors: {
+          page: fromCallback<machines.leave.Event>(() => {
+            effects.push('page.start')
+            return () => effects.push('page.stop')
+          }),
+        },
+        delays: { joinInterval },
+      }),
+      { input: { request } },
+    ).start()
+    return { actor, effects }
+  }
+
+  test('settles, and stops the watch of the page, once the page stays or the sign-in fails', () => {
+    const results = (['page.stay', 'signIn.fail'] as const).map((type) => {
+      const { actor, effects } = start()
+      actor.send({ type })
+      return { effects, type, value: actor.getSnapshot().value }
+    })
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "effects": [
+            "page.start",
+            "page.stop",
+          ],
+          "type": "page.stay",
+          "value": "settled",
+        },
+        {
+          "effects": [
+            "page.start",
+            "page.stop",
+          ],
+          "type": "signIn.fail",
+          "value": "settled",
+        },
+      ]
+    `)
+  })
+
+  test('settles, and stops the watch of the page, after the interval', async () => {
+    const { actor, effects } = start({ joinInterval: 0 })
+    const before = actor.getSnapshot().value
+    await waitFor(actor, (snapshot) => snapshot.status === 'done')
+
+    expect(before).toMatchInlineSnapshot(`
+      {
+        "leaving": "pending",
+      }
+    `)
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"settled"`)
+    expect(effects).toMatchInlineSnapshot(`
+      [
+        "page.start",
+        "page.stop",
+      ]
+    `)
+  })
+
+  test('reaches every state along its shortest paths, and joins only while the page leaves', () => {
+    const events = {
+      'page.displace': { type: 'page.displace' },
+      'page.leave': { type: 'page.leave' },
+      'page.stay': { type: 'page.stay' },
+      'signIn.fail': { type: 'signIn.fail' },
+    } satisfies Record<machines.leave.Event['type'], machines.leave.Event>
+    const paths = getShortestPaths(machines.leave, {
+      events: Object.values(events),
+      input: { request: 'a' },
+    })
+
+    expect(
+      paths.map(({ state }) => ({
+        handled: Object.values(events).filter((event) => state.can(event))
+          .length,
+        joins: machines.joins(state, { request: 'a' }),
+        value: state.value,
+      })),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "handled": 3,
+          "joins": true,
+          "value": {
+            "leaving": "pending",
+          },
+        },
+        {
+          "handled": 3,
+          "joins": true,
+          "value": {
+            "leaving": "assigned",
+          },
+        },
+        {
+          "handled": 0,
+          "joins": false,
+          "value": "settled",
+        },
+      ]
+    `)
+  })
+
+  test('never joins during a sign-out or after another navigation displaced the request', () => {
+    const { actor } = start()
+    const pending = machines.joins(actor.getSnapshot(), {
+      request: 'a',
+      signingOut: true,
+    })
+    actor.send({ type: 'page.displace' })
+    const earlier = machines.joins(actor.getSnapshot(), { request: 'a' })
+    actor.send({ type: 'page.leave' })
+    actor.send({ type: 'page.displace' })
+
+    expect(pending).toMatchInlineSnapshot(`false`)
+    expect(earlier).toMatchInlineSnapshot(`true`)
+    expect(
+      machines.joins(actor.getSnapshot(), { request: 'a' }),
+    ).toMatchInlineSnapshot(`false`)
+  })
+
+  test.for([
+    { expected: true, held: 'a', name: 'the same request', request: 'a' },
+    { expected: false, held: 'a', name: 'another request', request: 'b' },
+    {
+      expected: false,
+      held: undefined,
+      name: 'a request that no sign-in joins',
+      request: undefined,
+    },
+  ])('joins: $name', (row) => {
+    const actor = createActor(machines.leave, {
+      input: { request: row.held },
+    }).start()
+    const joins = machines.joins(actor.getSnapshot(), { request: row.request })
+    actor.stop()
+
+    expect(joins).toBe(row.expected)
+  })
+})

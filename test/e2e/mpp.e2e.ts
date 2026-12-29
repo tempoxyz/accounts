@@ -16,11 +16,13 @@ import type { Page } from '@playwright/test'
 import { Accounts, Session, Store } from 'accounts'
 import { mpp } from 'accounts/mpp'
 import { viem } from 'accounts/plugins'
-import { Credential } from 'mppx'
+import { Challenge, Credential } from 'mppx'
 import { Mppx, Store as MppxStore, tempo } from 'mppx/server'
+import { Methods } from 'mppx/tempo'
 import { Address, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import { createClient, http, parseUnits } from 'viem'
+import { Account, Actions } from 'viem/tempo'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -592,6 +594,104 @@ test.describe('mpp', () => {
           `mpp.LimitError: The charge of 0.6 exceeds the access key's limit of <left> left for token ${pathUsd}. Sign in with an access key whose limit covers the charge.`,
         ])
         await capture('rejected with LimitError')
+      })
+    })
+
+    test('rejects the deposit of a session above the limit with LimitError', async ({
+      capture,
+      page,
+    }) => {
+      const owner = generatePrivateKey()
+      await Chain.fund({ address: privateKeyToAddress(owner) })
+      const session = backendSession({ limit: parseUnits('1', 6), owner })
+      // The merchant suggests a deposit of 2, which the node refuses before any credential.
+      const challenge = Challenge.fromMethod(Methods.session, {
+        id: 'deposit',
+        realm: 'merchant.test',
+        request: {
+          amount: '0.01',
+          chainId: Chain.chain.id,
+          currency: pathUsd,
+          decimals: 6,
+          recipient: privateKeyToAddress(generatePrivateKey()),
+          sessionProtocol: 'v2',
+          suggestedDeposit: '2',
+          unitType: 'request',
+        },
+      })
+      const accounts = Accounts.create({
+        chain: Chain.chain.id,
+        clientId: 'https://app.example.com',
+        plugins: [
+          viem({ transport: http(Chain.rpcUrl) }),
+          mpp({
+            fetch: () =>
+              Promise.resolve(
+                new Response(null, {
+                  headers: {
+                    'WWW-Authenticate': Challenge.serialize(challenge),
+                  },
+                  status: 402,
+                }),
+              ),
+          }),
+        ],
+        store: Store.memory(),
+      })
+
+      await test.step('rejects a deposit of 2 with LimitError, which names the limit of 1', async () => {
+        const outcome = await accounts
+          .mpp({ session })
+          .session()
+          .fetch('https://merchant.test/content')
+          .then(
+            (response) => String(response.status),
+            (error: Error) => `${error.name}: ${error.message}`,
+          )
+        await show(page, [outcome])
+
+        expect(outcome.toLowerCase()).toBe(
+          `mpp.LimitError: The deposit of 2 exceeds the access key's limit of 1 left for token ${pathUsd}. Sign in with an access key whose limit covers the deposit.`.toLowerCase(),
+        )
+        await capture('rejected with LimitError')
+      })
+    })
+
+    test('rejects a charge above the limit with AccessKeyRequiredError once the owner revokes the access key', async ({
+      capture,
+      page,
+    }) => {
+      const owner = generatePrivateKey()
+      const address = privateKeyToAddress(owner)
+      await Chain.fund({ address })
+      const session = backendSession({ limit: parseUnits('0.5', 6), owner })
+      const payer = backendPayer({ session })
+
+      await test.step('pays a charge of 0.1, whose transaction registers the access key', async () => {
+        const response = await payer.fetch('https://merchant.test/0.1')
+        await show(page, [String(response.status)])
+
+        expect(response.status).toBe(200)
+        await capture('paid 0.1')
+      })
+
+      await test.step('rejects a charge of 1 with AccessKeyRequiredError after the revocation', async () => {
+        await Actions.accessKey.revokeSync(
+          createClient({
+            account: Account.fromSecp256k1(owner),
+            chain: Chain.chain,
+            transport: http(Chain.rpcUrl),
+          }),
+          { accessKey: session.accessKey!.keyAuthorization.keyId! },
+        )
+        const outcome = await payer.fetch('https://merchant.test/1').then(
+          (response) => String(response.status),
+          (error: Error) => error.name,
+        )
+        await show(page, [outcome])
+
+        expect(outcome).toBe('Accounts.AccessKeyRequiredError')
+        await capture('rejected with AccessKeyRequiredError')
       })
     })
 
