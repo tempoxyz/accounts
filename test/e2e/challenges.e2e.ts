@@ -332,7 +332,7 @@ test.describe('challenges', () => {
   test.describe('a message from a function', () => {
     const name = 'Sign a message from a function'
 
-    test('requests the message before the dialog opens, and signs what the function returned', async ({
+    test('shows the dialog at the click, while the function runs, and signs what the function returned', async ({
       capture,
       code,
       email,
@@ -347,13 +347,13 @@ test.describe('challenges', () => {
         message,
       })
 
-      await test.step('waits for the message, with no dialog', async () => {
+      await test.step('shows the dialog at the click, before the function returns', async () => {
         await Playwright.start(page, { name })
 
+        await expect(Playwright.prompt(page)).toBeVisible()
         await expect(
           page.locator(`output[data-action="${name}"]`),
         ).toHaveAttribute('data-state', 'pending')
-        await expect(Playwright.prompt(page)).toHaveCount(0)
         await capture('waiting for the message')
       })
 
@@ -385,6 +385,41 @@ test.describe('challenges', () => {
       })
     })
 
+    test('shows the dialog of a sign-in at the click, and binds what the function returned to the access key', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const name = 'Sign in with a message from a function'
+      const { message } = Messages.from({ shape: 'signIn' })
+      await page.goto(Web.url({ message, path: Apps.web.paths.dialog }))
+
+      await test.step('shows the dialog at the click, before the function returns', async () => {
+        await Playwright.start(page, { name })
+        await expect(Playwright.prompt(page)).toBeVisible()
+        await capture('waiting for the message')
+      })
+
+      await test.step('signs in once the function returns, with a proof of its message', async () => {
+        await Playwright.issue(page)
+        await Playwright.signIn(await Playwright.dialog(page), { code, email })
+        const session = await Playwright.outcome(page, { name })
+        expect(session).toMatchObject({ state: 'fulfilled', value: { email } })
+        const proof = await Playwright.run(page, { name: 'Proof' })
+
+        expect(
+          await Verify.challenge({
+            accessToken: proof.value.accessToken,
+            challenge: message,
+            clientId: Apps.web.clientId,
+            keyAuthorization: proof.value.keyAuthorization,
+          }),
+        ).toMatchObject({ account: session.value.key.account })
+        await capture('signed in')
+      })
+    })
+
     test('rejects with the error of the function, and aborts the function’s signal', async ({
       capture,
       code,
@@ -393,8 +428,9 @@ test.describe('challenges', () => {
     }) => {
       await Web.enter_dialog(page, { capture, code, email, fund: false })
 
-      await test.step('rejects once the function rejects, with no dialog', async () => {
+      await test.step('closes the dialog, and rejects, once the function rejects', async () => {
         await Playwright.start(page, { name })
+        await expect(Playwright.prompt(page)).toBeVisible()
         await Playwright.issue(page, { refuse: true })
 
         expect(await Playwright.outcome(page, { name })).toMatchObject({
@@ -410,6 +446,56 @@ test.describe('challenges', () => {
       })
     })
 
+    test('closes the dialog, and rejects, for a function that returns no text', async ({
+      capture,
+      page,
+    }) => {
+      const name = 'Sign a message that is no text'
+      await page.goto(Web.url({ path: Apps.web.paths.dialog }))
+
+      await test.step('rejects with the error of the value', async () => {
+        await Playwright.start(page, { name })
+
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: { name: 'TypeError' },
+        })
+        await Playwright.uncovered(page)
+        await capture('rejected')
+      })
+    })
+
+    test('ends the wait for the message once the user closes the dialog', async ({
+      capture,
+      page,
+    }) => {
+      await page.goto(Web.url({ path: Apps.web.paths.dialog }))
+
+      await test.step('shows the dialog while the function runs', async () => {
+        await Playwright.start(page, { name })
+        await expect(Playwright.prompt(page)).toBeVisible()
+        await capture('waiting for the message')
+      })
+
+      await test.step('closes the dialog, rejects, and aborts the function’s signal', async () => {
+        await page.keyboard.press('Escape')
+
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: {
+            message: 'The user closed the sign-in.',
+            name: 'AbortError',
+          },
+        })
+        await expect(page.locator('html')).toHaveAttribute(
+          'data-message-signal',
+          'aborted',
+        )
+        await Playwright.uncovered(page)
+        await capture('closed')
+      })
+    })
+
     test('ends the wait for the message once a later request replaces it', async ({
       capture,
       code,
@@ -420,7 +506,15 @@ test.describe('challenges', () => {
 
       await test.step('rejects the first request, and aborts the function’s signal', async () => {
         await Playwright.start(page, { name })
-        await Playwright.start(page, { name: 'Sign a message' })
+        await expect(Playwright.prompt(page)).toBeVisible()
+        // The dialog covers the page, so the app's own code starts the later request.
+        await page
+          .getByRole('button', {
+            exact: true,
+            includeHidden: true,
+            name: 'Sign a message',
+          })
+          .dispatchEvent('click')
 
         expect(await Playwright.outcome(page, { name })).toMatchObject({
           state: 'rejected',

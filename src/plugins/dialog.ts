@@ -415,8 +415,6 @@ export function create<const options extends dialog.Options = {}>(
                     }))
                 : page.challenge,
               crossOriginOpenerPolicy,
-              // The plugin's challenge comes from the app's server, so the dialog shows at the click.
-              deferred: source !== undefined,
               funding: page.funding,
               // The guest key pair signs a plugin's challenge that accepts it, so an instance with
               // `guest` offers a guest with it too. Otherwise, the request decides the offer itself.

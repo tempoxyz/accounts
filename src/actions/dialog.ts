@@ -786,11 +786,13 @@ async function authorize<
   // The reused frame belongs to the call from the start, so a call that fails before it shows the
   // dialog keeps the frame loaded for the next one.
   let sheet: Sheet.create.ReturnType | undefined = reused
-  // With `deferred`, a function `challenge` resolves after the click. Its request starts at once,
-  // and the frame shows the request without it meanwhile, so the dialog shows at the click. The
-  // frame receives the challenge once it arrives, and checks the request only then.
+  // A function `challenge` resolves after the click. Its request starts at once, and the frame shows
+  // the request without it meanwhile, so the dialog shows at the click, and the user can close it.
+  // The frame receives the challenge once it arrives, and checks the request only then.
   const deferred =
-    defers === true && mode === 'iframe' && typeof rest.challenge === 'function'
+    defers !== false &&
+    mode === 'iframe' &&
+    typeof rest.challenge === 'function'
   // An async function turns a callback that throws into a rejection, which ends the call as a failed
   // request does, with its cleanup.
   const message =
@@ -895,7 +897,7 @@ async function authorize<
           request,
           timeout,
         })
-        Promise.all([message, writing]).then(([value]) => {
+        const armed = Promise.all([message, writing]).then(([value]) => {
           const url = new URL(popupUrl)
           for (const [name, parameter] of Object.entries(
             challengeParameters(auth, {
@@ -909,7 +911,9 @@ async function authorize<
             popupUrl: url.href,
             request: toRequest(url.href),
           })
-        }, reject)
+        })
+        // The challenge can also fail as the request takes it, such as a value that is no text.
+        armed.catch(reject)
       })
     })()
     early?.catch(() => {})
@@ -1202,7 +1206,8 @@ export declare namespace signIn {
      * Whether the frame shows the request at the call, without its message, while a function
      * `challenge` runs, such as one that requests the message from the app's server. The frame
      * checks the request once the message arrives, so every action waits for it. Defaults to
-     * `false`: the dialog shows once the function returns. A popup opens at the call either way.
+     * `true`. With `false`, the dialog shows once the function returns. A popup opens at the call
+     * either way.
      */
     deferred?: boolean | undefined
     /**
