@@ -9,6 +9,7 @@ import {
   RedirectUriRequiredError,
   RequestError,
 } from '../Accounts.js'
+import * as BackendSessions from '../internal/BackendSessions.js'
 import * as TempoAccount from '../internal/TempoAccount.js'
 import * as Permissions from '../Permissions.js'
 
@@ -41,6 +42,7 @@ export type Refusal =
   | { name: 'Accounts.PendingNotFoundError' }
   | { name: 'Accounts.RedirectUriRequiredError' }
   | { name: 'Accounts.RequestError'; options: RequestError.Options }
+  | { name: 'BackendSessions.StoreReadError' }
 
 /**
  * A session as it crosses RPC: its account as `TempoAccount.serialize` writes it. Each member of a
@@ -85,6 +87,9 @@ export async function wrap<value>(
         },
         ok: false,
       }
+    // The storage's own error stays in the object, since RPC keeps none of its fields.
+    if (error instanceof BackendSessions.StoreReadError)
+      return { error: { name: 'BackendSessions.StoreReadError' }, ok: false }
     if (
       options.permissionsErrors &&
       error instanceof Error &&
@@ -121,6 +126,10 @@ export function unwrap<value>(result: Result<value>): value {
     throw new RedirectUriRequiredError()
   if (result.error.name === 'Accounts.PendingNotFoundError')
     throw new PendingNotFoundError()
+  if (result.error.name === 'BackendSessions.StoreReadError')
+    throw new BackendSessions.StoreReadError(
+      new Error('The storage of the Durable Object failed.'),
+    )
   // An object of a later release can return a refusal that this release does not list.
   if (!Object.hasOwn(permissions, result.error.name))
     throw new Error(
