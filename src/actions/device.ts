@@ -252,6 +252,8 @@ export async function authorize<
       // its due time comes after the end of a sleep that began before it.
       for (let delay = due(); delay > 0; delay = due())
         await sleep(Math.min(delay, interval * 1000))
+      // The abort can follow the end of the sleep in one turn, before the loop continues.
+      if (signal?.aborted) throw aborted()
       // No poll follows the expiry, since none redeems the code. So `cause` keeps the failure of the
       // last poll.
       if (remaining() <= 0) break
