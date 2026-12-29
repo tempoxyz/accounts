@@ -574,8 +574,8 @@ export function mpp(options: mpp.Options = {}) {
       // The requests of the prover that can go again, each with the read of the access token and
       // the ID token of its resend. mppx resends a refused request once, so the wrapper below
       // sends a DPoP request again at a `use_dpop_nonce` refusal, as `session.fetch` does, and a
-      // request with the tokens of `adoption` at a refusal of them. The resend of mppx stays for a
-      // refusal of the access token.
+      // request with adopted tokens at a refusal of them. The resend of mppx stays for a refusal of
+      // the access token.
       const resends = new WeakMap<
         Request,
         () => Promise<
@@ -588,12 +588,13 @@ export function mpp(options: mpp.Options = {}) {
       // The requests of the prover that the wrapper sent again, so mppx sends none of them again
       // at another `use_dpop_nonce` refusal.
       const nonceResent = new WeakSet<Request>()
-      // The access token that the latest refresh of the prover after a refusal adopted, which Tempo
-      // ID did not issue since the refusal. A refusal of it refreshes once more, as in
+      // Whether the latest refresh of the instance after a refusal adopted `token`, which Tempo ID
+      // did not issue since the refusal. A refusal of it refreshes once more, as in
       // `session.fetch`, so a Tempo ID session that ended elsewhere ends this session too.
-      let adoption: string | undefined
-      // The requests of the prover that the wrapper sent again after a refusal of the tokens of
-      // `adoption`, so mppx sends none of them again.
+      const adopts = (token: string | undefined) =>
+        token !== undefined && token === context.session.adoption()
+      // The requests of the prover that the wrapper sent again after a refusal of adopted
+      // tokens, so mppx sends none of them again.
       const adoptionResent = new WeakSet<Request>()
       // After a `use_dpop_nonce` refusal, each `DPoP-Nonce` header of the API names the nonce of
       // the next proof (RFC 9449 §8.2), also on a success, as `session.fetch` reads it.
@@ -606,11 +607,11 @@ export function mpp(options: mpp.Options = {}) {
           ): Promise<Response> {
             const request = input instanceof Request ? input : undefined
             // An `init` with headers or a body replaces those of the request, so only a request
-            // without them goes again. Only a DPoP request, or a request with the tokens of
-            // `adoption`, can go again, so the wrapper copies no other body.
-            const adopted =
-              adoption !== undefined &&
-              request?.headers.get('Authorization')?.split(' ')[1] === adoption
+            // without them goes again. Only a DPoP request, or a request with adopted tokens, can go
+            // again, so the wrapper copies no other body.
+            const adopted = adopts(
+              request?.headers.get('Authorization')?.split(' ')[1],
+            )
             let copy =
               request &&
               resends.has(request) &&
@@ -635,7 +636,7 @@ export function mpp(options: mpp.Options = {}) {
             }
             const response = await unwrap(fetch ?? globalThis.fetch)(sent, init)
             const headers = new Headers(init?.headers ?? request?.headers)
-            // A refusal of the tokens of `adoption` refreshes once more with `last`, as in
+            // A refusal of adopted tokens refreshes once more with `last`, as in
             // `session.fetch`, so a refused refresh token ends the session, and the call returns
             // the refusal. mppx sends a request again once only, so the wrapper sends it again with
             // the new access token.
@@ -646,7 +647,7 @@ export function mpp(options: mpp.Options = {}) {
                 !copy ||
                 paid(copy) ||
                 !refusedToken ||
-                refusedToken !== adoption ||
+                !(adopted || adopts(refusedToken)) ||
                 requestedAt === undefined
               )
                 return response
@@ -741,6 +742,8 @@ export function mpp(options: mpp.Options = {}) {
             // The refusal of a paid request stays readable until the answer of its resend.
             if (!charged) response.body?.cancel().catch(() => {})
             const resent = new Headers(copy.headers)
+            // The proof of the refused token proves nothing for a token that no DPoP key binds.
+            resent.delete('dpop')
             const tokenHeaders = await Api.tokenHeaders(instance.config, {
               accessToken: latest.accessToken,
               method: copy.method,
@@ -755,9 +758,9 @@ export function mpp(options: mpp.Options = {}) {
             // One request holds the headers of the resend, with no `init` headers over it, so an edit
             // of the transport to the request it receives holds on the resend too.
             const again = new Request(copy, { headers: resent })
-            // A resend with the tokens of `adoption` refreshes once more at a refusal of them, as
-            // the request does, and goes out with no other nonce.
-            if (adoption !== undefined && latest.accessToken === adoption) {
+            // A resend with adopted tokens refreshes once more at a refusal of them, as the request
+            // does, and goes out with no other nonce.
+            if (adopts(latest.accessToken)) {
               resends.set(again, resends.get(request!)!)
               requested.set(again, readAt)
               nonceResent.add(again)
@@ -1090,18 +1093,22 @@ export function mpp(options: mpp.Options = {}) {
        * subscription reads no balance before its dialog. With `signing.page`, Tempo ID's payment page
        * pays a charge of the instance's session that no access key pays, in a page, and an abort of
        * `signing.signal` closes it. A payer with a signal is not cached. With `signing.resend` off, the
-       * identity never resends a refused request, as for a streamed body.
+       * identity never resends a refused request, as for a streamed body. A function decides at each
+       * send, as for a session manager, and needs `signing.check`, since no name holds it.
        */
       /**
        * Returns the prover of the instance's session for `options.identity`, or `undefined` without
        * it. Each request reads the session's current tokens, and none once `ended` returns true.
-       * With `options.resend` off, the prover never resends a refused request.
+       * With `options.resend` off, the prover never resends a refused request. With a function, which
+       * decides at each send, one prover of the two that return takes the request.
        */
       function prover(
         ended: () => boolean,
-        options: { resend?: boolean | undefined } = {},
+        options: { resend?: boolean | (() => boolean) | undefined } = {},
       ) {
         if (!scope) return undefined
+        const { resend = true } = options
+        const copies = typeof resend === 'function' ? resend : () => resend
         // An abort of `signal` rejects the wait at once, also while the access token waits for its
         // refresh, as `session.fetch` does. The refresh continues for other calls. An aborted
         // signal starts no read, whose rejection no caller would handle.
@@ -1197,12 +1204,13 @@ export function mpp(options: mpp.Options = {}) {
             // body. The wrapper sends none with its credential in a header again either.
             const charged = attempt.challenge !== undefined || paid(request)
             if (
-              options.resend !== false &&
+              copies() &&
               (!charged || paid(request)) &&
               !x402(request) &&
               owner
             ) {
               const subject = Session.subject(owner)
+              const token = accessToken
               resends.set(result, async () => {
                 const accessToken = await (charged
                   ? read(request.signal).catch((error: unknown) => {
@@ -1213,6 +1221,9 @@ export function mpp(options: mpp.Options = {}) {
                 if (accessToken === undefined) return undefined
                 const latest = context.session.get()
                 if (!latest || Session.subject(latest) !== subject)
+                  return undefined
+                // A sign-in for another resource brings a token that names other APIs.
+                if (!Api.sameAudience(token, { other: accessToken }))
                   return undefined
                 return { accessToken, idToken: idToken() }
               })
@@ -1233,7 +1244,8 @@ export function mpp(options: mpp.Options = {}) {
               // The wrapper sent this request again with a nonce already.
               if (nonceResent.has(request)) return undefined
               if (request.signal.aborted) throw Signal.aborted(request.signal)
-              return {}
+              // The session of another user or resource answers no refusal of this request.
+              return (await resends.get(request)?.()) ? {} : undefined
             }
             // An abort during the read of the response starts no refresh. The hook reads a copy, so
             // it returns no decision, and the caller gets the response and its body, as from fetch.
@@ -1246,7 +1258,6 @@ export function mpp(options: mpp.Options = {}) {
             const sent = request.headers.get('Authorization')?.split(' ')[1]
             const started = context.session.get()
             if (!sent || !started?.refreshToken || ended()) return undefined
-            const subject = Session.subject(started)
             // If another call replaced the refused token already, the resend sends its token. A
             // refused refresh token ends the session, and the call returns the first response.
             // An abort of the request's signal rejects the wait at once, as `session.fetch` does. The
@@ -1266,14 +1277,13 @@ export function mpp(options: mpp.Options = {}) {
                 { signal: request.signal },
               )
               if (!recovery) return undefined
-              if (!recovery.received) adoption = recovery.session?.accessToken
             }
-            // The resend never sends the token of another user that signed in during the refresh.
-            const latest = context.session.get()
-            if (!latest || ended() || Session.subject(latest) !== subject)
-              return undefined
-            if (!latest.accessToken || latest.accessToken === sent)
-              return undefined
+            // The resend never sends the token of another user or for another resource, which a
+            // sign-in since the request brought.
+            const latest = await resends
+              .get(request)?.()
+              .catch(() => undefined)
+            if (!latest || latest.accessToken === sent) return undefined
             // An aborted request does not go again.
             if (request.signal.aborted) throw Signal.aborted(request.signal)
             return {}
@@ -1282,9 +1292,24 @@ export function mpp(options: mpp.Options = {}) {
         // mppx copies each request of a prover with `retry` before it sends it, so it can resend
         // it. A copy of a streamed body holds the whole upload in memory, so a request that cannot
         // go again takes the prover without `retry`.
-        return options.resend === false
-          ? { ...identity, retry: undefined }
-          : identity
+        const once = { ...identity, retry: undefined }
+        if (typeof resend !== 'function') return [resend ? identity : once]
+        // mppx selects the provers of a request by their scope as the send starts, and keeps them
+        // until the response. So a later answer of `copies` changes no send in progress.
+        return [
+          {
+            ...identity,
+            get scope() {
+              return copies() ? scope : []
+            },
+          },
+          {
+            ...once,
+            get scope() {
+              return copies() ? [] : scope
+            },
+          },
+        ]
       }
 
       function payer(
@@ -1294,7 +1319,7 @@ export function mpp(options: mpp.Options = {}) {
           balance?: boolean | undefined
           check?: (() => void) | undefined
           page?: boolean | undefined
-          resend?: boolean | undefined
+          resend?: boolean | (() => boolean) | undefined
           signal?: AbortSignal | undefined
         } = {},
       ) {
@@ -1893,9 +1918,6 @@ export function mpp(options: mpp.Options = {}) {
             check: () => {
               if (closing.count === 0 || paying.count > 0) check()
             },
-            // A session manager sends each request through one prover, which mppx reads at each
-            // send, so the prover keeps no `retry`, and a streamed body has no copy in memory.
-            resend: false,
           }).session(answered(parameters, { paying })),
           { paying },
         )
@@ -2031,14 +2053,28 @@ export function mpp(options: mpp.Options = {}) {
         // signs one also during a `close`, so the check refuses each signature once the session
         // ends.
         const paying = { count: 0 }
+        // The requests in progress that go out once, such as one with a streamed body, of which a copy
+        // holds the whole upload in memory. mppx sends one request of a manager at a time, so a send
+        // during one is its own, or one of a stream or a top-up, whose refusal then goes to the caller.
+        const streaming = { count: 0 }
+        const sending = async <value>(
+          args: Parameters<typeof repeatable>,
+          send: () => Promise<value>,
+        ) => {
+          if (repeatable(...args)) return send()
+          streaming.count += 1
+          try {
+            return await send()
+          } finally {
+            streaming.count -= 1
+          }
+        }
         const manager = counted(
           payer(overrides, {
             check: () => {
               if (closing.count === 0 || paying.count > 0) check()
             },
-            // A session manager sends each request through one prover, which mppx reads at each
-            // send, so the prover keeps no `retry`, and a streamed body has no copy in memory.
-            resend: false,
+            resend: () => streaming.count === 0,
           }).session(answered(parameters, { paying })),
           { paying },
         )
@@ -2076,18 +2112,27 @@ export function mpp(options: mpp.Options = {}) {
             },
           },
           fetch: {
-            value: (...args: Parameters<mpp.SessionManager['fetch']>) =>
-              funded(() => manager.fetch(...args), {
+            value: async (...args: Parameters<mpp.SessionManager['fetch']>) => {
+              // The resend check and the manager must read the same body, even from a getter.
+              if (args[1]) args[1] = Init.membersOf(args[1], { session: true })
+              return funded(() => sending(args, () => manager.fetch(...args)), {
                 replayable: () => resendable(...args),
                 signal: SessionManager.signalOf(...args),
-              }),
+              })
+            },
           },
           sse: {
-            value: (...args: Parameters<mpp.SessionManager['sse']>) =>
-              funded(() => manager.sse(...args), {
+            value: async (...args: Parameters<mpp.SessionManager['sse']>) => {
+              // The copy preserves the narrower signal type of the stream options.
+              if (args[1])
+                args[1] = Init.membersOf(args[1], {
+                  session: true,
+                }) as (typeof args)[1]
+              return funded(() => sending(args, () => manager.sse(...args)), {
                 replayable: () => resendable(...args),
                 signal: SessionManager.signalOf(...args),
-              }),
+              })
+            },
           },
           topUp: {
             value: (...args: Parameters<mpp.SessionManager['topUp']>) => {
@@ -2153,7 +2198,9 @@ export declare namespace mpp {
      * header. A paid request then carries the same payment credential, which pays once only, and
      * a new challenge in the answer pays nothing more. An x402 payment, and a payment of an MCP call
      * over HTTP, go out once. Each later DPoP request to the origin signs one proof with the nonce
-     * of its last `DPoP-Nonce` header. A paid request to an endpoint without mppx's `requiresAuth`, which takes the
+     * of its last `DPoP-Nonce` header. The requests of a session manager go again as those of
+     * `fetch` do, except one with a `Blob`, which goes out once. A request with a streamed body goes
+     * out once. A paid request to an endpoint without mppx's `requiresAuth`, which takes the
      * credential in `Authorization`, carries no identity. A payer of a fixed `session` or a named
      * `account` sends none. Defaults to no identity.
      *
@@ -3178,7 +3225,7 @@ function create(options: {
   fetch: typeof globalThis.fetch | undefined
   getClient: (parameters: { chainId?: number | undefined }) => Client
   /** Sends the session's Tempo ID identity with each request. Absent, the payer sends none. */
-  identity: ReturnType<typeof TempoId.Client.prover> | undefined
+  identity: readonly ReturnType<typeof TempoId.Client.prover>[] | undefined
   /**
    * Records the registration that a signed transaction attached, once the chain confirms it, after
    * the endpoint reports that the transaction landed.
@@ -3498,7 +3545,7 @@ function create(options: {
   const http = MppxTransport.http()
   const mppx = Mppx.create({
     ...(fetch ? { fetch } : {}),
-    ...(identity ? { identity: [identity] } : {}),
+    ...(identity ? { identity } : {}),
     // mppx flattens the nested arrays. Each type holds its method without the method too, so the
     // type of `orderChallenges` admits both offers.
     methods: [
@@ -4615,7 +4662,47 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
   // A null or absent `init.body` keeps the body of the `Request`.
   if (init?.body !== undefined && init.body !== null)
     return Api.resendable(init.body as RequestInit['body'])
-  return !(input instanceof Request && input.body instanceof ReadableStream)
+  // A `Request` or a stream of another realm, such as of an iframe, fails `instanceof`, so the shape
+  // of its body decides.
+  const body =
+    typeof input === 'object' && 'body' in input ? input.body : undefined
+  return typeof body?.getReader !== 'function'
+}
+
+/**
+ * Returns whether mppx can copy a request of a session manager for the identity's resend. A copy of a
+ * `Blob` or a `File`, also in a `FormData`, holds the whole upload in memory, and the `Request` of
+ * React Native reads an empty body as it copies it.
+ */
+function repeatable(
+  input: RequestInfo | URL,
+  init?: { body?: unknown; method?: string | undefined },
+) {
+  if (!copyable(input, init)) return false
+  const body = init?.body
+  // The `Request` of React Native does not expose its body, so any that can hold one can be empty.
+  const opaque =
+    (body === undefined || body === null) &&
+    input instanceof Request &&
+    !Reflect.has(input, 'body') &&
+    !/^(?:get|head)$/i.test(init?.method ?? input.method)
+  if (body === '' || opaque) {
+    const request = new Request('https://localhost', {
+      body: '',
+      method: 'POST',
+    })
+    request.clone()
+    return !request.bodyUsed
+  }
+  const blob = (value: unknown) =>
+    typeof (value as Partial<Blob> | null | undefined)?.stream === 'function'
+  // The `FormData` of React Native lists no values, so one goes out once.
+  if (typeof FormData !== 'undefined' && body instanceof FormData)
+    return (
+      typeof (body as Partial<FormData>).values === 'function' &&
+      ![...body.values()].some(blob)
+    )
+  return !blob(body)
 }
 
 /**
@@ -4624,7 +4711,9 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
  */
 function resendable(input: RequestInfo | URL, init?: { body?: unknown }) {
   return (
-    !(init?.body instanceof ReadableStream) &&
+    // React Native has no global `ReadableStream`, so the shape of the body decides.
+    typeof (init?.body as Partial<ReadableStream> | null | undefined)
+      ?.getReader !== 'function' &&
     !(input instanceof Request && input.bodyUsed)
   )
 }

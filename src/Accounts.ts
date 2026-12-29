@@ -2602,6 +2602,7 @@ export function create<
     },
     config,
     session: {
+      adoption: () => adoption,
       authorize: session.authorize,
       change: session.change,
       delegating: session.delegating,
