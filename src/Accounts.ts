@@ -60,6 +60,7 @@ import type { backend } from './plugins/backend.js'
 import type { viem } from './plugins/viem.js'
 import type * as React from './react/index.js'
 import * as Session from './Session.js'
+import * as Signal from './internal/Signal.js'
 import * as SignIn from './internal/SignIn.js'
 import * as SignOut from './internal/SignOut.js'
 import * as SiteStorage from './internal/SiteStorage.js'
@@ -1273,6 +1274,10 @@ export type Accounts<
      * chain refuses for the access key, such as for its scopes or a spent limit, or for a balance
      * that is still low after the deposit. Without `account`, the session's account on the chain pays. The
      * instance reads the stored session first, and Tempo ID only if the session holds no account.
+     * Outside a page, an instance without a session reads the store again, since another process on
+     * the store can sign in later. If only the Viem plugin handles payments, a revoked or expired
+     * access key triggers another read. The payment can then use a later access key of the same user and
+     * account. The plugin's `retry` turns that off with `false`, or with `accessKey: false`.
      * A third-party client ID, such as an origin, sends no read, and the payment page picks the
      * account. So does a session that signed in without a Tempo Account on an instance with
      * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request. So does a call with a session that `Session.expired` reports, such as one whose every access key expired, once no plugin sent the payment. Once no plugin sent the payment, a session without a live access key on the payment's chain throws {@link AccessKeyRequiredError}. Examples are a sign-in with `accessKey: false`, and an access key without its private key. On an instance without a `store`, the message of a call without a session names `session`.
@@ -3604,11 +3609,35 @@ export function create<
           if (!handed) reserved?.popup?.close()
         }
       }
+      /**
+       * Reads the stored session again outside a page, if no other instance on the store sends a
+       * message of its sign-in. A failed read keeps the instance's session.
+       */
+      const adopt = async () => {
+        if (typeof document !== 'undefined') return
+        if (DefaultStore.messaged(config.store)) return
+        if (parameters.signal?.aborted) throw aborted(parameters.signal)
+        await Signal.abortable(
+          context.session.reload({ hooks: true }).catch(() => undefined),
+          { signal: parameters.signal },
+        )
+      }
+      let restored: Promise<Session.Any | undefined> | undefined
+      /**
+       * Loads the stored session once for the payment. The reload takes the result of an unfinished
+       * first read, so only an instance that read the store earlier reads it again. The load then
+       * empties an expired session, and rejects with the error of a failed read.
+       */
+      const restore = () =>
+        (restored ??= (async () => {
+          if (!context.session.get()) await adopt()
+          return await context.session.load()
+        })())
       // A guest session's account pays on the page, which posts the transfer for its key pair to
       // sign. The reads are local, so the dialog or the popup opens with no request.
       if (config.guest && !fixed && parameters.account === undefined) {
         const cached = context.session.get()
-        const held = cached ?? (await context.session.load())
+        const held = cached ?? (await restore())
         if (offered?.overtaken()) throw new SupersededError()
         if (held && Session.guest(held)) {
           const { attempt: _attempt, ...rest } = parameters
@@ -3828,13 +3857,27 @@ export function create<
           return { ...paid, authError: error }
         }
       }
+      // A named account skips the read below, and outside a page only the stored session holds the
+      // access key that sends its payment. A failed read leaves the payment to the plugins, which can
+      // send it without the session.
+      if (
+        typeof document === 'undefined' &&
+        !fixed &&
+        parameters.account !== undefined &&
+        !context.session.get()
+      ) {
+        await restore().catch(() => undefined)
+        if (parameters.signal?.aborted) throw aborted(parameters.signal)
+      }
       const held = named() ?? parameters.account ?? own()
       const resolved = held
         ? { account: held, chainId: chainOf() }
         : await (async () => {
             // A stored session, such as on a server after a restart, holds the account, so the
-            // store read comes before a read of Tempo ID.
-            await context.session.load()
+            // store read comes before a read of Tempo ID. Another process on the store signs in
+            // without a message to this one, so an instance that read an empty store earlier reads it
+            // again.
+            await restore()
             const chainId = chainOf()
             const loaded = own()
             if (loaded) return { account: loaded, chainId }
@@ -3903,22 +3946,49 @@ export function create<
       }
       // Outside a page, only a plugin sends the payment, so an instance without one names that fix
       // rather than a sign-in, which would send nothing either.
-      if (
-        typeof document === 'undefined' &&
-        !plugins.some((plugin) => plugin.hooks?.pay)
-      ) {
+      const senders =
+        typeof document === 'undefined'
+          ? plugins.filter((plugin) => plugin.hooks?.pay)
+          : undefined
+      if (senders?.length === 0) {
         const AccountActions = await loadActions()
         throw new AccountActions.PageRequiredError({
           payment: true,
           sender: false,
         })
       }
+      // An app hook can reject after submission or switch the access key before Viem runs.
+      // Only the original Viem hook, also one that the `relay` or `wagmi` plugin forwards to, can
+      // retry a refusal without a second submission. Its `retry` option turns that off, and is read only
+      // after a refusal, since reading it runs the app's chain resolver.
+      const resends = (
+        (instance as { viem?: viem.Namespace }).viem?.[
+          ViemSettings.settings as never
+        ] as unknown as viem.Settings | undefined
+      )?.retry.resends
+      const retries =
+        !fixed &&
+        senders?.every(
+          (sender) =>
+            ViemSettings.pay in sender &&
+            sender[ViemSettings.pay] === sender.hooks?.pay,
+        )
+      const generation = signOuts.version()
+      const before = session.actor?.getSnapshot().context
+      const started = context.session.get()
       const attempt = send(0)
       // Reserve the popup before awaiting the lazy chunk only when no plugin send is in flight.
       const reserved =
         attempt === undefined
           ? PopupWindow.reserve(config, parameters)
           : undefined
+      /** Returns the access key of the session on the payment's chain. */
+      const keyOf = (
+        session: Pick<Session.Any, 'accessKey' | 'accessKeys'> | undefined,
+      ) =>
+        [session?.accessKey, ...(session?.accessKeys ?? [])].find(
+          (entry) => entry && Number(entry.chainId) === chainId,
+        )
       // Outside a page, no page takes a payment that no plugin sent. A session that `Session.expired`
       // reports, such as one whose every access key expired, is signed out, as its status shows. An
       // app's plugin can send any token, so only a payment that no plugin sent names `token`: an
@@ -3926,39 +3996,78 @@ export function create<
       // without a live access key on the payment's chain needs one, as its viem client and mpp payer
       // report. An access key without its private key, such as after a revocation, signs nothing,
       // so it is not live.
-      const settled =
-        typeof document === 'undefined'
-          ? (attempt ?? Promise.resolve(undefined)).then(async (sent) => {
-              if (sent) return sent
-              const current = context.session.get()
-              if (!fixed && current && Session.expired(current))
-                throw new SignedOutError()
-              const Payment = await import('./internal/Payment.js').catch(
-                (error: unknown) => Api.unloaded(error, { noun: 'payment' }),
-              )
-              Payment.token(parameters.token, { chainId })
-              const session = fixed ?? current
-              if (!session) return sent
-              const key = [
-                session.accessKey,
-                ...(session.accessKeys ?? []),
-              ].find((entry) => entry && Number(entry.chainId) === chainId)
-              if (
-                !key ||
-                !AccessKey_internal.held(key) ||
-                AccessKey_internal.expired(key) ||
-                key.account.toLowerCase() !== account.toLowerCase()
-              )
-                throw new AccessKeyRequiredError()
-              if (Payment.limited(key, { chainId, token: parameters.token }))
-                return sent
-              const AccountActions = await loadActions()
-              throw new AccountActions.PageRequiredError({
-                payment: true,
-                token: false,
-              })
-            })
-          : attempt
+      const settle = async (attempt: AccountActions.pay.Options['attempt']) => {
+        const sent = await attempt
+        if (sent) return sent
+        const current = context.session.get()
+        if (!fixed && current && Session.expired(current))
+          throw new SignedOutError()
+        const Payment = await import('./internal/Payment.js').catch(
+          (error: unknown) => Api.unloaded(error, { noun: 'payment' }),
+        )
+        Payment.token(parameters.token, { chainId })
+        const session = fixed ?? current
+        if (!session) return sent
+        const key = keyOf(session)
+        if (
+          !key ||
+          !AccessKey_internal.held(key) ||
+          AccessKey_internal.expired(key) ||
+          key.account.toLowerCase() !== account.toLowerCase()
+        )
+          throw new AccessKeyRequiredError()
+        if (Payment.limited(key, { chainId, token: parameters.token }))
+          return sent
+        const AccountActions = await loadActions()
+        throw new AccountActions.PageRequiredError({
+          payment: true,
+          token: false,
+        })
+      }
+      /**
+       * Settles the payment, and sends it once more with the access key that another process on the
+       * store signed in for. Only a payment that the revoked or expired access key could not send runs
+       * again, and only for the same user and account, without an observed sign-out meanwhile.
+       */
+      const resettle = async () => {
+        try {
+          return await settle(attempt)
+        } catch (error) {
+          if (
+            !retries ||
+            resends?.(chainId) === false ||
+            generation === undefined ||
+            generation !== signOuts.version() ||
+            !before ||
+            !started ||
+            !(
+              error instanceof AccessKeyRequiredError ||
+              error instanceof SignedOutError
+            )
+          )
+            throw error
+          await adopt()
+          const current = context.session.get()
+          const key = keyOf(current)
+          const after = session.actor?.getSnapshot().context
+          if (generation !== signOuts.version() || !after) throw error
+          if (
+            InternalSession.machines.ended({ current: after, started: before })
+          )
+            throw error
+          if (
+            !key ||
+            !Session.same(current, started) ||
+            key.account.toLowerCase() !== account.toLowerCase() ||
+            key.keyAuthorization.keyId.toLowerCase() ===
+              keyOf(started)?.keyAuthorization.keyId.toLowerCase()
+          )
+            throw error
+          if (parameters.signal?.aborted) throw aborted(parameters.signal)
+          return settle(send(0))
+        }
+      }
+      const settled = typeof document === 'undefined' ? resettle() : attempt
       // Attach a rejection handler synchronously before awaiting the lazy chunk so a fast plugin
       // rejection never triggers an unhandled rejection while `loadActions()` is in flight.
       settled?.catch(() => undefined)

@@ -1579,6 +1579,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               transport: rpc(options.chainId),
             }),
           kinds: (chainId, call) => kinds(resolve(chainId).retry ?? true, call),
+          resends: (chainId) => {
+            const value = resolve(chainId).retry ?? true
+            return typeof value === 'boolean'
+              ? value
+              : value.accessKey !== false
+          },
           transport: retry.transport,
         },
         rpc,
@@ -4401,7 +4407,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
     id: 'viem',
   })
   // The options stay on the plugin, so the wagmi connector rebuilds it over the config's chains.
-  return Object.assign(plugin, { [ViemSettings.pluginOptions]: options })
+  return Object.assign(plugin, {
+    [ViemSettings.pay]: plugin.hooks?.pay,
+    [ViemSettings.pluginOptions]: options,
+  })
 }
 
 export declare namespace viem {
@@ -4783,6 +4792,11 @@ export declare namespace viem {
       chainId: number,
       call?: RetryOptions,
     ) => false | Exclude<RetryOptions, boolean>
+    /**
+     * Returns whether `accounts.pay` outside a page sends a refused payment again with an access key
+     * that another process saved: whether the `retry` of the chain's options leaves `accessKey` on.
+     */
+    resends: (chainId: number) => boolean
     /** Returns `transport`, whose refusals of a send carry the mark that `classify` reads. */
     transport: (transport: Transport) => Transport
   }

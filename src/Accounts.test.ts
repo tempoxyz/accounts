@@ -23,9 +23,11 @@ import {
   describe,
   expect,
   expectTypeOf,
+  onTestFinished,
   test,
 } from 'vite-plus/test'
 import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
+import { http } from 'viem'
 import { Account } from 'viem/tempo'
 import { Address, Base64, Bytes, Hash, Json, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
@@ -34,6 +36,7 @@ import * as ClientAssertion from './internal/ClientAssertion.js'
 import * as DefaultAccounts from './internal/DefaultAccounts.js'
 import * as Dpop from './internal/Dpop.js'
 import * as Refresh from './internal/Refresh.js'
+import * as SignIn from './internal/SignIn.js'
 import * as StoreValue from './internal/StoreValue.js'
 import * as Plugin from './Plugin.js'
 import * as Session from './Session.js'
@@ -42,6 +45,7 @@ import { dpop } from './plugins/dpop.js'
 import { local } from './plugins/local.js'
 import { relay } from './plugins/relay.js'
 import { viem } from './plugins/viem.js'
+import { wagmi } from './wagmi/index.js'
 
 describe('account.get', () => {
   test('throws SignedOutError outside a page without a session, and sends no account read, since no cookie reaches Tempo ID', async () => {
@@ -3431,6 +3435,395 @@ describe('create', () => {
 })
 
 describe('pay', () => {
+  test('aborts while a headless payment waits for a second read of an empty store', async () => {
+    const memory = Store.memory()
+    const entered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const controller = new AbortController()
+    let phase: 'load' | 'pay' = 'load'
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      store: Store.from({
+        getItem: async (key) => {
+          if (phase === 'pay' && key.startsWith('tempo-id:session:')) {
+            entered.resolve()
+            await gate.promise
+          }
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    phase = 'pay'
+    const result = accounts
+      .pay({
+        amount: '1',
+        signal: controller.signal,
+        to: '0x0000000000000000000000000000000000000001',
+        token: 'pathusd',
+      })
+      .catch((error: unknown) => error)
+    try {
+      await entered.promise
+      controller.abort('cancelled')
+      expect(await result).toMatchInlineSnapshot(`"cancelled"`)
+    } finally {
+      gate.resolve()
+    }
+  })
+
+  test('pays from the guest session that another instance on the store starts after an empty read', async () => {
+    const store = Store.memory()
+    const requests: string[] = []
+    const instance = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'client_1',
+        fetch: (input, init) => {
+          requests.push(new URL(new Request(input, init).url).pathname)
+          return Promise.resolve(Response.json({}, { status: 400 }))
+        },
+        guest: true,
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({
+              guest: () =>
+                SignIn.guest(context, { change: context.session.change() }),
+            }),
+            id: 'test',
+          }),
+          viem(),
+        ],
+        // Processes share the store without messages between them.
+        store: Store.from({
+          getItem: (key) => store.getItem(key),
+          removeItem: (key) => store.removeItem(key),
+          setItem: (key, value, options) => store.setItem(key, value, options),
+        }),
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = instance()
+    await accounts.session.get()
+    await instance().test.guest()
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        to: '0x0000000000000000000000000000000000000001',
+        token: 'pathusd',
+      })
+      .catch((error: Error) => error.name)
+
+    expect(error).toMatchInlineSnapshot(`"Accounts.RequestError"`)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "/i/guest/pay",
+      ]
+    `)
+  })
+
+  test('sends a payment of a named account through a plugin while the store fails', async () => {
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            pay: () => {
+              throw new Error('the plugin received the payment')
+            },
+          },
+          id: 'app',
+        }),
+      ],
+      store: Store.from({
+        getItem: () => Promise.reject(new Error('the store failed')),
+        removeItem: () => Promise.resolve(),
+        setItem: () => Promise.resolve(),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await expect(
+      accounts.pay({
+        account: '0x0000000000000000000000000000000000000002',
+        amount: '1',
+        to: '0x0000000000000000000000000000000000000001',
+        token: 'pathusd',
+      }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: the plugin received the payment]`,
+    )
+  })
+
+  test('reads the store once for two payments that share its unfinished first read', async () => {
+    const memory = Store.memory()
+    const gate = Promise.withResolvers<void>()
+    const reads: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      store: Store.from({
+        getItem: async (key) => {
+          if (key.startsWith('tempo-id:session:')) {
+            reads.push(key)
+            await gate.promise
+          }
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    const pay = () =>
+      accounts
+        .pay({
+          amount: '1',
+          to: '0x0000000000000000000000000000000000000001',
+          token: 'pathusd',
+        })
+        .catch((error: Error) => error.name)
+
+    const payments = Promise.all([pay(), pay()])
+    gate.resolve()
+
+    expect(await payments).toMatchInlineSnapshot(`
+      [
+        "Accounts.SignedOutError",
+        "Accounts.SignedOutError",
+      ]
+    `)
+    expect(reads).toMatchInlineSnapshot(`
+      [
+        "tempo-id:session:["http://127.0.0.1:9","client_1",1337]",
+        "tempo-id:session:["http://127.0.0.1:9","client_1",1337]:chain",
+      ]
+    `)
+  })
+
+  test.each([
+    'account',
+    'expired',
+    'hook',
+    'pending',
+    'relay',
+    'retryOff',
+    'revoked',
+    'signedOut',
+    'switched',
+    'wagmi',
+  ] as const)(
+    'checks payment after another instance on the store signs in for the same account: %s',
+    async (state) => {
+      const chainId = 1337
+      const owner = Secp256k1.randomPrivateKey()
+      const signIn = (options: { expiresAt: number; expiry: number }) => {
+        const privateKey = Secp256k1.randomPrivateKey()
+        const authorization = KeyAuthorization.from({
+          address: Address.fromPublicKey(
+            Secp256k1.getPublicKey({ privateKey }),
+          ),
+          chainId: BigInt(chainId),
+          expiry: options.expiry,
+          type: 'secp256k1',
+        })
+        const signature = Secp256k1.sign({
+          payload: KeyAuthorization.getSignPayload(authorization),
+          privateKey: owner,
+        })
+        return Session.from({
+          accessKey: {
+            account: Address.fromPublicKey(
+              Secp256k1.getPublicKey({ privateKey: owner }),
+            ),
+            chainId,
+            keyAuthorization: KeyAuthorization.toRpc(
+              KeyAuthorization.from(authorization, { signature }),
+            ),
+            privateKey,
+          },
+          accessToken: 'access-token',
+          expiresAt: options.expiresAt,
+          user: { email: 'user@example.com', id: 'user_1' },
+        })
+      }
+      const now = Math.floor(Date.now() / 1000)
+      const first = signIn({
+        expiresAt: Date.now() + 3_600_000,
+        expiry: state === 'expired' ? now + 2 : now + 86_400,
+      })
+      // A later sign-in receives later tokens, which the read of the store adopts.
+      const second = signIn({
+        expiresAt: Date.now() + 3_601_000,
+        expiry: now + 86_400,
+      })
+      const keyId = first.accessKey!.keyAuthorization.keyId.toLowerCase()
+      // The access key of each fill. The node refuses the first one as revoked, and answers no other
+      // call, so the payment fails after the fill that shows which access key pays.
+      const fills: ('first' | 'second')[] = []
+      const node = Http.createServer((request, response) => {
+        let body = ''
+        request.on('data', (chunk: Buffer) => (body += chunk))
+        request.on('end', () => {
+          const { id, method } = JSON.parse(body) as {
+            id: number
+            method: string
+          }
+          const revoked = body.toLowerCase().includes(keyId)
+          if (method === 'eth_fillTransaction')
+            fills.push(revoked ? 'first' : 'second')
+          response.setHeader('content-type', 'application/json')
+          response.end(
+            JSON.stringify({
+              error: {
+                code: -32003,
+                message:
+                  revoked || state === 'switched'
+                    ? 'keychain validation failed: AccountKeychainError(KeyAlreadyRevoked(KeyAlreadyRevoked))'
+                    : 'the node answers no call',
+              },
+              id,
+              jsonrpc: '2.0',
+            }),
+          )
+        })
+      })
+      await new Promise<void>((resolve) => node.listen(0, '127.0.0.1', resolve))
+      onTestFinished(
+        () => new Promise<void>((resolve) => node.close(() => resolve())),
+      )
+      const { port } = node.address() as AddressInfo
+      // Processes share the store, as they share `Store.redis`, without messages between them.
+      const store = Store.memory()
+      const name = `tempo-id:session:["http://127.0.0.1:9","client_1",${chainId}]`
+      const submissions: string[] = []
+      const app = Plugin.from({
+        hooks: {
+          pay: async (context) => {
+            if (state === 'switched') {
+              submissions.push('declined')
+              await context.session.change().commit(second)
+              return undefined
+            }
+            submissions.push('submitted')
+            throw new Accounts.AccessKeyRequiredError()
+          },
+        },
+        id: 'app',
+      })
+      const gate = Promise.withResolvers<void>()
+      const entered = Promise.withResolvers<void>()
+      let reads = 0
+      const accounts = Accounts.create({
+        chain: chainId,
+        clientId: 'client_1',
+        plugins: [
+          ...(state === 'hook' || state === 'switched' ? [app] : []),
+          viem({
+            retry: state !== 'retryOff',
+            transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
+          }),
+          ...(state === 'relay'
+            ? [relay({ apiKey: 'key', verify: false })]
+            : []),
+          ...(state === 'wagmi' ? [wagmi()] : []),
+        ],
+        store: Store.from({
+          getItem: async (key) => {
+            if (state === 'pending' && key === name && ++reads === 2) {
+              entered.resolve()
+              await gate.promise
+            }
+            return store.getItem(key)
+          },
+          removeItem: (key) => store.removeItem(key),
+          setItem: (key, value, options) => store.setItem(key, value, options),
+        }),
+        url: 'http://127.0.0.1:9',
+      })
+      if (state !== 'account' && state !== 'signedOut')
+        await store.setItem(name, { state: { session: first }, version: 0 })
+      await accounts.session.get()
+      if (state === 'expired')
+        await expect
+          .poll(() => Session.expired(first), { timeout: 5_000 })
+          .toBe(true)
+
+      // Another process signs the user in, which writes its session to the store.
+      await store.setItem(name, { state: { session: second }, version: 0 })
+      const ending = state === 'pending' ? accounts.signOut() : undefined
+      if (ending) await entered.promise
+      const error = await accounts
+        .pay({
+          ...(state === 'account' && { account: second.accessKey!.account }),
+          amount: '1',
+          to: '0x0000000000000000000000000000000000000001',
+          token: '0x20c0000000000000000000000000000000000000',
+        })
+        .catch((error: unknown) => error)
+
+      if (ending) {
+        gate.resolve()
+        await ending
+        expect(fills).toMatchInlineSnapshot(`
+          [
+            "first",
+          ]
+        `)
+        return
+      }
+      if (state === 'retryOff') {
+        expect((error as Error).name).toMatchInlineSnapshot(
+          `"Accounts.AccessKeyRequiredError"`,
+        )
+        expect(fills).toMatchInlineSnapshot(`
+          [
+            "first",
+          ]
+        `)
+        return
+      }
+      if (state === 'hook') {
+        expect(submissions).toMatchInlineSnapshot(`
+          [
+            "submitted",
+          ]
+        `)
+        return
+      }
+      if (state === 'switched') {
+        expect(submissions).toMatchInlineSnapshot(`
+          [
+            "declined",
+          ]
+        `)
+        expect(fills).toMatchInlineSnapshot(`
+          [
+            "second",
+          ]
+        `)
+        return
+      }
+      expect({
+        paidBy: fills.at(-1),
+        refused:
+          error instanceof Accounts.AccessKeyRequiredError ||
+          error instanceof Accounts.SignedOutError,
+      }).toMatchInlineSnapshot(`
+        {
+          "paidBy": "second",
+          "refused": false,
+        }
+      `)
+    },
+  )
+
   test('rejects a payment of an instance without a store outside a browser with Accounts.SignedOutError that names the `session` parameter, before any request', async () => {
     const requests: string[] = []
     const accounts = DefaultAccounts.create({
