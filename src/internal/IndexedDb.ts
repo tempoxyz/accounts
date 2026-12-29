@@ -27,15 +27,22 @@ export function create(): create.ReturnType {
         // A deletion waits until every connection closes, and each later `open`, such as a new
         // tab's, waits for the deletion. The transactions that started still complete. An open page
         // can hold the stored DPoP key, and a new database would keep its next tokens without the
-        // key that binds them. Every page then keeps its connection: one that closed its own would
-        // wait for the deletion, which the others block. The entry tells each page the same.
+        // key that binds them. The owner key of the `local` plugin has no other copy, and its account
+        // can hold funds. Every page then keeps its connection: one that closed its own would wait for
+        // the deletion, which the others block. The entries tell each page the same.
         connection.onversionchange = () => {
           const request = connection
             .transaction(store)
             .objectStore(store)
-            .getKey(dpopKey)
+            .getAllKeys()
           request.onsuccess = () => {
-            if (request.result !== undefined) return
+            if (
+              request.result.some(
+                (key) =>
+                  key === dpopKey || String(key).startsWith(ownerKeyPrefix),
+              )
+            )
+              return
             release()
             connection.close()
           }
@@ -117,6 +124,9 @@ export declare namespace create {
 
 /** The entry that holds the DPoP key of the `dpop` plugin. */
 export const dpopKey = 'tempo-id:dpop'
+
+/** The start of each entry that holds an owner key of the `local` plugin. The app's client ID follows. */
+export const ownerKeyPrefix = 'tempo-id:local:'
 
 /** The object store that holds every value. */
 const store = 'store'

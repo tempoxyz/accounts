@@ -532,6 +532,40 @@ test.describe('session', () => {
     })
   })
 
+  test('keeps the default store while it holds an owner key of the `local` plugin', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(passive)
+    await enter(page, { code, email })
+
+    const outcome = await page.evaluate(async () => {
+      // The page has no `local` plugin, so the test writes the entry that the plugin keeps.
+      const database = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('tempo-id')
+        request.onerror = () => reject(request.error)
+        request.onsuccess = () => resolve(request.result)
+      })
+      await new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction('store', 'readwrite')
+        transaction.objectStore('store').put({}, 'tempo-id:local:"app"')
+        transaction.oncomplete = () => resolve()
+        transaction.onabort = () => reject(transaction.error)
+      })
+      database.close()
+      return await new Promise<string>((resolve) => {
+        const request = indexedDB.deleteDatabase('tempo-id')
+        request.onblocked = () => resolve('blocked')
+        request.onsuccess = () => resolve('deleted')
+      })
+    })
+
+    expect(outcome).toBe('blocked')
+    await capture('blocked')
+  })
+
   test('ends the browser’s Tempo ID session with `everywhere`, and the session of another app with it', async ({
     capture,
     code,
