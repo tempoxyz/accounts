@@ -7366,6 +7366,95 @@ describe('mpp', () => {
     `)
   })
 
+  test('rejects `fetch` with the reason of an abort while the resend of a payment credential waits for the refresh of the access token', async () => {
+    const controller = new AbortController()
+    const requests: string[] = []
+    // Tempo ID answers no refresh until the test ends, and the request aborts once the refresh
+    // reaches it.
+    const stalled: Http.ServerResponse[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      controller.abort(new Error('The request timed out.'))
+      stalled.push(response)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const response of stalled) response.destroy()
+          server.close(() => resolve())
+        }),
+    )
+    const { dpop, store: source } = await dpopSession()
+    const { state } = (await source.getItem(name)) as {
+      state: { session: Session.Session }
+    }
+    const store = Store.memory()
+    // The access token refreshes within 5 seconds of its expiry, so only the read of the resend does.
+    const expiresAt = Date.now() + 8_000
+    await store.setItem(
+      `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+      {
+        state: {
+          session: {
+            ...state.session,
+            expiresAt,
+            refreshToken: 'refresh-token-1',
+          },
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      dpop,
+      plugins: [
+        viem({ transport: http('http://127.0.0.1:9') }),
+        mpp({
+          fetch: async () => {
+            requests.push('payment')
+            await expect
+              .poll(() => expiresAt - Date.now(), { timeout: 10_000 })
+              .toBeLessThan(5_000)
+            return new Response(null, {
+              headers: {
+                'dpop-nonce': 'nonce-1',
+                'www-authenticate': 'DPoP error="use_dpop_nonce"',
+              },
+              status: 401,
+            })
+          },
+          identity: { scope: ['https://api.example.com'] },
+        }),
+      ],
+      store,
+      url: origin,
+    })
+
+    const result = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes', {
+        headers: { 'payment-authorization': 'Payment credential' },
+        signal: controller.signal,
+      })
+      .then(
+        (response) => response.status,
+        (error: Error) => error.message,
+      )
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "payment",
+          "POST /oauth2/token",
+        ],
+        "result": "The request timed out.",
+      }
+    `)
+  }, 20_000)
+
   test('starts no read of the access token for an origin of `identity.scope` once the signal of the request aborted, so a refused refresh leaves no unhandled rejection', async () => {
     const controller = new AbortController()
     const requests: string[] = []
@@ -7579,83 +7668,111 @@ describe('mpp', () => {
     `)
   })
 
-  test('sends a POST with an empty body to an origin of `identity.scope` with the `Request` of React Native, whose clone reads the body of an empty one', async () => {
-    // The child process runs with the `Headers` and `Request` of whatwg-fetch, as React Native does.
-    const output = await Esbuild.build({
-      bundle: true,
-      format: 'esm',
-      logLevel: 'silent',
-      platform: 'node',
-      stdin: {
-        contents: [
-          "import { Address, Secp256k1 } from 'ox'",
-          "import { KeyAuthorization } from 'ox/tempo'",
-          "import { http } from 'viem'",
-          "import * as Polyfill from 'whatwg-fetch'",
-          "import * as Accounts from '../Accounts.ts'",
-          "import * as Dpop from '../internal/Dpop.ts'",
-          "import { viem } from '../plugins/viem.ts'",
-          "import * as Session from '../Session.ts'",
-          "import * as Store from '../Store.ts'",
-          "import { mpp } from './index.ts'",
-          'globalThis.Headers = Polyfill.Headers',
-          'globalThis.Request = Polyfill.Request',
-          'const dpop = await Dpop.create()',
-          "const encode = (part) => Buffer.from(JSON.stringify(part)).toString('base64url')",
-          "const accessToken = [encode({ alg: 'RS256', typ: 'at+jwt' }), encode({ cnf: { jkt: Dpop.thumbprint(dpop) }, exp: Math.floor(Date.now() / 1000) + 3600, sub: 'user_1' }), 'signature'].join('.')",
-          'const owner = Secp256k1.randomPrivateKey()',
-          'const privateKey = Secp256k1.randomPrivateKey()',
-          "const authorization = KeyAuthorization.from({ address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })), chainId: 42431n, expiry: Math.floor(Date.now() / 1000) + 3600, type: 'secp256k1' })",
-          'const store = Store.memory()',
-          'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]\', {',
-          "  state: { session: Session.from({ accessKey: { account: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey: owner })), chainId: 42431, keyAuthorization: KeyAuthorization.toRpc(KeyAuthorization.from(authorization, { signature: Secp256k1.sign({ payload: KeyAuthorization.getSignPayload(authorization), privateKey: owner }) })), privateKey }, accessToken, expiresAt: Date.now() + 3600000, user: { email: 'user@example.com', id: 'user_1' } }) },",
-          '  version: 0,',
-          '})',
-          'const requests = []',
-          'const accounts = Accounts.create({',
-          '  chain: 42431,',
-          "  clientId: 'https://app.example.com',",
-          '  dpop,',
-          '  plugins: [',
-          "    viem({ transport: http('http://127.0.0.1:9') }),",
-          '    mpp({',
-          "      // React Native's fetch reads the request again, as whatwg-fetch does, and refuses a read one.",
-          '      fetch: (input, init) => {',
-          '        const request = new Polyfill.Request(input, init)',
-          "        requests.push(request.method + ' ' + request.headers.get('authorization')?.split(' ')[0])",
-          '        return Promise.resolve(Response.json({ ok: true }))',
-          '      },',
-          "      identity: { scope: ['https://api.example.com'] },",
-          '    }),',
-          '  ],',
-          '  store,',
-          "  url: 'http://127.0.0.1:9',",
-          '})',
-          "const response = await accounts.mpp().fetch('https://api.example.com/notes', { body: '', method: 'POST' }).then((response) => response.status, (error) => String(error))",
-          'process.stdout.write(JSON.stringify({ requests, response }))',
-          'process.exit(0)',
-        ].join('\n'),
-        loader: 'ts',
-        resolveDir: import.meta.dirname,
-      },
-      write: false,
-    })
-    const result = ChildProcess.spawnSync(
-      process.execPath,
-      ['--input-type=module'],
-      { encoding: 'utf8', input: output.outputFiles[0]!.text },
-    )
-    if (result.status !== 0) throw new Error(result.stderr)
+  test.each(['paid', 'unpaid'] as const)(
+    'sends a POST with an empty body to an origin of `identity.scope` with the `Request` of React Native, whose clone reads the body of an empty one, once more after a DPoP nonce refusal: %s',
+    async (kind) => {
+      const { headers } = await server({ requiresAuth: true }).fetch(
+        'https://mpp.test/notes',
+      )
+      const challenge = headers.get('www-authenticate')
+      // The child process runs with the `Headers` and `Request` of whatwg-fetch, as React Native does.
+      const output = await Esbuild.build({
+        bundle: true,
+        format: 'esm',
+        logLevel: 'silent',
+        platform: 'node',
+        stdin: {
+          contents: [
+            "import { Address, Secp256k1 } from 'ox'",
+            "import { KeyAuthorization } from 'ox/tempo'",
+            "import { http } from 'viem'",
+            "import * as Polyfill from 'whatwg-fetch'",
+            "import * as Accounts from '../Accounts.ts'",
+            "import * as Dpop from '../internal/Dpop.ts'",
+            "import { viem } from '../plugins/viem.ts'",
+            "import * as Session from '../Session.ts'",
+            "import * as Store from '../Store.ts'",
+            "import { mpp } from './index.ts'",
+            'globalThis.Headers = Polyfill.Headers',
+            'globalThis.Request = Polyfill.Request',
+            'const dpop = await Dpop.create()',
+            "const encode = (part) => Buffer.from(JSON.stringify(part)).toString('base64url')",
+            "const accessToken = [encode({ alg: 'RS256', typ: 'at+jwt' }), encode({ cnf: { jkt: Dpop.thumbprint(dpop) }, exp: Math.floor(Date.now() / 1000) + 3600, sub: 'user_1' }), 'signature'].join('.')",
+            'const owner = Secp256k1.randomPrivateKey()',
+            'const privateKey = Secp256k1.randomPrivateKey()',
+            "const authorization = KeyAuthorization.from({ address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })), chainId: 42431n, expiry: Math.floor(Date.now() / 1000) + 3600, type: 'secp256k1' })",
+            'const store = Store.memory()',
+            'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]\', {',
+            "  state: { session: Session.from({ accessKey: { account: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey: owner })), chainId: 42431, keyAuthorization: KeyAuthorization.toRpc(KeyAuthorization.from(authorization, { signature: Secp256k1.sign({ payload: KeyAuthorization.getSignPayload(authorization), privateKey: owner }) })), privateKey }, accessToken, expiresAt: Date.now() + 3600000, user: { email: 'user@example.com', id: 'user_1' } }) },",
+            '  version: 0,',
+            '})',
+            'let refused = false',
+            'const requests = []',
+            'const accounts = Accounts.create({',
+            '  chain: 42431,',
+            "  clientId: 'https://app.example.com',",
+            '  dpop,',
+            '  plugins: [',
+            "    viem({ transport: http('http://127.0.0.1:9') }),",
+            '    mpp({',
+            "      // React Native's fetch reads the request again, as whatwg-fetch does, and refuses a read one.",
+            '      fetch: (input, init) => {',
+            '        const request = new Polyfill.Request(input, init)',
+            "        const paid = request.headers.has('payment-authorization')",
+            "        requests.push(request.method + ' ' + request.headers.get('authorization')?.split(' ')[0] + (paid ? ' paid' : ''))",
+            `        if (${kind === 'paid'} && !paid) return Promise.resolve(new Response(null, { headers: { 'www-authenticate': ${JSON.stringify(challenge)} }, status: 402 }))`,
+            '        if (!refused) {',
+            '          refused = true',
+            "          return Promise.resolve(new Response(null, { headers: { 'dpop-nonce': 'nonce-1', 'www-authenticate': 'DPoP error=\"use_dpop_nonce\"' }, status: 401 }))",
+            '        }',
+            '        return Promise.resolve(Response.json({ ok: true }))',
+            '      },',
+            "      identity: { scope: ['https://mpp.test'] },",
+            '    }),',
+            '  ],',
+            '  store,',
+            "  url: 'http://127.0.0.1:9',",
+            '})',
+            "const response = await accounts.mpp().fetch('https://mpp.test/notes', { body: '', method: 'POST' }).then((response) => response.status, (error) => String(error))",
+            'process.stdout.write(JSON.stringify({ requests, response }))',
+            'process.exit(0)',
+          ].join('\n'),
+          loader: 'ts',
+          resolveDir: import.meta.dirname,
+        },
+        write: false,
+      })
+      const result = ChildProcess.spawnSync(
+        process.execPath,
+        ['--input-type=module'],
+        { encoding: 'utf8', input: output.outputFiles[0]!.text },
+      )
+      if (result.status !== 0) throw new Error(result.stderr)
 
-    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
-      {
-        "requests": [
-          "POST DPoP",
-        ],
-        "response": 200,
-      }
-    `)
-  })
+      const answer = JSON.parse(result.stdout) as unknown
+      if (kind === 'paid')
+        expect(answer).toMatchInlineSnapshot(`
+          {
+            "requests": [
+              "POST DPoP",
+              "POST DPoP paid",
+              "POST DPoP paid",
+            ],
+            "response": 200,
+          }
+        `)
+      else
+        expect(answer).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST DPoP",
+            "POST DPoP",
+          ],
+          "response": 200,
+        }
+      `)
+    },
+  )
 
   test('cancels the body of a `use_dpop_nonce` refusal of an origin of `identity.scope` when the session signed out during the request', async () => {
     const { dpop, store } = await dpopSession()
@@ -7692,6 +7809,206 @@ describe('mpp', () => {
         "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
       }
     `)
+  })
+
+  test('sends the same payment credential once more to an origin of `identity.scope` whose DPoP nonce changed since its challenge, except of an MCP call, and pays no second challenge', async () => {
+    // Runs a payment at an endpoint whose nonce changes after its challenge. The endpoint answers the
+    // second send of the credential with `answer`: its content, another refusal, or a new challenge.
+    async function run(
+      answer: 'challenge' | 'content' | 'refusal',
+      init: RequestInit = {},
+      header = 'payment-authorization',
+    ) {
+      const { dpop, store } = await dpopSession()
+      const endpoint = server({ requiresAuth: true })
+      const credentials: (string | null)[] = []
+      const requests: string[] = []
+      let nonce = 'nonce-1'
+      const accounts = instance({
+        dpop,
+        fetch: async (input, init) => {
+          const request = new Request(input, init)
+          const value = request.headers.get(header)
+          const credential = value?.startsWith('Payment ') ? value : null
+          const proof = request.headers.get('dpop') ?? ''
+          const sent = JSON.parse(
+            Base64.toString(proof.split('.')[1] ?? ''),
+          ) as { nonce?: string | undefined }
+          const refused = sent.nonce !== nonce
+          requests.push(
+            `${credential ? 'paid' : 'unpaid'} ${sent.nonce} ${refused ? 'refused' : 'accepted'}`,
+          )
+          if (credential) credentials.push(credential)
+          if (refused) {
+            const response = new Response(null, {
+              headers: {
+                'dpop-nonce': nonce,
+                'www-authenticate': 'DPoP error="use_dpop_nonce"',
+              },
+              status: 401,
+            })
+            if (credential && answer === 'refusal') nonce = 'nonce-3'
+            return response
+          }
+          if (credential && answer === 'content') return new Response('paid')
+          nonce = 'nonce-2'
+          const headers = new Headers(request.headers)
+          headers.delete('payment-authorization')
+          const response = await endpoint.fetch(
+            new Request(request, { headers }),
+          )
+          // A challenge names the header of its credential.
+          return new Response(response.body, {
+            headers: {
+              'www-authenticate': response.headers
+                .get('www-authenticate')!
+                .replace(/header="[^"]*"/, `header="${header}"`),
+            },
+            status: response.status,
+          })
+        },
+        identity: { scope: ['https://mpp.test'] },
+        store,
+      })
+      const response = await accounts.fetch('https://mpp.test/fortune', init)
+      return {
+        credentials: new Set(credentials).size,
+        requests,
+        status: response.status,
+      }
+    }
+
+    const headers = { accept: 'application/json, text/event-stream' }
+    const [challenge, content, mcp, named, refusal, streams] =
+      await Promise.all([
+        run('challenge'),
+        run('content'),
+        run('content', {
+          body: JSON.stringify({ id: 1, jsonrpc: '2.0', method: 'tools/list' }),
+          headers,
+          method: 'POST',
+        }),
+        run(
+          'content',
+          {
+            body: JSON.stringify({
+              id: 1,
+              jsonrpc: '2.0',
+              method: 'tools/list',
+            }),
+            headers,
+            method: 'POST',
+          },
+          'Accept',
+        ),
+        run('refusal'),
+        run('content', { headers }),
+      ])
+
+    // The credential in `Accept` replaces the value that names the MCP call.
+    expect(named).toMatchInlineSnapshot(`
+      {
+        "credentials": 1,
+        "requests": [
+          "unpaid undefined refused",
+          "unpaid nonce-1 accepted",
+          "paid nonce-1 refused",
+        ],
+        "status": 401,
+      }
+    `)
+    expect(streams).toMatchInlineSnapshot(`
+      {
+        "credentials": 1,
+        "requests": [
+          "unpaid undefined refused",
+          "unpaid nonce-1 accepted",
+          "paid nonce-1 refused",
+          "paid nonce-2 accepted",
+        ],
+        "status": 200,
+      }
+    `)
+    expect({ challenge, content, mcp, refusal }).toMatchInlineSnapshot(`
+      {
+        "challenge": {
+          "credentials": 1,
+          "requests": [
+            "unpaid undefined refused",
+            "unpaid nonce-1 accepted",
+            "paid nonce-1 refused",
+            "paid nonce-2 accepted",
+          ],
+          "status": 401,
+        },
+        "content": {
+          "credentials": 1,
+          "requests": [
+            "unpaid undefined refused",
+            "unpaid nonce-1 accepted",
+            "paid nonce-1 refused",
+            "paid nonce-2 accepted",
+          ],
+          "status": 200,
+        },
+        "mcp": {
+          "credentials": 1,
+          "requests": [
+            "unpaid undefined refused",
+            "unpaid nonce-1 accepted",
+            "paid nonce-1 refused",
+          ],
+          "status": 401,
+        },
+        "refusal": {
+          "credentials": 1,
+          "requests": [
+            "unpaid undefined refused",
+            "unpaid nonce-1 accepted",
+            "paid nonce-1 refused",
+            "paid nonce-2 refused",
+          ],
+          "status": 401,
+        },
+      }
+    `)
+  })
+
+  test('cancels the body of the refusal of a paid request when its resend fails', async () => {
+    const { dpop, store } = await dpopSession()
+    const endpoint = server({ requiresAuth: true })
+    let cancelled = false
+    let paid = 0
+    const accounts = instance({
+      dpop,
+      fetch: async (input, init) => {
+        const request = new Request(input, init)
+        if (!request.headers.has('payment-authorization'))
+          return await endpoint.fetch(request)
+        if (++paid === 2) throw new TypeError('fetch failed')
+        const body = new ReadableStream({
+          cancel() {
+            cancelled = true
+          },
+        })
+        return new Response(body, {
+          headers: {
+            'dpop-nonce': 'nonce-1',
+            'www-authenticate': 'DPoP error="use_dpop_nonce"',
+          },
+          status: 401,
+        })
+      },
+      identity: { scope: ['https://mpp.test'] },
+      store,
+    })
+
+    const error = await accounts
+      .fetch('https://mpp.test/fortune')
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
+    expect(cancelled).toMatchInlineSnapshot(`true`)
   })
 
   test('sends a request with an x402 payment header to an origin of `identity.scope` once, at a `use_dpop_nonce` refusal, as mppx sends a paid request', async () => {

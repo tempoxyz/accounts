@@ -571,8 +571,8 @@ export function mpp(options: mpp.Options = {}) {
       // The DPoP nonce of each origin of `identity.scope` that refused a proof with
       // `use_dpop_nonce` (RFC 9449 §9), so each later proof to it holds the current nonce.
       const nonces = new Map<string, string>()
-      // The unpaid requests of the prover that can go again, each with the read of the access token
-      // and the ID token of its resend. mppx resends a refused request once, so the wrapper below
+      // The requests of the prover that can go again, each with the read of the access token and
+      // the ID token of its resend. mppx resends a refused request once, so the wrapper below
       // sends a DPoP request again at a `use_dpop_nonce` refusal, as `session.fetch` does, and a
       // request with the tokens of `adoption` at a refusal of them. The resend of mppx stays for a
       // refusal of the access token.
@@ -620,11 +620,18 @@ export function mpp(options: mpp.Options = {}) {
                 ? (request.clone() as Request)
                 : undefined
             // The clone of whatwg-fetch, React Native's `Request`, reads the body of the request when
-            // it is empty, so the copy goes out instead, and goes out once.
+            // it is empty, so the copy goes out instead, and one without a body can go again.
             let sent: RequestInfo | URL = input
             if (copy && request!.bodyUsed) {
               sent = copy
-              copy = undefined
+              copy = new Request(copy.url, {
+                credentials: copy.credentials,
+                headers: copy.headers,
+                method: copy.method,
+                mode: copy.mode,
+                redirect: copy.redirect,
+                signal: copy.signal,
+              })
             }
             const response = await unwrap(fetch ?? globalThis.fetch)(sent, init)
             const headers = new Headers(init?.headers ?? request?.headers)
@@ -637,6 +644,7 @@ export function mpp(options: mpp.Options = {}) {
               const requestedAt = request && requested.get(request)
               if (
                 !copy ||
+                paid(copy) ||
                 !refusedToken ||
                 refusedToken !== adoption ||
                 requestedAt === undefined
@@ -712,15 +720,17 @@ export function mpp(options: mpp.Options = {}) {
               nonces.set(origin, next)
             if (!copy || nonce === undefined || nonceResent.has(request!))
               return await renew()
+            // An answer to a JSON-RPC call can hold a new challenge without a 402, which mppx pays.
+            const charged = paid(copy)
+            if (charged && (await rpc(copy))) return response
             // The resend reads the session's current tokens, as the prover does: an ended session
             // throws, and a session of another user returns the refusal. A throw cancels the body of
             // the refusal, which no caller receives.
-            const latest = await resends.get(request!)!().catch(
-              (error: unknown) => {
-                response.body?.cancel().catch(() => {})
-                throw error
-              },
-            )
+            const release = (error: unknown): never => {
+              response.body?.cancel().catch(() => {})
+              throw error
+            }
+            const latest = await resends.get(request!)!().catch(release)
             if (!latest) return response
             // A refusal of the resend refreshes against the read of its own token.
             const readAt = Date.now()
@@ -728,14 +738,15 @@ export function mpp(options: mpp.Options = {}) {
             nonceResent.add(request!)
             // The resend holds a new proof with the nonce, and goes out once more at most. The cancel
             // goes unawaited, since a tee of the body that the app's fetch keeps unread holds it open.
-            response.body?.cancel().catch(() => {})
+            // The refusal of a paid request stays readable until the answer of its resend.
+            if (!charged) response.body?.cancel().catch(() => {})
             const resent = new Headers(copy.headers)
             const tokenHeaders = await Api.tokenHeaders(instance.config, {
               accessToken: latest.accessToken,
               method: copy.method,
               nonce,
               url: copy.url,
-            })
+            }).catch(release)
             for (const [key, value] of Object.entries(tokenHeaders))
               resent.set(key, value)
             if (latest.idToken)
@@ -751,9 +762,14 @@ export function mpp(options: mpp.Options = {}) {
               requested.set(again, readAt)
               nonceResent.add(again)
             }
-            const result = await identity(again, init)
+            const result = await identity(again, init).catch(release)
             if (adoptionResent.has(again)) adoptionResent.add(request!)
-            return result
+            // mppx pays a 402 with another credential, also one that answers a paid request. The
+            // credential of this one can have paid already, such as with a transfer in `push` mode, so
+            // the caller gets the refusal in place of a second payment.
+            const unused = charged && result.status === 402 ? result : response
+            unused.body?.cancel().catch(() => {})
+            return unused === result ? response : result
           }
         : fetch
       instance.session.subscribe((next, before) => {
@@ -1173,18 +1189,28 @@ export function mpp(options: mpp.Options = {}) {
             }
             requested.set(result, requestedAt)
             const owner = context.session.get()
-            // A paid request never goes again, since its credential can pay once only. mppx also counts
-            // an x402 header as a payment.
+            // mppx sends no paid request again. The wrapper sends one with a payment credential again
+            // only at a `use_dpop_nonce` refusal (RFC 9449 §9). It carries the same credential, which
+            // pays once only. Without the resend, a transfer that the app already sent in `push` mode
+            // buys nothing. If the session ended since, the caller gets the refusal. An x402 payment
+            // goes out once. So does a payment of a JSON-RPC call, which can hold its credential in the
+            // body. The wrapper sends none with its credential in a header again either.
+            const charged = attempt.challenge !== undefined || paid(request)
             if (
               options.resend !== false &&
-              !attempt.challenge &&
-              !paid(request) &&
+              (!charged || paid(request)) &&
               !x402(request) &&
               owner
             ) {
               const subject = Session.subject(owner)
               resends.set(result, async () => {
-                const accessToken = await read()
+                const accessToken = await (charged
+                  ? read(request.signal).catch((error: unknown) => {
+                      if (request.signal.aborted) throw error
+                      return undefined
+                    })
+                  : read())
+                if (accessToken === undefined) return undefined
                 const latest = context.session.get()
                 if (!latest || Session.subject(latest) !== subject)
                   return undefined
@@ -2123,12 +2149,13 @@ export declare namespace mpp {
      * sends no request if the store holds tokens received after the request, such as from another
      * process on the same store. If the endpoint refuses those tokens too, the tokens refresh once
      * more with a request, and the request goes again. If an endpoint refuses a DPoP
-     * proof with `use_dpop_nonce`, an unpaid request goes again once with the nonce of its
-     * `DPoP-Nonce` header. Each later DPoP request to the origin signs one proof with the nonce
-     * of its last `DPoP-Nonce` header. A paid request to an endpoint
-     * without mppx's `requiresAuth`, which takes the credential in `Authorization`, carries no
-     * identity. A payer of a fixed `session` or a named `account` sends none. Defaults to no
-     * identity.
+     * proof with `use_dpop_nonce`, the request goes again once with the nonce of its `DPoP-Nonce`
+     * header. A paid request then carries the same payment credential, which pays once only, and
+     * a new challenge in the answer pays nothing more. An x402 payment, and a payment of an MCP call
+     * over HTTP, go out once. Each later DPoP request to the origin signs one proof with the nonce
+     * of its last `DPoP-Nonce` header. A paid request to an endpoint without mppx's `requiresAuth`, which takes the
+     * credential in `Authorization`, carries no identity. A payer of a fixed `session` or a named
+     * `account` sends none. Defaults to no identity.
      *
      * @example
      * ```ts
@@ -2724,6 +2751,39 @@ function owns(
   return [current.accessKey, ...(current.accessKeys ?? [])].some(
     (held) => held && Address.isEqual(held.account, account),
   )
+}
+
+/**
+ * Returns whether mppx reads the request as an MCP call over HTTP: a JSON-RPC request with an ID in
+ * the body, beside an `Mcp-Method` header or an `Accept` header of JSON and an event stream. A
+ * challenge can name `Accept` as the header of the credential, which then replaces the one that mppx
+ * reads, so the body alone decides. Reads the body of a copy, and only with one of these headers.
+ */
+async function rpc(request: Request) {
+  const accept = request.headers.get('accept')?.toLowerCase() ?? ''
+  if (
+    !request.headers.has('mcp-method') &&
+    !(
+      accept.includes('application/json') &&
+      accept.includes('text/event-stream')
+    ) &&
+    Credential.extractPaymentScheme(accept) === null
+  )
+    return false
+  try {
+    const message = JSON.parse(await request.clone().text()) as {
+      id?: unknown
+      jsonrpc?: unknown
+      method?: unknown
+    } | null
+    return (
+      message?.jsonrpc === '2.0' &&
+      typeof message.method === 'string' &&
+      (typeof message.id === 'string' || typeof message.id === 'number')
+    )
+  } catch {
+    return false
+  }
 }
 
 /** Returns whether `request` carries an x402 payment header, which mppx counts as paid. */
