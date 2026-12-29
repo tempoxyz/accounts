@@ -431,7 +431,7 @@ test.describe('challenges', () => {
       await test.step('closes the dialog, and rejects, once the function rejects', async () => {
         await Playwright.start(page, { name })
         await expect(Playwright.prompt(page)).toBeVisible()
-        await Playwright.issue(page, { refuse: true })
+        await Playwright.issue(page, { answer: 'refusal' })
 
         expect(await Playwright.outcome(page, { name })).toMatchObject({
           state: 'rejected',
@@ -446,22 +446,119 @@ test.describe('challenges', () => {
       })
     })
 
-    test('closes the dialog, and rejects, for a function that returns no text', async ({
+    test('closes the dialog, and refuses a function that returns no message', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      await Web.enter_dialog(page, { capture, code, email, fund: false })
+
+      await test.step('rejects with the reason once the function returns', async () => {
+        await Playwright.start(page, { name })
+        await expect(Playwright.prompt(page)).toBeVisible()
+        await Playwright.issue(page, { answer: 'absent' })
+
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'invalid_request',
+            reason: 'invalid_field',
+            status: 0,
+          },
+        })
+        await Playwright.uncovered(page)
+        await capture('refused')
+      })
+    })
+
+    test('closes the dialog, and refuses a function that returns no text', async ({
       capture,
       page,
     }) => {
       const name = 'Sign a message that is no text'
       await page.goto(Web.url({ path: Apps.web.paths.dialog }))
 
-      await test.step('rejects with the error of the value', async () => {
+      await test.step('rejects with the reason once the function returns', async () => {
         await Playwright.start(page, { name })
 
         expect(await Playwright.outcome(page, { name })).toMatchObject({
           state: 'rejected',
-          value: { name: 'TypeError' },
+          value: {
+            code: 'invalid_request',
+            reason: 'invalid_field',
+            status: 0,
+          },
         })
         await Playwright.uncovered(page)
         await capture('rejected')
+      })
+    })
+
+    test('refuses an empty message of a request that names popup mode, with no gesture', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const name = 'Sign a message in a popup'
+      await Web.enter_dialog(page, {
+        capture,
+        code,
+        email,
+        fund: false,
+        message: '',
+      })
+
+      await test.step('rejects with the reason at the call, with no dialog', async () => {
+        await Playwright.call(page, { name })
+
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'invalid_request',
+            reason: 'invalid_field',
+            status: 0,
+          },
+        })
+        await expect(Playwright.prompt(page)).toHaveCount(0)
+        await capture('refused')
+      })
+    })
+
+    test('refuses an empty message where a message offers a popup, with no gesture and no offer', async ({
+      capture,
+      page,
+    }) => {
+      const name = 'Sign a message'
+      // A pushed request signs in with a popup, which the frame's mode falls back to.
+      const query = { par: '1', path: Apps.web.paths.dialog } as const
+
+      await test.step('rejects with the reason at the call, with no offer', async () => {
+        await page.goto(Web.url({ ...query, message: '' }))
+        await Playwright.call(page, { name })
+
+        expect(await Playwright.outcome(page, { name })).toMatchObject({
+          state: 'rejected',
+          value: {
+            code: 'invalid_request',
+            reason: 'invalid_field',
+            status: 0,
+          },
+        })
+        await expect(Playwright.prompt(page)).toHaveCount(0)
+        await capture('refused')
+      })
+
+      await test.step('offers the popup for a message', async () => {
+        await page.goto(Web.url(query))
+        await Playwright.call(page, { name })
+        await Playwright.offered(page)
+
+        await expect(Playwright.prompt(page)).toContainText(
+          'Continue in a Tempo ID window to finish signing in.',
+        )
+        await capture('offer')
       })
     })
 

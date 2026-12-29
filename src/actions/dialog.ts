@@ -35,9 +35,11 @@ import * as FrameTrust from '../internal/FrameTrust.js'
 import * as Handler from '../internal/Handler.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
 import {
+  assertChallenge,
   authorizeUrl,
   challengeParameters,
   fundingParameters,
+  issueChallenge,
   permissions,
   pushes,
   resources,
@@ -557,8 +559,8 @@ async function authorize<
         // receives.
         if (new URL(redirectUri).origin !== window.location.origin)
           throw new OriginError({ origin: window.location.origin, redirectUri })
-        // A refused expiry or funding hint throws before the popup or the dialog opens, as it does before
-        // any request.
+        // A refused expiry, challenge, or funding hint throws before the popup or the dialog opens, as it
+        // does before any request. The message of a function arrives later.
         if (rest.accessKey) {
           permissions(auth, { accessKey: rest.accessKey })
           // The frame and the popup both refuse an access key without bounds, and neither names the
@@ -566,6 +568,11 @@ async function authorize<
           const refusal = Bounds.refusal(rest.accessKey)
           if (refusal) throw refusal
         }
+        if (
+          rest.challenge !== undefined &&
+          typeof rest.challenge !== 'function'
+        )
+          assertChallenge(rest.challenge)
         fundingParameters(rest.funding)
         // The page takes clicks while a popup is open, and until a frame's dialog shows, so a sign-in in
         // either mode ends when the next one starts.
@@ -800,12 +807,11 @@ async function authorize<
     defers !== false &&
     mode === 'iframe' &&
     typeof rest.challenge === 'function'
-  // An async function turns a callback that throws into a rejection, which ends the call as a failed
-  // request does, with its cleanup.
+  // A callback that throws, or returns no message, rejects, which ends the call as a failed request
+  // does, with its cleanup.
   const message =
     deferred && typeof rest.challenge === 'function'
-      ? (async (challenge: (signal: AbortSignal) => Promise<string>) =>
-          challenge(ending.signal))(rest.challenge)
+      ? issueChallenge(rest.challenge, { signal: ending.signal })
       : undefined
   message?.catch(() => {})
   // Only the blank popup has a handle that always reports a user close. Navigation can sever it.
@@ -854,7 +860,9 @@ async function authorize<
               challenge: await (() => {
                 if (deferred) return undefined
                 if (typeof rest.challenge === 'function')
-                  return rest.challenge(ending.signal)
+                  return issueChallenge(rest.challenge, {
+                    signal: ending.signal,
+                  })
                 return rest.challenge
               })(),
               display: 'popup',
@@ -1192,7 +1200,8 @@ export declare namespace signIn {
      * A message, which `challengeSignature` signs as `address`, as in `redirect.createUrl`, or a
      * function that returns it. The function runs after the dialog or the popup opens, so a popup
      * opens within the gesture also when the message comes from a request, such as a backend's. Its
-     * signal aborts once the call ends, such as when a later sign-in replaces it.
+     * signal aborts once the call ends, such as when a later sign-in replaces it. A message that is
+     * empty or absent, such as from a failed response, rejects the call with `invalid_field`.
      */
     challenge?: string | ((signal: AbortSignal) => Promise<string>) | undefined
     /**
