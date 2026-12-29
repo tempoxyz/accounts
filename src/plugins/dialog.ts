@@ -799,6 +799,9 @@ export function create<const options extends dialog.Options = {}>(
          *   - With `invalid_grant`, when the code was already redeemed, expired, or carried no key
          *     authorization. Only the first redemption, within 10 minutes of the approval, returns
          *     the access key. Start the sign-in again.
+         *     With the `reason` `organization_app_access_required`,
+         *     `organization_membership_required`, or `sso_required`, Tempo ID refused the user's
+         *     organization, and a new sign-in meets the same refusal.
          *   - With the `reason`
          *     [`rate_limited`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#rate_limited),
          *     when the redemption of the code exceeded a rate limit. Retry later.
