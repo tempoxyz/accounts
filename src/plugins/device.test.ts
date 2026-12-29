@@ -16,6 +16,7 @@ import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { P256, PublicKey } from 'ox'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { device } from './index.js'
@@ -441,6 +442,76 @@ describe('device', () => {
     }
   })
 
+  test('signIn, authorize, and fundGuest throw RequestError with status 0 after 25 seconds, when the response or the body of the code request stalls', async () => {
+    // One server accepts each connection and never answers. The other one stalls within the body.
+    const instances = await Promise.all(
+      (['response', 'body'] as const).map(async (stall) => {
+        const server = Http.createServer((request, response) => {
+          request.resume()
+          if (stall === 'response') return
+          response.setHeader('content-type', 'application/json')
+          response.write('{')
+        })
+        await new Promise<void>((resolve) =>
+          server.listen(0, '127.0.0.1', resolve),
+        )
+        onTestFinished(() => {
+          server.closeAllConnections()
+          server.close()
+        })
+        const { port } = server.address() as Net.AddressInfo
+        return Accounts.create({
+          accessKey: {
+            expiry: '7d',
+            limits: [{ limit: '100', token: 'ousd' }],
+          },
+          chain: 42431,
+          clientId: 'cli:acme-example',
+          plugins: [device({ onCode: () => {} })],
+          store: Store.memory(),
+          url: `http://127.0.0.1:${port}`,
+        })
+      }),
+    )
+    const settled: string[] = []
+    /** Records the status of the refusal of `call`, once it settles. */
+    const record = (name: string, call: Promise<unknown>) => {
+      // `expect.poll` waits for `settled`, so a call that never settles fails the snapshot, not
+      // the test's timeout.
+      void call.catch((error: Accounts.RequestError) => {
+        settled.push(`${name}: ${error.code} ${error.status}`)
+      })
+    }
+
+    for (const { device } of instances) {
+      record('signIn', device.signIn())
+      record('authorize', device.authorize({ accessKey: undefined }))
+      record(
+        'fundGuest',
+        device.fundGuest({
+          chainId: 42431,
+          funding: { amount: '5', token: 'ousd' },
+          guest: 'guest',
+        }),
+      )
+    }
+    await expect
+      .poll(() => settled.length, { interval: 100, timeout: 30_000 })
+      .toBe(6)
+      .catch(() => undefined)
+
+    expect(settled.toSorted()).toMatchInlineSnapshot(`
+      [
+        "authorize: server_error 0",
+        "authorize: server_error 0",
+        "fundGuest: server_error 0",
+        "fundGuest: server_error 0",
+        "signIn: server_error 0",
+        "signIn: server_error 0",
+      ]
+    `)
+  }, 40_000)
+
   test('signIn throws RequestError with status 0, and keeps the user signed out in the file, when the code request receives no response', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
     const file = Path.join(directory, 'session.json')
@@ -524,6 +595,102 @@ describe('device', () => {
       Fs.rmSync(directory, { force: true, recursive: true })
     }
   })
+
+  // A root user writes to the folder in spite of its mode.
+  test.skipIf(process.getuid?.() === 0)(
+    'signIn throws the error of the store before the code request, when the user cannot write to the folder of the `Store.file` file',
+    async () => {
+      const directory = Fs.mkdtempSync(
+        Path.join(Os.tmpdir(), 'accounts-device-'),
+      )
+      const file = Path.join(directory, 'store.json')
+      const requests: string[] = []
+      // The server issues a code, and denies each poll, so a sign-in that requests a code ends.
+      const server = Http.createServer((request, response) => {
+        requests.push(request.url!)
+        request.resume()
+        response.setHeader('content-type', 'application/json')
+        if (request.url === '/device/code')
+          return void response.end(
+            JSON.stringify({
+              device_code: 'code',
+              expires_in: 60,
+              interval: 0.01,
+              user_code: 'BCDF-GHJK',
+              verification_uri: 'https://id.tempo.xyz/device',
+              verification_uri_complete:
+                'https://id.tempo.xyz/device?code=BCDF-GHJK',
+            }),
+          )
+        response.statusCode = 400
+        response.end(JSON.stringify({ error: 'access_denied' }))
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      const { port } = server.address() as Net.AddressInfo
+      const codes: device.Code[] = []
+      const locks: string[] = []
+      const store = Store.file(file)
+      const accounts = Accounts.create({
+        accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [device({ onCode: (code) => void codes.push(code) })],
+        store: {
+          ...store,
+          lock(key, fn, options) {
+            locks.push(key)
+            return store.lock!(key, fn, options)
+          },
+        },
+        url: `http://127.0.0.1:${port}`,
+      })
+      const signIn = () =>
+        accounts.device.signIn().catch((error: unknown) => error)
+
+      try {
+        // The user reads the folder but cannot write to it, such as in a read-only home.
+        Fs.chmodSync(directory, 0o500)
+        const refused = (await signIn()) as NodeJS.ErrnoException
+        const before = { codes: codes.length, requests: [...requests] }
+        Fs.chmodSync(directory, 0o700)
+        const allowed = (await signIn()) as Accounts.RequestError
+
+        expect({ ...before, error: refused.code }).toMatchInlineSnapshot(`
+        {
+          "codes": 0,
+          "error": "EACCES",
+          "requests": [],
+        }
+      `)
+        // A folder that the user can write to keeps no file of the check.
+        expect({
+          codes: codes.length,
+          error: allowed.code,
+          files: Fs.readdirSync(directory),
+        }).toMatchInlineSnapshot(`
+        {
+          "codes": 1,
+          "error": "access_denied",
+          "files": [],
+        }
+      `)
+        // Both sign-ins take one key, so a lock file that a crash leaves goes at the next sign-in.
+        expect(locks).toMatchInlineSnapshot(`
+        [
+          "tempo-id:device:writable",
+          "tempo-id:device:writable",
+        ]
+      `)
+      } finally {
+        Fs.chmodSync(directory, 0o700)
+        Fs.rmSync(directory, { force: true, recursive: true })
+        server.closeAllConnections()
+        await new Promise((resolve) => server.close(resolve))
+      }
+    },
+  )
 
   test('signIn keeps the configured chain and requests a code, when the stored chain selection of a store that parses each entry alone holds no valid JSON', async () => {
     const database = new PGlite()
@@ -635,6 +802,80 @@ describe('device', () => {
       await new Promise((resolve) => server.close(resolve))
     }
   })
+
+  test.each([
+    [
+      'organization_app_access_required',
+      'Organization app access required: app_1 signs in only for an organization that holds access to it, and the sign-in has none. Name the organization in `organization`.',
+    ],
+    [
+      'organization_membership_required',
+      'Organization membership required: the signed-in user is not a member of org_7Hq2LmN9pR4sT6vW8xY0zA1b. Sign in with a member account, or ask an organization admin for an invitation.',
+    ],
+    [
+      'sso_required',
+      'SSO required: org_7Hq2LmN9pR4sT6vW8xY0zA1b requires sign-in through its SSO provider. Sign in through the organization SSO provider.',
+    ],
+  ])(
+    'signIn throws %s with its description when the token endpoint refuses the organization of an approved code',
+    async (reason, description) => {
+      const directory = await Fs.promises.mkdtemp(
+        Path.join(Os.tmpdir(), 'device-'),
+      )
+      // The token endpoint answers such a refusal as `invalid_grant`, without a `reason`.
+      const server = Http.createServer((request, response) => {
+        request.resume()
+        response.setHeader('content-type', 'application/json')
+        if (request.url === '/device/code') {
+          response.end(
+            JSON.stringify({
+              device_code: 'code',
+              expires_in: 60,
+              interval: 0.05,
+              user_code: 'BCDF-GHJK',
+              verification_uri: 'https://id.tempo.xyz/device',
+            }),
+          )
+          return
+        }
+        response.statusCode = 400
+        response.end(
+          JSON.stringify({
+            error: 'invalid_grant',
+            error_description: description,
+          }),
+        )
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      const { port } = server.address() as Net.AddressInfo
+      const accounts = Accounts.create({
+        accessKey: false,
+        clientId: 'app_1',
+        plugins: [device({ onCode: () => {} })],
+        store: Store.file(Path.join(directory, 'session.json')),
+        url: `http://127.0.0.1:${port}`,
+      })
+
+      try {
+        const error = (await accounts.device
+          .signIn()
+          .catch((error: unknown) => error)) as Accounts.RequestError
+
+        expect(error.message === description).toMatchInlineSnapshot(`true`)
+        expect(error.reason === reason).toMatchInlineSnapshot(`true`)
+        expect(error.code).toMatchInlineSnapshot(`"invalid_grant"`)
+        expect(error.field).toMatchInlineSnapshot(`"organization"`)
+      } finally {
+        server.closeAllConnections()
+        await Promise.all([
+          new Promise((resolve) => server.close(resolve)),
+          Fs.promises.rm(directory, { force: true, recursive: true }),
+        ])
+      }
+    },
+  )
 
   test('signIn rejects at expiry without a poll when onCode stays pending', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
@@ -811,6 +1052,330 @@ describe('device', () => {
       await new Promise((resolve) => server.close(resolve))
     }
   }, 10_000)
+
+  test.each(['no session', 'a session of the same user'] as const)(
+    'signIn rejects and stops its polls once another signIn of the instance signs the user in, and keeps that session, on an instance with %s',
+    async (held) => {
+      // The user approves the second code alone, and leaves the first one pending.
+      const server = await grants((code) =>
+        code === 'second' ? 'approved' : 'authorization_pending',
+      )
+      const store = Store.memory()
+      if (held === 'a session of the same user')
+        await store.setItem(
+          `tempo-id:session:["${server.url}","cli:acme-example",42431]`,
+          {
+            state: {
+              session: Session.from({
+                accessToken: 'earlier-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+      const { accounts, shown } = server.create({ store })
+      await accounts.session.get()
+
+      try {
+        const first = accounts.device.signIn().catch((error: unknown) => error)
+        await expect.poll(() => shown).toEqual(['first'])
+        await accounts.device.signIn()
+        const polled = server.polls('first')
+        const error = await first
+
+        expect((error as Error).name).toMatchInlineSnapshot(
+          `"Accounts.SupersededError"`,
+        )
+        // At most the poll in flight at the second sign-in's end settles after it.
+        expect(server.polls('first') - polled <= 1).toMatchInlineSnapshot(
+          `true`,
+        )
+        expect(await tokenOf(accounts)).toMatchInlineSnapshot(`"access-second"`)
+      } finally {
+        await server.close()
+      }
+    },
+    10_000,
+  )
+
+  test('signIn revokes the tokens of an approval that its poll carries after another signIn of the instance completed, and keeps the session of that sign-in', async () => {
+    // The poll of the first code stays in flight until the second sign-in completes, and then
+    // carries an approval.
+    const completed = Promise.withResolvers<void>()
+    const server = await grants(async (code) => {
+      if (code === 'first') await completed.promise
+      return 'approved' as const
+    })
+    const { accounts } = server.create({ store: Store.memory() })
+
+    try {
+      const first = accounts.device.signIn().catch((error: unknown) => error)
+      await expect.poll(() => server.polls('first')).toBe(1)
+      await accounts.device.signIn()
+      completed.resolve()
+      const error = await first
+
+      expect((error as Error).name).toMatchInlineSnapshot(
+        `"Accounts.SupersededError"`,
+      )
+      await expect.poll(() => server.revoked).toEqual(['refresh-first'])
+      expect(await tokenOf(accounts)).toMatchInlineSnapshot(`"access-second"`)
+    } finally {
+      completed.resolve()
+      await server.close()
+    }
+  }, 10_000)
+
+  test('signOut revokes the tokens of a late approval whose first revocation received no answer', async () => {
+    const completed = Promise.withResolvers<void>()
+    const server = await grants(
+      async (code) => {
+        if (code === 'first') await completed.promise
+        return 'approved' as const
+      },
+      { unanswered: 1 },
+    )
+    const { accounts } = server.create({ store: Store.memory() })
+
+    try {
+      const first = accounts.device.signIn().catch((error: unknown) => error)
+      await expect.poll(() => server.polls('first')).toBe(1)
+      await accounts.device.signIn()
+      completed.resolve()
+      await first
+      await expect.poll(() => server.dropped).toEqual(['refresh-first'])
+
+      await expect
+        .poll(async () => {
+          await accounts.signOut()
+          return new Set(server.revoked)
+        })
+        .toEqual(new Set(['refresh-first', 'refresh-second']))
+    } finally {
+      completed.resolve()
+      await server.close()
+    }
+  }, 10_000)
+
+  test('signIn keeps polling after another signIn of the instance whose session the store refuses, and signs in', async () => {
+    let refuse = false
+    const approved = new Set(['second'])
+    const server = await grants((code) => {
+      if (!approved.has(code)) return 'authorization_pending'
+      // The save that follows the approval of the second code fails.
+      refuse = code === 'second'
+      return 'approved'
+    })
+    const memory = Store.memory()
+    const { accounts, shown } = server.create({
+      store: Store.from({
+        ...memory,
+        setItem(key, value, options) {
+          if (refuse && key.startsWith('tempo-id:session:'))
+            return Promise.reject(new Error('The store is full.'))
+          return memory.setItem(key, value, options)
+        },
+      }),
+    })
+
+    try {
+      const first = accounts.device.signIn()
+      first.catch(() => undefined)
+      await expect.poll(() => shown).toEqual(['first'])
+      const error = await accounts.device
+        .signIn()
+        .catch((error: unknown) => error)
+      refuse = false
+      approved.add('first')
+
+      expect((error as Error).message).toMatchInlineSnapshot(
+        `"The store is full."`,
+      )
+      expect(
+        ((await first) as Session.Session).accessToken,
+      ).toMatchInlineSnapshot(`"access-first"`)
+      expect(await tokenOf(accounts)).toMatchInlineSnapshot(`"access-first"`)
+    } finally {
+      await server.close()
+    }
+  }, 10_000)
+
+  test('signIn rejects once the user continues as a guest in another signIn of the instance', async () => {
+    const server = await grants((code) =>
+      code === 'second' ? 'guest_selected' : 'authorization_pending',
+    )
+    const { accounts, shown } = server.create({
+      guest: true,
+      store: Store.memory(),
+    })
+
+    try {
+      const first = accounts.device.signIn().catch((error: unknown) => error)
+      await expect.poll(() => shown).toEqual(['first'])
+      const session = await accounts.device.signIn()
+      const error = await first
+
+      expect(Session.guest(session)).toMatchInlineSnapshot(`true`)
+      expect((error as Error).name).toMatchInlineSnapshot(
+        `"Accounts.SupersededError"`,
+      )
+    } finally {
+      await server.close()
+    }
+  }, 10_000)
+
+  test('signIn rejects as soon as the store holds the session of another signIn, while an afterSignIn hook of that sign-in still runs', async () => {
+    const hook = Promise.withResolvers<void>()
+    const server = await grants((code) =>
+      code === 'second' ? 'approved' : 'authorization_pending',
+    )
+    const { accounts, shown } = server.create({
+      afterSignIn: () => hook.promise,
+      store: Store.memory(),
+    })
+
+    try {
+      const first = accounts.device.signIn().catch((error: unknown) => error)
+      await expect.poll(() => shown).toEqual(['first'])
+      const second = accounts.device.signIn()
+      const error = await first
+      hook.resolve()
+      await second
+
+      expect((error as Error).name).toMatchInlineSnapshot(
+        `"Accounts.SupersededError"`,
+      )
+    } finally {
+      hook.resolve()
+      await server.close()
+    }
+  }, 10_000)
+
+  test('signIn keeps a signIn that an afterSignIn hook of the instance starts, since it follows the completed one', async () => {
+    const server = await grants(() => 'approved')
+    let next: Promise<unknown> | undefined
+    const { accounts } = server.create({
+      afterSignIn: () => {
+        next ??= accounts.device.signIn().then(
+          (session) => (session as Session.Session).accessToken,
+          (error: Error) => error.name,
+        )
+      },
+      store: Store.memory(),
+    })
+
+    try {
+      await accounts.device.signIn()
+
+      expect(await next).toMatchInlineSnapshot(`"access-second"`)
+    } finally {
+      await server.close()
+    }
+  }, 10_000)
+
+  test('signIn of an instance without a session keeps polling once another signIn completes, since each serves its own user', async () => {
+    // The user of the second code approves it at once, and the first user after the second sign-in.
+    let approved = false
+    const server = await grants((code) =>
+      code === 'second' || approved ? 'approved' : 'authorization_pending',
+    )
+    const { accounts, shown } = server.create({ store: false })
+
+    try {
+      const first = accounts.device.signIn()
+      await expect.poll(() => shown).toEqual(['first'])
+      const second = await accounts.device.signIn()
+      approved = true
+
+      expect(
+        [await first, second].map(
+          (session) => (session as Session.Session).accessToken,
+        ),
+      ).toMatchInlineSnapshot(`
+        [
+          "access-first",
+          "access-second",
+        ]
+      `)
+    } finally {
+      await server.close()
+    }
+  }, 10_000)
+
+  test('signIn polls again after a poll whose response or body stalls for 25 seconds, such as on a connection that a change of the network ended', async () => {
+    // The server stalls the first poll, before its response or within its body, and answers the
+    // next one. The code outlives the stall.
+    const signIn = async (stall: 'body' | 'response') => {
+      let polls = 0
+      const server = Http.createServer((request, response) => {
+        request.resume()
+        response.setHeader('content-type', 'application/json')
+        if (request.url === '/device/code') {
+          response.end(
+            JSON.stringify({
+              device_code: 'code',
+              expires_in: 35,
+              interval: 0.2,
+              user_code: 'BCDF-GHJK',
+              verification_uri: 'https://id.tempo.xyz/device',
+              verification_uri_complete:
+                'https://id.tempo.xyz/device?user_code=BCDF-GHJK',
+            }),
+          )
+          return
+        }
+        response.statusCode = 400
+        polls++
+        if (polls > 1) response.end(JSON.stringify({ error: 'access_denied' }))
+        else if (stall === 'body') response.write('{')
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      onTestFinished(() => {
+        server.closeAllConnections()
+        server.close()
+      })
+      const { port } = server.address() as Net.AddressInfo
+      const accounts = Accounts.create({
+        accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [device({ onCode: () => {} })],
+        store: Store.memory(),
+        url: `http://127.0.0.1:${port}`,
+      })
+      const settled = { code: 'pending' }
+      // `expect.poll` waits for `settled`, so a sign-in that never settles fails the snapshot, not
+      // the test's timeout.
+      void accounts.device.signIn().catch((error: Accounts.RequestError) => {
+        settled.code = error.code
+      })
+
+      // The code expires after 35 seconds, so a sign-in that stays pending then never settles.
+      await expect
+        .poll(() => settled.code, { interval: 100, timeout: 38_000 })
+        .not.toBe('pending')
+        .catch(() => undefined)
+      return { code: settled.code, polls }
+    }
+
+    expect(await Promise.all([signIn('response'), signIn('body')]))
+      .toMatchInlineSnapshot(`
+      [
+        {
+          "code": "access_denied",
+          "polls": 2,
+        },
+        {
+          "code": "access_denied",
+          "polls": 2,
+        },
+      ]
+    `)
+  }, 50_000)
 
   test('signIn lets a poll in flight finish past the expiry of the code, after an abort of signal', async () => {
     // The server answers the code request with a code that expires in 2 seconds, and holds each poll
@@ -1025,3 +1590,132 @@ describe('device', () => {
     }
   })
 })
+
+/** Returns the access token of the session of `accounts`. */
+async function tokenOf(accounts: { session: { get: () => Promise<unknown> } }) {
+  return ((await accounts.session.get()) as Session.Session).accessToken
+}
+
+/** The answer of a poll: an approval, or the reason or code of a refusal. */
+type Answer = 'approved' | 'authorization_pending' | 'guest_selected'
+
+/**
+ * Starts a server of the device grant, whose first two codes are `first` and `second`, and which
+ * live 4 seconds. `answer` returns the answer of each poll of a code. The server drops the connection
+ * of the first `unanswered` revocations.
+ */
+async function grants(
+  answer: (code: 'first' | 'second') => Answer | Promise<Answer>,
+  options: { unanswered?: number } = {},
+) {
+  const { unanswered = 0 } = options
+  const dropped: (string | null)[] = []
+  const polls: string[] = []
+  const revoked: (string | null)[] = []
+  let codes = 0
+  const server = Http.createServer((request, response) => {
+    let body = ''
+    request.on('data', (chunk) => (body += chunk))
+    const respond = async () => {
+      const parameters = new URLSearchParams(body)
+      response.setHeader('content-type', 'application/json')
+      if (request.url === '/device/code') {
+        const code = codes++ === 0 ? 'first' : 'second'
+        return response.end(
+          JSON.stringify({
+            device_code: code,
+            expires_in: 4,
+            interval: 0.1,
+            user_code: code,
+            verification_uri: 'https://id.tempo.xyz/device',
+          }),
+        )
+      }
+      if (request.url === '/oauth2/revoke') {
+        if (dropped.length < unanswered) {
+          dropped.push(parameters.get('token'))
+          return request.socket.destroy()
+        }
+        revoked.push(parameters.get('token'))
+        return response.end('{}')
+      }
+      const code = parameters.get('device_code') as 'first' | 'second'
+      polls.push(code)
+      const answered = await answer(code)
+      if (answered !== 'approved') {
+        response.statusCode = 400
+        return response.end(
+          JSON.stringify(
+            answered === 'guest_selected'
+              ? { error: 'access_denied', reason: answered }
+              : { error: answered },
+          ),
+        )
+      }
+      const claims = Buffer.from(
+        JSON.stringify({
+          aud: 'cli:acme-example',
+          email: 'user@example.com',
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          iss: url,
+          sub: 'user_1',
+        }),
+      ).toString('base64url')
+      response.end(
+        JSON.stringify({
+          access_token: `access-${code}`,
+          expires_in: 3600,
+          id_token: `e30.${claims}.signature`,
+          refresh_token: `refresh-${code}`,
+          token_type: 'Bearer',
+        }),
+      )
+    }
+    request.on('end', () => void respond())
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as Net.AddressInfo
+  const url = `http://127.0.0.1:${port}`
+  return {
+    /** Closes the server and its connections. */
+    async close() {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    },
+    /** Returns an instance at the server, and the codes that its `onCode` received. */
+    create(options: {
+      afterSignIn?: () => Promise<void> | void
+      guest?: boolean
+      store: Store.Store | false
+    }) {
+      const { afterSignIn, ...rest } = options
+      const shown: string[] = []
+      return {
+        accounts: Accounts.create({
+          accessKey: false,
+          chain: 42431,
+          clientId: 'cli:acme-example',
+          plugins: [
+            device({ onCode: (code) => void shown.push(code.userCode) }),
+            Plugin.from({
+              hooks: { afterSignIn: () => afterSignIn?.() },
+              id: 'follow',
+            }),
+          ],
+          url,
+          ...rest,
+        }),
+        shown,
+      }
+    },
+    /** The refresh tokens whose revocation the server dropped. */
+    dropped,
+    /** Returns the number of polls of `code`. */
+    polls: (code: 'first' | 'second') =>
+      polls.filter((entry) => entry === code).length,
+    /** The refresh tokens that the server revoked. */
+    revoked,
+    /** The server's URL. */
+    url,
+  }
+}

@@ -7,6 +7,7 @@ import type * as PasskeyActions from '../actions/passkey.js'
 import * as Api from '../internal/Api.js'
 import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as Signal from '../internal/Signal.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -86,6 +87,9 @@ export function passkey(options: passkey.Options = {}) {
       // runs one ceremony at a time, so `signIn` and `register` throw before their options request
       // while one runs.
       const prompts = new Set<Prompt>()
+      // The autofill prompts that run. Each waits for the user's input, and the browser refuses another
+      // prompt meanwhile, so another prompt of the instance ends them first.
+      const autofills = new Set<AbortController>()
 
       // Returns whether the prompt runs. An aborted prompt counts as ended at once, also where `getFn`
       // ignores its signal, so a sign-in right after the abort runs.
@@ -105,19 +109,86 @@ export function passkey(options: passkey.Options = {}) {
         )
       }
 
+      // Ends the autofill prompts that run, right before another prompt shows.
+      function endAutofill(): void {
+        for (const controller of autofills)
+          controller.abort(
+            Object.assign(
+              new Error('Another passkey prompt ended the autofill.'),
+              {
+                name: 'AbortError',
+              },
+            ),
+          )
+      }
+
+      // An account that the session restores, or that another action reads, signs through the instance's
+      // `getFn`, so its prompt ends an autofill one too. The instance's own `getFn` can differ from the
+      // plugin's. Without `getFn` or a browser's credentials, the instance runs no ceremony, so it
+      // keeps none.
+      const instanceGetFn = config.getFn
+      if (instanceGetFn || globalThis.navigator?.credentials)
+        config.getFn = async (parameters) => {
+          endAutofill()
+          return instanceGetFn
+            ? await instanceGetFn(parameters)
+            : ((await navigator.credentials.get(parameters as never)) as never)
+        }
+
+      // Runs an autofill prompt, which takes `request`, until it ends, `signal` aborts, or
+      // `endAutofill` ends it, as the next autofill prompt does. A `getFn` can ignore its signal, so the
+      // end also rejects the call.
+      async function autofill<value>(
+        request: unknown,
+        options: {
+          show: (request: unknown) => Promise<value>
+          signal: AbortSignal | undefined
+        },
+      ): Promise<value> {
+        const { show, signal } = options
+        endAutofill()
+        if (signal?.aborted) throw Signal.aborted(signal)
+        const controller = new AbortController()
+        // Native composition survives a caller that stops propagation of the abort event.
+        const combined =
+          signal &&
+          typeof globalThis.AbortSignal?.any === 'function' &&
+          signal instanceof AbortSignal
+            ? AbortSignal.any([signal, controller.signal])
+            : controller.signal
+        const abort = () => controller.abort(signal?.reason)
+        if (combined === controller.signal)
+          signal?.addEventListener('abort', abort, { once: true })
+        autofills.add(controller)
+        try {
+          return await Signal.abortable(
+            show({ ...(request as object), signal: combined }),
+            { signal: combined },
+          )
+        } finally {
+          autofills.delete(controller)
+          if (combined === controller.signal)
+            signal?.removeEventListener('abort', abort)
+        }
+      }
+
       // Runs `show`, whose prompt takes `request`, and holds the prompt in `prompts` until it ends.
-      // An autofill prompt waits for the user's input, and the browser cancels it for another, so
-      // it counts as none.
+      // An autofill prompt waits for the user's input, and another prompt ends it, so it counts as
+      // none.
       async function prompt<value>(
         request: unknown,
-        show: () => Promise<value>,
+        show: (request: unknown) => Promise<value>,
       ): Promise<value> {
         const { mediation, publicKey, signal } = (request ?? {}) as {
           mediation?: passkey.signIn.Parameters['mediation']
           publicKey?: { timeout?: number | undefined } | undefined
           signal?: AbortSignal | undefined
         }
-        if (mediation === 'conditional') return await show()
+        if (mediation === 'conditional')
+          return await autofill(request, { show, signal })
+        if (mediation !== 'silent') endAutofill()
+        // The app's own listener of the autofill's abort can abort this sign-in.
+        if (signal?.aborted) throw Signal.aborted(signal)
         const running = {
           expiresAt: Date.now() + (publicKey?.timeout ?? promptLifetime),
           signal,
@@ -126,7 +197,7 @@ export function passkey(options: passkey.Options = {}) {
         for (const ended of prompts) if (!runs(ended)) prompts.delete(ended)
         prompts.add(running)
         try {
-          return await show()
+          return await show(request)
         } finally {
           prompts.delete(running)
         }
@@ -211,11 +282,12 @@ export function passkey(options: passkey.Options = {}) {
             throw new Error('The sign-in was aborted.')
           const request =
             checked && signal ? { ...parameters, signal } : parameters
-          // The session's account signs outside a sign-in, so its prompts count as none.
-          const show = async () =>
+          const show = async (request: unknown) =>
             getFn
-              ? await getFn(request)
+              ? await getFn(request as never)
               : await navigator.credentials.get(request as never)
+          // The session's account signs outside a sign-in, so its prompts count as none.
+          if (!signingIn) endAutofill()
           // A `getFn` can ignore `signal`, so the abort ends the ceremony itself, and an assertion
           // that arrives after the abort is never sent. The listener comes before the prompt, whose
           // `getFn` can abort at once.
@@ -226,7 +298,7 @@ export function passkey(options: passkey.Options = {}) {
             signal.addEventListener('abort', abort, { once: true })
           })
           const credential = await Promise.race([
-            signingIn ? prompt(request, show) : show(),
+            signingIn ? prompt(request, show) : show(request),
             aborted,
           ]).finally(() => {
             if (abort) signal?.removeEventListener('abort', abort)
@@ -258,10 +330,10 @@ export function passkey(options: passkey.Options = {}) {
       ): NonNullable<PasskeyActions.register.Options['createFn']> {
         return async (parameters) => {
           if (change.overtaken()) throw new Accounts.SupersededError()
-          const credential = await prompt(parameters, async () =>
+          const credential = await prompt(parameters, async (request) =>
             createFn
-              ? await createFn(parameters)
-              : await navigator.credentials.create(parameters as never),
+              ? await createFn(request as never)
+              : await navigator.credentials.create(request as never),
           )
           return credential as never
         }
@@ -312,6 +384,7 @@ export function passkey(options: passkey.Options = {}) {
       return {
         /**
          * Returns whether a passkey sign-in runs on this page, from `GET /v1/realms`. Never rejects.
+         * Returns `false` when the response and its body do not arrive within 25 seconds.
          * Concurrent calls for the same `url` and `clientId`, such as the two effects of a React
          * StrictMode mount, share one request for up to 5 seconds after it starts, also with
          * `passkey.prepare`. A call for another `url` or `clientId` sends its own request.
@@ -406,15 +479,16 @@ export function passkey(options: passkey.Options = {}) {
          *     authorization, or one for another account or for another access key, whose refresh
          *     token the call revokes. Sign in with the new passkey.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
-         *   receives no response, such as offline. If the last request receives no response, Tempo
-         *   ID can hold the passkey, so the authenticator keeps it. A page of no first-party app
-         *   receives no CORS grant, so its options request also receives no response, and the
-         *   message names that cause.
+         *   receives no response, such as offline, or no response and body within 25 seconds. If the
+         *   last request receives no response, Tempo ID can hold the passkey, so the authenticator
+         *   keeps it. A page of no first-party app receives no CORS grant, so its options request
+         *   also receives no response, and the message names that cause.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out, or when another passkey prompt of the page is pending, such as at a
          *   second click. That prompt continues. The session does not change. While a prompt of this
          *   plugin's sign-ins or registrations runs, other than an autofill one, the call throws
          *   before any request. It throws for another prompt after the options request.
+         *   The creation prompt ends an autofill sign-in of this plugin that waits.
          * @throws {Error} Named `InvalidStateError`, when the authenticator already holds one of
          *   the user's passkeys, before any request after the options. Offer a sign-in with that
          *   passkey. The session does not change.
@@ -858,17 +932,18 @@ export function passkey(options: passkey.Options = {}) {
          *   user is signed in, and `signedIn` is `true`: the call revokes the refresh token of its
          *   authorization, saves no new session, and empties the current one.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
-         *   receives no response, such as offline. Before the sign-in verifies, `signedIn` is
-         *   `false` and the session does not change. A page of no first-party app receives no
-         *   CORS grant, so its options request also receives no response, and the message names
-         *   that cause.
+         *   receives no response, such as offline, or no response and body within 25 seconds. The
+         *   time in a prompt never counts. Before the sign-in verifies, `signedIn` is `false` and
+         *   the session does not change. A page of no first-party app receives no CORS grant, so its
+         *   options request also receives no response, and the message names that cause.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out, or when another passkey prompt of the page is pending, such as at a
          *   second click. That prompt continues. The session does not change. This also applies to
          *   the prompt that signs the access key with the passkey of the sign-in, unless the
          *   session holds another user. While a prompt of this plugin's sign-ins or registrations
          *   runs, other than an autofill one, the call throws before any request. It throws for
-         *   another prompt, such as one of `email.signIn`, after the options request.
+         *   another prompt, such as one of `email.signIn`, after the options request. An autofill
+         *   sign-in also throws it once another prompt of this plugin shows, which ends the autofill.
          * @throws {Error} With the reason of `signal`, or an `AbortError` where the signal has no
          *   reason, when `signal` aborts before or during the passkey prompt. The session does
          *   not change.
@@ -894,12 +969,8 @@ export function passkey(options: passkey.Options = {}) {
          *
          * @example
          * ```ts
-         * // Autofill, which the passkey button cancels before its own sign-in:
-         * const controller = new AbortController()
-         * const result = await accounts.passkey.signIn({
-         *   mediation: 'conditional',
-         *   signal: controller.signal,
-         * })
+         * // Autofill, which waits until the user picks a passkey, or until the button's sign-in:
+         * const result = await accounts.passkey.signIn({ mediation: 'conditional' })
          * ```
          */
         async signIn(
@@ -993,6 +1064,12 @@ export function passkey(options: passkey.Options = {}) {
                   const controller = new AbortController()
                   const abort = () => controller.abort(signal.reason)
                   signal.addEventListener('abort', abort, { once: true })
+                  // The request's own signal ends it at its deadline, also while its body arrives.
+                  init?.signal?.addEventListener(
+                    'abort',
+                    () => controller.abort(),
+                    { once: true },
+                  )
                   try {
                     return await (config.fetch ?? fetch)(input, {
                       ...init,
@@ -1274,7 +1351,10 @@ export declare namespace passkey {
       challenge?: string | undefined
       /** The credential ID, or up to 16 IDs, that the browser offers. Defaults to every passkey. */
       credentialId?: readonly string[] | string | undefined
-      /** The browser's mediation, such as `conditional` for autofill. Defaults to its own. */
+      /**
+       * The browser's mediation, such as `conditional` for autofill. Defaults to its own. An autofill
+       * prompt ends once another prompt of the `passkey` plugin shows, such as of a button.
+       */
       mediation?: 'conditional' | 'optional' | 'required' | 'silent' | undefined
       /**
        * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
@@ -1284,7 +1364,7 @@ export declare namespace passkey {
        */
       organization?: string | undefined
       /**
-       * Cancels the sign-in, such as a `conditional` one before a sign-in from a button, since the
+       * Cancels the sign-in, such as a `conditional` one before a prompt of `email.signIn`, since the
        * browser runs one ceremony at a time. An abort before the ceremony shows no prompt, and sends
        * no assertion. An abort skips the options request, or cancels it until its response arrives.
        * An abort during the ceremony ends it, also for a `getFn` that ignores the signal.
