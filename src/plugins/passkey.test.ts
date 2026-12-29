@@ -1206,6 +1206,146 @@ describe('passkey', () => {
     `)
   })
 
+  /**
+   * Returns the name of the error of a prepared `signIn` whose user closes the prompt, the paths of
+   * its options requests, and the session that the page restored. An earlier visit saved a session
+   * whose access key expires in `expiresIn` seconds. The page prepares the sign-in `before` or
+   * `after` its first read of the store.
+   */
+  async function returning(options: {
+    expiresIn: number
+    prepares: 'after' | 'before'
+    /** Whether another user signs in before the click. Defaults to `false`. */
+    switches?: boolean | undefined
+  }) {
+    const paths: string[] = []
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: async (input, init) => {
+          const { pathname } = new URL(
+            input instanceof Request ? input.url : input,
+          )
+          if (pathname !== '/v1/auth/passkey/options') return fetch(input, init)
+          paths.push(pathname)
+          return Response.json({
+            options: Authentication.serializeOptions(
+              Authentication.getOptions({
+                challenge: '0x01',
+                rpId: 'example.com',
+              }),
+            ),
+          })
+        },
+        plugins: [
+          passkey({
+            getFn: () =>
+              Promise.reject(
+                Object.assign(new Error('The user closed the prompt.'), {
+                  name: 'NotAllowedError',
+                }),
+              ),
+          }),
+          Plugin.from({
+            actions: (context) => ({
+              commit: (id: string) =>
+                context.session.change().commit(
+                  Session.from({
+                    accessKey: {
+                      account: '0x1111111111111111111111111111111111111111',
+                      chainId: 42431n,
+                      keyAuthorization: {
+                        chainId: '0xa5bf',
+                        expiry: `0x${(
+                          Math.floor(Date.now() / 1000) + options.expiresIn
+                        ).toString(16)}`,
+                        keyId: '0x2222222222222222222222222222222222222222',
+                        keyType: 'p256',
+                        signature: { type: 'p256' } as never,
+                      },
+                    } as never,
+                    accessToken: 'access-token',
+                    expiresAt: Date.now() + 60 * 60 * 1000,
+                    user: { email: 'user@example.com', id },
+                  }),
+                ),
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await create().test.commit('user_1')
+
+    const accounts = create()
+    // A status subscription loads the session, and leaves an expired one in the instance.
+    if (options.prepares === 'after')
+      await new Promise<void>((resolve) =>
+        onTestFinished(
+          accounts.session.status.subscribe(() => {
+            resolve()
+          }),
+        ),
+      )
+    const prepared = accounts.passkey.prepare({
+      accessKey: false,
+      available: true,
+    })
+    const session = await accounts.session.get()
+    await expect.poll(() => paths.length).toBe(1)
+    if (options.switches) await accounts.test.commit('user_2')
+    const error = await prepared.signIn().catch((error: Error) => error.name)
+    return { error, paths, user: session?.user?.id }
+  }
+
+  test('prepare keeps its options at signIn once the stored session loads after the request, so a form that mounts with the page sends none at the click', async () => {
+    expect(await returning({ expiresIn: 60 * 60, prepares: 'before' }))
+      .toMatchInlineSnapshot(`
+      {
+        "error": "AbortError",
+        "paths": [
+          "/v1/auth/passkey/options",
+        ],
+        "user": "user_1",
+      }
+    `)
+  })
+
+  test('prepare keeps its options at signIn once `session.get` empties a session whose access key expired before the request', async () => {
+    expect(await returning({ expiresIn: -60, prepares: 'after' }))
+      .toMatchInlineSnapshot(`
+      {
+        "error": "AbortError",
+        "paths": [
+          "/v1/auth/passkey/options",
+        ],
+        "user": undefined,
+      }
+    `)
+  })
+
+  test('prepare requests new options at signIn once another user signs in after the stored session loads', async () => {
+    expect(
+      await returning({
+        expiresIn: 60 * 60,
+        prepares: 'before',
+        switches: true,
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "error": "AbortError",
+        "paths": [
+          "/v1/auth/passkey/options",
+          "/v1/auth/passkey/options",
+        ],
+        "user": "user_1",
+      }
+    `)
+  })
+
   test("prepare's signIn throws SupersededError, and sends no assertion, for a handle of the signed-in user that a signOut without everywhere in the same handler runs beside", async () => {
     const allows: unknown[] = []
     const paths: string[] = []

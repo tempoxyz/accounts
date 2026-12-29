@@ -459,6 +459,16 @@ export type Context = {
      */
     status: Status
     /**
+     * Calls `listener` with each new session and the one before it, also with the stored session once
+     * it loads. An expired session counts as none. Returns the function that unsubscribes.
+     */
+    subscribe: (
+      listener: (
+        session: Session.Any | undefined,
+        previous: Session.Any | undefined,
+      ) => void,
+    ) => () => void
+    /**
      * Deletes the stored signed-out mark, as a sign-in does, for a sign-in that leaves the page,
      * such as `redirect.login`. The instance keeps its own copy until the page leaves. Never rejects.
      */
