@@ -2595,7 +2595,13 @@ describe('passkey', () => {
       const [stalled, part] = String(request.headers['x-stall']).split(' ')
       if (pathname === stalled) {
         if (part !== 'body') return
-        response.writeHead(200, { 'content-type': 'application/json' })
+        response.writeHead(200, {
+          'content-type': 'application/json',
+          // As Tempo ID marks a verification that started its session.
+          ...(pathname === '/v1/auth/passkey/verify'
+            ? { 'tempo-id-signed-in': 'true' }
+            : undefined),
+        })
         response.write('{"options":')
         return
       }
@@ -2713,6 +2719,9 @@ describe('passkey', () => {
       'signIn, verify': start('/v1/auth/passkey/verify').passkey.signIn({
         accessKey: false,
       }),
+      'signIn, verify body': start(
+        '/v1/auth/passkey/verify body',
+      ).passkey.signIn({ accessKey: false }),
     }
     const settled: Record<string, unknown> = {}
     for (const [name, call] of Object.entries(calls))
@@ -2721,7 +2730,12 @@ describe('passkey', () => {
           settled[name] = value
         },
         (error: Accounts.RequestError) => {
-          settled[name] = [error.code, error.status, error.message]
+          settled[name] = [
+            error.code,
+            error.status,
+            error.message,
+            ...(error.signedIn ? ['signedIn'] : []),
+          ]
         },
       )
 
@@ -2776,6 +2790,12 @@ describe('passkey', () => {
           "server_error",
           0,
           "The sign-in received no response. Check the connection, and sign in again.",
+        ],
+        "signIn, verify body": [
+          "server_error",
+          0,
+          "The response ended before its body arrived. Check the connection, then retry the request.",
+          "signedIn",
         ],
       }
     `)
