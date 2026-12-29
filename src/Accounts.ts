@@ -703,13 +703,17 @@ export type Config = {
    * alone. A popup's item, which its callback page reads, also stays in IndexedDB, which every
    * window of the origin shares, as `dialog.callback` describes. If the browser closes the default
    * store's IndexedDB connection, such as when it deletes the site's data, the next read or write
-   * opens a new one. Where the browser denies the page storage, such as for a user who blocks the
-   * site's data, the default is a `Store.memory()` of the instance, so the user can sign in, and a
-   * page load ends the session. The `local` plugin refuses that store, which would lose the owner
-   * key. If the store refuses a sign-in's save, the sign-in rejects with the store's error, holds no
-   * session, and revokes its refresh token at `POST /oauth2/revoke`. In a browser, a store with
-   * `json`, such as `Store.redis`, cannot hold the access key that a sign-in generates, so that
-   * sign-in throws a `TypeError` before any request.
+   * opens a new one. If another page deletes the `tempo-id` database, the instance closes its
+   * connection for the deletion, and also opens a new one. The deletion signs no open page out, so
+   * the next save of such a page writes its session again. If the database holds the DPoP key of the
+   * `dpop` plugin or an owner key of the `local` plugin, the deletion waits until every page of the origin closes. Where the browser denies
+   * the page storage, such as for a user who blocks the site's data, the default is a
+   * `Store.memory()` of the instance, so the user can sign in, and a page load ends the session. The
+   * `local` plugin refuses that store, which would lose the owner key. If the store refuses a sign-in's
+   * save, the sign-in rejects with the store's error, holds no session, and revokes its refresh token
+   * at `POST /oauth2/revoke`. In a browser, a store with `json`, such as `Store.redis`, cannot hold
+   * the access key that a sign-in generates, so that sign-in throws a `TypeError` before any
+   * request.
    */
   store?: Store | undefined
   /**
@@ -1533,8 +1537,11 @@ export type Accounts<
        * another tab does not end that time.
        *
        * A readable challenge still applies if the response body fails to decode.
+       *
        * New tokens send the request again if its body reads twice. Examples include a string,
        * a `Blob`, and an `ArrayBuffer`. Both a `Blob` and an `ArrayBuffer` can come from an iframe.
+       * A `File` of `expo-file-system` reads as a `Blob`.
+       *
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *

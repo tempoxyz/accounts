@@ -7295,6 +7295,80 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('refreshes once, and sends an Expo `File` again, when the API refuses the live access token of the upload', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init: RequestInit = {}) => {
+        const { pathname } = new URL(String(input))
+        if (pathname === '/oauth2/token') {
+          requests.push(`${init.method} ${pathname}`)
+          return Response.json({
+            access_token: 'access-token-new',
+            expires_in: 300,
+            refresh_token: 'refresh-token-new',
+            token_type: 'Bearer',
+          })
+        }
+        // Expo's `fetch` reads a body with `arrayBuffer` and `type` as a `Blob`, at each send.
+        const authorization = new Headers(init.headers).get('authorization')
+        const body = await new Response(
+          await (init.body as Blob).arrayBuffer(),
+        ).text()
+        requests.push(`${init.method} ${pathname} ${authorization} ${body}`)
+        // The access token expired at the API during the upload.
+        if (authorization === 'Bearer access-token')
+          return Response.json({ error: 'invalid_token' }, { status: 401 })
+        return Response.json({ ok: true })
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    // The `File` of `expo-file-system` implements `Blob`, and extends the native module's class.
+    const blob = new Blob(['photo'], { type: 'image/jpeg' })
+    const file = {
+      arrayBuffer: () => blob.arrayBuffer(),
+      bytes: () => blob.bytes(),
+      size: blob.size,
+      slice: (start, end, contentType) => blob.slice(start, end, contentType),
+      stream: () => blob.stream(),
+      text: () => blob.text(),
+      type: blob.type,
+    } satisfies Blob
+    const upload = await accounts.session.fetch({
+      init: { body: file, method: 'POST' },
+      url: 'https://api.example.com/photos',
+    })
+
+    expect({ requests, status: upload.status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /photos Bearer access-token photo",
+          "POST /oauth2/token",
+          "POST /photos Bearer access-token-new photo",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
   test('refreshes once, and sends the request again, when the API refuses the live access token with a JSON body and no challenge', async () => {
     const store = Store.memory()
     const name =
