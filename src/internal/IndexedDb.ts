@@ -30,8 +30,9 @@ export function create(): create.ReturnType {
         // key that binds them. The owner key of the `local` plugin and the key pair of a guest account
         // have no other copy, and the account of each can hold funds. Every page then keeps its
         // connection: one that closed its own would wait for the deletion, which the others block. So
-        // every page takes the decision that the first one records. The browser runs readwrite transactions of one store one at a time, also those of
-        // other tabs, so a key write lands before the decision, which then keeps it, or after it.
+        // every page takes the decision that the first one records. The browser runs readwrite
+        // transactions of one store one at a time, also those of other tabs, so a key write lands
+        // before the decision, which then keeps it, or after it.
         connection.onversionchange = () => {
           let keep = true
           const transaction = connection.transaction(store, 'readwrite')
@@ -224,7 +225,10 @@ function current(value: unknown): Decision | undefined {
  * key pair of a guest account, or an owner key, but not the mark of a removed owner key.
  */
 function isKey(key: IDBValidKey, value: unknown) {
-  if (key === dpopKey || String(key).startsWith(guestKeyPrefix)) return true
+  if (key === dpopKey) return true
+  // The count of a guest account's sessions stays under the prefix after its key pair goes.
+  if (String(key).startsWith(guestKeyPrefix))
+    return !String(key).endsWith(':revision')
   if (!String(key).startsWith(ownerKeyPrefix)) return false
   return !(typeof value === 'object' && value !== null && 'removed' in value)
 }
