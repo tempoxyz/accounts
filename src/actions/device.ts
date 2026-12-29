@@ -190,7 +190,8 @@ export async function authorize<
   // The interval and the backoff that each wait of the grant shares, so a wait that follows an
   // aborted one keeps them. RFC 8628 §3.5 adds 5 seconds at each `slow_down`, for each later poll.
   let interval = interval_code
-  // Doubles at each transient failure in a row, and returns to 1 once a poll is answered.
+  // Doubles at each transient failure in a row, up to `backoffLimit`, and returns to 1 once a poll is
+  // answered.
   let backoff = 1
   // When the code response arrived, or the last poll left or settled, on the monotonic clock. Each
   // wait counts from it, so the time in `onCode` counts toward the interval, and a wait that starts
@@ -293,10 +294,11 @@ export async function authorize<
         .catch((error: unknown) => {
           // A failure after an approval keeps its error, so the caller still empties the session.
           if (error instanceof RequestError && error.signedIn) throw error
-          // A rate limit, a server error, or a request without a response doubles the wait until a
-          // poll is answered, since the code stays valid. A later wait keeps it, also after an abort.
-          // A poll that the code's expiry ended doubles nothing, since the wait ends.
-          if (transient(error) && !expiry.signal.aborted) backoff *= 2
+          // A rate limit, a server error, or a request without a response doubles the wait, up to the
+          // limit, until a poll is answered, since the code stays valid. A later wait keeps it, also
+          // after an abort. A poll that the code's expiry ended doubles nothing, since the wait ends.
+          if (transient(error) && !expiry.signal.aborted)
+            backoff = Math.min(backoff * 2, backoffLimit)
           if (signal?.aborted) throw aborted()
           // A refusal keeps its error, also at the code's expiry. An expiry after the handover names
           // its receipt, as the wait's own expiry does.
@@ -565,10 +567,11 @@ export declare namespace authorize {
      * A monotonic clock times the interval, so a step of the wall clock moves no poll. A later wait
      * of the grant keeps the backoff and each `slow_down`.
      *
-     * A poll that fails with a network error, a rate limit, or a server error doubles the wait
-     * until a poll is answered. The poll continues until the code expires. A poll without a response
-     * by the expiry ends then, and the wait throws `expired_token`. If `options.signal` aborts,
-     * it sends no further poll. A poll in flight finishes, and an approval that it carries resolves.
+     * A poll that fails with a network error, a rate limit, or a server error doubles the wait, up
+     * to 8 intervals, until a poll is answered. The poll continues until the code expires. A poll
+     * without a response by the expiry ends then, and the wait throws `expired_token`. If
+     * `options.signal` aborts, it sends no further poll. A poll in flight finishes, and an
+     * approval that it carries resolves.
      */
     wait: (options?: wait.Options) => Promise<Authorized<chainId, hasAccessKey>>
   }
@@ -1110,6 +1113,12 @@ function copy<value>(value: value): value {
     ) as value
   return value
 }
+
+/**
+ * The most intervals that a poll waits after a failed one. Without a limit, the wait grows with the
+ * outage, so a code that the user approves after a long outage can expire before the next poll.
+ */
+const backoffLimit = 8
 
 /** The message of each RFC 8628 error that ends the poll, as a CLI shows it. */
 const messages = {

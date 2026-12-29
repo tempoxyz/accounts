@@ -11,8 +11,11 @@ import * as Actions from './Actions.js'
 import { RequestError, SupersededError } from '../Accounts.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
+import * as ClientId from './ClientId.js'
+import * as Login from './Login.js'
 import * as Permissions from '../Permissions.js'
 import type * as Plugin from '../Plugin.js'
+import * as Renewal from './Renewal.js'
 import * as Request from './Request.js'
 import * as Session from '../Session.js'
 import * as InternalSession from './Session.js'
@@ -229,11 +232,34 @@ export async function runAuthorize(
         })
       : undefined
 
+  // The call refuses such a renewal before any request, so a restore shows the page's sign-in at once.
+  // A renewal that `foreign` refuses keeps that refusal.
+  const prompted =
+    derived &&
+    !foreign &&
+    Renewal.refused({
+      accessKey: renewing!,
+      handoff: Object.keys(Login.header(config.url)).length > 0,
+      passkey: parameters.passkey,
+      session: renewed!,
+      thirdParty: ClientId.thirdParty(config.clientId),
+    })
+      ? new RequestError({
+          code: 'interaction_required',
+          field: 'accessKey',
+          message:
+            "Renewal refused: only the account's passkey signs the access key, and `passkey: 'skip'` runs no prompt. Sign in again.",
+          reason: 'webauthn_required',
+          status: 0,
+        })
+      : undefined
+  const refused = foreign ?? prompted
+
   // The access key may be absent, so the result may hold an access key or not.
   const result: Actions.authorize.ReturnType<number, boolean> | RequestError =
     await (
-      foreign
-        ? Promise.reject(foreign)
+      refused
+        ? Promise.reject(refused)
         : Actions.authorize(config, {
             accessKey:
               derived ??
@@ -507,9 +533,9 @@ export declare namespace getSession {
 
   type Options = Parameters & {
     /**
-     * Returns whether the instance is `signedOut` after a sign-out without `everywhere`, in this
-     * instance or in another tab, so the call skips the authorization, and its status stays
-     * `signedOut`. Absent, every call with `reauthorize` holds the status.
+     * Returns whether the instance is `signedOut` after a sign-out without `everywhere`, or during
+     * the logout of one with it, in this instance or in another tab, so the call skips the
+     * authorization, and its status stays `signedOut`. Absent, every call with `reauthorize` holds the status.
      */
     declined?: (() => boolean) | undefined
     /**
