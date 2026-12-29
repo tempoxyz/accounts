@@ -438,6 +438,66 @@ test.describe('backend', () => {
       })
     })
 
+    test('sets no session for a sign-in that the user closes before the backend redeems its code', async ({
+      capture,
+      code,
+      context,
+      email,
+      errors,
+      page,
+    }) => {
+      const callback = Promise.withResolvers<void>()
+      const held = Promise.withResolvers<void>()
+      const settled = Promise.withResolvers<void>()
+      await page.goto(url)
+      // A slow connection delivers the callback to the backend only after the user closes the dialog.
+      await page.route('**/api/auth/callback', async (route) => {
+        callback.resolve()
+        await held.promise
+        await route.continue().catch(() => {})
+        await (
+          await route
+            .request()
+            .response()
+            .catch(() => null)
+        )
+          ?.finished()
+          .catch(() => {})
+        settled.resolve()
+      })
+
+      await test.step('signs in on Tempo ID in the popup', async () => {
+        await Playwright.start(page, { name: 'Sign in' })
+        await expect(Playwright.prompt(page)).toContainText(
+          'Continue in a new window to finish signing in.',
+        )
+        const popup = await Playwright.popup(page, {
+          open: () => Playwright.choose(page, { name: 'Continue' }),
+        })
+        await expect(Playwright.form(popup)).toBeVisible()
+        await Playwright.signIn(popup, { code, email })
+        await callback.promise
+        await capture('callback pending')
+      })
+
+      await test.step('rejects at the close of the dialog, and stays signed out', async () => {
+        await page.keyboard.press('Escape')
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in' }),
+        ).toMatchObject({
+          state: 'rejected',
+          value: { name: 'AbortError' },
+        })
+        held.resolve()
+        await settled.promise
+        errors.splice(0)
+        expect(await cookie(context)).toBeUndefined()
+        await signedOut(page)
+        await capture('signed out')
+      })
+    })
+
     test('drops a callback that no sign-in of the browser started', async ({
       capture,
       context,

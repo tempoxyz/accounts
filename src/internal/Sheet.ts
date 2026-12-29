@@ -528,6 +528,13 @@ export function create(options: create.Options): create.ReturnType {
   const animate = () => dialog.open && motion()
 
   return {
+    arm(value) {
+      actor.send({
+        id: value.id,
+        popupUrl: value.popupUrl,
+        type: 'popup.ready',
+      })
+    },
     close() {
       actor.send({ animate: animate(), type: 'close' })
     },
@@ -587,6 +594,17 @@ export declare namespace create {
   type Handlers = machines.sheet.Handlers
 
   type ReturnType = {
+    /**
+     * Supplies the URL of the popup that the dialog can offer for the `show` of `id`, once the
+     * popup's callback page can complete it. Until then, the offer takes no click. The URL of an
+     * earlier `show` changes nothing.
+     */
+    arm: (options: {
+      /** The ID that `show` returned. */
+      id: string
+      /** The `/oauth2/authorize` URL of the request, which a fallback popup opens. */
+      popupUrl: string
+    }) => void
     /**
      * Posts the challenge of the deferred request of the `show` of `id` to the frame, once the
      * app's server issues it, and arms the popup's URL. A challenge of an earlier `show` changes
@@ -655,8 +673,11 @@ export declare namespace create {
         | {
             /** Absent, `false`. */
             deferred?: false | undefined
-            /** The `/oauth2/authorize` URL of the request, which a fallback popup opens. */
-            popupUrl: string
+            /**
+             * The `/oauth2/authorize` URL of the request, which a fallback popup opens. Absent until
+             * `arm` supplies it.
+             */
+            popupUrl?: string | undefined
           }
         | {
             /**
@@ -1366,7 +1387,7 @@ export namespace machines {
       animate: () => {},
       /**
        * Lets the offer of a popup take a click only while the current request holds its popup's URL,
-       * which a deferred request receives with `challenge`. `Sheet.ts` provides it.
+       * which `popup.ready` supplies, or `challenge` for a deferred request. `Sheet.ts` provides it.
        */
       arm: () => {},
       /** Shows that the browser blocked the popup. `Sheet.ts` provides it. */
@@ -1395,6 +1416,11 @@ export namespace machines {
         reason: params.reason,
         type: 'fallback' as const,
       })),
+      /** Holds the URL of the current request's popup, on `popup.ready`. */
+      address: assign(({ context, event }) => {
+        if (event.type !== 'popup.ready' || !context.current) return {}
+        return { current: { ...context.current, popupUrl: event.popupUrl } }
+      }),
       /** Holds the method of the popup that `fallback` offers, which the popup starts. */
       hold: assign(({ context, event }) => {
         if (event.type !== 'fallback' || !context.current) return {}
@@ -1559,6 +1585,7 @@ export namespace machines {
             guard: 'current',
           },
           'popup.close': { actions: 'onClose', guard: 'current' },
+          'popup.ready': { actions: ['address', 'arm'], guard: 'ours' },
         },
         states: {
           dialog: {
@@ -1773,7 +1800,7 @@ export namespace machines {
             method: 'google' | undefined
             /**
              * The `/oauth2/authorize` URL of the request, which a fallback popup opens. Absent until
-             * a deferred request's challenge arrives.
+             * `popup.ready`, or until a deferred request's challenge arrives.
              */
             popupUrl: string | undefined
             /** Milliseconds that the page has to show the request, before the dialog offers the popup. */
@@ -1915,6 +1942,14 @@ export namespace machines {
           type: 'popup.opened'
         }
       | {
+          /** The ID of the request whose popup can open. */
+          id: string
+          /** The `/oauth2/authorize` URL of the request, which a fallback popup opens. */
+          popupUrl: string
+          /** The popup's callback page can complete the request. */
+          type: 'popup.ready'
+        }
+      | {
           /** The callback arrived through another channel, so the dialog stops watching the popup. */
           type: 'received'
         }
@@ -1934,8 +1969,8 @@ export namespace machines {
           /** The ID of the request, which `Sheet.ts` generates. */
           id: string
           /**
-           * The `/oauth2/authorize` URL of the request, which a fallback popup opens. Absent for a
-           * deferred request, whose `challenge` supplies it.
+           * The `/oauth2/authorize` URL of the request, which a fallback popup opens. Absent until
+           * `popup.ready`, or for a deferred request, whose `challenge` supplies it.
            */
           popupUrl?: string | undefined
           /** The authorization request, as the query of `popupUrl`. */

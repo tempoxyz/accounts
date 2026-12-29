@@ -89,7 +89,7 @@ export const accounts = Accounts.create({
 :::
 
 :::note
-A proof names one method and URL. Outside a browser, <SourceLink name="session.fetch" path="src/Accounts.ts">`session.fetch`</SourceLink> signs a new proof at each redirect to the same origin. In a browser, the browser follows a redirect with the first proof, so the API refuses it. <SourceLink name="backend.fetch" path="src/plugins/backend.ts">`backend.fetch`</SourceLink> also sends the first proof at each redirect. Send each of these requests to its final URL.
+A proof names one method and URL. Outside a browser, <SourceLink name="session.fetch" path="src/Accounts.ts">`session.fetch`</SourceLink> and <SourceLink name="backend.fetch" path="src/plugins/backend.ts">`backend.fetch`</SourceLink> sign a new proof at each redirect to the same origin. In a browser, the browser follows a redirect with the first proof, so the API refuses it. Send such a request to its final URL.
 :::
 
 ### Verify each proof<StepTag kind="server" />
@@ -237,19 +237,63 @@ Outside a browser, the wagmi connector's `reconnect` skips such a session, and i
 
 An Expo app passes <SourceLink name="secureStore" path="src/plugins/expo.ts">`secureStore`</SourceLink> of `accounts/expo`, the store of the <SourceLink name="expo" path="src/plugins/expo.ts">`expo`</SourceLink> preset, so the DPoP key stays in the device's secure store beside the session. Without it, <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> throws, since the next launch could not refresh the session. React Native has no `crypto.subtle`, so the app installs a WebCrypto polyfill before it calls `dpop`.
 
+Metro does not support a top-level `await`, so an async function creates the instance. The app reads its promise with `use` of React 19, below a `Suspense` boundary.
+
+:::code-group
+
+```tsx [App.tsx]
+import { Suspense, use } from 'react'
+import { Button, Text } from 'react-native'
+import { accounts } from './tempo.config'
+
+export function App() {
+  return (
+    <Suspense>
+      <Account />
+    </Suspense>
+  )
+}
+
+function Account() {
+  const instance = use(accounts) // [!code hl]
+  const { isPending, session } = instance.useSession()
+
+  if (isPending) return null
+  if (!session)
+    return (
+      <Button
+        onPress={() => instance.redirect.signIn()}
+        title="Sign in with Tempo"
+      />
+    )
+
+  return <Text>Signed in as {session.user.email}</Text>
+}
+```
+
 ```ts [tempo.config.ts]
 import { expo, secureStore } from 'accounts/expo'
 import { Accounts } from 'accounts/lite'
-import { dpop } from 'accounts/plugins'
+import { dpop } from 'accounts/plugins/dpop'
+import { react } from 'accounts/react'
 
-export const accounts = Accounts.create({
-  clientId: 'example-mobile',
-  plugins: [
-    expo({ redirectUri: 'com.example.app:/callback' }),
-    await dpop({ store: secureStore() }), // [!code hl]
-  ],
-})
+// [!code hl:start]
+export const accounts = create()
+
+async function create() {
+  return Accounts.create({
+    clientId: 'example-mobile',
+    plugins: [
+      expo({ redirectUri: 'com.example.app:/callback' }),
+      await dpop({ store: secureStore() }),
+      react(),
+    ],
+  })
+}
+// [!code hl:end]
 ```
+
+:::
 
 ### Set the DPoP key of the instance
 

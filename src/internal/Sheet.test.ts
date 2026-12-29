@@ -110,6 +110,37 @@ describe('machines.sheet', () => {
     expect(machines.trusted(actor.getSnapshot())).toBe(false)
   })
 
+  test('opens the popup of a request only once its URL arrives, and takes no URL of an earlier request', () => {
+    const { actor, effects } = start()
+
+    actor.send({ ...show('a'), deferred: false })
+    actor.send({ activated: false, reason: 'unavailable', type: 'fallback' })
+    actor.send({ type: 'popup.open' })
+    actor.send({
+      id: 'z',
+      popupUrl: 'https://id.example/z',
+      type: 'popup.ready',
+    })
+    actor.send({ type: 'popup.open' })
+    const early = actor.getSnapshot().value
+    actor.send({
+      id: 'a',
+      popupUrl: 'https://id.example/a',
+      type: 'popup.ready',
+    })
+    actor.send({ type: 'popup.open' })
+
+    expect(early).toEqual({
+      open: { dialog: 'revealed', frame: { failed: 'offered' } },
+    })
+    expect(effects).toEqual([
+      'offer',
+      'reveal',
+      'arm',
+      ['popup', 'https://id.example/a'],
+    ])
+  })
+
   test('offers the popup at a fallback before the challenge, and opens it only once the challenge supplies its URL', () => {
     const { actor, effects } = start()
 
