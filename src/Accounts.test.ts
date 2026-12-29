@@ -13611,6 +13611,202 @@ describe('session.get', () => {
     `)
   })
 
+  describe('the modules of a saved session with a Tempo Account', () => {
+    // Runs `session.get` on a saved session in a bundle that splits the package into chunks, as an
+    // app's bundler does. The module that rebuilds the account loads only once `release` runs, as on
+    // a slow connection. `loads` holds each module whose load started.
+    async function restore(options: {
+      /** Whether an earlier release saved the session, which names `accessKey` as `key`. */
+      earlier?: boolean | undefined
+      /** Whether the session's access key expired. */
+      expired: boolean
+      /** Whether the session holds the access key only in `accessKeys`, for the chain to select. */
+      inactive?: boolean | undefined
+      /** The `reauthorize` of the call. */
+      reauthorize: boolean
+    }) {
+      const owner = Account.fromSecp256k1(
+        '0x0123456789012345678901234567890123456789012345678901234567890123',
+      )
+      const accessKey = Account.fromSecp256k1(
+        '0x0123456789012345678901234567890123456789012345678901234567890124',
+      )
+      const keyAuthorization = await owner.signKeyAuthorization(
+        { address: accessKey.address, type: 'secp256k1' },
+        {
+          chainId: 42431n,
+          expiry:
+            Math.floor(Date.now() / 1000) + (options.expired ? -60 : 60 * 60),
+        },
+      )
+      const directory = Fs.realpathSync(
+        Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-')),
+      )
+      const output = await Esbuild.build({
+        bundle: true,
+        entryPoints: [
+          Path.join(import.meta.dirname, 'Accounts.ts'),
+          Path.join(import.meta.dirname, 'Store.ts'),
+        ],
+        format: 'esm',
+        logLevel: 'silent',
+        outdir: directory,
+        platform: 'node',
+        splitting: true,
+        write: false,
+      })
+      const key = Symbol.for(directory)
+      const gate = Promise.withResolvers<void>()
+      const loads = new Set<string>()
+      Object.assign(globalThis, { [key]: { held: gate.promise, loads } })
+      const state = `globalThis[Symbol.for(${JSON.stringify(directory)})]`
+      for (const file of output.outputFiles) {
+        // Each dynamic import records its module as it starts.
+        const text = file.text
+          .replaceAll(
+            /import\("\.\/Core-[^"]+"\)/g,
+            `(${state}.loads.add('authorization'), $&)`,
+          )
+          .replaceAll(
+            /import\("\.\/TempoAccount-[^"]+"\)/g,
+            `(${state}.loads.add('account'), $&)`,
+          )
+        const held = Path.basename(file.path).startsWith('TempoAccount-')
+        Fs.writeFileSync(
+          file.path,
+          held ? `await ${state}.held\n${text}` : text,
+        )
+      }
+      const [app, { memory }] = (await Promise.all([
+        import(/* @vite-ignore */ Path.join(directory, 'Accounts.js')),
+        import(/* @vite-ignore */ Path.join(directory, 'Store.js')),
+      ])) as [typeof Accounts, typeof Store]
+
+      const { accessKey: saved, ...rest } = Session.from({
+        accessKey: {
+          account: owner.address,
+          chainId: 42431,
+          keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+        },
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      const store = memory()
+      await store.setItem(
+        'tempo-id:session:["http://127.0.0.1:9","example-app",42431]',
+        {
+          state: {
+            session: {
+              ...rest,
+              ...(options.inactive
+                ? { accessKeys: [saved] }
+                : { [options.earlier ? 'key' : 'accessKey']: saved }),
+              account: {
+                address: owner.address,
+                keys: [{ address: owner.address, type: 'webAuthn' }],
+                owner: 'webAuthn',
+                realm: { id: 'default', name: 'Tempo' },
+              },
+            },
+          },
+          version: 0,
+        },
+      )
+      const accounts = app.create({
+        chain: 42431,
+        clientId: 'example-app',
+        redirectUri: 'https://example.com/',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      const result = accounts.session
+        .get({ reauthorize: options.reauthorize })
+        .then(
+          (session) => session?.account?.address,
+          (error: Error) => error.name,
+        )
+      return {
+        close: () => {
+          Reflect.deleteProperty(globalThis, key)
+          Fs.rmSync(directory, { force: true, recursive: true })
+        },
+        loads,
+        release: gate.resolve,
+        result,
+      }
+    }
+
+    test.each([
+      { earlier: false, expired: true, inactive: false, reauthorize: true },
+      { earlier: true, expired: true, inactive: false, reauthorize: true },
+      { earlier: false, expired: true, inactive: true, reauthorize: true },
+    ])(
+      'loads the authorization of an expired session beside the module of its account, with earlier names: $earlier, and the access key only in `accessKeys`: $inactive',
+      async (options) => {
+        const { close, loads, release, result } = await restore(options)
+
+        try {
+          // The account's module still loads, so only a load beside it can start.
+          await expect
+            .poll(() => [...loads].sort())
+            .toEqual(['account', 'authorization'])
+          release()
+
+          expect(await result).toMatchInlineSnapshot(`"Accounts.RequestError"`)
+        } finally {
+          release()
+          await result
+          close()
+        }
+      },
+    )
+
+    test('loads no authorization for a session whose access key holds', async () => {
+      const { close, loads, release, result } = await restore({
+        expired: false,
+        reauthorize: true,
+      })
+
+      try {
+        release()
+
+        expect({ loads, result: await result }).toMatchInlineSnapshot(`
+          {
+            "loads": Set {
+              "account",
+            },
+            "result": "0x14791697260E4c9A71f18484C9f997B308e59325",
+          }
+        `)
+      } finally {
+        close()
+      }
+    })
+
+    test('loads no authorization for an expired session without `reauthorize`', async () => {
+      const { close, loads, release, result } = await restore({
+        expired: true,
+        reauthorize: false,
+      })
+
+      try {
+        release()
+
+        expect({ loads, result: await result }).toMatchInlineSnapshot(`
+          {
+            "loads": Set {
+              "account",
+            },
+            "result": undefined,
+          }
+        `)
+      } finally {
+        close()
+      }
+    })
+  })
+
   test('empties a saved session whose access key expired once for overlapping calls, under one hold of the store lock', async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',

@@ -4568,8 +4568,16 @@ export function create<
             // One authorization spans the restore, so the status shows no sign-out between the two.
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {
-              if (!declined)
+              if (!declined) {
+                // An expired saved session leads to the authorization, so its module loads beside
+                // the one that rebuilds the session's account. The authorization reports a failed
+                // load.
+                void session
+                  .expiring()
+                  .then((expired) => (expired ? loadCore() : undefined))
+                  .catch(() => undefined)
                 await restore((end) => session.delegate(() => runRestore(end)))
+              }
               // A page that returns from Tempo ID's sign-in holds the state of its handoff, and only
               // the authorization takes that sign-in's session. So it runs over a saved session and
               // the sign-out mark, or each load of the page would start the sign-in again.

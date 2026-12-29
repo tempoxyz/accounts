@@ -821,6 +821,12 @@ export function create(options: create.Options): create.ReturnType {
     | Promise<Awaited<ReturnType<typeof readRecord>>>
     | 'read'
     | undefined
+  // The record of the latest read of `hydrating`, and whether the chain selection loaded. It settles
+  // before the load of the module that rebuilds the session's account, and `expiring` reads the
+  // expiry at its call.
+  let lapsing:
+    | Promise<{ loaded: boolean; record: Saved | null | undefined } | undefined>
+    | undefined
   // The failed read of a `preload` that no `hydrate` took, such as after a restore hook threw. The
   // next `preload` reads again in its place.
   let unclaimed: Promise<Awaited<ReturnType<typeof readRecord>>> | undefined
@@ -878,8 +884,13 @@ export function create(options: create.Options): create.ReturnType {
       // The stored chain selection loads beside the session, so the session selects the access
       // key of the instance's chain. After a failed read of the selection, the chain can still
       // change, so the session stays as the store holds it.
+      const reading = writes.storage.read(name)
+      const selecting = chainLoaded()
+      lapsing = Promise.all([reading, selecting])
+        .then(([record, loaded]) => ({ loaded, record }))
+        .catch(() => undefined)
       const [read, loaded] = await Promise.all([
-        writes.storage.read(name).then(
+        reading.then(
           (value) => ({ value }),
           (error: unknown) => {
             // An entry without valid JSON, such as after a partial write, fails at each read, and
@@ -888,7 +899,7 @@ export function create(options: create.Options): create.ReturnType {
             throw error
           },
         ),
-        chainLoaded(),
+        selecting,
       ])
       // A failed load of the account's module says nothing about the record, so it rejects as a
       // failed read of the store does. A record that the library cannot decode holds no session, as
@@ -3724,6 +3735,20 @@ export function create(options: create.Options): create.ReturnType {
       return true
     },
     exclusive,
+    async expiring() {
+      if (!actor || !writes) return false
+      // The next `load` takes a failed read, and reports it.
+      startHydrate(actor, writes).catch(() => undefined)
+      if (hydrating !== 'read') {
+        const latest = await lapsing
+        if (!latest) return false
+        return lapsedRecord(latest.record, {
+          chainId: latest.loaded ? chainId() : undefined,
+        })
+      }
+      const { session } = context()
+      return !!session && Session.expired(session)
+    },
     get: () => actor?.getSnapshot().context.session,
     hydrate() {
       if (!actor) return
@@ -4725,6 +4750,12 @@ export declare namespace create {
      */
     exclusive: <value>(fn: (hold: Hold) => Promise<value>) => Promise<value>
     /**
+     * Returns whether the saved session expired, as soon as the store returns its record. It waits for
+     * no module that rebuilds the session's account, so a caller loads its own module beside that one.
+     * Starts the read that `load` shares. Resolves `false` after a failed read, and never rejects.
+     */
+    expiring: () => Promise<boolean>
+    /**
      * Starts the one read of the saved session that `load` shares, such as beside a restore's own
      * reads. The next `load` takes its result, a failure too, and a later `load` reads again. Never
      * rejects.
@@ -5081,15 +5112,31 @@ async function toSaved(
   return { ...rest, account: TempoAccount.serialize(account) }
 }
 
-/** Returns the session from the form that the store keeps. */
-function fromSaved(
-  saved: Saved['state']['session'],
-  options: fromSaved.Options = {},
-): Session.Any | undefined {
-  if (!saved) return undefined
-  // A session that an earlier release saved names `accessKey` as `key`, and `accessKeys` as `keys`.
+/**
+ * Returns whether `record` holds an expired session, with the access key of `options.chainId` as
+ * hydration selects it. It rebuilds no account, so it loads no module.
+ */
+function lapsedRecord(
+  record: Saved | null | undefined,
+  options: { chainId?: number | undefined } = {},
+) {
+  const saved = record?.state?.session
+  if (!saved) return false
+  const { account: _, ...rest } = renamed(saved)
+  const session = rest as Session.Any
+  const current =
+    options.chainId === undefined
+      ? session
+      : selected(session, { chainId: options.chainId })
+  return !!current && Session.expired(current)
+}
+
+/**
+ * Returns `saved` with the names of this release. A session that an earlier release saved names
+ * `accessKey` as `key`, and `accessKeys` as `keys`.
+ */
+function renamed(saved: NonNullable<Saved['state']['session']>) {
   const {
-    account,
     key: earlierAccessKey,
     keys: earlierAccessKeys,
     ...rest
@@ -5099,13 +5146,25 @@ function fromSaved(
   }
   const accessKey = rest.accessKey ?? earlierAccessKey
   const accessKeys = rest.accessKeys ?? earlierAccessKeys
+  return {
+    ...rest,
+    ...(accessKey ? { accessKey } : {}),
+    ...(accessKeys ? { accessKeys } : {}),
+  }
+}
+
+/** Returns the session from the form that the store keeps. */
+function fromSaved(
+  saved: Saved['state']['session'],
+  options: fromSaved.Options = {},
+): Session.Any | undefined {
+  if (!saved) return undefined
+  const { account, ...rest } = renamed(saved)
   const deserialized = account
     ? options.module?.deserialize(account, { getFn: options.getFn })
     : undefined
   return Session.from({
     ...(rest as Omit<Session.Any, 'account'>),
-    ...(accessKey ? { accessKey } : {}),
-    ...(accessKeys ? { accessKeys } : {}),
     ...(deserialized ? { account: deserialized } : {}),
   } as Session.Any)
 }
