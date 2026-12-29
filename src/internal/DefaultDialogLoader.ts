@@ -6,6 +6,7 @@
 import type { Config } from '../Accounts.js'
 import type { Permissions } from '../Permissions.js'
 import { create as createDialog, type Handoff } from '../plugins/dialog.js'
+import * as Bounds from './Bounds.js'
 import type * as Funding from './Funding.js'
 import * as Request from './Request.js'
 
@@ -22,7 +23,10 @@ export function validateSignIn(
     funding?: Funding.Funding | undefined
   },
 ) {
-  if (options.accessKey)
+  if (options.accessKey) {
     Request.permissions(config, { accessKey: options.accessKey })
+    const refusal = Bounds.refusal(options.accessKey)
+    if (refusal) throw refusal
+  }
   Request.fundingParameters(options.funding)
 }
