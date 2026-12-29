@@ -4974,6 +4974,96 @@ describe('pay', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('throws AccessKeyRequiredError, not SignedOutError, for a transaction, a signature, and a payment of a signed-in user without a Tempo Account', async () => {
+    const requests: string[] = []
+    // A Tempo ID whose user signed in, and holds no Tempo Account yet.
+    const server = Http.createServer((request, response) => {
+      requests.push(
+        `${request.method} ${new URL(request.url!, 'http://localhost').pathname}`,
+      )
+      response.setHeader('content-type', 'application/json')
+      response.end(JSON.stringify({ id: 'user_1', tempo: [] }))
+    })
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', resolve)
+    })
+    onTestFinished(() => {
+      server.close()
+    })
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    // A new user's sign-in with `accessKey: false` stores neither an account nor an access key.
+    await store.setItem(`tempo-id:session:["${url}","client_1",1337]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = DefaultAccounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      plugins: [viem()],
+      store,
+      url,
+    })
+    await accounts.session.get()
+    const transfer = {
+      amount: 1n,
+      to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+      token: '0x20c0000000000000000000000000000000000000',
+    } as const
+    const attempt = () =>
+      Promise.all(
+        [
+          () => accounts.token.transferSync(transfer),
+          () => accounts.sendTransactionSync({ calls: [{ to: transfer.to }] }),
+          () => accounts.signMessage({ message: 'hello' }),
+          () => accounts.pay({ ...transfer, amount: '1' }),
+        ].map(async (fn) => {
+          try {
+            await fn()
+            return undefined
+          } catch (error) {
+            return (error as Error).name
+          }
+        }),
+      )
+
+    const signedIn = await attempt()
+    const { status } = accounts.session.status.get()
+    const sent = requests.splice(0)
+    await accounts.signOut()
+    const signedOut = await attempt()
+
+    expect(status).toMatchInlineSnapshot(`"signedIn"`)
+    expect(signedIn).toMatchInlineSnapshot(`
+      [
+        "Accounts.AccessKeyRequiredError",
+        "Accounts.AccessKeyRequiredError",
+        "Accounts.AccessKeyRequiredError",
+        "Accounts.AccessKeyRequiredError",
+      ]
+    `)
+    expect(sent).toMatchInlineSnapshot(`
+      [
+        "GET /v1/account",
+      ]
+    `)
+    expect(signedOut).toMatchInlineSnapshot(`
+      [
+        "Accounts.SignedOutError",
+        "Accounts.SignedOutError",
+        "Accounts.SignedOutError",
+        "Accounts.SignedOutError",
+      ]
+    `)
+  })
+
   test("throws AccessKeyRequiredError outside a page for the instance's session whose access key holds no private key, as after a revocation, and sends no request", async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',
