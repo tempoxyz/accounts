@@ -738,6 +738,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // The chain holds the access key, so no later fill carries its authorization.
         filling.get(name)?.send({ type: 'registered' })
         filling.delete(name)
+        // The payments that wait for the turn of a payment that keeps it wake too.
+        carrying.get(name)?.end()
+        carrying.delete(name)
         if (expiresAt && expiresAt <= Date.now()) return
         // A transaction in flight when its access key left the session lands later, and would write
         // the mark that `follow` deleted back for good.
@@ -918,6 +921,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (signal?.aborted) throw Signal.aborted(signal)
         let end = () => {}
         const current: Turn = {
+          end: () => end(),
           ended: new Promise<void>((resolve) => {
             end = resolve
           }),
@@ -4952,6 +4956,8 @@ const signLimit = 1_000
 
 /** The turn of a payment whose transaction carries the authorization of a registration. */
 type Turn = {
+  /** Ends the turn, so each payment that waits for it wakes. */
+  end: () => void
   /** Settles once the payment ends its turn. */
   ended: Promise<void>
   /** When the turn expires, in Unix milliseconds. */
