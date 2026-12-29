@@ -1935,6 +1935,208 @@ describe('viem', () => {
     `)
   })
 
+  test('pay preserves the transaction error when a transport failure resembles a concurrent abort', async () => {
+    const native = new NativeAbortController()
+    const text = new AbortController()
+    const errors: unknown[] = []
+    for (const controller of [native, text]) {
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example.com',
+        plugins: [
+          viem({
+            transport: custom(
+              {
+                request(args) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0x1079')
+                  if (controller === native) {
+                    native.abort()
+                    return Promise.reject(
+                      new DOMException('Transport cancelled', 'AbortError'),
+                    )
+                  }
+                  text.abort('cancelled')
+                  return Promise.reject('cancelled')
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store: Store.memory(),
+      })
+      const session = Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+
+      await accounts
+        .pay({
+          amount: '5',
+          session,
+          signal: controller.signal as AbortSignal,
+          to: '0x0000000000000000000000000000000000000001',
+          token: '0x20c0000000000000000000000000000000000000',
+        })
+        .catch((error: unknown) =>
+          errors.push(error instanceof Error ? error.name : error),
+        )
+    }
+
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        "ContractFunctionExecutionError",
+        "ContractFunctionExecutionError",
+      ]
+    `)
+  })
+
+  test('pay rejects with the reason of its signal, or of the signal of `retry`, that aborts during the device grant of a spent limit', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const tempoId = Http.createServer((request, response) => {
+      const url = `http://${request.headers.host}`
+      const code = request.url === '/device/code'
+      response.writeHead(code ? 200 : 400, {
+        'content-type': 'application/json',
+      })
+      response.end(
+        JSON.stringify(
+          code
+            ? {
+                device_code: 'device-code',
+                expires_in: 300,
+                interval: 1,
+                user_code: 'BCDF-GHJK',
+                verification_uri: `${url}/device`,
+                verification_uri_complete: `${url}/device?code=BCDF-GHJK`,
+              }
+            : { error: 'authorization_pending' },
+        ),
+      )
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+
+    /** Pays above the limit, and aborts once the grant shows its code. Returns the rejection. */
+    async function reject(options: {
+      abort: () => void
+      retry?: AbortSignal | undefined
+      signal?: AbortSignal | undefined
+    }) {
+      const { abort, retry, signal } = options
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 4217])}`,
+        {
+          state: {
+            session: Session.from({
+              accessKey: createAccessKey({
+                chainId: 4217,
+                limits: [{ limit: 5_000_000n, token }],
+                owner: Secp256k1.randomPrivateKey(),
+              }),
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: abort }),
+          viem({
+            ...(retry ? { retry: { signal: retry } } : {}),
+            // The node refuses each transaction for the access key's spent limit.
+            transport: custom(
+              {
+                request(args) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0x1079')
+                  return Promise.reject(
+                    Object.assign(
+                      new Error(
+                        'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                      ),
+                      { code: 3, data: '0x8a9e71ea' },
+                    ),
+                  )
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      return await accounts
+        .pay({
+          amount: '6',
+          signal,
+          to: '0x0000000000000000000000000000000000000001',
+          token,
+        })
+        .catch((error: unknown) => error)
+    }
+    const results: Record<string, unknown> = {}
+
+    for (const [name, reason] of [
+      ['error', new Error('The app cancelled the payment.')],
+      ['none', undefined],
+      ['null', null],
+      ['text', 'cancelled'],
+    ] as const) {
+      const controller = new AbortController()
+      results[name] = await reject({
+        abort: () => controller.abort(reason),
+        signal: controller.signal,
+      })
+    }
+    // React Native's `AbortSignal` has no `reason`.
+    const native = new NativeAbortController()
+    results.native = await reject({
+      abort: () => native.abort(),
+      signal: native.signal as AbortSignal,
+    })
+    const retry = new AbortController()
+    results.retry = await reject({
+      abort: () => retry.abort(new Error('The program ends.')),
+      retry: retry.signal,
+    })
+
+    expect(
+      Object.fromEntries(
+        Object.entries(results).map(([name, error]) => [name, String(error)]),
+      ),
+    ).toMatchInlineSnapshot(`
+      {
+        "error": "Error: The app cancelled the payment.",
+        "native": "AbortError: The operation was aborted.",
+        "none": "AbortError: This operation was aborted",
+        "null": "null",
+        "retry": "Error: The program ends.",
+        "text": "cancelled",
+      }
+    `)
+  })
+
   test('pay rejects with AccessKeyRequiredError outside a page for an access key that the chain holds expired or does not hold, as for a revoked one', async () => {
     const owner = Secp256k1.randomPrivateKey()
     const token = Tokens.ousd(4217).address

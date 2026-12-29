@@ -124,6 +124,21 @@ export class OwnerRequiredError extends Error {
   }
 }
 
+/** Marks only the abort of a payment retry, never a transport failure with the same reason. */
+class PaymentAbortError extends Error {
+  override readonly name = 'Plugins.viem.PaymentAbortError'
+  /**
+   * The reason of the signal, which can be any value. It is no `cause`, since Viem reads the data of
+   * each cause, which fails for `null`.
+   */
+  readonly reason: unknown
+
+  constructor(options: { reason: unknown }) {
+    super('The payment retry stopped.')
+    this.reason = options.reason
+  }
+}
+
 /**
  * The sign-in for a new access key returned another user or Tempo Account, so the transaction did
  * not send. A transaction whose retry signed in for a new access key throws it. A retry also throws
@@ -3506,7 +3521,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       /** Returns a new client with `overrides`. */
       function create(
         overrides: viem.Overrides = {},
-        options: { payer?: Transport } = {},
+        options: { payer?: Transport; reason?: typeof Signal.aborted } = {},
       ): viem.Client {
         const {
           chainId = config.chainId,
@@ -3851,6 +3866,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               state: state as Session.Any | undefined,
               transport: reads,
             }),
+          reason: options.reason,
           signal: retries.signal,
           skip: internal,
           snapshot: () => context.session.get(),
@@ -3880,6 +3896,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const payerRetry = page
         ? { accessKey: false, limit: false }
         : { balance: false }
+
+      function paymentAbort(signal: AbortSignal) {
+        return new PaymentAbortError({ reason: Signal.aborted(signal) })
+      }
 
       /**
        * Sends the `transfer` of `options`, the transfer of `payment` that `Token.payable` returned, with the access
@@ -3946,7 +3966,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               chainId,
               retry: signal ? { ...payerRetry, signal } : payerRetry,
             },
-            { payer },
+            { payer, reason: paymentAbort },
           )
         })()
 
@@ -4017,14 +4037,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const live =
             started && holds(now, started, { chainId }) ? now : undefined
           const after = session ?? live ?? started
-          // The retry's own error ends the payment, such as a close of the deposit page, or a refusal
-          // or a failure of its device grant. Viem's error holds it among its causes, and its own
-          // cause can be the node's refusal, which would otherwise show the payment page.
+          // The retry's own error ends the payment, such as a close of the deposit page, a refusal or a
+          // failure of its device grant, or the reason of an abort. Viem's error holds it among its
+          // causes, and its own cause can be the node's refusal, which would otherwise show the
+          // payment page. An abort that ended no retry stays out of the causes, so a transfer that the
+          // node may have taken rejects with its own error.
           const ended = (() => {
             const seen = new Set<unknown>()
             let current = error
             while (current instanceof Error && !seen.has(current)) {
               if (
+                current instanceof PaymentAbortError ||
                 current instanceof RequestError ||
                 current instanceof RetryAccountError ||
                 current instanceof RetryClosedError ||
@@ -4036,6 +4059,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             }
             return undefined
           })()
+          if (ended instanceof PaymentAbortError) throw ended.reason
           if (ended) throw ended
           const resolvable =
             retry.classify(error) !== undefined ||
