@@ -14,7 +14,6 @@ import { Address, Base64, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
-import * as Api from '../internal/Api.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as TempoAccount from '../internal/TempoAccount.js'
@@ -2026,131 +2025,105 @@ describe('backend', () => {
     `)
   })
 
-  test('sends the renewed access token when the session renews during a redirect to the same origin, and returns the refusal when it ends', async () => {
+  test('sends the access token of a session that changes during a redirect to the same origin, and returns the refusal when it ends', async () => {
     const dpop = await Dpop.create()
-    const auth = Accounts.from({ clientId: 'https://app.example.com', dpop })
-    // Each access token has a `jti` of its own, as a refresh issues it.
-    const tokens = ['1', '2', '3'].map((jti) => boundToken(dpop, { jti }))
-    const name = (token: string | undefined) =>
-      token && `token-${tokens.indexOf(token) + 1}`
+    // Each access token has a `jti` of its own, as Tempo ID issues it.
+    const [first, second] = ['1', '2'].map((jti) => boundToken(dpop, { jti }))
     const requests: string[] = []
+    // The instance holds no DPoP key, as beside a Durable Object, so only the sessions sign.
+    const auth = Accounts.from({ clientId: 'https://app.example.com', dpop })
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({
+          sessions: () =>
+            BackendSessions.create(auth, { store: Store.memory() }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const save = (id: string, accessToken: string | undefined) =>
+      accounts.backend.save({
+        id,
+        session: { ...session({ expiry: 3600 }), accessToken: accessToken! },
+      })
+    // The session changes while the API answers `/ends` or `/changes`, whose name is its ID.
     const api = await listen((request, response) => {
       const accessToken = request.headers.authorization?.split(' ')[1]
       const [, payload = ''] = String(request.headers.dpop).split('.')
       const { htu } = JSON.parse(Base64.toString(payload)) as { htu: string }
+      const { pathname } = new URL(htu)
       requests.push(
-        `${request.url} htu=${new URL(htu).pathname} ${name(accessToken)}`,
+        `${request.url} htu=${pathname} token=${accessToken === second ? 2 : 1}`,
       )
       if (request.url === '/me')
-        return response.writeHead(308, { location: '/v2/me' }).end()
-      if (accessToken === tokens[2]) return response.end('me')
-      response
-        .writeHead(401, { 'www-authenticate': 'DPoP error="invalid_token"' })
-        .end()
+        return response.writeHead(pathname === '/me' ? 200 : 401).end()
+      const id = request.url!.slice(1)
+      const changed =
+        id === 'ends' ? accounts.backend.end({ id }) : save(id, second)
+      void changed.then(() =>
+        response.writeHead(308, { location: '/me' }).end(),
+      )
     })
 
-    /** Calls the API with sessions whose second read renews or ends the session. */
-    async function call(change: 'ends' | 'renews') {
-      requests.length = 0
-      const refused: (string | undefined)[] = []
-      let reads = 0
-      // The instance holds no DPoP key, as beside a Durable Object, so only the sessions sign.
-      const accounts = Accounts.create({
-        clientId: 'https://app.example.com',
-        plugins: [
-          backend({
-            sessions: () => ({
-              ...BackendSessions.create(auth, { store: Store.memory() }),
-              async headers(options) {
-                refused.push(name(options.refused))
-                const accessToken = tokens[Math.min(reads++, 2)]!
-                if (change === 'ends' && reads > 1) return undefined
-                return Api.tokenHeaders(auth, { ...options, accessToken })
-              },
-            }),
-          }),
-        ],
-        url: 'http://127.0.0.1:9',
-      })
-      const response = await accounts.backend.fetch({
-        id: 'session_1',
-        url: `${api}/me`,
-      })
-      return { refused, requests: [...requests], status: response?.status }
+    const statuses: (number | undefined)[] = []
+    for (const id of ['changes', 'ends']) {
+      await save(id, first)
+      const response = await accounts.backend.fetch({ id, url: `${api}/${id}` })
+      statuses.push(response?.status)
     }
 
-    expect(await call('renews')).toMatchInlineSnapshot(`
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
       {
-        "refused": [
-          undefined,
-          undefined,
-          "token-2",
-          undefined,
-        ],
         "requests": [
-          "/me htu=/me token-1",
-          "/v2/me htu=/v2/me token-2",
-          "/me htu=/me token-3",
-          "/v2/me htu=/v2/me token-3",
+          "/changes htu=/changes token=1",
+          "/me htu=/me token=2",
+          "/ends htu=/ends token=1",
+          "/me htu=/ends token=1",
         ],
-        "status": 200,
-      }
-    `)
-    expect(await call('ends')).toMatchInlineSnapshot(`
-      {
-        "refused": [
-          undefined,
-          undefined,
-          "token-1",
+        "statuses": [
+          200,
+          401,
         ],
-        "requests": [
-          "/me htu=/me token-1",
-          "/v2/me htu=/me token-1",
-        ],
-        "status": 401,
       }
     `)
   })
 
   test('sends no completed POST again when the API refuses the GET after its redirect to the same origin', async () => {
     const dpop = await Dpop.create()
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop,
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
     const requests: string[] = []
-    // The API completes the `POST`, and then refuses the first `GET` of the new note.
+    // The API completes the `POST`, and then refuses the `GET` of the new note: for a DPoP token
+    // without a nonce, and for a Bearer token that a newer one of the session replaced meanwhile.
     const api = await listen((request, response) => {
-      requests.push(`${request.method} ${request.url}`)
+      const [scheme] = (request.headers.authorization ?? '').split(' ')
+      requests.push(`${request.method} ${request.url} ${scheme}`)
       if (request.method === 'POST')
         return response.writeHead(303, { location: '/notes/1' }).end()
-      response
-        .writeHead(401, {
-          'dpop-nonce': 'nonce-1',
-          'www-authenticate': request.headers.dpop
-            ? 'DPoP error="use_dpop_nonce"'
-            : 'Bearer error="invalid_token"',
-        })
-        .end()
+      const refuse = (error: string) =>
+        response
+          .writeHead(401, {
+            'dpop-nonce': 'nonce-1',
+            'www-authenticate': `${scheme} error="${error}"`,
+          })
+          .end()
+      if (scheme === 'DPoP') return refuse('use_dpop_nonce')
+      void save('newer-token').then(() => refuse('invalid_token'))
     })
+    const save = (accessToken: string) =>
+      accounts.backend.save({
+        id: 'session_1',
+        session: { ...session({ expiry: 3600 }), accessToken },
+      })
 
     const statuses: (number | undefined)[] = []
-    for (const bound of [true, false]) {
-      const auth = Accounts.from({ clientId: 'https://app.example.com', dpop })
-      let reads = 0
-      const accounts = Accounts.create({
-        clientId: 'https://app.example.com',
-        plugins: [
-          backend({
-            sessions: () => ({
-              ...BackendSessions.create(auth, { store: Store.memory() }),
-              // Each read of the Bearer session returns a new access token, as a refresh does.
-              headers: (options) =>
-                Api.tokenHeaders(auth, {
-                  ...options,
-                  accessToken: bound ? boundToken(dpop) : `token-${reads++}`,
-                }),
-            }),
-          }),
-        ],
-        url: 'http://127.0.0.1:9',
-      })
+    for (const accessToken of [boundToken(dpop), 'access-token']) {
+      await save(accessToken)
       const response = await accounts.backend.fetch({
         id: 'session_1',
         init: { body: 'note', method: 'POST' },
@@ -2162,10 +2135,10 @@ describe('backend', () => {
     expect({ requests, statuses }).toMatchInlineSnapshot(`
       {
         "requests": [
-          "POST /notes",
-          "GET /notes/1",
-          "POST /notes",
-          "GET /notes/1",
+          "POST /notes DPoP",
+          "GET /notes/1 DPoP",
+          "POST /notes Bearer",
+          "GET /notes/1 Bearer",
         ],
         "statuses": [
           401,
