@@ -35,6 +35,7 @@ export async function sendCode(
   const offline = Api.answered(auth, {
     message:
       'The code request received no response. Check the connection, and request the code again.',
+    timeout: Api.emailTimeout,
   })
   await Api.json(
     await (offline.fetch ?? fetch)(new URL('/v1/auth/code', auth.url), {
@@ -101,6 +102,7 @@ export async function signIn<
     // A request without a response may have spent the code.
     message:
       'The sign-in received no response. Check the connection, and sign in again. If the code is refused, request a new code.',
+    timeout: Api.emailTimeout,
   })
 }
 

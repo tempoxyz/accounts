@@ -22,6 +22,7 @@ import { getTransaction, getTransactionReceipt } from 'viem/actions'
 import {
   type Account,
   Actions,
+  Addresses,
   createClient,
   type KeyAuthorizationManager,
   withRelay,
@@ -288,7 +289,8 @@ export declare namespace RetryClosedError {
  * spent limit, or an access key that the chain does not hold shows Tempo ID's screen that fixes it,
  * then sends again, unless `retry` turns it off. An expired access key first renews through the
  * browser's Tempo ID session, with no screen, while the session's status is `reauthorizing`. If the
- * session's account names a passkey as its owner, the screen shows at once in that status. With
+ * session's account names a passkey as its owner, the screen shows at once in that status.
+ * Without a matching account, the screen shows at once if every owner signed the access key with a passkey. With
  * that retry, the node receives no transaction of
  * an expired access key that this app holds. Outside a page, a transaction of an access key that
  * this app holds on the client's chain, and that expired, rejects before the node receives it, with
@@ -622,6 +624,23 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                         Math.floor(Date.now() / 1000) + expiringLifetime,
                     }
                   : refilled
+              }
+              if (args.phase === 'afterFillParameters') {
+                // Viem checks the chain and applies the caller's overrides before the final hook.
+                const prepared = ((await fn(request, args)) ??
+                  request) as Prepare.Request
+                const { account } = prepared
+                const error = await retry.limit(prepared, {
+                  // A failed read refuses nothing, and the transaction sends.
+                  payer: (tokens) =>
+                    payer({
+                      account: account?.address as `0x${string}`,
+                      client: args.client,
+                      tokens,
+                    }).catch(() => undefined),
+                })
+                if (error) throw error
+                return prepared
               }
               const { nonce, nonceKey, parameters } = request
               // The client's own account signs a transaction only with an access key on the chain.
@@ -1645,6 +1664,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               transport: rpc(options.chainId),
             }),
           kinds: (chainId, call) => kinds(resolve(chainId).retry ?? true, call),
+          resends: (chainId) => {
+            const value = resolve(chainId).retry ?? true
+            return typeof value === 'boolean'
+              ? value
+              : value.accessKey !== false
+          },
           transport: retry.transport,
         },
         rpc,
@@ -2153,6 +2178,40 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             return await account.signTransaction(...args)
           },
         } as LocalAccount
+      }
+
+      /**
+       * Returns the token that pays the network fees of `options.account` for a transaction that
+       * names no fee token and transfers only `options.tokens`: the account's fee token of the fee
+       * manager, if it sets one, else the one transferred token if its currency is `USD`, else
+       * pathUSD. Returns `undefined` without a set fee token if `options.tokens` is empty, or if the
+       * read of the transferred token fails. Both reads run through `options.client` in one round.
+       */
+      async function payer(options: {
+        account: `0x${string}`
+        client: Client
+        tokens: readonly `0x${string}`[]
+      }) {
+        const { account, tokens } = options
+        // A client with an account sends each read as a transaction of that account, so the reads run
+        // through one without it.
+        const client = createClient({
+          chain: chainOf(options.client.chain!.id),
+          transport: custom(options.client, { retryCount: 0 }),
+        })
+        const [token, ...others] = tokens
+        const single = others.length === 0 ? token : undefined
+        const [preferred, metadata] = await Promise.all([
+          Actions.fee.getUserToken(client, { account }),
+          // A failed read of the token keeps the account's fee token.
+          single &&
+            Actions.token
+              .getMetadata(client, { token: single })
+              .catch(() => undefined),
+        ])
+        if (preferred) return preferred.address
+        if (!token || (single && !metadata)) return undefined
+        return metadata?.currency === 'USD' ? single : Addresses.pathUsd
       }
 
       /**
@@ -3055,7 +3114,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // which failed.
         const before = options.state
         const current = accessKeyOn(before, { chainId })
-        const named = Retry.refused(error, { parameters })
+        // The final transaction pays this fee even if a relay declined sponsorship.
+        const preflight =
+          failure.kind === 'limit' ? failure.preflight : undefined
+        const named = preflight ?? Retry.refused(error, { parameters })
         // Only Viem's error tells a refusal of the fee payment from one of the spend, so a spend
         // that only the transaction request names raises a limit only above its whole limit, or
         // within a fee allowance of it when that token pays fees.
@@ -3063,13 +3125,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           named !== undefined && Retry.refused(error) === undefined
         // The amount that the new access key's limit of its token adds to the old limit.
         let raise: Retry.Spend | undefined
-        const feeToken = Retry.feeToken(parameters, {
-          fallback: options.feeToken,
-        })
-        const sponsored = Retry.sponsored(parameters, {
-          account: address,
-          relayed: options.relayed,
-        })
+        const feeToken =
+          preflight?.token ??
+          Retry.feeToken(parameters, {
+            fallback: options.feeToken,
+          })
+        const sponsored =
+          !preflight &&
+          Retry.sponsored(parameters, {
+            account: address,
+            relayed: options.relayed,
+          })
         // Whether `limits` hold a named spend within a fee allowance of its whole limit, which the
         // fee takes. The limit of a token that pays the transaction's fee pays the fee too: the
         // call's `feeToken`, its `chain.feeToken`, or the client's, else the account's fee token of
@@ -4213,9 +4279,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             }))
           if (!resolvable && !limited) throw error
           if (page) return undefined
-          // The node's estimate holds a transfer whose fee the limit lacks, so no retry of the
-          // client sees a refusal. Outside a page, a client that raises a limit, as with the `device`
-          // plugin, retries the reverted transfer once, such as an amount of the whole limit.
+          // The node's estimate holds a transfer whose fee the limit lacks. After the first
+          // transaction of the access key, no retry of the client sees a refusal. Outside a page, a
+          // client that raises a limit, as with the `device` plugin, retries the reverted transfer
+          // once, such as an amount of the whole limit.
           // Tempo ID grants no access key of a local session, so its spent limit takes the error below.
           // An access key that the client's own retry granted during the send spent its one retry of
           // the limit, so its spent limit takes the error below too.
@@ -4425,7 +4492,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
     id: 'viem',
   })
   // The options stay on the plugin, so the wagmi connector rebuilds it over the config's chains.
-  return Object.assign(plugin, { [ViemSettings.pluginOptions]: options })
+  return Object.assign(plugin, {
+    [ViemSettings.pay]: plugin.hooks?.pay,
+    [ViemSettings.pluginOptions]: options,
+  })
 }
 
 export declare namespace viem {
@@ -4558,7 +4628,7 @@ export declare namespace viem {
          * An access key that the chain does not hold, expired, or revoked, signs in for a new one
          * with the same limits and scopes: the node's `ExpiryInPast`, `KeyNotFound`, `KeyExpired`,
          * and `KeyAlreadyRevoked`. The embedded sign-in shows. An expired access key renews with no
-         * screen first.
+         * screen first, unless only a passkey can sign the new one.
          *
          * A session with an access key on another chain, such as after `accounts.switchChain`,
          * signs no transaction on a chain without one. The account rejects with
@@ -4605,6 +4675,13 @@ export declare namespace viem {
          * again from the new access key. Tempo ID can refuse that limit, such as with
          * `limit_exceeds_maximum`. A call's own amount above the whole limit, such as that of a
          * mint, can be no spend of the limit, so the call rejects with its error, without a screen.
+         *
+         * If the first transaction transfers the whole limit of the token that pays its fee, the client
+         * rejects it with `SpendingLimitExceeded` before the send. Otherwise the chain would take
+         * the fee, revert the transfer, and keep the fee.
+         *
+         * After the first transaction, the chain holds the limit. An update can raise that limit,
+         * so the client sends the transfer.
          *
          * Another process on the store, such as a second run of a CLI on `Store.file`, sends no
          * message of its sign-in. The retry thus reads the store before the screen. If the store
@@ -4800,6 +4877,11 @@ export declare namespace viem {
       chainId: number,
       call?: RetryOptions,
     ) => false | Exclude<RetryOptions, boolean>
+    /**
+     * Returns whether `accounts.pay` outside a page sends a refused payment again with an access key
+     * that another process saved: whether the `retry` of the chain's options leaves `accessKey` on.
+     */
+    resends: (chainId: number) => boolean
     /** Returns `transport`, whose refusals of a send carry the mark that `classify` reads. */
     transport: (transport: Transport) => Transport
   }
@@ -5305,6 +5387,8 @@ declare namespace Prepare {
 
   /** The arguments of the preparation hook of a chain. */
   type Args = {
+    /** The client that prepares the transaction. */
+    client: Client
     /** The error of the fill, in the phase `afterFillTransactionError`. */
     error?: unknown
     /** The phase of the preparation. */
