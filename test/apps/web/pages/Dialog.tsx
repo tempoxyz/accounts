@@ -187,6 +187,8 @@ export async function start() {
             accessKey: App.permissions({ limit: '5' }),
           }),
         ),
+      'Sign in with a message from a function': async () =>
+        App.describe(await accounts.dialog.signIn({ challenge: App.issue })),
       'Sign in with a signal': async () =>
         App.describe(await accounts.dialog.signIn({ signal: App.signal() })),
       'Sign in with a signal and no access key': async () =>
