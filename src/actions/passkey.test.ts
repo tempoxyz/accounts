@@ -160,6 +160,38 @@ async function setup() {
 }
 
 describe('register', () => {
+  test('keeps a verify refusal without a reason even if its description names an organization', async () => {
+    const { accessKey, auth, createFn, getFn } = await setup()
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).pathname !== '/v1/account/passkey/verify')
+        return auth.fetch!(input, init)
+      return Response.json(
+        {
+          error: 'invalid_grant',
+          error_description:
+            'SSO required: org_7Hq2LmN9pR4sT6vW8xY0zA1b requires sign-in through its SSO provider.',
+        },
+        { status: 400 },
+      )
+    }) as typeof globalThis.fetch
+
+    const result = await Passkey.register(
+      { ...auth, fetch },
+      {
+        accessKey: { account: accessKey, expiry: 0 },
+        createFn: createFn as never,
+        getFn: getFn as never,
+      },
+    ).catch((error: RequestError) => [error.code, error.reason])
+
+    expect(result).toMatchInlineSnapshot(`
+      [
+        "invalid_grant",
+        undefined,
+      ]
+    `)
+  })
+
   test("counts the lifetime of the access token from the start of the verify request, so a slow response ends no later than the token's expiry", async () => {
     const { accessKey, auth, createFn, getFn, verify } = await setup()
 

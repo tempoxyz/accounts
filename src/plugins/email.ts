@@ -153,12 +153,25 @@ export function email(options: email.Options = {}) {
         await store.setItem(key, value, { expiresAt })
       }
 
+      /**
+       * Starts the loads of the modules that a page's sign-in needs: its actions, and those of the
+       * passkey prompt that follows the code. `signIn` awaits each, and throws its failure.
+       */
+      function preload() {
+        for (const loading of [
+          import('../actions/email.js'),
+          import('../actions/passkey.js'),
+          import('../internal/WebAuthn.js'),
+        ])
+          loading.catch(() => undefined)
+      }
+
       return {
         /**
          * Emails a sign-in code to `email`. The response is the same for every address, so it
          * reveals no account. Tempo ID emails the code after its response, so the call does not
          * report a failed send. The call returns without waiting for the store reads or the
-         * module that `signIn` needs.
+         * modules that `signIn` needs, such as the module of a new user's passkey prompt.
          *
          * @throws {Accounts.RequestError} When Tempo ID refuses the request, with one of these
          *   `reason` values, which
@@ -174,7 +187,7 @@ export function email(options: email.Options = {}) {
          *   third-party app, such as an origin, without client authentication. The call reads no
          *   store and sends no request.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when the request
-         *   receives no response, such as offline.
+         *   receives no response and body within 25 seconds, such as offline.
          *
          * @example
          * ```ts
@@ -194,7 +207,7 @@ export function email(options: email.Options = {}) {
           const sent = EmailCode.sendCode(config, { email: parameters.email })
           // Only signIn needs these preloads. It joins pending reads and retries failed loads,
           // so the form can accept the code as soon as the request succeeds.
-          void import('../actions/email.js').catch(() => undefined)
+          preload()
           void context.chain.load().catch(() => undefined)
           // Where each sign-in reads the refusals itself, a read here serves none.
           if (!rereads) void loadUnlisted()
@@ -206,11 +219,12 @@ export function email(options: email.Options = {}) {
          * user's Tempo Account from the sign-in's own response, with no request after it. A chain
          * that Tempo ID does not list leaves the account out.
          *
-         * After Tempo ID refuses the chain, a sign-in on it sends no chain for 10 minutes, also on
-         * another instance on the same `store`. An instance that read the store before hears the
-         * refusal through the store's `connect`, such as that of `Store.memory`. On a page, each
-         * sign-in on a store without `connect`, such as the default store, reads the refusals again,
-         * so it skips a chain that Tempo ID refused in another tab.
+         * After Tempo ID refuses the chain, a sign-in on it sends no chain for 10 minutes.
+         * This holds after a wrong code and on another instance on the same `store`.
+         *
+         * An instance that already read the store receives refusals through `connect`, as in `Store.memory`.
+         * On a page, each sign-in on a store without `connect`, such as the default store, reads the refusals again.
+         * It skips a chain that Tempo ID refused in another tab.
          *
          * A new user of an app whose first account is a passkey holds no account to sign the access
          * key. On the page of an app with `tempo-id:sign`, Tempo ID then returns the passkey
@@ -333,7 +347,8 @@ export function email(options: email.Options = {}) {
          * @throws {Accounts.RequestError} With `server_error` and `status` 200, when the sign-in
          *   response holds an ID token that the app cannot read.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
-         *   receives no response, such as offline. Before the code verifies, `signedIn` is `false`
+         *   receives no response, such as offline. The request that carries the code waits 25
+         *   seconds for its response and body. Before the code verifies, `signedIn` is `false`
          *   and the session does not change. The request may have spent the code, so if Tempo ID
          *   refuses it with `invalid_code`, request a new code. On a page, if the body of a success
          *   response after the code verified does not arrive, `signedIn` is `true`, and the code is
@@ -349,6 +364,9 @@ export function email(options: email.Options = {}) {
          *   read fails. The call throws before any request, since the session's save would fail
          *   too, so the code stays valid. A stored chain selection that throws
          *   `Store.InvalidValueError` keeps the configured chain.
+         * @throws {TypeError} On a page, when a module of the sign-in does not load, such as after a
+         *   deploy that replaced the app's chunks. The call throws before the request that carries the
+         *   code, so the code stays valid. Load the page again.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request, so the code stays valid.
@@ -418,6 +436,8 @@ export function email(options: email.Options = {}) {
             }
             const chain = accessKey?.chainId ?? config.chainId
             const skipped = (unlisted.get(chain) ?? 0) > Date.now()
+            // The write of a refusal, which never rejects.
+            let saved: Promise<void> | undefined
             const request = {
               accessKey,
               account,
@@ -429,27 +449,33 @@ export function email(options: email.Options = {}) {
               email: parameters.email,
               getFn,
               link,
+              // Only a refusal that Tempo ID returned starts the deadline. A sign-in that sent no
+              // chain keeps it, so the refusal expires on time. The refusal holds whatever the code,
+              // so a sign-in that then fails, such as for a wrong code, keeps it too.
+              onChainUnlisted() {
+                const deadline = Date.now() + unlistedTtl
+                unlisted.set(chain, deadline)
+                // The refusal only saves a request, so a failed post or write keeps the sign-in. The
+                // write runs beside the request without the chain, since neither depends on the other.
+                try {
+                  post?.({ [chain]: deadline })
+                } catch {}
+                saved = saveUnlisted().catch(() => undefined)
+              },
               organization: parameters.organization,
               registration: parameters.registration,
             }
+            // After a page load at the code step, the modules load beside each other.
+            preload()
             const EmailActions = await import('../actions/email.js')
-            const result = await EmailActions.signIn(config, request)
-            // Only a refusal that Tempo ID returned starts the deadline. A sign-in that sent no chain
-            // keeps it, so the refusal expires on time.
-            if (
-              skipped ||
-              !('chainListed' in result) ||
-              result.chainListed !== false
+            const result = await EmailActions.signIn(config, request).catch(
+              async (error: unknown) => {
+                // The rejection waits for the write, so a retry in another instance on the store
+                // reads the refusal.
+                await saved
+                throw error
+              },
             )
-              return { result, saved: undefined }
-            const deadline = Date.now() + unlistedTtl
-            unlisted.set(chain, deadline)
-            // The refusal only saves a request, so a failed post or write keeps the sign-in. The
-            // write runs beside the session's commit, since neither depends on the other.
-            try {
-              post?.({ [chain]: deadline })
-            } catch {}
-            const saved = saveUnlisted().catch(() => undefined)
             return { result, saved }
           })().catch(change.fail)
 
