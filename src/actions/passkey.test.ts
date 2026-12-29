@@ -9,6 +9,7 @@ import { Authentication, Registration } from 'ox/webauthn'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import type { Config, RequestError } from '../Accounts.js'
+import * as Dpop from '../internal/Dpop.js'
 import * as Passkey from './passkey.js'
 
 const base64url = { pad: false, url: true } as const
@@ -160,6 +161,38 @@ async function setup() {
 }
 
 describe('register', () => {
+  test('keeps a verify refusal without a reason even if its description names an organization', async () => {
+    const { accessKey, auth, createFn, getFn } = await setup()
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).pathname !== '/v1/account/passkey/verify')
+        return auth.fetch!(input, init)
+      return Response.json(
+        {
+          error: 'invalid_grant',
+          error_description:
+            'SSO required: org_7Hq2LmN9pR4sT6vW8xY0zA1b requires sign-in through its SSO provider.',
+        },
+        { status: 400 },
+      )
+    }) as typeof globalThis.fetch
+
+    const result = await Passkey.register(
+      { ...auth, fetch },
+      {
+        accessKey: { account: accessKey, expiry: 0 },
+        createFn: createFn as never,
+        getFn: getFn as never,
+      },
+    ).catch((error: RequestError) => [error.code, error.reason])
+
+    expect(result).toMatchInlineSnapshot(`
+      [
+        "invalid_grant",
+        undefined,
+      ]
+    `)
+  })
+
   test("counts the lifetime of the access token from the start of the verify request, so a slow response ends no later than the token's expiry", async () => {
     const { accessKey, auth, createFn, getFn, verify } = await setup()
 
@@ -231,6 +264,180 @@ describe('register', () => {
         "reason": "session_changed",
         "status": 409,
       }
+    `)
+  })
+
+  test('reports supersession when the proof prompt closes after a sign-out', async () => {
+    const { accessKey, auth, createFn, verify } = await setup()
+    const change = new AbortController()
+
+    const error = await Passkey.register(auth, {
+      accessKey: { account: accessKey, expiry: 0 },
+      createFn: createFn as never,
+      getFn: () => {
+        change.abort()
+        return Promise.reject(
+          new DOMException('The prompt closed.', 'NotAllowedError'),
+        )
+      },
+      superseded: () => change.signal.aborted,
+    }).catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.]`,
+    )
+    expect(verify.arrivedAt).toMatchInlineSnapshot(`0`)
+  })
+
+  test('stops before its next request once a change supersedes the registration, also where the options hold no proof', async () => {
+    const { accessKey, auth, createFn, getFn } = await setup()
+    const register = async (change: 'before' | 'create' | 'dismissed') => {
+      const paths: string[] = []
+      let superseded = change === 'before'
+      const error = await Passkey.register(
+        {
+          ...auth,
+          fetch: async (input, init) => {
+            paths.push(new URL(String(input)).pathname)
+            const response = await auth.fetch!(input, init)
+            const { options } = await response.json()
+            return Response.json({ options })
+          },
+        },
+        {
+          accessKey: { account: accessKey, expiry: 0 },
+          createFn: (() => {
+            superseded = true
+            if (change === 'create') return createFn()
+            return Promise.reject(
+              new DOMException('The prompt closed.', 'NotAllowedError'),
+            )
+          }) as never,
+          getFn: getFn as never,
+          superseded: () => superseded,
+        },
+      ).catch((error: Error) => error.name)
+      return { error, paths }
+    }
+
+    expect({
+      before: await register('before'),
+      create: await register('create'),
+      dismissed: await register('dismissed'),
+    }).toMatchInlineSnapshot(`
+      {
+        "before": {
+          "error": "Accounts.SupersededError",
+          "paths": [],
+        },
+        "create": {
+          "error": "Accounts.SupersededError",
+          "paths": [
+            "/v1/account/passkey/options",
+          ],
+        },
+        "dismissed": {
+          "error": "Accounts.SupersededError",
+          "paths": [
+            "/v1/account/passkey/options",
+          ],
+        },
+      }
+    `)
+  })
+
+  test('returns challengeError once a change supersedes the registration while Tempo ID answers the challenge', async () => {
+    const { accessKey, auth, createFn, getFn, idToken, owner } = await setup()
+    const revoked: string[] = []
+    let superseded = false
+
+    const result = await Passkey.register(
+      {
+        ...auth,
+        fetch: (input, init) => {
+          const { pathname } = new URL(String(input))
+          if (pathname === '/oauth2/revoke') {
+            revoked.push(new URLSearchParams(String(init?.body)).get('token')!)
+            return Promise.resolve(new Response(null))
+          }
+          if (pathname !== '/v1/authorize') return auth.fetch!(input, init)
+          superseded = true
+          return Promise.resolve(
+            Response.json({
+              account: owner.address,
+              challenge_signature: `0x${'ab'.repeat(65)}`,
+              tokens: {
+                access_token: 'challenge-access-token',
+                expires_in: lifetime,
+                id_token: idToken,
+                refresh_token: 'challenge-refresh-token',
+              },
+              type: 'tokens',
+            }),
+          )
+        },
+      },
+      {
+        accessKey: { account: accessKey, expiry: 0 },
+        challenge: 'hello',
+        createFn: createFn as never,
+        getFn: getFn as never,
+        superseded: () => superseded,
+      },
+    )
+
+    expect({
+      cause: (result.challengeError?.cause as Error | undefined)?.name,
+      revoked,
+      signature: result.authorization.challengeSignature,
+    }).toMatchInlineSnapshot(`
+      {
+        "cause": "Accounts.SupersededError",
+        "revoked": [
+          "challenge-refresh-token",
+        ],
+        "signature": undefined,
+      }
+    `)
+  })
+
+  test('throws SupersededError, and sends no verify request, once a change supersedes the registration during its DPoP proof', async () => {
+    const { accessKey, auth, createFn, getFn } = await setup()
+    const key = await Dpop.create()
+    const paths: string[] = []
+    let superseded = false
+
+    const error = await Passkey.register(
+      {
+        ...auth,
+        dpop: {
+          jwk: key.jwk,
+          // The proof reads the private key after both ceremonies, and signs asynchronously.
+          get privateKey() {
+            superseded = true
+            return key.privateKey
+          },
+        },
+        fetch: (input, init) => {
+          paths.push(new URL(String(input)).pathname)
+          return auth.fetch!(input, init)
+        },
+      },
+      {
+        accessKey: { account: accessKey, expiry: 0 },
+        createFn: createFn as never,
+        getFn: getFn as never,
+        superseded: () => superseded,
+      },
+    ).catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.]`,
+    )
+    expect(paths).toMatchInlineSnapshot(`
+      [
+        "/v1/account/passkey/options",
+      ]
     `)
   })
 

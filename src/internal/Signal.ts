@@ -23,21 +23,26 @@ export function aborted(signal: AbortSignal): unknown {
 /** Resolves `value`, or rejects with the reason of `options.signal` once it aborts. */
 export async function abortable<value>(
   value: Promise<value>,
-  options: { signal: AbortSignal | undefined },
+  options: {
+    /** Returns the rejection for an abort. Defaults to `aborted`. */
+    reason?: typeof aborted | undefined
+    /** Ends this wait without cancellation of the shared promise. */
+    signal: AbortSignal | undefined
+  },
 ): Promise<value> {
-  const { signal } = options
+  const { reason = aborted, signal } = options
   if (!signal) return await value
   if (signal.aborted) {
     // The caller stops waiting, so a later rejection of `value` would otherwise go unhandled.
     value.catch(() => undefined)
-    throw aborted(signal)
+    throw reason(signal)
   }
   let abort: (() => void) | undefined
   try {
     return await Promise.race([
       value,
       new Promise<never>((_, reject) => {
-        abort = () => reject(aborted(signal))
+        abort = () => reject(reason(signal))
         signal.addEventListener('abort', abort, { once: true })
       }),
     ])
