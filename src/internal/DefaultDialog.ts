@@ -694,8 +694,11 @@ export function plugin(): Dialog {
     hooks: {
       afterSignIn(context, session) {
         const subject = Session.subject(session)
-        for (const entry of waiting)
-          if (entry.overtaken) entry.send({ subject, type: 'session.signedIn' })
+        // A sign-out since the commit ended the session, so its hook cancels no later sign-in.
+        if (Session.same(context.session.get(), session))
+          for (const entry of waiting)
+            if (entry.overtaken)
+              entry.send({ subject, type: 'session.signedIn' })
         return loaded_plugin?.hooks?.afterSignIn?.(context, session)
       },
       afterSignOut(context) {
@@ -928,12 +931,16 @@ function validLimits(limits: dialog.updateAccessKey.Parameters['limits'] = []) {
 }
 
 /**
- * Returns whether `accessKey` passes the `viem`-free checks of `Permissions.resolve` and
- * `Request.permissions`, so invalid cold sign-in options do not cancel an in-flight sign-in or
- * flash a blank popup while the dialog chunk loads.
+ * Returns whether `accessKey` passes the `viem`-free checks of `Permissions.resolve`,
+ * `Request.permissions`, and `Bounds.refusal`, so invalid cold sign-in options do not cancel an
+ * in-flight sign-in or flash a blank popup while the dialog chunk loads.
  */
 function validPermissions(accessKey: Permissions) {
-  if (accessKey.expiry !== undefined && accessKey.expiry !== false) {
+  // The loaded chunk throws the refusal of `Bounds.refusal`, whose messages stay out of the initial
+  // bundle.
+  if (accessKey.limits == null || accessKey.scopes === 'any') return false
+  if (accessKey.expiry === false || accessKey.expiry === 0) return false
+  if (accessKey.expiry !== undefined) {
     const resolved = (() => {
       if (typeof accessKey.expiry === 'number') return accessKey.expiry
       if (typeof accessKey.expiry !== 'string') return undefined

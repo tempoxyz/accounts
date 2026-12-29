@@ -348,6 +348,43 @@ describe('Actions.device.authorize.wait', () => {
     expect(polls[1]! - polls[0]! >= 380).toMatchInlineSnapshot(`true`)
   })
 
+  test('polls within 8 intervals of a failed poll after a long outage, so an approval after it signs in soon', async () => {
+    // Tempo ID answers no poll of the outage, and the first poll after it.
+    const polls: number[] = []
+    const instance = Accounts.from({
+      clientId: 'cli:acme-example',
+      fetch: (input) => {
+        if (new URL(String(input)).pathname === '/device/code')
+          return Promise.resolve(Response.json({ ...code, interval: 0.05 }))
+        polls.push(performance.now())
+        if (polls.length <= 5)
+          return Promise.reject(new TypeError('fetch failed'))
+        return Promise.resolve(
+          Response.json({ error: 'access_denied' }, { status: 400 }),
+        )
+      },
+      url: 'https://id.tempo.xyz',
+    })
+    const device = await DeviceActions.authorize(instance, {
+      accessKey: undefined,
+    })
+
+    const error = (await device
+      .wait()
+      .catch((error: unknown) => error)) as Accounts.RequestError
+    const wait = polls[5]! - polls[4]!
+
+    expect(error.code).toMatchInlineSnapshot(`"access_denied"`)
+    // 8 intervals are 400 milliseconds. A wait that doubles without a limit reaches 1,600.
+    expect({ backsOff: wait >= 380, limited: wait < 1_000 })
+      .toMatchInlineSnapshot(`
+      {
+        "backsOff": true,
+        "limited": true,
+      }
+    `)
+  })
+
   test.each([
     { answer: { error: 'server_error' }, delay: 400, status: 503 },
     { answer: { error: 'slow_down' }, delay: 5_200, status: 400 },

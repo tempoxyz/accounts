@@ -415,8 +415,6 @@ export function create<const options extends dialog.Options = {}>(
                     }))
                 : page.challenge,
               crossOriginOpenerPolicy,
-              // The plugin's challenge comes from the app's server, so the dialog shows at the click.
-              deferred: source !== undefined,
               funding: page.funding,
               // The guest key pair signs a plugin's challenge that accepts it, so an instance with
               // `guest` offers a guest with it too. Otherwise, the request decides the offer itself.
@@ -758,12 +756,17 @@ export function create<const options extends dialog.Options = {}>(
          *     for an `accessKey.expiry` in Unix seconds that has passed,
          *     [`invalid_expiry`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_expiry)
          *     for an `accessKey.expiry` that is not a whole number of seconds or holds milliseconds,
+         *     or is `false`,
+         *     [`missing_permissions`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#missing_permissions)
+         *     for an `accessKey` without `limits`, or with `scopes: 'any'`, since Tempo ID's page
+         *     refuses an access key without bounds,
          *     [`invalid_period`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_period)
          *     for an `accessKey.limits` `period` that is fractional, negative, or above
          *     `Number.MAX_SAFE_INTEGER` seconds,
          *     [`invalid_field`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_field)
          *     for an `accessKey.limits` entry outside the uint256 range, or for a `funding` amount, currency, or token
-         *     that Tempo ID refuses, with the `field`, such as `funding.amount`,
+         *     that Tempo ID refuses, or for a `challenge` without a message, also from its function,
+         *     with the `field`, such as `funding.amount`,
          *     [`duplicate_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_limit)
          *     for two `accessKey.limits` on one token, such as by its symbol and by its address,
          *     [`unsupported_call`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#unsupported_call)
@@ -795,10 +798,14 @@ export function create<const options extends dialog.Options = {}>(
          *     `invalid_authorization_details` for an access key that breaks a
          *     [rule](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#rules). Its
          *     `message` is the `error_description`, or without one, a message that states the fault
-         *     and the fix.
+         *     and the fix. A refused `resource` has the `reason` `invalid_target`, and
+         *     another refused field `invalid_field`, both with the `field`.
          *   - With `invalid_grant`, when the code was already redeemed, expired, or carried no key
          *     authorization. Only the first redemption, within 10 minutes of the approval, returns
          *     the access key. Start the sign-in again.
+         *     With the `reason` `organization_app_access_required`,
+         *     `organization_membership_required`, or `sso_required`, Tempo ID refused the user's
+         *     organization, and a new sign-in meets the same refusal.
          *   - With the `reason`
          *     [`rate_limited`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#rate_limited),
          *     when the redemption of the code exceeded a rate limit. Retry later.
@@ -1094,6 +1101,9 @@ export function create<const options extends dialog.Options = {}>(
       // dialog stays. The instance's own sign-in runs this hook after its approval arrived, when the
       // abort ends nothing.
       afterSignIn(context, session) {
+        // A sign-out since the commit, such as during a slow hook of another plugin, ended the
+        // session, so its hook closes no dialog that the user opened after that sign-out.
+        if (!Session.same(context.session.get(), session)) return
         for (const entry of pending.get(context.config) ?? [])
           if (
             entry.held.status === 'settled' &&
