@@ -13,6 +13,8 @@ declare module 'cloudflare:workers' {
       id: { name?: string | undefined }
       /** The object's storage. */
       storage: import('../stores/DurableObject.js').create.Storage
+      /** Keeps the object running until `promise` settles, also after the call that started it. */
+      waitUntil: (promise: Promise<unknown>) => void
     }
     /** The Worker's bindings. */
     protected env: env
