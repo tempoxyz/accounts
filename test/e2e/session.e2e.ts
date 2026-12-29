@@ -732,6 +732,57 @@ test.describe('session', () => {
     })
   })
 
+  test('sends a relative request to the base URL of the document, and to no other origin', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+    const requests: string[] = []
+    await page.route('**/notes', (route) => {
+      requests.push(route.request().url())
+      return route.fulfill({ status: 204 })
+    })
+    /** Sends the request of a page whose `<base>` names `href`. */
+    const send = async (href: string) => {
+      await page.evaluate((href) => {
+        document.querySelector('base')?.remove()
+        const base = document.createElement('base')
+        base.href = href
+        document.head.append(base)
+      }, href)
+      return await Playwright.run(page, { name: 'Send a relative request' })
+    }
+
+    await test.step('resolves the URL against a base URL of the page’s origin', async () => {
+      expect((await send('/nested/')).state).toBe('fulfilled')
+      expect(requests.splice(0)).toEqual([`${Apps.web.url}/nested/notes`])
+      await capture('own origin')
+    })
+
+    await test.step('resolves the URL against the page for a base URL of another origin', async () => {
+      expect((await send('https://cdn.example.com/assets/')).state).toBe(
+        'fulfilled',
+      )
+      expect(requests.splice(0)).toEqual([new URL('notes', url).href])
+      await capture('another origin')
+    })
+
+    await test.step('resolves the URL against the page beside an element named `baseURI`', async () => {
+      await page.evaluate(() => {
+        const image = document.createElement('img')
+        image.name = 'baseURI'
+        document.body.append(image)
+      })
+
+      expect((await send('/nested/')).state).toBe('fulfilled')
+      expect(requests).toEqual([new URL('notes', url).href])
+      await capture('named element')
+    })
+  })
+
   test('binds the tokens to the page’s DPoP key, which a reload keeps', async ({
     capture,
     code,

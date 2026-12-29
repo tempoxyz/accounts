@@ -530,6 +530,10 @@ function App(props: App.Props) {
       })
       return response.ok
     },
+    'Send a relative request': async () => {
+      const response = await accounts.session.fetch({ url: 'notes' })
+      return response.url
+    },
     Session: async () => describe(await accounts.session.get()),
     // The access key signs. The client's `verifyMessage` counts its signature with the session's
     // access token, which names the access key.
