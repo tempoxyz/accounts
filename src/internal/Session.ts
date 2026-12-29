@@ -2570,8 +2570,9 @@ export function create(options: create.Options): create.ReturnType {
     }
   >()
 
-  // The authorizations that run now, each settled to `undefined`, which `settled` waits for.
-  const authorizations = new Set<Promise<void>>()
+  // The authorizations that run now, each settled to `undefined`, which `settled` waits for, with
+  // its ID in the machine. One whose `before` runs has no ID yet.
+  const authorizations = new Map<Promise<void>, symbol | undefined>()
   // The revocations of expired updates that run beside their commits, which an ordinary sign-out
   // awaits before resolving so no successor stays live after sign-out completes.
   const expiredRevocations = new Set<Promise<{ error: unknown } | undefined>>()
@@ -2775,10 +2776,12 @@ export function create(options: create.Options): create.ReturnType {
       const { before, lock = true } = options
       if (!actor) {
         await before?.({ contended: false })
-        return await fn()
+        return await fn({ overtaken: () => false })
       }
       // Only the first authorization of the instance takes the lock. A nested one, or one beside
-      // another, runs as it is, since the one that holds the lock can wait for it.
+      // another, runs as it is, since the one that holds the lock can wait for it. One beside an
+      // authorization that a sign-out overtook takes no lock either, since it would wait for the
+      // answer that nothing needs.
       const first = authorizations.size === 0 && context().delegations === 0
       if (before) {
         // The authorization counts at once, so `settled` and the reads wait for it, also while
@@ -2787,7 +2790,7 @@ export function create(options: create.Options): create.ReturnType {
         const entry = new Promise<void>((resolve) => {
           settle = resolve
         })
-        authorizations.add(entry)
+        authorizations.set(entry, undefined)
         // The machine counts `before` too, so a read without a session, such as of the access
         // token, waits for it, and then for the authorization that follows it.
         actor.send({ type: 'preflight.start' })
@@ -2812,18 +2815,22 @@ export function create(options: create.Options): create.ReturnType {
       return await run()
 
       async function run(contended?: boolean) {
-        actor!.send({ type: 'authorize.start' })
-        const promise = first && lock ? serialized(fn, { contended }) : fn()
+        const id = Symbol('authorization')
+        actor!.send({ id, type: 'authorize.start' })
+        const runFn = () =>
+          fn({ overtaken: () => !context().standing.includes(id) })
+        const promise =
+          first && lock ? serialized(runFn, { contended }) : runFn()
         const entry = promise.then(
           () => undefined,
           () => undefined,
         )
-        authorizations.add(entry)
+        authorizations.set(entry, id)
         try {
           return await promise
         } finally {
           authorizations.delete(entry)
-          actor!.send({ type: 'authorize.end' })
+          actor!.send({ id, type: 'authorize.end' })
         }
       }
     },
@@ -3710,11 +3717,12 @@ export function create(options: create.Options): create.ReturnType {
     },
     async delegate(fn) {
       if (!actor) return await fn()
-      actor.send({ type: 'delegate.start' })
+      const id = Symbol('delegation')
+      actor.send({ id, type: 'delegate.start' })
       try {
         return await fn()
       } finally {
-        actor.send({ type: 'delegate.end' })
+        actor.send({ id, type: 'delegate.end' })
       }
     },
     delegating: () =>
@@ -3854,7 +3862,13 @@ export function create(options: create.Options): create.ReturnType {
       options.latest ? rotations.latest() : rotations.read(),
     async settled() {
       if (authorizations.size === 0) return false
-      await Promise.all(authorizations)
+      // An authorization that a sign-out overtook sets no session, so no read waits for it.
+      const { standing } = context()
+      const running = [...authorizations].flatMap(([entry, id]) =>
+        id === undefined || standing.includes(id) ? [entry] : [],
+      )
+      if (running.length === 0) return false
+      await Promise.all(running)
       return true
     },
     signedOut,
@@ -4640,7 +4654,11 @@ export declare namespace create {
      * `pending`, or at `reauthorizing` while it renews a saved session whose access key expired.
      */
     authorize: <value>(
-      fn: () => Promise<value>,
+      /**
+       * The authorization. `overtaken` returns whether a sign-out followed its start, so it sets no
+       * session.
+       */
+      fn: (run: { overtaken: () => boolean }) => Promise<value>,
       options?: {
         /**
          * Runs first, inside the authorization but before its status, such as a check that rejects
@@ -5482,12 +5500,17 @@ export namespace machines {
         }
       }),
       /** Counts an authorization that started. */
-      authorize: assign((args) => ({
-        // An authorization that starts reads the store for the kept expired session itself, so it
-        // sees a session that another context saved after an earlier one read it.
-        checked: undefined,
-        authorizations: args.context.authorizations + 1,
-      })),
+      authorize: assign((args) => {
+        assertEvent(args.event, 'authorize.start')
+        const { authorizations, standing } = args.context
+        return {
+          // An authorization that starts reads the store for the kept expired session itself, so it
+          // sees a session that another context saved after an earlier one read it.
+          checked: undefined,
+          authorizations: authorizations + 1,
+          standing: [...standing, args.event.id],
+        }
+      }),
       /**
        * Clears the signed-out mark after a change committed a session that is no update and no guest
        * session.
@@ -5518,39 +5541,63 @@ export namespace machines {
         }
       }),
       /** Counts a callback that started inside an authorization. */
-      delegate: assign((args) => ({
-        delegations: args.context.delegations + 1,
-      })),
+      delegate: assign((args) => {
+        assertEvent(args.event, 'delegate.start')
+        const { delegations, standingDelegations } = args.context
+        return {
+          delegations: delegations + 1,
+          standingDelegations: [...standingDelegations, args.event.id],
+        }
+      }),
       /** Counts a callback inside an authorization that ended. */
-      delegated: assign((args) => ({
-        delegations: args.context.delegations - 1,
-      })),
+      delegated: assign((args) => {
+        assertEvent(args.event, 'delegate.end')
+        const { delegations, standingDelegations } = args.context
+        return {
+          delegations: delegations - 1,
+          standingDelegations: without(standingDelegations, args.event.id),
+        }
+      }),
       /**
        * Counts an authorization that ended. An authorization that set no session keeps the expired
        * session, which the next one renews.
        */
-      authorized: assign((args) => ({
-        authorizations: args.context.authorizations - 1,
-        // A later authorization reads the store again.
-        checked:
-          args.context.authorizations > 1 ? args.context.checked : undefined,
-      })),
+      authorized: assign((args) => {
+        assertEvent(args.event, 'authorize.end')
+        const { authorizations, checked, standing } = args.context
+        return {
+          authorizations: authorizations - 1,
+          // A later authorization reads the store again.
+          checked: authorizations > 1 ? checked : undefined,
+          standing: without(standing, args.event.id),
+        }
+      }),
       /**
        * Counts an authorization that started in the callback of the only authorization in progress,
        * such as `authorize` in a function `reauthorize`. It keeps that authorization's read of the
        * store, as the authorization's own request does.
        */
-      nest: assign((args) => ({
-        authorizations: args.context.authorizations + 1,
-      })),
+      nest: assign((args) => {
+        assertEvent(args.event, 'authorize.start')
+        const { authorizations, standing } = args.context
+        return {
+          authorizations: authorizations + 1,
+          standing: [...standing, args.event.id],
+        }
+      }),
       /**
        * Counts an authorization that ended during a callback inside an authorization. A later
        * authorization in the callback, such as a fallback, reads the store again.
        */
-      unnest: assign((args) => ({
-        authorizations: args.context.authorizations - 1,
-        checked: undefined,
-      })),
+      unnest: assign((args) => {
+        assertEvent(args.event, 'authorize.end')
+        const { authorizations, standing } = args.context
+        return {
+          authorizations: authorizations - 1,
+          checked: undefined,
+          standing: without(standing, args.event.id),
+        }
+      }),
       /** Starts the wait of a refusal's end for the lock. */
       refusing: assign((args) => {
         assertEvent(args.event, 'refusal.start')
@@ -5638,6 +5685,8 @@ export namespace machines {
       join: assign((args) => ({
         renewing: undefined,
         signOuts: args.context.signOuts + 1,
+        standing: [],
+        standingDelegations: [],
       })),
       /**
        * Counts a sign-out run that ended, and the logout in progress for one with `everywhere`. The
@@ -5820,7 +5869,8 @@ export namespace machines {
       })),
       /**
        * Empties the session at a sign-out, which overtakes every change that started before it. It
-       * ends the expired session too, so no authorization shows it again.
+       * ends the expired session too, so no authorization shows it again. The authorizations in
+       * progress set no session after it, so they hold the status no more.
        */
       signOut: assign((args) => ({
         deferred: false,
@@ -5829,6 +5879,8 @@ export namespace machines {
         session: undefined,
         signedOut: args.context.version + 1,
         signOuts: args.context.signOuts + 1,
+        standing: [],
+        standingDelegations: [],
         version: args.context.version + 1,
       })),
       /**
@@ -5943,6 +5995,8 @@ export namespace machines {
       signInHooks: 0,
       signIns: 0,
       signOuts: 0,
+      standing: [],
+      standingDelegations: [],
       version: 0,
     },
     id: 'session',
@@ -6052,7 +6106,10 @@ export namespace machines {
        * `undefined` while none waits.
        */
       arrival: Context['logouts'] | undefined
-      /** The number of authorizations in progress, which hold the status at `pending` or `reauthorizing`. */
+      /**
+       * The number of authorizations in progress. Those that no sign-out overtook hold the status at
+       * `pending` or `reauthorizing`.
+       */
       authorizations: number
       /**
        * The version at which the authorizations in progress read the store for the kept expired
@@ -6212,6 +6269,16 @@ export namespace machines {
       signIns: number
       /** The number of sign-outs, which overtake every change that started before them. */
       signOuts: number
+      /**
+       * The IDs of the authorizations in progress that no sign-out overtook. A sign-out empties the
+       * list, so the status is `signedOut` before Tempo ID answers the overtaken ones.
+       */
+      standing: readonly (symbol | undefined)[]
+      /**
+       * The IDs of the callbacks in progress inside an authorization that no sign-out overtook. A
+       * sign-out empties the list, as it empties `standing`.
+       */
+      standingDelegations: readonly (symbol | undefined)[]
       /** The number of completed changes. A change that began before a newer one completed is overtaken. */
       version: number
     }
@@ -6240,10 +6307,14 @@ export namespace machines {
           type: 'adopt'
         }
       | {
+          /** The ID of the authorization, as its start named it. */
+          id?: symbol | undefined
           /** An authorization of the browser's Tempo ID session ended. */
           type: 'authorize.end'
         }
       | {
+          /** The ID of the authorization. Authorizations without one are interchangeable. */
+          id?: symbol | undefined
           /** An authorization of the browser's Tempo ID session started. */
           type: 'authorize.start'
         }
@@ -6263,10 +6334,14 @@ export namespace machines {
           type: 'preflight.start'
         }
       | {
+          /** The ID of the callback, as its start named it. */
+          id?: symbol | undefined
           /** A callback inside an authorization ended. */
           type: 'delegate.end'
         }
       | {
+          /** The ID of the callback. Callbacks without one are interchangeable. */
+          id?: symbol | undefined
           /** A callback inside an authorization, such as a function `reauthorize`, started. */
           type: 'delegate.start'
         }
@@ -8226,25 +8301,35 @@ export namespace machines {
   }
 
   /**
-   * Returns whether the session is set or no authorization runs, with no preflight in progress.
+   * Returns whether the session is set or no authorization runs, with no preflight in progress. An
+   * authorization that a sign-out overtook sets no session, so no read waits for it.
    */
   export function authorized(snapshot: machines.session.Snapshot) {
-    const { authorizations, preflights } = snapshot.context
+    const { preflights, standing } = snapshot.context
     // An authorization's `before` can lead to an authorization that sets a session.
     if (preflights > 0) return false
-    return snapshot.matches('signedIn') || authorizations === 0
+    return snapshot.matches('signedIn') || standing.length === 0
   }
 
   /**
    * Returns whether a read of the session waits for no authorization: the session is set, such as
    * by one of several authorizations, or every authorization in progress waits for a callback inside
-   * it, which can make the read, or none runs.
+   * it, which can make the read, or none runs. An authorization that a sign-out overtook sets no
+   * session, so a callback of a later one waits for it no more.
    */
   export function idle(snapshot: machines.session.Snapshot) {
-    const { authorizations, delegations, preflights } = snapshot.context
+    const {
+      authorizations,
+      delegations,
+      preflights,
+      standing,
+      standingDelegations,
+    } = snapshot.context
+    if (machines.authorized(snapshot)) return true
+    if (preflights > 0) return false
     return (
-      machines.authorized(snapshot) ||
-      (preflights === 0 && authorizations <= delegations)
+      authorizations <= delegations ||
+      standing.length <= standingDelegations.length
     )
   }
 
@@ -8641,6 +8726,8 @@ export namespace machines {
    * | `reauthorizing` | An authorization renews a session whose access key expired.     |
    * | `pending`       | The session has not loaded, or an authorization is in progress. |
    * | `signedOut`     | Otherwise.                                                      |
+   *
+   * An authorization that a sign-out overtook sets no session, so it counts as none here.
    */
   export function select(
     context: machines.session.Context,
@@ -8658,8 +8745,9 @@ export namespace machines {
       (context.session !== undefined && context.session === context.expired
         ? context.session
         : undefined)
-    if (context.authorizations > 0 && renewing) return 'reauthorizing'
-    if (!context.loaded || context.authorizations > 0) return 'pending'
+    const authorizing = context.standing.length > 0
+    if (authorizing && renewing) return 'reauthorizing'
+    if (!context.loaded || authorizing) return 'pending'
     return 'signedOut'
   }
 
@@ -8680,6 +8768,15 @@ export namespace machines {
       times.push(session.refreshToken ? Infinity : session.expiresAt)
     // A session that holds no expiry, such as a local one without an access key, expired already.
     return Math.max(0, ...times)
+  }
+
+  /** Returns `ids` without the first `id`, or `ids` itself when a sign-out removed it already. */
+  function without(
+    ids: session.Context['standing'],
+    id: symbol | undefined,
+  ): session.Context['standing'] {
+    const index = ids.indexOf(id)
+    return index === -1 ? ids : ids.filter((_, entry) => entry !== index)
   }
 
   /** Returns the guard of `settling`'s transition to `status`. */

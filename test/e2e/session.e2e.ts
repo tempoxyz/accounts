@@ -1612,6 +1612,52 @@ test.describe('useSession', () => {
       await capture('restored')
     })
   })
+
+  test('shows `signedOut` at a sign-out during the renewal of an expired session, before Tempo ID answers the authorization', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
+    await page.goto(`${url}?expiry=15s`)
+    const before = await enter(page, { code, email })
+    const answer = Promise.withResolvers<void>()
+
+    await test.step('shows the user while the renewal waits for Tempo ID', async () => {
+      await expect
+        .poll(() => Date.now() / 1000 > before.key.expiry, { timeout: 30_000 })
+        .toBe(true)
+      await page.route(`${TempoId.url}/v1/authorize`, async (route) => {
+        await answer.promise
+        await route.continue()
+      })
+      await page.goto(url)
+
+      await expect(page.locator('#history')).toHaveText('pending reauthorizing')
+      await capture('renewing')
+    })
+
+    await test.step('signs out during the wait', async () => {
+      await Playwright.run(page, { name: 'Sign out' })
+
+      await expect(page.locator('#history')).toHaveText(
+        'pending reauthorizing signedOut',
+      )
+      await capture('signed out')
+    })
+
+    await test.step('stays signed out after the answer', async () => {
+      const answered = page.waitForResponse(`${TempoId.url}/v1/authorize`)
+      answer.resolve()
+      await answered
+
+      await expect(page.locator('#history')).toHaveText(
+        'pending reauthorizing signedOut',
+      )
+      await capture('answered')
+    })
+  })
 })
 
 test.describe('dialog.session', () => {

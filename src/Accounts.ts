@@ -1491,6 +1491,8 @@ export type Accounts<
        *   signedOut --> reauthorizing: authorization starts, held access key expired
        *   signedOut --> signedIn: sign-in
        *   signedIn --> signedOut: signOut, or the access key expires
+       *   pending --> signedOut: signOut
+       *   reauthorizing --> signedOut: signOut
        * ```
        *
        * @example
@@ -3452,8 +3454,11 @@ export function create<
         // Enter the authorization synchronously before loading `Core`, so `session.settled()` and
         // `session.status` observe it at once.
         session.authorize(
-          async () => {
+          async (run) => {
             const held = await context.session.load()
+            // A sign-out since the call, such as during the wait for another tab's authorization,
+            // precedes the change below, which would not yield to it.
+            if (run.overtaken()) throw new SupersededError()
             const change = context.session.change({ restore: true })
             const checked = checkBeside(parameters ?? {}, held)
             const Core = await loadCore().catch((error: unknown) =>
@@ -4584,7 +4589,7 @@ export function create<
             await context.session.settled()
             // One authorization spans the restore, so the status shows no sign-out between the two.
             // The callbacks run inside the authorization, so a session read in them waits for none.
-            return await context.session.authorize(async () => {
+            return await session.authorize(async (run) => {
               if (!declined) {
                 // An expired saved session leads to the authorization, so its module loads beside
                 // the one that rebuilds the session's account. The authorization reports a failed
@@ -4619,6 +4624,8 @@ export function create<
               }
               // The mark is read after the restore, so a sign-out during a slow hook still applies.
               if (!handoff && (await session.signedOut())) return undefined
+              // A sign-out with `everywhere` leaves no mark once its logout ends.
+              if (run.overtaken()) return undefined
               return await fn()
             })
           })

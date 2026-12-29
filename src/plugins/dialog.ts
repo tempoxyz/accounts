@@ -1103,6 +1103,9 @@ export function create<const options extends dialog.Options = {}>(
       // dialog stays. The instance's own sign-in runs this hook after its approval arrived, when the
       // abort ends nothing.
       afterSignIn(context, session) {
+        // A sign-out since the commit, such as during a slow hook of another plugin, ended the
+        // session, so its hook closes no dialog that the user opened after that sign-out.
+        if (!Session.same(context.session.get(), session)) return
         for (const entry of pending.get(context.config) ?? [])
           if (
             entry.held.status === 'settled' &&

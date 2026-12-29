@@ -913,6 +913,51 @@ describe('account.get', () => {
 })
 
 describe('authorize', () => {
+  test('throws SupersededError, and sends no request, after a sign-out during its wait for the authorization of another tab', async () => {
+    const requests: string[] = []
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","tempo-example-web",42431]'
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: (input, init) => {
+        requests.push(new URL(String(input)).pathname)
+        return globalThis.fetch(input, init)
+      },
+      redirectUri: 'https://app.example/',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const released = Promise.withResolvers<void>()
+    // Another context, such as another tab, holds the authorization.
+    await new Promise<void>((resolve) => {
+      void navigator.locks.request(`${name}:authorize`, () => {
+        resolve()
+        return released.promise
+      })
+    })
+    const authorized = accounts.authorize().then(
+      () => undefined,
+      (error: Error) => error.name,
+    )
+    await expect
+      .poll(async () =>
+        ((await navigator.locks.query()).pending ?? []).some(
+          (lock) => lock.name === `${name}:authorize`,
+        ),
+      )
+      .toBe(true)
+
+    await accounts.signOut()
+    released.resolve()
+
+    expect(await authorized).toMatchInlineSnapshot(`"Accounts.SupersededError"`)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+    expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+      `"signedOut"`,
+    )
+  })
+
   test('sends the session check of a visitor without a session beside the load of the authorization, before its first step', async () => {
     const steps: string[] = []
     // Nothing listens at the URL, so the session check rejects with `server_error`.
@@ -14146,6 +14191,129 @@ describe('session.get', () => {
       [
         "GET /v1/auth/session",
       ]
+    `)
+  })
+
+  test('shows `signedOut` at a sign-out during the renewal of an expired session, before Tempo ID answers the authorization', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    // Tempo ID holds each authorization's answer until the gate opens, as on a slow connection.
+    const gate = Promise.withResolvers<void>()
+    let held = 0
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      response.setHeader('content-type', 'application/json')
+      if (request.url === '/oauth2/revoke') return void response.end('{}')
+      if (request.url === '/v1/auth/session')
+        return void response.end(
+          JSON.stringify({ user: { email: 'user@example.com', id: 'user_1' } }),
+        )
+      held += 1
+      void gate.promise.then(() => {
+        response.statusCode = 401
+        response.end(
+          JSON.stringify({ error: 'login_required', reason: 'login_required' }),
+        )
+      })
+    })
+    onTestFinished(() => {
+      gate.resolve()
+      server.close()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const store = Store.memory()
+    // The access key expired a minute ago, as when a returning user opens the app after its expiry.
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await store.setItem(
+      `tempo-id:session:["${url}","tempo-example-web",42431]`,
+      {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: owner.address,
+              chainId: 42431,
+              keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+            },
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // Two instances on one store stand for two tabs that restore at once.
+    const [accounts, other] = [0, 1].map(() =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        redirectUri: 'https://app.example/',
+        store,
+        url,
+      }),
+    ) as [Accounts.Accounts, Accounts.Accounts]
+    const statuses: { other: string[]; own: string[] } = { other: [], own: [] }
+    accounts.session.status.subscribe(({ status }) => {
+      statuses.own.push(status)
+    })
+    other.session.status.subscribe(({ status }) => {
+      statuses.other.push(status)
+    })
+    const restores = [accounts, other].map((instance) =>
+      instance.session.get({ reauthorize: true }).then(
+        () => undefined,
+        (error: Error) => error.name,
+      ),
+    )
+    await expect
+      .poll(() => [held > 0, statuses.own.at(-1), statuses.other.at(-1)])
+      .toEqual([true, 'reauthorizing', 'reauthorizing'])
+
+    await accounts.signOut()
+    await expect.poll(() => statuses.other.at(-1)).not.toBe('reauthorizing')
+    const during = {
+      other: other.session.status.get().status,
+      own: accounts.session.status.get().status,
+    }
+    // The gate is closed, so a read that waits for the authorization never settles before it opens.
+    const [session, error] = await Promise.all([
+      accounts.session.get(),
+      accounts.session.accessToken().catch((error: Error) => error.name),
+    ])
+    gate.resolve()
+    await Promise.all(restores)
+
+    expect(during).toMatchInlineSnapshot(`
+      {
+        "other": "signedOut",
+        "own": "signedOut",
+      }
+    `)
+    expect({ error, session }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.SignedOutError",
+        "session": undefined,
+      }
+    `)
+    expect(statuses).toMatchInlineSnapshot(`
+      {
+        "other": [
+          "reauthorizing",
+          "signedOut",
+        ],
+        "own": [
+          "reauthorizing",
+          "signedOut",
+        ],
+      }
     `)
   })
 

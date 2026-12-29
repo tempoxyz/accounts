@@ -694,8 +694,11 @@ export function plugin(): Dialog {
     hooks: {
       afterSignIn(context, session) {
         const subject = Session.subject(session)
-        for (const entry of waiting)
-          if (entry.overtaken) entry.send({ subject, type: 'session.signedIn' })
+        // A sign-out since the commit ended the session, so its hook cancels no later sign-in.
+        if (Session.same(context.session.get(), session))
+          for (const entry of waiting)
+            if (entry.overtaken)
+              entry.send({ subject, type: 'session.signedIn' })
         return loaded_plugin?.hooks?.afterSignIn?.(context, session)
       },
       afterSignOut(context) {

@@ -425,6 +425,44 @@ describe('machines.session', () => {
       expect(actor.getSnapshot().context.renewing).toBeUndefined()
     })
 
+    test('shows signedOut at a sign-out during authorizations, until an authorization starts after it', () => {
+      const actor = createActor(machines.session).start()
+      const seen: string[] = []
+      const read = () => seen.push(machines.status(actor.getSnapshot()).status)
+      const [first, second, third] = [Symbol(), Symbol(), Symbol()]
+
+      actor.send({ type: 'load' })
+      actor.send({ renewing: expired, session: undefined, type: 'set' })
+      actor.send({ id: first, type: 'authorize.start' })
+      actor.send({ id: second, type: 'authorize.start' })
+      read()
+      actor.send({ type: 'signOut' })
+      read()
+      actor.send({ id: third, type: 'authorize.start' })
+      read()
+      actor.send({ id: first, type: 'authorize.end' })
+      read()
+      actor.send({ id: third, type: 'authorize.end' })
+      read()
+      actor.send({ marked: true, type: 'signOut.remote' })
+      actor.send({ id: second, type: 'authorize.end' })
+      read()
+
+      expect(seen).toMatchInlineSnapshot(`
+        [
+          "reauthorizing",
+          "signedOut",
+          "pending",
+          "pending",
+          "signedOut",
+          "signedOut",
+        ]
+      `)
+      expect(actor.getSnapshot().context.authorizations).toMatchInlineSnapshot(
+        `0`,
+      )
+    })
+
     test('ends the renewal at a refusal outside an authorization, since the refused sign-in can be another user', () => {
       const actor = createActor(machines.session).start()
 
@@ -541,7 +579,7 @@ describe('machines.session', () => {
       `)
     })
 
-    test('holds pending after a sign-out during a renewal, then signedOut when the authorization ends', () => {
+    test('shows signedOut at a sign-out during a renewal, and keeps it when the authorization ends', () => {
       const actor = createActor(machines.session).start()
       actor.send({ type: 'authorize.start' })
       actor.send({ renewing: expired, session: undefined, type: 'set' })
@@ -550,7 +588,7 @@ describe('machines.session', () => {
       const during = actor.getSnapshot().value
       actor.send({ type: 'authorize.end' })
 
-      expect(during).toBe('pending')
+      expect(during).toBe('signedOut')
       expect(actor.getSnapshot().value).toBe('signedOut')
       expect(actor.getSnapshot().context.renewing).toBeUndefined()
     })
@@ -4310,6 +4348,9 @@ describe('machines.session', () => {
     }
   }
 
+  /** The ID of each authorization that a sign-out overtook in the traversal. */
+  const overtaken = Symbol('overtaken')
+
   /**
    * The events of each type that the instance sends from a snapshot. A `Record` of every event type,
    * so a new event fails the type check until the traversal sends it. An authorization ends only
@@ -4325,8 +4366,16 @@ describe('machines.session', () => {
       { session: undefined, signIn: false, type: 'adopt' },
       { renewing: expired, session: undefined, signIn: false, type: 'adopt' },
     ],
-    'authorize.end': (snapshot) =>
-      snapshot.context.authorizations > 0 ? [{ type: 'authorize.end' }] : [],
+    // An authorization that a sign-out overtook ends as such.
+    'authorize.end': (snapshot) => {
+      const { authorizations, standing } = snapshot.context
+      return [
+        ...(standing.length > 0 ? [{ type: 'authorize.end' } as const] : []),
+        ...(authorizations > standing.length
+          ? [{ id: overtaken, type: 'authorize.end' } as const]
+          : []),
+      ]
+    },
     'authorize.start': (snapshot) =>
       snapshot.context.authorizations < 2 ? [{ type: 'authorize.start' }] : [],
     'change.commit': () => [{ type: 'change.commit' }],
@@ -4497,11 +4546,20 @@ describe('machines.session', () => {
   const traversal = {
     events: (
       snapshot: machines.session.Snapshot,
-    ): readonly machines.session.Event[] =>
+    ): readonly machines.session.Event[] => {
+      // While an authorization that a sign-out overtook runs, the traversal explores only the
+      // events that end it or change the status, so the graph stays small.
+      if (snapshot.context.authorizations > snapshot.context.standing.length)
+        return [
+          ...events['authorize.end'](snapshot),
+          ...events['authorize.start'](snapshot),
+          ...events.set(snapshot),
+          ...events['signOut.remote'](snapshot),
+        ]
       // During an authorization's `before`, which changes no value of `select`, the traversal
       // explores only its end and its authorization's start, so the graph stays finite and small.
       // While another context's sign-in waits, it explores only the events that end the wait.
-      snapshot.context.preflights > 0
+      return snapshot.context.preflights > 0
         ? [
             ...events['authorize.start'](snapshot),
             ...events['preflight.end'](snapshot),
@@ -4553,7 +4611,8 @@ describe('machines.session', () => {
               ...events['signOut.remote'](snapshot),
               ...events['signOut.start'](snapshot),
               ...(snapshot.matches('signedIn') ? [expiry] : []),
-            ],
+            ]
+    },
     serializeState: (snapshot: machines.session.Snapshot) => {
       const {
         arrival,
@@ -4574,6 +4633,8 @@ describe('machines.session', () => {
         signedOut,
         signInHooks,
         signingOut,
+        standing,
+        standingDelegations,
         version,
       } = snapshot.context
       return JSON.stringify([
@@ -4600,12 +4661,99 @@ describe('machines.session', () => {
           ? signInHooks > 0
           : false,
         signingOut,
+        standing.length,
+        standingDelegations.length,
       ])
     },
   }
 })
 
 describe('create', () => {
+  test('lets a callback of an authorization read the session without waiting for an authorization that a sign-out overtook', async () => {
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.memory(),
+    })
+    await instance.change().commit(
+      Session.from({
+        accessToken: 'a',
+        expiresAt: Date.now() + 60_000,
+        refreshToken: 'r',
+        user: { email: 'user@example.org', id: 'user_1' },
+      }),
+    )
+    const answer = Promise.withResolvers<void>()
+    const overtaken = instance.authorize(() => answer.promise)
+    await instance.signOut()
+    const reads: string[] = []
+
+    // The callback reads the session, as a function `reauthorize` reads the access token.
+    const later = instance.authorize(() =>
+      instance.delegate(async () => {
+        await instance.idle()
+        reads.push('read')
+      }),
+    )
+    await expect.poll(() => reads).toEqual(['read'])
+    answer.resolve()
+    await Promise.all([later, overtaken])
+
+    expect(reads).toMatchInlineSnapshot(`
+      [
+        "read",
+      ]
+    `)
+  })
+
+  test('counts no authorization after a status listener signs out as it starts, during a sign-out, so a later one shows pending', async () => {
+    const revoked = Promise.withResolvers<void>()
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => revoked.promise,
+      store: Store.memory(),
+    })
+    await instance.change().commit(
+      Session.from({
+        accessToken: 'a',
+        expiresAt: Date.now() + 60_000,
+        refreshToken: 'r',
+        user: { email: 'user@example.org', id: 'user_1' },
+      }),
+    )
+    const signingOut = instance.signOut()
+    await expect.poll(() => instance.status.get().status).toBe('signedOut')
+    const unsubscribe = instance.status.subscribe(({ status }) => {
+      if (status !== 'pending') return
+      unsubscribe()
+      void instance.signOut()
+    })
+
+    // The listener's sign-out joins the one in progress as the authorization starts.
+    const overtaken = await instance.authorize((run) =>
+      Promise.resolve(run.overtaken()),
+    )
+    revoked.resolve()
+    await signingOut
+    const gate = Promise.withResolvers<void>()
+    const later = instance.authorize(() => gate.promise)
+    const { status } = instance.status.get()
+    gate.resolve()
+    await later
+
+    expect({ overtaken, status }).toMatchInlineSnapshot(`
+      {
+        "overtaken": true,
+        "status": "pending",
+      }
+    `)
+    expect(instance.status.get().status).toMatchInlineSnapshot(`"signedOut"`)
+  })
+
   for (const cause of [
     'digest read failure',
     ...(globalThis.navigator?.locks ? [] : ['missing shared lock']),
