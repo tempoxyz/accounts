@@ -2749,6 +2749,56 @@ describe('machines.session', () => {
       })
   })
 
+  describe('ahead', () => {
+    const base = {
+      entry: ['earlier'],
+      erased: true,
+      page: false,
+      pending: ['earlier'],
+      serialized: true,
+      token: 'own',
+    } as const
+    const cases = [
+      ['a sign-out outside a page', {}, ['earlier', 'own']],
+      ['a page', { page: true }, undefined],
+      ['an unreadable entry', { entry: undefined }, undefined],
+      ['a session that the store still holds', { erased: false }, undefined],
+      [
+        'a store without a lock that serializes its sign-outs',
+        { serialized: false },
+        undefined,
+      ],
+      ['no session to revoke', { token: undefined }, undefined],
+    ] as const
+
+    for (const [name, values, expected] of cases)
+      test(name, () => {
+        expect(machines.ahead({ ...base, ...values })).toEqual(expected)
+      })
+
+    test('leaves a full entry intact until the pending revocations answer', () => {
+      const pending = Array.from({ length: 16 }, (_, index) => String(index))
+
+      const ahead = machines.ahead({ ...base, entry: pending, pending })
+
+      expect(ahead).toMatchInlineSnapshot(`undefined`)
+    })
+  })
+
+  describe('sameTokens', () => {
+    const cases = [
+      ['two empty lists', [], [], true],
+      ['equal lists', ['a', 'b'], ['a', 'b'], true],
+      ['another order', ['a', 'b'], ['b', 'a'], false],
+      ['a longer list', ['a'], ['a', 'b'], false],
+    ] as const
+
+    for (const [name, tokens, others, expected] of cases)
+      test(name, () => {
+        expect(machines.sameTokens(tokens, others)).toBe(expected)
+      })
+  })
+
   describe('revocable', () => {
     const rotation = { at: 5_000, from: 'digest', to: 'r2' }
     const base = {

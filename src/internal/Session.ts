@@ -1408,9 +1408,11 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * The refresh tokens of sign-outs whose revocation received no answer, such as on a device that was
    * offline. The sign-out empties the saved session, so only this entry holds them until the next
-   * sign-out revokes them. Reads and writes run under the lock. A read returns `undefined` when it
-   * fails, so the sign-out never replaces an entry that it could not read. A failed write keeps
-   * nothing, so the instance retains the tokens that no store holds then.
+   * sign-out revokes them. Outside a page, the entry also holds the token of a revocation in
+   * progress, since the process can end before the answer. Reads and writes run under the lock. A
+   * read returns `undefined` when it fails, so the sign-out never replaces an entry that it could
+   * not read. A failed write keeps nothing, so the instance retains the tokens that no store holds
+   * then.
    */
   const unanswered = {
     async read(options?: {
@@ -1437,7 +1439,7 @@ export function create(options: create.Options): create.ReturnType {
       tokens: readonly string[],
     ): Promise<readonly string[] | undefined> {
       const key = `${name}:unanswered`
-      const held = tokens.slice(-16)
+      const held = tokens.slice(-unansweredLimit)
       return (async () => {
         await (held.length === 0
           ? store?.removeItem(key)
@@ -1449,9 +1451,10 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * The refresh tokens that a context revoked, such as another tab, as SHA-256 digests. A second
-   * revocation counts as a reuse, which revokes the app's tokens on the user's other devices. Reads
-   * and writes run under the lock, so a run of the lock reads the digests once, and writes them once.
-   * A failed read returns none. A failed write marks nothing.
+   * revocation of a rotated token counts as a reuse, which can revoke the app's tokens on the user's
+   * other devices. One of a token that no refresh rotated ends nothing more. Reads and writes run
+   * under the lock, so a run of the lock reads the digests once, and writes them once. A failed read
+   * returns none. A failed write marks nothing.
    */
   const revoked = {
     /** Returns whether `digests` hold the refresh token of `session`. */
@@ -3925,7 +3928,7 @@ export function create(options: create.Options): create.ReturnType {
     // token after the sign-out, so the store is read and emptied again.
     // Whether the logout can have revoked the Tempo ID session's tokens, which its end reported.
     let reported = false
-    await exclusive(async () => {
+    await exclusive(async (hold) => {
       // The empty session saves first, so the store holds another context's session only when that
       // context saved it after the sign-out. After a failed save, the store holds this instance's
       // earlier copy, or a newer one that another context saved since.
@@ -4148,7 +4151,25 @@ export function create(options: create.Options): create.ReturnType {
       const answered = new Set<string>()
       // The errors of the pending revocations without an answer, by token.
       const errors = new Map<string, unknown>()
-      const signedOut = await settle(
+      // Outside a page, a process that ends during the revocation, such as a CLI at Ctrl+C, runs no
+      // step after it, and the store no longer holds the session. The entry thus takes the token as
+      // the request starts, so the next sign-out sends it again. A repeat of a revocation that reached
+      // Tempo ID ends only the grant that the first one ended, since no refresh rotated the token. The
+      // write runs beside the request, so it adds no round. A page's request outlives the unload
+      // instead.
+      // Without a lock that serializes the sign-outs on the store, another process can replace the entry
+      // meanwhile, so the token enters it only after the revocation.
+      const serialized = hold.store || store?.local === true
+      const ahead = machines.ahead({
+        entry: earlier,
+        // The last empty write counts, since a second one that succeeds erases what the first one left.
+        erased: !(ending.empty ? saved : failed),
+        page: !!Api.page(),
+        pending,
+        serialized,
+        token: revoking?.refreshToken,
+      })
+      const signingOut = settle(
         signOut(revoking, {
           // A later sign-in in this instance owns the Tempo ID session, so the sign-out then ends no
           // logout. The revocations run first, and a sign-in can commit during them, so the decision
@@ -4196,6 +4217,10 @@ export function create(options: create.Options): create.ReturnType {
           keepalive,
         }),
       )
+      const [signedOut, recorded] = await Promise.all([
+        signingOut,
+        ahead && unanswered.write(ahead),
+      ])
       if (actor && deferredSuccessors.size > 0) {
         const after = context()
         for (const [token, meta] of deferredSuccessors) {
@@ -4248,13 +4273,20 @@ export function create(options: create.Options): create.ReturnType {
             dropped = written !== undefined
             return written
           }
-          if (entry!.length > 0 || live.length > 0) {
-            const written = await unanswered.write(live)
-            dropped = written !== undefined
-            return written
+          // The entry can hold the live tokens already, such as after a write ahead of a revocation
+          // that received no answer. Without a lock that serializes the store's sign-outs, another
+          // process can have replaced the entry since, so the live tokens are written again.
+          const holds = recorded ?? entry ?? []
+          if (
+            machines.sameTokens(holds, live) &&
+            (live.length === 0 || serialized)
+          ) {
+            dropped = true
+            return holds
           }
-          dropped = true
-          return []
+          const written = await unanswered.write(live)
+          dropped = written !== undefined
+          return written
         })(),
       ])
       // The live tokens that no store holds stay in this instance until the entry holds them: the
@@ -4771,6 +4803,9 @@ const markLife = 86_400_000
 
 /** The number of rotations that the store keeps. */
 const rotationLimit = 8
+
+/** The number of unanswered revocations that the store keeps. */
+const unansweredLimit = 16
 
 /**
  * The most milliseconds after the first attempt's fetch in which a refresh sends the token again
@@ -6614,6 +6649,58 @@ export namespace machines {
     }
 
     type ReturnType = string[]
+  }
+
+  /**
+   * Returns the tokens that the unanswered entry holds while a sign-out's revocations run, or
+   * `undefined` for a sign-out that leaves the entry as it is until their answers.
+   *
+   * | The sign-out                                                        | Entry                 |
+   * | ------------------------------------------------------------------- | --------------------- |
+   * | On a page, whose request outlives the unload                        | unchanged             |
+   * | Read no entry, which a write would replace                          | unchanged             |
+   * | Failed to erase the session, which the next sign-out then ends      | unchanged             |
+   * | Revokes no session, so each pending token has its place already     | unchanged             |
+   * | On a store without a lock that serializes its sign-outs             | unchanged             |
+   * | Would evict a pending token before its revocation answers           | unchanged             |
+   * | Otherwise, such as a CLI's                                          | `pending` and `token` |
+   */
+  export function ahead(
+    options: machines.ahead.Options,
+  ): machines.ahead.ReturnType {
+    const { entry, erased, page, pending, serialized, token } = options
+    if (page || !erased || !serialized) return undefined
+    if (!entry || !token) return undefined
+    if (pending.length >= unansweredLimit) return undefined
+    return [...pending, token]
+  }
+
+  export declare namespace ahead {
+    type Options = {
+      /** The tokens that the unanswered entry holds, or `undefined` after a failed read. */
+      entry: readonly string[] | undefined
+      /** Whether the store took the empty session. */
+      erased: boolean
+      /** Whether the sign-out runs on a page or in a browser worker. */
+      page: boolean
+      /** The tokens of earlier sign-outs that this sign-out sends again. */
+      pending: readonly string[]
+      /** Whether a lock serializes every sign-out on the store. */
+      serialized: boolean
+      /** The refresh token of the session that the sign-out revokes. */
+      token: string | undefined
+    }
+
+    type ReturnType = readonly string[] | undefined
+  }
+
+  /** Returns whether `tokens` and `others` hold the same refresh tokens in the same order. */
+  export function sameTokens(
+    tokens: readonly string[],
+    others: readonly string[],
+  ): boolean {
+    if (tokens.length !== others.length) return false
+    return tokens.every((token, index) => token === others[index])
   }
 
   /**
