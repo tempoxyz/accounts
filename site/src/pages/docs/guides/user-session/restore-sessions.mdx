@@ -283,6 +283,8 @@ export const accounts = Accounts.create({ chain: 'testnet' })
 
 The instance reads the saved session from IndexedDB, which has no synchronous read. With <SourceLink name="create.hint" path="src/Accounts.ts">`hint`</SourceLink>, the instance keeps a cookie while it holds a session. <SourceLink name="has" path="src/internal/Hint.ts">`Hint.has`</SourceLink> of `accounts/hint`, which imports no other module, reads it at startup, so the page loads the instance only for a returning visitor.
 
+A [redirect](/docs/guides/redirect) sign-in that starts on a page sets a cookie of its own before it leaves, which `Hint.has` reads too. The page that Tempo ID returns to loads the instance and completes the sign-in. The return removes that cookie, and it lasts an hour at most.
+
 A page that loads no instance renews no session from the browser's Tempo ID session at startup.
 
 :::code-group
@@ -340,7 +342,7 @@ export const accounts = Accounts.create({
 
 :::
 
-A page without a Tempo ID session calls `redirect.login` with no request, and leaves the same way.
+A page without a Tempo ID session calls `redirect.login` with no request, and leaves the same way. The return holds no code, so the page completes the sign-in with `session.get({ reauthorize: true })`. A page that loads its instance only with `Hint.has` sends a visitor from the page, not from the server, since the server's response sets no hint.
 
 ### Check the expiry in an open page
 

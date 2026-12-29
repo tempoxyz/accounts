@@ -276,6 +276,8 @@ export const accounts = Accounts.create({
 
 :::
 
+If the access key's limit does not cover the deposit, the request throws <SourceLink name="LimitError" path="src/mpp/index.ts">`mpp.LimitError`</SourceLink>, which names the deposit and the limit that is left.
+
 A request that needs a voucher above <SourceLink name="mpp.maxDeposit" path="src/mpp/index.ts">`maxDeposit`</SourceLink> throws before any payment.
 
 ### Close the payment session<StepTag kind="client" />
