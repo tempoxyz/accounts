@@ -1541,7 +1541,7 @@ describe('Store.postgres', () => {
     }).toMatchInlineSnapshot(`
       {
         "holds": 3,
-        "queries": 22,
+        "queries": 23,
         "refreshes": [
           "refresh-token",
         ],

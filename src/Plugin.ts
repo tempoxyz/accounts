@@ -401,6 +401,11 @@ export type Context = {
        */
       hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       /**
+       * Receives the session that the store held at the read, also one that the reload does not set.
+       * Never runs without a read, or when the read fails.
+       */
+      onStored?: ((session: Session.Any | undefined) => void) | undefined
+      /**
        * The store's refresh token rotations, as `rotations` reads them beside the reload. If they
        * show the adopted session as the successor of the dropped refresh token, the adoption
        * revokes nothing, and takes no lock. Absent, the adoption reads them under the lock.

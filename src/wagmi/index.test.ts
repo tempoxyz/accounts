@@ -3093,9 +3093,11 @@ describe('tempoId', () => {
         url: server.url,
       }
       let writer!: Plugin.Context
-      // The legacy session record contains the session but no grant identifier.
+      // The legacy session record contains the session but no grant identifier. An earlier release
+      // saves each session with `setItem`.
       const legacyStore = Store.from({
         ...options.store,
+        update: undefined,
         setItem(name, value, settings) {
           if (name === writer.session.name) {
             const { state, version } = value as {

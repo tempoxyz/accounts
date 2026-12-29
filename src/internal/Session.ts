@@ -258,6 +258,17 @@ export type Failure = FailOptions & {
   error: unknown
 }
 
+/** The condition of a change's save. */
+export type CommitOptions = {
+  /**
+   * The session that the caller last read from the store. If another context saved another session or
+   * emptied the store since, the commit leaves the store as it is, sets that context's session, and
+   * throws {@link SupersededError}. Only a store with `update` checks it. Absent, the commit always
+   * writes.
+   */
+  expected?: { session: Session.Any | undefined } | undefined
+}
+
 /** What `prepare` decides to write for a pending rotation after reading the store again. */
 export type PrepareJoin = {
   /** Whether the replay window already passed, so `prepare` skips the write and aborts the send. */
@@ -303,7 +314,11 @@ export type Change = {
    * Sets the session, or empties it for `undefined`, and saves it. Throws {@link SupersededError}
    * for a session that a newer change overtook.
    */
-  commit: (session: Session.Any | undefined, failure?: Failure) => Promise<void>
+  commit: (
+    session: Session.Any | undefined,
+    failure?: Failure,
+    options?: CommitOptions,
+  ) => Promise<void>
   /**
    * Rethrows a sign-in's error. A refusal marked `signedIn` empties the session, and revokes its
    * refresh token beside the rejection. An arrow function, which `catch` takes unbound.
@@ -596,9 +611,15 @@ export function create(options: create.Options): create.ReturnType {
                 args.event.type === 'set' &&
                 args.event.update === true &&
                 !!args.context.session
+              const expected =
+                args.event.type === 'set' ? args.event.expected : undefined
               writes
-                ?.save(name, args.context.session, args.context.grant.id)
-                .then(() => {
+                ?.save(name, args.context.session, args.context.grant.id, {
+                  expected,
+                })
+                .then((landed) => {
+                  // The context whose save the store keeps posts its own message.
+                  if (!landed) return
                   const cleanup =
                     (args.event.type === 'signOut' ||
                       args.event.type === 'signOut.empty') &&
@@ -797,6 +818,7 @@ export function create(options: create.Options): create.ReturnType {
   function set(
     session: Session.Any | undefined,
     options: {
+      expected?: CommitOptions['expected']
       grant?: machines.session.Context['grant'] | undefined
       renewing?: Session.Any | undefined
       saved?: boolean | undefined
@@ -805,6 +827,7 @@ export function create(options: create.Options): create.ReturnType {
     } = {},
   ) {
     actor?.send({
+      expected: options.expected,
       grant: options.grant,
       renewing: options.renewing,
       saved: options.saved,
@@ -1140,6 +1163,7 @@ export function create(options: create.Options): create.ReturnType {
   async function reload(
     options: {
       hooks?: boolean | ((session: Session.Any) => boolean) | undefined
+      onStored?: ((session: Session.Any | undefined) => void) | undefined
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
       since?: number | undefined
     } = {},
@@ -1149,8 +1173,11 @@ export function create(options: create.Options): create.ReturnType {
       return context().session
     // The first read of the store, such as a page's preload beside its restore, holds the store's
     // latest copy, so the reload reads nothing more. A change before it keeps the second read.
-    if ((await hydrate().catch(() => undefined)) && context().version === 0)
+    const hydrated = await hydrate().catch(() => undefined)
+    if (hydrated && context().version === 0) {
+      options.onStored?.(hydrated.stored)
       return context().session
+    }
     if (!writes) return context().session
     // A failed write fails only its own change. The store then holds an earlier copy, or a newer
     // one that another tab saved since, so only the same user's later tokens replace the session.
@@ -1163,6 +1190,7 @@ export function create(options: create.Options): create.ReturnType {
       chainLoaded(),
     ])
     const stored = read?.session
+    options.onStored?.(stored)
     const current = context().session
     // A change in this instance during the read, such as a sign-in, is newer than what it read. A
     // sign-out in progress here reads the store again under the lock, and ends a session that
@@ -3092,7 +3120,7 @@ export function create(options: create.Options): create.ReturnType {
         release() {
           signIns.delete(overtaken)
         },
-        async commit(session, failure) {
+        async commit(session, failure, { expected } = {}) {
           signIns.delete(overtaken)
           if (overtaken()) {
             if (session) throw await superseded(session)
@@ -3337,6 +3365,7 @@ export function create(options: create.Options): create.ReturnType {
             : undefined
           if (replacement) replacements.add(replacement)
           set(kept, {
+            expected,
             grant:
               kept && !options.update
                 ? {
@@ -3395,6 +3424,62 @@ export function create(options: create.Options): create.ReturnType {
               void revokeUnsaved(kept, issued)
             }
             throw saved.error
+          }
+          // Another context, such as another process's sign-in, takes no lock, so it can save its session
+          // or empty the store after the read of `expected`. The store keeps it, and so does the instance.
+          const displaced = expected ? writes?.displaced() : undefined
+          if (displaced) {
+            if (replacement) replacements.delete(replacement)
+            if (context().version === committed) {
+              const [read, loaded] = await Promise.all([
+                // A record that the library cannot read holds no session, as at a reload.
+                writes!.storage
+                  .load(displaced.value)
+                  .then((module) =>
+                    writes!.storage.decode(displaced.value, module),
+                  )
+                  .catch(() => undefined),
+                chainLoaded(),
+              ])
+              const current = context().session
+              if (context().version === committed) {
+                const stored = machines.arranged({
+                  chainId: loaded ? chainId() : undefined,
+                  current,
+                  stored: read?.session,
+                })
+                actor.send({
+                  grantId: read?.grantId,
+                  session: stored,
+                  signIn: machines.switches({ current, stored }),
+                  type: 'adopt',
+                })
+                // Another process posts no message of its sign-in or sign-out, so their hooks run
+                // here, as at a reload. The commit throws, so it runs none.
+                const adopted = context().session
+                if (machines.signsIn({ current, session: adopted }))
+                  void runSignIn(adopted!).catch(() => undefined)
+                if (
+                  machines.endsOnReload({
+                    current,
+                    renewing: context().renewing,
+                    session: context().session,
+                  })
+                )
+                  void (async () => onSignOut?.())().catch(() => undefined)
+              }
+            }
+            // No store holds the new refresh token. Unless another context recorded it before this
+            // change, the rotation names no successor, so the revocation below ends it.
+            const known = await history
+            if (
+              options.sent &&
+              !known?.some((entry) => entry.to === session?.refreshToken)
+            )
+              await rotations
+                .write(await rotations.read(), { from: options.sent })
+                .catch(() => undefined)
+            throw await superseded(session)
           }
           // A throw of `onSaved` never rejects a saved sign-in, or skips its revocations and hooks.
           try {
@@ -5334,7 +5419,9 @@ function settle(promise: Promise<unknown> | undefined) {
  * completed.
  */
 function queue(store: Store, options: queue.Options = {}) {
-  let pending: Promise<void> = Promise.resolve()
+  let pending: Promise<unknown> = Promise.resolve()
+  // The value that the store kept in place of the last write, whose condition it failed.
+  let displaced: { value: Saved | null | undefined } | undefined
   // Whether the last write failed, which leaves an earlier copy in the store.
   let failed = false
   // The session that the last write failed to save, which no store holds.
@@ -5342,18 +5429,21 @@ function queue(store: Store, options: queue.Options = {}) {
 
   /** Runs `write` of `session` after every earlier write. A failed write fails only its own change. */
   const enqueue = (
-    write: () => Promise<void>,
+    write: () => Promise<typeof displaced>,
     session: Session.Any | undefined,
   ) => {
     const next = pending
       .catch(() => undefined)
       .then(write)
       .then(
-        () => {
+        (kept) => {
+          displaced = kept
           failed = false
           unsaved = undefined
+          return !kept
         },
         (error: unknown) => {
+          displaced = undefined
           failed = true
           unsaved = session
           throw error
@@ -5425,6 +5515,8 @@ function queue(store: Store, options: queue.Options = {}) {
   }
 
   return {
+    /** Returns the value that the store kept in place of the last write, or `undefined` after a write. */
+    displaced: () => displaced,
     failed: () => failed,
     /** Returns the session that the last write failed to save, or `undefined` after a saved write. */
     unsaved: () => unsaved,
@@ -5435,25 +5527,44 @@ function queue(store: Store, options: queue.Options = {}) {
      */
     flush: async () => {
       await Promise.resolve()
-      return pending
+      await pending
     },
-    /** Writes `session` after every earlier write. */
+    /**
+     * Writes `session` after every earlier write, and resolves whether the write landed. With
+     * `expected`, a store with `update` takes the write only while it holds that session, by its
+     * access token, or a copy of `session`.
+     */
     save: (
       name: string,
       session: Session.Any | undefined,
       grantId: string | undefined,
+      { expected }: CommitOptions = {},
     ) =>
       enqueue(async () => {
         // The write leaves out an account that only the instance holds, and keeps the rest.
         const local =
           !!session?.account && !!options.local?.has(session.account)
         const saved = local ? { ...session, account: undefined } : session
-        await store.setItem(name, {
+        const next = {
           state: {
             ...(session && grantId ? { grantId } : {}),
             session: await toSaved(saved),
           },
           version: 0,
+        }
+        if (!expected || !store.update) {
+          await store.setItem(name, next)
+          return undefined
+        }
+        return await store.update(name, (value) => {
+          const held = value as Saved | null | undefined
+          const token = held?.state?.session?.accessToken
+          if (
+            token === expected.session?.accessToken ||
+            token === session?.accessToken
+          )
+            return { result: undefined, value: next }
+          return { result: { value: held }, value }
         })
       }, session),
     storage,
@@ -6448,6 +6559,11 @@ export namespace machines {
           type: 'save'
         }
       | {
+          /**
+           * The session that the store must still hold when the runner saves the new one. Absent, the
+           * runner saves it whatever the store holds.
+           */
+          expected?: CommitOptions['expected']
           /** A new grant or the grant that a handoff restores. An update keeps the current grant. */
           grant?: Context['grant'] | undefined
           /**

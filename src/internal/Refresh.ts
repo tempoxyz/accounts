@@ -639,13 +639,21 @@ export async function refresh(
     if (!tokens) return replaced
     options.received?.(tokens.accessToken)
     // A sign-in in another tab takes no lock, so the refresh reads the store again. A newer session
-    // there overtakes the refresh, and its commit changes nothing.
+    // there overtakes the refresh, and its commit changes nothing. A sign-in can also save its session
+    // after this read, so the commit replaces only the session that the read returned.
     //
     // After a sign-out, here or in another tab, the commit revokes the new tokens. It records the
     // sent token as rotated, so a sign-out that waits for the lock revokes neither. The session
     // stays empty, and the refresh returns no session. A failed read still commits the new tokens,
     // since Tempo ID rotated the sent token already.
-    await context.session.reload().catch(() => undefined)
+    let expected: InternalSession.CommitOptions['expected']
+    await context.session
+      .reload({
+        onStored(session) {
+          expected = { session }
+        },
+      })
+      .catch(() => undefined)
     // A refresh may omit the ID token, which still names the same user, so the session keeps it.
     // One that it returns names the user's role in the organization now.
     const session = {
@@ -654,7 +662,7 @@ export async function refresh(
       idToken: tokens.idToken ?? current.idToken,
       ...(current.user ? { user: Api.refreshed(current.user, tokens) } : {}),
     }
-    return change.commit(session).then(
+    return change.commit(session, undefined, { expected }).then(
       () => {
         committed = true
         return session

@@ -121,7 +121,7 @@ export type Store = {
    * plugin removes its sign-out flag with it, so where `update` is one conditional write, a newer flag of another instance stays. On a `local` store, the plugin
    * also writes the email of each sign-in with it, so a refresh writes no email that the store holds. Absent, the plugin keeps the
    * flag, except in IndexedDB, the default store in a browser, and stores the flag that the sign-in
-   * answered, so a later sign-in through `open` asks for a new login only for a newer flag. The guest account's first key pair lands with it, so a stale holder of the lock never replaces a saved one, as does each guest session's revision, so each start ranks later. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, and the store of `accounts/expo` set it.
+   * answered, so a later sign-in through `open` asks for a new login only for a newer flag. A refresh saves its tokens with it, so a sign-in or a sign-out of another process during the refresh stays. The guest account's first key pair lands with it, so a stale holder of the lock never replaces a saved one, as does each guest session's revision, so each start ranks later. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, and the store of `accounts/expo` set it.
    */
   update?:
     | (<result>(
