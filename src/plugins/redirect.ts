@@ -224,14 +224,16 @@ export function redirect(options: redirect.Options = {}) {
       (async () => {
         const pending = hintWrites.get(context.config)
         if (pending) await pending
-        // Calls that compare permissions after the reads can share the pending hint read.
+        // Calls that compare permissions after the reads can share the pending hint read. A
+        // sign-out removes the email, so a call after it shares no read from before it.
         const key = hintKey(context.config)
-        const existing = batch?.get(key)
+        const shared = `${hintOuts.get(context.config) ?? 0}:${key}`
+        const existing = batch?.get(shared)
         if (existing) return existing
         const read = DefaultStore.get(context.config.store)?.getItem(key)
         if (batch && read) {
-          batch.set(key, read)
-          const clear = () => batch.delete(key)
+          batch.set(shared, read)
+          const clear = () => batch.delete(shared)
           void read.then(clear, clear)
         }
         return read
@@ -399,7 +401,8 @@ export function redirect(options: redirect.Options = {}) {
          * double click, joins the first, so the page sends one request. Each call that inherits
          * the instance's `accessKey` resolves it once and joins only for equal permissions.
          * A call with its own `accessKey` function joins none. A call after a failure, a
-         * stopped navigation, a sign-out, or a return to the page joins none. If a sign-out runs,
+         * stopped navigation, a sign-out, or a return to the page joins none. A browser without the
+         * Navigation API reports no stop, so there a call joins until the second passes. If a sign-out runs,
          * such as at a switch of account, the page leaves only after the sign-out revokes its
          * refresh token. With `open`, it builds the URL, redeems the callback, sets the instance's
          * session, and returns it. It returns `undefined` when `open` resolves with no URL, such as
@@ -677,26 +680,10 @@ export function redirect(options: redirect.Options = {}) {
        * cancel the first navigation and send the request again.
        */
       async function leave(parameters: redirect.signIn.Parameters) {
-        // An object other than a plain one gets no snapshot, so it stays as it is, and joins none.
-        const prototype = Object.getPrototypeOf(parameters)
-        if (prototype !== Object.prototype && prototype !== null)
-          return signIn_(parameters)
-        // One copy, so the snapshot and the request read each value of the caller's object once.
-        const copy = { ...parameters }
-        // A silent sign-in keeps a mark of its own in the tab, and outside a page, a sign-in refuses.
-        if (copy.prompt === 'none' || typeof document === 'undefined')
-          return signIn_(copy)
-
-        // The request reads these values after the store settles. Keep access key callbacks lazy.
-        if (copy.accessKey && typeof copy.accessKey !== 'function')
-          copy.accessKey = copyPermissions(copy.accessKey)
-        if (copy.funding) {
-          const { amount, currency, token } = copy.funding
-          copy.funding = { amount, currency, token }
-        }
-        if (Array.isArray(copy.resource)) copy.resource = [...copy.resource]
-
-        return signIn_(copy)
+        // The request reads the values after the chain loads, so a later change of the caller's
+        // object never changes it. A getter still runs after the load, such as of permissions that
+        // depend on the selected chain.
+        return signIn_(detach(parameters))
       }
 
       function navigate(options: {
@@ -726,12 +713,17 @@ export function redirect(options: redirect.Options = {}) {
             actors: {
               page: fromCallback<machines.leave.Event>((args) => {
                 const stay = () => args.sendBack({ type: 'page.stay' })
-                // The page returned from the back-forward cache.
-                globalThis.addEventListener?.('pageshow', stay)
+                // The page returned from the back-forward cache. The event of the page's own load
+                // is no return. The capture runs before the app's listeners, whose sign-in then
+                // starts its own request.
+                const show = (event: PageTransitionEvent) => {
+                  if (event.persisted) stay()
+                }
+                globalThis.addEventListener?.('pageshow', show, true)
                 // The user stopped the navigation. A browser without the Navigation API reports none.
                 globalThis.navigation?.addEventListener('navigateerror', stay)
                 return () => {
-                  globalThis.removeEventListener?.('pageshow', stay)
+                  globalThis.removeEventListener?.('pageshow', show, true)
                   globalThis.navigation?.removeEventListener(
                     'navigateerror',
                     stay,
@@ -857,41 +849,73 @@ export function redirect(options: redirect.Options = {}) {
           // A sign-out that started during the reads keeps the Tempo ID session too.
           if (silent && (await context.session.signedOut())) return undefined
           if (!silent) {
-            // Resolve the instance's permissions once on the restored chain. The join decision
-            // and the authorization must use the same values even if the app changes them later.
-            const resolved = request()
-            if (parameters.accessKey === undefined && resolved.accessKey)
-              resolved.accessKey = copyPermissions(resolved.accessKey)
+            // Each value is read once on the restored chain. The join decision and the
+            // authorization must use the same values even if the app changes them later.
             const {
-              chainId,
-              clientId,
-              par,
-              redirectUri,
+              accessKey: named,
+              challenge,
+              funding,
+              organization,
               resource,
-              scope,
-              url,
-            } = config
+            } = parameters
+            const permissions = SignIn.accessKey(context, named, {
+              challenge: challenge !== undefined,
+            })
+            const accessKey: typeof permissions =
+              permissions && copyPermissions(permissions)
+            const items = {
+              accessKey,
+              challenge,
+              funding: funding && {
+                amount: funding.amount,
+                currency: funding.currency,
+                token: funding.token,
+              },
+              organization,
+              resource: Array.isArray(resource) ? [...resource] : resource,
+            }
+            // The request reads its configuration while it builds, so a `switchChain` then, or a
+            // change of the app's `resource`, never reaches a request that another call joins.
+            const defaults = {
+              chainId: config.chainId,
+              resource: Array.isArray(config.resource)
+                ? [...config.resource]
+                : config.resource,
+            }
+            const auth = Object.defineProperties(
+              Object.create(Object.getPrototypeOf(config)),
+              {
+                ...Object.getOwnPropertyDescriptors(config),
+                chainId: { enumerable: true, value: defaults.chainId },
+                resource: { enumerable: true, value: defaults.resource },
+              },
+            ) as typeof config
+            const { clientId, par, redirectUri, scope, url } = auth
             return navigate({
               at,
-              request: snapshotOf(parameters, {
-                accessKey:
-                  parameters.accessKey === undefined
-                    ? resolved.accessKey
-                    : undefined,
-                chainId,
-                clientId,
-                loginHint,
-                par,
-                redirectUri,
-                resource,
-                scope,
-                signOuts: version,
-                url,
-              }),
+              // The result of a function can change at each call, so its sign-in joins none.
+              request:
+                typeof named === 'function'
+                  ? undefined
+                  : snapshotOf(
+                      { ...items, accessKey: named && items.accessKey },
+                      {
+                        ...defaults,
+                        accessKey:
+                          named === undefined ? items.accessKey : undefined,
+                        clientId,
+                        loginHint,
+                        par,
+                        redirectUri,
+                        scope,
+                        signOuts: version,
+                        url,
+                      },
+                    ),
               signingOut: version === undefined || version !== versionOf(),
               start: () =>
-                RedirectActions.start(config, {
-                  ...resolved,
+                RedirectActions.start(auth, {
+                  ...items,
                   ...requestHint(loginHint),
                 }),
             })
@@ -959,6 +983,8 @@ export function redirect(options: redirect.Options = {}) {
               ...request(),
               ...requestHint(loginHint),
             })
+            // The silent navigation displaced one that an earlier sign-in assigned.
+            leaving.get(context.config)?.actor.send({ type: 'page.displace' })
             return undefined
           } catch (error) {
             if (push.state === 'failed') silentMark.retry()
@@ -1333,6 +1359,35 @@ export function redirect(options: redirect.Options = {}) {
   })
 }
 
+/**
+ * Returns a copy of the plain objects and arrays of `value`, whose later changes never reach the copy.
+ * Each getter stays a getter, and an object that several properties share stays one object. Any other
+ * object stays as it is, and so does the `account` of an access key.
+ */
+function detach<value>(
+  value: value,
+  copies: Map<unknown, unknown> = new Map(),
+): value {
+  if (typeof value !== 'object' || value === null) return value
+  const prototype = Object.getPrototypeOf(value)
+  if (
+    !Array.isArray(value) &&
+    prototype !== Object.prototype &&
+    prototype !== null
+  )
+    return value
+  if (copies.has(value)) return copies.get(value) as value
+  const copy = Array.isArray(value) ? [] : Object.create(prototype)
+  copies.set(value, copy)
+  for (const key of Reflect.ownKeys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)!
+    if ('value' in descriptor && key !== 'account')
+      descriptor.value = detach(descriptor.value, copies)
+    Object.defineProperty(copy, key, descriptor)
+  }
+  return copy
+}
+
 /** Copies the permission values that the browser request reads after the store settles. */
 function copyPermissions(
   value: WithAccount | WithAddress,
@@ -1648,7 +1703,8 @@ export declare namespace redirect {
        * OpenID Connect's `prompt=none`. Without a Tempo ID session, the callback restores no session,
        * and no error. It skips the default access key and takes no `accessKey`, `challenge`, or
        * `funding`. A tab tries at most once an hour, so a page that calls it at each load never
-       * loops. After a failed pushed request, it waits a minute.
+       * loops. After a failed pushed request, it waits a minute. Without `open`, a call at the
+       * redirect URI itself replaces the page's history entry, so Back opens the page before it.
        *
        * With `open`, a sign-out before it returns `undefined` without a request. Without `open`,
        * the callback's page restores no session after a sign-out without `everywhere`, and revokes
