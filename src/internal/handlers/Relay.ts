@@ -566,7 +566,7 @@ async function jsonBody(response: Response, options: { signal: AbortSignal }) {
       if (!chunk || chunk.done) return undefined
       chunks.push(chunk.value)
       size += chunk.value.byteLength
-      const first = chunk.value.find((byte) => !blanks.has(byte))
+      const first = chunk.value.find((byte: number) => !blanks.has(byte))
       if (first === undefined) continue
       // The bytes of `{` and `[`.
       if (first !== 0x7b && first !== 0x5b) break

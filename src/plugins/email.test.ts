@@ -37,7 +37,7 @@ describe('email', () => {
   // an empty JSON object.
   async function dropped(
     headers: Record<string, string>,
-    options: { body?: string | undefined } = {},
+    options: { body?: string | undefined; stall?: boolean } = {},
   ) {
     const requests: string[] = []
     const server = Http.createServer((request, response) => {
@@ -60,6 +60,7 @@ describe('email', () => {
           'content-length': '1024',
           'content-type': 'application/json',
         })
+        if (options.stall) return response.write('{"result":')
         response.write('{"result":', () => response.socket?.destroy())
       })
     })
@@ -380,6 +381,123 @@ describe('email', () => {
       ]
     `)
   })
+
+  test('sendCode and signIn throw RequestError with status 0, on a page and on a backend, when Tempo ID sends no response, or no body, within 25 seconds', async () => {
+    // Tempo ID accepts each request, and never answers it, or never ends its body.
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.headers['x-stall'] !== 'body') return
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.write('{"result":')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const create = (options: Pick<Accounts.from.Options, 'clientSecret'>) =>
+      Accounts.create({
+        accessKey: false,
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        plugins: [email()],
+        store: Store.memory(),
+        url: `http://127.0.0.1:${port}`,
+        ...options,
+      })
+    const page = create({})
+    const backend = create({ clientSecret: 'client-secret' })
+    const stalled = Accounts.create({
+      accessKey: false,
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: (input, init) =>
+        fetch(input, {
+          ...init,
+          headers: {
+            ...(init?.headers as Record<string, string>),
+            'x-stall': 'body',
+          },
+        }),
+      plugins: [email()],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+    const address = 'user@example.com'
+    const settled: Record<string, unknown> = {}
+    const spent = await dropped(
+      { 'tempo-id-signed-in': 'true' },
+      { stall: true },
+    )
+
+    try {
+      expect(
+        (await spent.accounts.session.get())?.user?.id,
+      ).toMatchInlineSnapshot(`"user_1"`)
+      for (const [name, call] of Object.entries({
+        'backend sendCode': backend.email.sendCode({ email: address }),
+        'backend signIn': backend.email.signIn({
+          code: '123456',
+          email: address,
+        }),
+        'page sendCode': page.email.sendCode({ email: address }),
+        'page signIn': page.email.signIn({ code: '123456', email: address }),
+        'page signIn, body': stalled.email.signIn({
+          code: '123456',
+          email: address,
+        }),
+        'page signIn, spent': spent.accounts.email.signIn({
+          code: '123456',
+          email: address,
+        }),
+      }))
+        void call.catch((error: Accounts.RequestError) => {
+          settled[name] = [error.message, error.signedIn, error.status]
+        })
+
+      await expect
+        .poll(() => Object.keys(settled).length, { timeout: 30_000 })
+        .toBe(6)
+      expect(settled).toMatchInlineSnapshot(`
+        {
+          "backend sendCode": [
+            "The code request received no response. Check the connection, and request the code again.",
+            false,
+            0,
+          ],
+          "backend signIn": [
+            "The sign-in received no response. Check the connection, and sign in again. If the code is refused, request a new code.",
+            false,
+            0,
+          ],
+          "page sendCode": [
+            "The code request received no response. Check the connection, and request the code again.",
+            false,
+            0,
+          ],
+          "page signIn": [
+            "The sign-in received no response. Check the connection, and sign in again. If the code is refused, request a new code.",
+            false,
+            0,
+          ],
+          "page signIn, body": [
+            "The response ended before its body arrived. Check the connection, then retry the request.",
+            false,
+            0,
+          ],
+          "page signIn, spent": [
+            "The sign-in response ended before its body arrived, so the code is spent. Check the connection, then request a new code.",
+            true,
+            0,
+          ],
+        }
+      `)
+      expect(await spent.accounts.session.get()).toMatchInlineSnapshot(
+        `undefined`,
+      )
+    } finally {
+      await spent.close()
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }, 40_000)
 
   test('signIn drops the characters other than digits of a pasted code, on a page and on a backend, before its request', async () => {
     const codes: unknown[] = []
@@ -1108,6 +1226,136 @@ describe('email', () => {
     }
   })
 
+  test('signIn sends no chain that Tempo ID refused as unlisted in an earlier sign-in with a wrong code', async () => {
+    // Tempo ID refuses the unlisted chain before it reads the code, then refuses the code.
+    const verifies: string[] = []
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        const json = JSON.parse(body) as { account?: { chain: number } }
+        verifies.push(json.account ? 'chain' : 'no chain')
+        response.setHeader('content-type', 'application/json')
+        response.statusCode = json.account ? 400 : 401
+        response.end(
+          JSON.stringify(
+            json.account
+              ? {
+                  error: 'invalid_request',
+                  field: 'account.chain',
+                  reason: 'invalid_field',
+                }
+              : { error: 'invalid_grant', reason: 'invalid_code' },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        accessKey: false,
+        chain: 1337,
+        clientId: 'tempo-example-web',
+        plugins: [email()],
+        store,
+        url: `http://127.0.0.1:${port}`,
+      })
+    const signIn = (accounts: ReturnType<typeof create>) =>
+      accounts.email
+        .signIn({ code: '123456', email: 'user@example.com' })
+        .catch((error: Accounts.RequestError) => error.reason)
+    const [first, second] = [create(), create()]
+    try {
+      const reasons = [
+        await signIn(first),
+        await signIn(first),
+        await signIn(second),
+      ]
+
+      expect({ reasons, verifies }).toMatchInlineSnapshot(`
+        {
+          "reasons": [
+            "invalid_code",
+            "invalid_code",
+            "invalid_code",
+          ],
+          "verifies": [
+            "chain",
+            "no chain",
+            "no chain",
+            "no chain",
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('signIn with a wrong code rejects after the store holds the refusal of the unlisted chain', async () => {
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        if (request.url === '/ping') return response.end('{}')
+        const { account } = JSON.parse(body) as { account?: { chain: number } }
+        response.statusCode = account ? 400 : 401
+        response.end(
+          JSON.stringify(
+            account
+              ? {
+                  error: 'invalid_request',
+                  field: 'account.chain',
+                  reason: 'invalid_field',
+                }
+              : { error: 'invalid_grant', reason: 'invalid_code' },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const order: string[] = []
+    const memory = Store.memory()
+    const accounts = Accounts.create({
+      accessKey: false,
+      chain: 1337,
+      clientId: 'tempo-example-web',
+      plugins: [email()],
+      // A store whose write takes longer than the request without the chain.
+      store: Store.from({
+        getItem: (key) => memory.getItem(key),
+        removeItem: (key) => memory.removeItem(key),
+        async setItem(key, value, options) {
+          for (let index = 0; index < 10; index++) await fetch(`${url}/ping`)
+          await memory.setItem(key, value, options)
+          order.push('saved')
+        },
+      }),
+      url,
+    })
+
+    try {
+      await accounts.email
+        .signIn({ code: '123456', email: 'user@example.com' })
+        .catch((error: Accounts.RequestError) => order.push(error.reason!))
+
+      expect(order).toMatchInlineSnapshot(`
+        [
+          "saved",
+          "invalid_code",
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('signIn in a tab that sent a code before another tab met the refusal of the chain sends no chain, on a store without connect', async () => {
     // The two instances stand for two tabs on the default store, which has no `connect`. A browser
     // worker has `WorkerGlobalScope` and the `location` of its script, so the instances run as on a
@@ -1224,5 +1472,162 @@ describe('email', () => {
         "/v1/auth/code",
       ]
     `)
+  })
+
+  describe('the module that registers the passkey of a new user', () => {
+    // An instance from a bundle whose modules load as a page's chunks do, against a Tempo ID that
+    // answers each code with the creation of a new user's passkey. `remove` deletes the chunk that
+    // registers the passkey, as after a deploy, and `loaded` returns whether the instance loaded it.
+    async function bundled() {
+      const requests: string[] = []
+      const server = Http.createServer((request, response) => {
+        request.resume()
+        request.on('end', () => {
+          requests.push(request.url!)
+          response.writeHead(200, { 'content-type': 'application/json' })
+          if (request.url !== '/v1/auth/code/verify') return response.end('{}')
+          response.end(
+            JSON.stringify({
+              next: {
+                options: {
+                  publicKey: {
+                    challenge: `0x${'11'.repeat(32)}`,
+                    pubKeyCredParams: [{ alg: -7, type: 'public-key' }],
+                    rp: { id: 'example.com', name: 'example.com' },
+                    user: {
+                      displayName: 'user@example.com',
+                      id: 'dXNlcl8x',
+                      name: 'user@example.com',
+                    },
+                  },
+                },
+                type: 'createOwner',
+              },
+              result: { type: 'signed_in' },
+              tempo: [],
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          )
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      const { port } = server.address() as AddressInfo
+
+      const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+      const input = Path.join(directory, 'app.ts')
+      const source = (file: string) =>
+        JSON.stringify(Path.join(import.meta.dirname, file))
+      Fs.writeFileSync(
+        input,
+        [
+          `export * as Accounts from ${source('../Accounts.ts')}`,
+          `export * as Store from ${source('../Store.ts')}`,
+          `export { email } from ${source('email.ts')}`,
+        ].join('\n'),
+      )
+      const build = await rolldown({
+        input,
+        onLog: () => undefined,
+        platform: 'node',
+      })
+      const { output } = await build.write({ dir: directory, format: 'esm' })
+      await build.close()
+      const chunk = output.find(
+        (chunk) =>
+          chunk.type === 'chunk' &&
+          chunk.facadeModuleId?.endsWith('/actions/passkey.ts'),
+      )!
+      const file = Path.join(directory, chunk.fileName)
+      const mark = Symbol.for(directory)
+      Fs.appendFileSync(
+        file,
+        `\nglobalThis[Symbol.for(${JSON.stringify(directory)})] = true\n`,
+      )
+      const app = (await import(
+        /* @vite-ignore */ Path.join(directory, 'app.js')
+      )) as {
+        Accounts: typeof Accounts
+        email: typeof email
+        Store: typeof Store
+      }
+
+      const prompts: string[] = []
+      const accounts = app.Accounts.create({
+        accessKey: { expiry: '1d', limits: [{ limit: '1', token: 'ousd' }] },
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        plugins: [
+          app.email({
+            createFn: () => {
+              prompts.push('create')
+              return Promise.reject(new Error('The user closed the prompt.'))
+            },
+          }),
+        ],
+        redirectUri: 'https://example.com/',
+        store: app.Store.memory(),
+        url: `http://127.0.0.1:${port}`,
+      })
+      return {
+        accounts,
+        close: async () => {
+          Reflect.deleteProperty(globalThis, mark)
+          Fs.rmSync(directory, { force: true, recursive: true })
+          server.closeAllConnections()
+          await new Promise((resolve) => server.close(resolve))
+        },
+        loaded: () => Reflect.has(globalThis, mark),
+        prompts,
+        remove: () => Fs.rmSync(file),
+        requests,
+      }
+    }
+
+    test('loads at sendCode, so signIn prompts for the passkey with no load after the code', async () => {
+      const { accounts, close, loaded, prompts, remove } = await bundled()
+
+      try {
+        await accounts.email.sendCode({ email: 'user@example.com' })
+        await expect.poll(loaded).toBe(true)
+        remove()
+        await accounts.email
+          .signIn({ code: '123456', email: 'user@example.com' })
+          .catch(() => undefined)
+
+        expect(prompts).toMatchInlineSnapshot(`
+          [
+            "create",
+          ]
+        `)
+      } finally {
+        await close()
+      }
+    })
+
+    test('rejects signIn before its request when it fails to load, so the code stays valid', async () => {
+      const { accounts, close, prompts, remove, requests } = await bundled()
+
+      try {
+        remove()
+        await accounts.email.sendCode({ email: 'user@example.com' })
+        const error = await accounts.email
+          .signIn({ code: '123456', email: 'user@example.com' })
+          .catch((error: NodeJS.ErrnoException) => error.code)
+
+        expect({ error, prompts, requests }).toMatchInlineSnapshot(`
+          {
+            "error": "ERR_MODULE_NOT_FOUND",
+            "prompts": [],
+            "requests": [
+              "/v1/auth/code",
+            ],
+          }
+        `)
+      } finally {
+        await close()
+      }
+    })
   })
 })
