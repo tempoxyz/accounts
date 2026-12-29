@@ -96,6 +96,12 @@ export type Plugin<
          * such as to complete a redirect's callback through `context.session.change()`.
          */
         restore?: ((context: Context) => Promise<void>) | undefined
+        /**
+         * Runs in the call of `signOut`, before the first `beforeSignOut` hook, so the wait of
+         * another plugin's hook never delays it. It starts work, such as a write to the store, and
+         * returns without a wait. A throw skips the remaining hooks, as one of `beforeSignOut` does. The plugin's `beforeSignOut` waits for that work.
+         */
+        signOutStart?: ((context: Context) => void) | undefined
       }
     | undefined
   /**
@@ -276,6 +282,13 @@ export type Context = {
     /** Returns the session, without reading the store. */
     get: () => Session.Any | undefined
     /**
+     * Marks a sign-in that leaves the page in the session hint of the instance's `hint` option. A
+     * plugin that leaves the page for a sign-in calls it, so a page that needs the hint loads the
+     * instance at the return, which removes the mark. Never throws. Absent, the instance keeps no
+     * hint, such as without `hint`, or outside a page.
+     */
+    hint?: (() => void) | undefined
+    /**
      * Runs `fn` while no other run of the same session's `exclusive` does, also in another tab of
      * a browser. `fn` receives the locks that the run holds, such as the store's own `lock`.
      */
@@ -393,6 +406,17 @@ export type Context = {
      * a record that the library cannot decode. Rejects only when the store's read fails.
      */
     stored: () => Promise<Session.Any | undefined>
+    /**
+     * Returns the last refresh token that `entries` record for the lineage of `refreshToken`.
+     * Resolves `refreshToken` itself without a completed rotation. So it does when the store queues
+     * the last one for the next sign-out, or fails to show its queue. Never rejects.
+     */
+    successor: (options: {
+      /** The store's refresh token rotations, or `undefined` after a failed read. */
+      entries: readonly Rotation[] | undefined
+      /** The refresh token of the stored session. */
+      refreshToken: string
+    }) => Promise<string>
     /**
      * Reads the store's refresh token rotations, which a change with `sent` takes as its
      * `rotations`, so the read runs beside the read of the token. Resolves `undefined` when the
