@@ -297,10 +297,16 @@ export const accounts = Accounts.create({
 
 ```ts [createKey.ts]
 import { Dpop } from 'accounts/internal'
+import * as Fs from 'node:fs'
 
-// Prints the value of `DPOP_KEY`. Run it once.
+// Writes the value of `DPOP_KEY` to a file that only its owner reads. Run it once, move the value
+// to the secret, and delete the file.
 const { privateKey } = await Dpop.create({ extractable: true })
-console.log(JSON.stringify(await crypto.subtle.exportKey('jwk', privateKey)))
+Fs.writeFileSync(
+  'dpop-key.json',
+  JSON.stringify(await crypto.subtle.exportKey('jwk', privateKey)),
+  { flag: 'wx', mode: 0o600 },
+)
 ```
 
 :::
