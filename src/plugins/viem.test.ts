@@ -8,8 +8,10 @@
  */
 import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Consumers from 'node:stream/consumers'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { AbortController as NativeAbortController } from 'abort-controller'
@@ -25,6 +27,7 @@ import {
   http,
   multicall3Abi,
 } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
 import * as TempoViem from 'viem/tempo'
 import { Abis, type Account, Actions, Addresses } from 'viem/tempo'
 import { tempo } from 'viem/tempo/chains'
@@ -41,6 +44,7 @@ import {
 import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
 import * as AccessKey from '../internal/AccessKey.js'
+import * as Lock from '../internal/Lock.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as TempoAccount from '../internal/TempoAccount.js'
 import * as ViemSettings from '../internal/ViemSettings.js'
@@ -284,6 +288,59 @@ describe('viem', () => {
         "b:lock",
         "a:receipt",
         "b:locked",
+        "b:fill:authorization",
+        "b:send",
+        "b:receipt",
+      ]
+    `)
+  })
+
+  test('holds the first fill of an access key across two instances on one origin whose store has no `lock`, such as two tabs on the default store, until its transaction lands', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    // The node holds the receipt of the first instance's transaction until the second instance
+    // fills its own, or waits for the Web Lock of the registration.
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const a = sharedInstance({
+      landed,
+      lock: false,
+      log,
+      name: 'a',
+      owner,
+      path,
+    })
+    await a.dialog.signIn()
+    const b = sharedInstance({ lock: false, log, name: 'b', owner, path })
+    await b.session.get()
+
+    const first = a.viem.sendTransactionSync(transaction)
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    const second = b.viem.sendTransactionSync(transaction)
+    await expect
+      .poll(async () => {
+        const { pending } = await navigator.locks.query()
+        return (
+          log.some((entry) => entry.startsWith('b:')) ||
+          pending?.some((lock) => lock.name?.endsWith(':hold'))
+        )
+      })
+      .toBe(true)
+    land()
+    await Promise.all([first, second])
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "a:fill:authorization",
+        "a:send",
+        "a:receipt",
         "b:fill:authorization",
         "b:send",
         "b:receipt",
@@ -764,6 +821,103 @@ describe('viem', () => {
         "error": [Plugins.viem.RetryAccountError: The sign-in for a new access key returned another account. The transaction did not send. Sign in with the same account, then send it again.],
       }
     `)
+  })
+
+  test('rejects an unsigned failure of a live access key with its own error while the sign-in of another call waits for its approval', async () => {
+    const tempoId = Http.createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        const code = request.url === '/device/code'
+        response.writeHead(code ? 200 : 400, {
+          'Content-Type': 'application/json',
+        })
+        response.end(
+          JSON.stringify(
+            code
+              ? {
+                  device_code: 'device-code',
+                  expires_in: 600,
+                  interval: 1,
+                  user_code: 'ABCD-EFGH',
+                  verification_uri: `${url}/device`,
+                }
+              : { error: 'authorization_pending' },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+    const clientId = 'cli:acme-example'
+    const state = Session.from({
+      accessKey: createAccessKey({
+        chainId: 42431,
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      refreshToken: 'refresh-token',
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, clientId, 42431])}`,
+      { state: { session: state }, version: 0 },
+    )
+    const codes: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId,
+      plugins: [
+        device({ onCode: (code) => void codes.push(code.userCode) }),
+        viem({ transport: http('http://127.0.0.1:9') }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+    const { retry } = accounts.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+    const fix = (options: {
+      error: Error
+      signal?: AbortSignal | undefined
+      unsigned?: true | undefined
+    }) =>
+      retry
+        .fix(
+          { kind: 'accessKey', unsigned: options.unsigned },
+          {
+            address: state.accessKey!.account,
+            chainId: 42431,
+            error: options.error,
+            signal: options.signal,
+            state,
+          },
+        )
+        .catch((error: unknown) => error)
+    const controller = new AbortController()
+    const signing = fix({
+      error: new Error('The node refused the access key.'),
+      signal: controller.signal,
+    })
+    await expect.poll(() => codes, { timeout: 5_000 }).toEqual(['ABCD-EFGH'])
+
+    const unsigned = await fix({
+      error: new Accounts.AccessKeyRequiredError(),
+      unsigned: true,
+    })
+    controller.abort(new Error('The user left.'))
+
+    expect((unsigned as Error).name).toMatchInlineSnapshot(
+      `"Accounts.AccessKeyRequiredError"`,
+    )
+    expect(await signing).toMatchInlineSnapshot(`[Error: The user left.]`)
   })
 
   test('rejects a retry with SignedOutError at a sign-out while its device grant waits for the approval, before the revocation has an answer, also beside a plugin whose hook rejects, for a client that another plugin builds, and while a sign-out with `everywhere` waits for the first', async () => {
@@ -3394,6 +3548,264 @@ describe('viem', () => {
         "rpcUrls": [
           "http://127.0.0.1:9",
         ],
+      }
+    `)
+  })
+
+  test("keeps the expiring nonce of a fixed session's transaction that fills again without the key authorization of an access key that another instance registered", async () => {
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    type Fill = {
+      authorization: boolean
+      nonce: string | undefined
+      nonceKey: string | undefined
+      validBefore: number
+    }
+    const fills: Fill[] = []
+    // The chain holds the access key, which the instance does not read from its store.
+    const server = Http.createServer((request, response) => {
+      // Node ignores the listener's promise, so a body that fails to parse ends the connection.
+      void Consumers.json(request).then(
+        async (body) => {
+          const { id, method, params } = body as {
+            id: number
+            method: string
+            params: readonly [
+              {
+                keyAuthorization?: unknown
+                nonce?: string
+                nonceKey?: string
+                validBefore?: string
+              },
+            ]
+          }
+          const registered =
+            method === 'eth_fillTransaction' && !!params[0].keyAuthorization
+          if (method === 'eth_fillTransaction')
+            fills.push({
+              authorization: registered,
+              nonce: params[0].nonce,
+              nonceKey: params[0].nonceKey,
+              validBefore: Number(params[0].validBefore),
+            })
+          // The refusal arrives a second later, so a deadline that starts again is a later one.
+          if (registered)
+            await expect
+              .poll(() => Math.floor(Date.now() / 1000) + 270, {
+                timeout: 5_000,
+              })
+              .toBeGreaterThan(Number(params[0].validBefore))
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              error: {
+                code: -32003,
+                message: registered
+                  ? 'Account keychain error: KeyAlreadyExists(KeyAlreadyExists)'
+                  : 'unavailable',
+              },
+              id,
+              jsonrpc: '2.0',
+            }),
+          )
+        },
+        () => response.destroy(),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({ store: Store.memory() }),
+        viem({
+          transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+
+    await accounts
+      .viem({ session })
+      .token.transfer({
+        amount: 1n,
+        to: '0x0000000000000000000000000000000000000001',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .catch(() => undefined)
+
+    const [first, second] = fills
+    expect({
+      authorization: fills.map((fill) => fill.authorization),
+      // Without a nonce, the node fills the same one for each transaction.
+      kept: first?.nonce !== undefined && first.nonce === second?.nonce,
+      later: second!.validBefore > first!.validBefore,
+      nonceKeys: fills.map((fill) => fill.nonceKey),
+    }).toMatchInlineSnapshot(`
+      {
+        "authorization": [
+          true,
+          false,
+        ],
+        "kept": true,
+        "later": true,
+        "nonceKeys": [
+          "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ],
+      }
+    `)
+  })
+
+  test("keeps the nonce of a fixed session's first transaction to the node where an expiring nonce would end it too early", async () => {
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const nonceKeys: (string | undefined)[] = []
+    // Each call takes an instance of its own, since one that holds a refused transaction in flight
+    // gives the next one an expiring nonce.
+    const create = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({ store: Store.memory() }),
+          viem({
+            transport: custom(
+              {
+                // oxlint-disable-next-line typescript/require-await
+                async request(args: { method: string; params?: unknown }) {
+                  if (args.method === 'eth_fillTransaction')
+                    nonceKeys.push(
+                      (args.params as readonly [{ nonceKey?: string }])[0]
+                        .nonceKey,
+                    )
+                  // The refusal ends each transaction, so no fill waits for an earlier one to land.
+                  throw Object.assign(new Error('execution reverted'), {
+                    code: 3,
+                  })
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+    /** Returns the nonce key of the fill that `fn` sends. */
+    const nonceKeyOf = async (
+      fn: (
+        client: ReturnType<ReturnType<typeof create>['viem']>,
+      ) => Promise<unknown>,
+    ) => {
+      nonceKeys.length = 0
+      await fn(create().viem({ session })).catch(() => undefined)
+      return nonceKeys[0] ?? 'protocol'
+    }
+    const now = Math.floor(Date.now() / 1000)
+
+    expect({
+      later: await nonceKeyOf((client) =>
+        client.sendTransaction({ ...transaction, validBefore: now + 3600 }),
+      ),
+      prepared: await nonceKeyOf((client) =>
+        client.prepareTransactionRequest(transaction),
+      ),
+      scheduled: await nonceKeyOf((client) =>
+        client.sendTransaction({ ...transaction, validAfter: now + 600 }),
+      ),
+      soon: await nonceKeyOf((client) =>
+        client.sendTransaction({ ...transaction, validBefore: now + 60 }),
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "later": "protocol",
+        "prepared": "protocol",
+        "scheduled": "protocol",
+        "soon": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      }
+    `)
+  })
+
+  test('gives a coordinated transaction of a fixed session no expiring nonce, since its other owners approve it later', async () => {
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store: Store.memory() }), viem()],
+      url: 'http://127.0.0.1:9',
+    })
+    const client = accounts.viem({ session })
+    const [prepare] = client.chain.prepareTransactionRequest as unknown as [
+      (
+        request: object,
+        args: object,
+      ) => Promise<{ nonceKey?: bigint; validBefore?: number }>,
+    ]
+    const owner = Secp256k1.randomPrivateKey()
+
+    const prepared = await prepare(
+      {
+        ...transaction,
+        account: {
+          ...client.account,
+          delegate: {
+            address: `0x${'44'.repeat(20)}`,
+            config: {
+              owners: [
+                { owner: privateKeyToAccount(owner).address, weight: 1 },
+              ],
+              salt: `0x${'00'.repeat(32)}`,
+              threshold: 1,
+            },
+            owners: [],
+          },
+        },
+        chainId: 4217,
+        owner: TempoViem.Account.fromSecp256k1(owner),
+        parameters: ['gas', 'nonce', 'sidecars'],
+      },
+      // The transport states that the node holds configurable accounts, so nothing reads the node.
+      {
+        client: { transport: { accounts: true } },
+        phase: 'beforeFillTransaction',
+      },
+    )
+
+    expect({
+      expiring: prepared.nonceKey === 2n ** 256n - 1n,
+      own: prepared.nonceKey !== undefined,
+      validBefore: prepared.validBefore,
+    }).toMatchInlineSnapshot(`
+      {
+        "expiring": false,
+        "own": true,
+        "validBefore": undefined,
       }
     `)
   })
@@ -6329,6 +6741,37 @@ describe('members', () => {
 })
 
 describe('machines.hold', () => {
+  test('uses the requested nonce for the hold of an unsigned fill that rewrites it', () => {
+    const request = { nonce: '0x2a', nonceKey: '0xff' }
+    const transaction = { nonce: '0x7', nonceKey: '0xff' }
+
+    expect(
+      machines.fillName('registration', { request, transaction }),
+    ).toMatchInlineSnapshot(`"registration:255:42::0x"`)
+    expect(
+      machines.fillName('registration', { request: {}, transaction }),
+    ).toMatchInlineSnapshot(`"registration:255:7::0x"`)
+    expect(
+      machines.fillName('registration', {
+        request,
+        transaction: { ...transaction, feePayerSignature: {} },
+      }),
+    ).toMatchInlineSnapshot(`"registration:255:7::0x"`)
+    // A fill can omit the nonce key that the request names, or name another one, such as zero.
+    expect(
+      machines.fillName('registration', {
+        request,
+        transaction: { nonce: '0x2a' },
+      }),
+    ).toMatchInlineSnapshot(`"registration:255:42::0x"`)
+    expect(
+      machines.fillName('registration', {
+        request,
+        transaction: { nonce: '0x2a', nonceKey: '0x0' },
+      }),
+    ).toMatchInlineSnapshot(`"registration:0:42::0x"`)
+  })
+
   test('holds the registration from a fill through its signature until a registration, a failure, or an expiry', () => {
     const [initial] = initialTransition(machines.hold)
 
@@ -6407,6 +6850,102 @@ describe('machines.hold', () => {
           "sending",
           2,
         ],
+      }
+    `)
+  })
+
+  test('takes over the hold of a signed charge for the next charge of its payment, with the same lock, and keeps it at the failure of the earlier one', () => {
+    const events: string[] = []
+    const actor = createActor(
+      machines.hold.provide({
+        actors: {
+          lock: fromCallback((args) => {
+            events.push('lock')
+            args.sendBack({ type: 'lock.taken' })
+            return () => events.push('release')
+          }),
+        },
+      }),
+      { input: { shared: true } },
+    ).start()
+    actor.send({ type: 'fill.start' })
+    actor.send({ hold: 1, type: 'fill.done' })
+    actor.send({ hold: 1, type: 'transaction.signed' })
+
+    actor.send({ hold: 1, type: 'fill.supersede' })
+    const filling = actor.getSnapshot()
+    actor.send({ hold: 2, type: 'fill.done' })
+    actor.send({ hold: 2, type: 'transaction.signed' })
+    actor.send({ hold: 1, type: 'transaction.failed' })
+    const sending = [actor.getSnapshot().value, ...events]
+    actor.send({ hold: 2, type: 'transaction.failed' })
+
+    expect({
+      end: [actor.getSnapshot().value, ...events],
+      filling: [filling.value, filling.context.holds],
+      sending,
+    }).toMatchInlineSnapshot(`
+      {
+        "end": [
+          "free",
+          "lock",
+          "release",
+        ],
+        "filling": [
+          "filling",
+          2,
+        ],
+        "sending": [
+          "sending",
+          "lock",
+        ],
+      }
+    `)
+    actor.stop()
+  })
+
+  test('starts the lease of a lock in memory again for the hold that the next charge takes over, and for no other', async () => {
+    const leases: number[] = []
+    const lock = Lock.create()
+    const store = Store.from({
+      ...Store.memory(),
+      lock: (key, fn, options) =>
+        lock(
+          key,
+          (check, renew) =>
+            (
+              fn as (
+                check: undefined,
+                renew: (lease: number) => boolean,
+              ) => ReturnType<typeof fn>
+            )(check, (lease) => {
+              leases.push(lease)
+              return renew(lease)
+            }),
+          options,
+        ),
+    })
+    const actor = createActor(
+      machines.hold.provide({
+        actors: { lock: machines.locked(store, 'registration') },
+      }),
+      { input: { shared: true } },
+    ).start()
+    actor.send({ type: 'fill.start' })
+    await waitFor(actor, (snapshot) => snapshot.matches('filling'))
+    actor.send({ hold: 1, type: 'fill.done' })
+    actor.send({ hold: 1, type: 'transaction.signed' })
+    const before = [...leases]
+
+    actor.send({ hold: 1, type: 'fill.supersede' })
+    actor.stop()
+
+    expect({ after: leases, before }).toMatchInlineSnapshot(`
+      {
+        "after": [
+          11000,
+        ],
+        "before": [],
       }
     `)
   })
@@ -6577,6 +7116,10 @@ describe('machines.hold', () => {
         : [],
     'fill.start': (snapshot) =>
       snapshot.matches('free') ? [{ type: 'fill.start' }] : [],
+    'fill.supersede': (snapshot) =>
+      snapshot.matches('sending')
+        ? [{ hold: snapshot.context.holds, type: 'fill.supersede' }]
+        : [],
     'lock.taken': (snapshot) =>
       snapshot.matches('locking') ? [{ type: 'lock.taken' }] : [],
     registered: (snapshot) =>
@@ -6897,12 +7440,14 @@ const transaction = {
 function sharedInstance(
   options: {
     landed?: Promise<void> | undefined
+    /** Whether the store has a `lock`, which the default store of a page lacks. Defaults to `true`. */
+    lock?: boolean | undefined
     log: string[]
     name: string
     owner: `0x${string}`
   } & ({ path: string } | { store: Store.Store }),
 ) {
-  const { landed, log, name, owner } = options
+  const { landed, lock = true, log, name, owner } = options
   const store = 'store' in options ? options.store : File.create(options.path)
   return Accounts.create({
     chain: 42431,
@@ -6970,18 +7515,20 @@ function sharedInstance(
     ],
     store: Store.from({
       ...store,
-      lock: (key, fn, options) => {
-        if (!key.endsWith(':hold')) return store.lock!(key, fn, options)
-        log.push(`${name}:lock`)
-        return store.lock!(
-          key,
-          (check) => {
-            log.push(`${name}:locked`)
-            return fn(check)
-          },
-          options,
-        )
-      },
+      lock: lock
+        ? (key, fn, options) => {
+            if (!key.endsWith(':hold')) return store.lock!(key, fn, options)
+            log.push(`${name}:lock`)
+            return store.lock!(
+              key,
+              (check) => {
+                log.push(`${name}:locked`)
+                return fn(check)
+              },
+              options,
+            )
+          }
+        : undefined,
     }),
     url: 'http://127.0.0.1:9',
   })
@@ -7135,8 +7682,9 @@ function payTransport(options: {
           gas: '0x186a0',
           maxFeePerGas: '0x3b9aca00',
           maxPriorityFeePerGas: '0x1',
-          nonce: '0x7',
-          nonceKey: '0x0',
+          // The node keeps the nonce that a request names, and fills one otherwise.
+          nonce: request.nonce ?? '0x7',
+          nonceKey: request.nonceKey ?? '0x0',
           type: '0x76',
         },
       }

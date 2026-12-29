@@ -79,6 +79,8 @@ import type * as TempoAccount from './internal/TempoAccount.js'
  *   unless every access key of the session expired, which throws `Accounts.SignedOutError`.
  * - A payment of `accounts.pay` outside a page that the chain refuses, since it holds the access key
  *   revoked or expired, or does not hold it, with the chain's refusal as `cause`.
+ * - A charge of `accounts.fetch` or of a payer of `accounts.mpp` outside the access key's signed
+ *   limits, if a read finds the access key revoked before it signs, without a `cause`.
  * - A charge of `accounts.fetch`, or a payment of a payer of `accounts.mpp`, that the chain refuses,
  *   since it holds the access key revoked or expired, or does not hold it, with the chain's refusal
  *   as `cause`.
@@ -1781,10 +1783,12 @@ export type Accounts<
      * for an answer, so a sign-out behind a stalled refresh settles. On a page, both
      * reject only when no logout runs. The session stays empty in both cases. The store keeps the
      * refresh token of a revocation without an answer, and the next `signOut` revokes it beside
-     * its own. If that revocation receives no answer again, a `signOut` without a session, such as
-     * the retry, rejects too. A store that rejects its reads and writes, such as a Redis that is
-     * down, still holds the session, so the sign-out revokes the instance's refresh token, and
-     * rejects with the store's error.
+     * its own. Outside a page, a store that sets `local` or holds its `lock` also holds the token
+     * during the revocation. The next `signOut` then revokes the token of a process that ended
+     * meanwhile, such as at Ctrl+C. If the revocation receives no answer again, a `signOut` without
+     * a session, such as the retry, rejects too. A store that rejects its reads and writes, such as
+     * a Redis that is down, still holds the session, so the sign-out revokes the instance's refresh
+     * token, and rejects with the store's error.
      *
      * @throws {EverywhereNotAllowedError} For `everywhere` from an app that is not first-party.
      *   The call signs nothing out.
@@ -2598,6 +2602,7 @@ export function create<
     },
     config,
     session: {
+      adoption: () => adoption,
       authorize: session.authorize,
       change: session.change,
       delegating: session.delegating,

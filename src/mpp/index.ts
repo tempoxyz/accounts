@@ -571,11 +571,11 @@ export function mpp(options: mpp.Options = {}) {
       // The DPoP nonce of each origin of `identity.scope` that refused a proof with
       // `use_dpop_nonce` (RFC 9449 §9), so each later proof to it holds the current nonce.
       const nonces = new Map<string, string>()
-      // The unpaid requests of the prover that can go again, each with the read of the access token
-      // and the ID token of its resend. mppx resends a refused request once, so the wrapper below
+      // The requests of the prover that can go again, each with the read of the access token and
+      // the ID token of its resend. mppx resends a refused request once, so the wrapper below
       // sends a DPoP request again at a `use_dpop_nonce` refusal, as `session.fetch` does, and a
-      // request with the tokens of `adoption` at a refusal of them. The resend of mppx stays for a
-      // refusal of the access token.
+      // request with adopted tokens at a refusal of them. The resend of mppx stays for a refusal of
+      // the access token.
       const resends = new WeakMap<
         Request,
         () => Promise<
@@ -588,12 +588,13 @@ export function mpp(options: mpp.Options = {}) {
       // The requests of the prover that the wrapper sent again, so mppx sends none of them again
       // at another `use_dpop_nonce` refusal.
       const nonceResent = new WeakSet<Request>()
-      // The access token that the latest refresh of the prover after a refusal adopted, which Tempo
-      // ID did not issue since the refusal. A refusal of it refreshes once more, as in
+      // Whether the latest refresh of the instance after a refusal adopted `token`, which Tempo ID
+      // did not issue since the refusal. A refusal of it refreshes once more, as in
       // `session.fetch`, so a Tempo ID session that ended elsewhere ends this session too.
-      let adoption: string | undefined
-      // The requests of the prover that the wrapper sent again after a refusal of the tokens of
-      // `adoption`, so mppx sends none of them again.
+      const adopts = (token: string | undefined) =>
+        token !== undefined && token === context.session.adoption()
+      // The requests of the prover that the wrapper sent again after a refusal of adopted
+      // tokens, so mppx sends none of them again.
       const adoptionResent = new WeakSet<Request>()
       // After a `use_dpop_nonce` refusal, each `DPoP-Nonce` header of the API names the nonce of
       // the next proof (RFC 9449 §8.2), also on a success, as `session.fetch` reads it.
@@ -606,11 +607,11 @@ export function mpp(options: mpp.Options = {}) {
           ): Promise<Response> {
             const request = input instanceof Request ? input : undefined
             // An `init` with headers or a body replaces those of the request, so only a request
-            // without them goes again. Only a DPoP request, or a request with the tokens of
-            // `adoption`, can go again, so the wrapper copies no other body.
-            const adopted =
-              adoption !== undefined &&
-              request?.headers.get('Authorization')?.split(' ')[1] === adoption
+            // without them goes again. Only a DPoP request, or a request with adopted tokens, can go
+            // again, so the wrapper copies no other body.
+            const adopted = adopts(
+              request?.headers.get('Authorization')?.split(' ')[1],
+            )
             let copy =
               request &&
               resends.has(request) &&
@@ -620,15 +621,22 @@ export function mpp(options: mpp.Options = {}) {
                 ? (request.clone() as Request)
                 : undefined
             // The clone of whatwg-fetch, React Native's `Request`, reads the body of the request when
-            // it is empty, so the copy goes out instead, and goes out once.
+            // it is empty, so the copy goes out instead, and one without a body can go again.
             let sent: RequestInfo | URL = input
             if (copy && request!.bodyUsed) {
               sent = copy
-              copy = undefined
+              copy = new Request(copy.url, {
+                credentials: copy.credentials,
+                headers: copy.headers,
+                method: copy.method,
+                mode: copy.mode,
+                redirect: copy.redirect,
+                signal: copy.signal,
+              })
             }
             const response = await unwrap(fetch ?? globalThis.fetch)(sent, init)
             const headers = new Headers(init?.headers ?? request?.headers)
-            // A refusal of the tokens of `adoption` refreshes once more with `last`, as in
+            // A refusal of adopted tokens refreshes once more with `last`, as in
             // `session.fetch`, so a refused refresh token ends the session, and the call returns
             // the refusal. mppx sends a request again once only, so the wrapper sends it again with
             // the new access token.
@@ -637,8 +645,9 @@ export function mpp(options: mpp.Options = {}) {
               const requestedAt = request && requested.get(request)
               if (
                 !copy ||
+                paid(copy) ||
                 !refusedToken ||
-                refusedToken !== adoption ||
+                !(adopted || adopts(refusedToken)) ||
                 requestedAt === undefined
               )
                 return response
@@ -712,15 +721,17 @@ export function mpp(options: mpp.Options = {}) {
               nonces.set(origin, next)
             if (!copy || nonce === undefined || nonceResent.has(request!))
               return await renew()
+            // An answer to a JSON-RPC call can hold a new challenge without a 402, which mppx pays.
+            const charged = paid(copy)
+            if (charged && (await rpc(copy))) return response
             // The resend reads the session's current tokens, as the prover does: an ended session
             // throws, and a session of another user returns the refusal. A throw cancels the body of
             // the refusal, which no caller receives.
-            const latest = await resends.get(request!)!().catch(
-              (error: unknown) => {
-                response.body?.cancel().catch(() => {})
-                throw error
-              },
-            )
+            const release = (error: unknown): never => {
+              response.body?.cancel().catch(() => {})
+              throw error
+            }
+            const latest = await resends.get(request!)!().catch(release)
             if (!latest) return response
             // A refusal of the resend refreshes against the read of its own token.
             const readAt = Date.now()
@@ -728,14 +739,17 @@ export function mpp(options: mpp.Options = {}) {
             nonceResent.add(request!)
             // The resend holds a new proof with the nonce, and goes out once more at most. The cancel
             // goes unawaited, since a tee of the body that the app's fetch keeps unread holds it open.
-            response.body?.cancel().catch(() => {})
+            // The refusal of a paid request stays readable until the answer of its resend.
+            if (!charged) response.body?.cancel().catch(() => {})
             const resent = new Headers(copy.headers)
+            // The proof of the refused token proves nothing for a token that no DPoP key binds.
+            resent.delete('dpop')
             const tokenHeaders = await Api.tokenHeaders(instance.config, {
               accessToken: latest.accessToken,
               method: copy.method,
               nonce,
               url: copy.url,
-            })
+            }).catch(release)
             for (const [key, value] of Object.entries(tokenHeaders))
               resent.set(key, value)
             if (latest.idToken)
@@ -744,16 +758,21 @@ export function mpp(options: mpp.Options = {}) {
             // One request holds the headers of the resend, with no `init` headers over it, so an edit
             // of the transport to the request it receives holds on the resend too.
             const again = new Request(copy, { headers: resent })
-            // A resend with the tokens of `adoption` refreshes once more at a refusal of them, as
-            // the request does, and goes out with no other nonce.
-            if (adoption !== undefined && latest.accessToken === adoption) {
+            // A resend with adopted tokens refreshes once more at a refusal of them, as the request
+            // does, and goes out with no other nonce.
+            if (adopts(latest.accessToken)) {
               resends.set(again, resends.get(request!)!)
               requested.set(again, readAt)
               nonceResent.add(again)
             }
-            const result = await identity(again, init)
+            const result = await identity(again, init).catch(release)
             if (adoptionResent.has(again)) adoptionResent.add(request!)
-            return result
+            // mppx pays a 402 with another credential, also one that answers a paid request. The
+            // credential of this one can have paid already, such as with a transfer in `push` mode, so
+            // the caller gets the refusal in place of a second payment.
+            const unused = charged && result.status === 402 ? result : response
+            unused.body?.cancel().catch(() => {})
+            return unused === result ? response : result
           }
         : fetch
       instance.session.subscribe((next, before) => {
@@ -799,7 +818,7 @@ export function mpp(options: mpp.Options = {}) {
         // The retry reads the mark of each refused send, so it retries only a payment that the node
         // did not take.
         const client = createClient({
-          chain: settled(chain),
+          chain: settled(chain, registrations.payments),
           transport: retry.transport(
             deposits.transport(
               registrations.watch(
@@ -1074,18 +1093,22 @@ export function mpp(options: mpp.Options = {}) {
        * subscription reads no balance before its dialog. With `signing.page`, Tempo ID's payment page
        * pays a charge of the instance's session that no access key pays, in a page, and an abort of
        * `signing.signal` closes it. A payer with a signal is not cached. With `signing.resend` off, the
-       * identity never resends a refused request, as for a streamed body.
+       * identity never resends a refused request, as for a streamed body. A function decides at each
+       * send, as for a session manager, and needs `signing.check`, since no name holds it.
        */
       /**
        * Returns the prover of the instance's session for `options.identity`, or `undefined` without
        * it. Each request reads the session's current tokens, and none once `ended` returns true.
-       * With `options.resend` off, the prover never resends a refused request.
+       * With `options.resend` off, the prover never resends a refused request. With a function, which
+       * decides at each send, one prover of the two that return takes the request.
        */
       function prover(
         ended: () => boolean,
-        options: { resend?: boolean | undefined } = {},
+        options: { resend?: boolean | (() => boolean) | undefined } = {},
       ) {
         if (!scope) return undefined
+        const { resend = true } = options
+        const copies = typeof resend === 'function' ? resend : () => resend
         // An abort of `signal` rejects the wait at once, also while the access token waits for its
         // refresh, as `session.fetch` does. The refresh continues for other calls. An aborted
         // signal starts no read, whose rejection no caller would handle.
@@ -1173,20 +1196,34 @@ export function mpp(options: mpp.Options = {}) {
             }
             requested.set(result, requestedAt)
             const owner = context.session.get()
-            // A paid request never goes again, since its credential can pay once only. mppx also counts
-            // an x402 header as a payment.
+            // mppx sends no paid request again. The wrapper sends one with a payment credential again
+            // only at a `use_dpop_nonce` refusal (RFC 9449 §9). It carries the same credential, which
+            // pays once only. Without the resend, a transfer that the app already sent in `push` mode
+            // buys nothing. If the session ended since, the caller gets the refusal. An x402 payment
+            // goes out once. So does a payment of a JSON-RPC call, which can hold its credential in the
+            // body. The wrapper sends none with its credential in a header again either.
+            const charged = attempt.challenge !== undefined || paid(request)
             if (
-              options.resend !== false &&
-              !attempt.challenge &&
-              !paid(request) &&
+              copies() &&
+              (!charged || paid(request)) &&
               !x402(request) &&
               owner
             ) {
               const subject = Session.subject(owner)
+              const token = accessToken
               resends.set(result, async () => {
-                const accessToken = await read()
+                const accessToken = await (charged
+                  ? read(request.signal).catch((error: unknown) => {
+                      if (request.signal.aborted) throw error
+                      return undefined
+                    })
+                  : read())
+                if (accessToken === undefined) return undefined
                 const latest = context.session.get()
                 if (!latest || Session.subject(latest) !== subject)
+                  return undefined
+                // A sign-in for another resource brings a token that names other APIs.
+                if (!Api.sameAudience(token, { other: accessToken }))
                   return undefined
                 return { accessToken, idToken: idToken() }
               })
@@ -1207,7 +1244,8 @@ export function mpp(options: mpp.Options = {}) {
               // The wrapper sent this request again with a nonce already.
               if (nonceResent.has(request)) return undefined
               if (request.signal.aborted) throw Signal.aborted(request.signal)
-              return {}
+              // The session of another user or resource answers no refusal of this request.
+              return (await resends.get(request)?.()) ? {} : undefined
             }
             // An abort during the read of the response starts no refresh. The hook reads a copy, so
             // it returns no decision, and the caller gets the response and its body, as from fetch.
@@ -1220,7 +1258,6 @@ export function mpp(options: mpp.Options = {}) {
             const sent = request.headers.get('Authorization')?.split(' ')[1]
             const started = context.session.get()
             if (!sent || !started?.refreshToken || ended()) return undefined
-            const subject = Session.subject(started)
             // If another call replaced the refused token already, the resend sends its token. A
             // refused refresh token ends the session, and the call returns the first response.
             // An abort of the request's signal rejects the wait at once, as `session.fetch` does. The
@@ -1240,14 +1277,13 @@ export function mpp(options: mpp.Options = {}) {
                 { signal: request.signal },
               )
               if (!recovery) return undefined
-              if (!recovery.received) adoption = recovery.session?.accessToken
             }
-            // The resend never sends the token of another user that signed in during the refresh.
-            const latest = context.session.get()
-            if (!latest || ended() || Session.subject(latest) !== subject)
-              return undefined
-            if (!latest.accessToken || latest.accessToken === sent)
-              return undefined
+            // The resend never sends the token of another user or for another resource, which a
+            // sign-in since the request brought.
+            const latest = await resends
+              .get(request)?.()
+              .catch(() => undefined)
+            if (!latest || latest.accessToken === sent) return undefined
             // An aborted request does not go again.
             if (request.signal.aborted) throw Signal.aborted(request.signal)
             return {}
@@ -1256,9 +1292,24 @@ export function mpp(options: mpp.Options = {}) {
         // mppx copies each request of a prover with `retry` before it sends it, so it can resend
         // it. A copy of a streamed body holds the whole upload in memory, so a request that cannot
         // go again takes the prover without `retry`.
-        return options.resend === false
-          ? { ...identity, retry: undefined }
-          : identity
+        const once = { ...identity, retry: undefined }
+        if (typeof resend !== 'function') return [resend ? identity : once]
+        // mppx selects the provers of a request by their scope as the send starts, and keeps them
+        // until the response. So a later answer of `copies` changes no send in progress.
+        return [
+          {
+            ...identity,
+            get scope() {
+              return copies() ? scope : []
+            },
+          },
+          {
+            ...once,
+            get scope() {
+              return copies() ? [] : scope
+            },
+          },
+        ]
       }
 
       function payer(
@@ -1268,7 +1319,7 @@ export function mpp(options: mpp.Options = {}) {
           balance?: boolean | undefined
           check?: (() => void) | undefined
           page?: boolean | undefined
-          resend?: boolean | undefined
+          resend?: boolean | (() => boolean) | undefined
           signal?: AbortSignal | undefined
         } = {},
       ) {
@@ -1283,6 +1334,7 @@ export function mpp(options: mpp.Options = {}) {
           maxDeposit: overrides.maxDeposit ?? options.maxDeposit,
           mode: overrides.mode ?? options.mode,
           orderChallenges: overrides.orderChallenges ?? options.orderChallenges,
+          payments: registrations.payments,
           resolveAccount: overrides.resolveAccount ?? options.resolveAccount,
         }
         // A named Tempo Account without a session, such as a backend session's, holds no access
@@ -1866,9 +1918,6 @@ export function mpp(options: mpp.Options = {}) {
             check: () => {
               if (closing.count === 0 || paying.count > 0) check()
             },
-            // A session manager sends each request through one prover, which mppx reads at each
-            // send, so the prover keeps no `retry`, and a streamed body has no copy in memory.
-            resend: false,
           }).session(answered(parameters, { paying })),
           { paying },
         )
@@ -2004,14 +2053,28 @@ export function mpp(options: mpp.Options = {}) {
         // signs one also during a `close`, so the check refuses each signature once the session
         // ends.
         const paying = { count: 0 }
+        // The requests in progress that go out once, such as one with a streamed body, of which a copy
+        // holds the whole upload in memory. mppx sends one request of a manager at a time, so a send
+        // during one is its own, or one of a stream or a top-up, whose refusal then goes to the caller.
+        const streaming = { count: 0 }
+        const sending = async <value>(
+          args: Parameters<typeof repeatable>,
+          send: () => Promise<value>,
+        ) => {
+          if (repeatable(...args)) return send()
+          streaming.count += 1
+          try {
+            return await send()
+          } finally {
+            streaming.count -= 1
+          }
+        }
         const manager = counted(
           payer(overrides, {
             check: () => {
               if (closing.count === 0 || paying.count > 0) check()
             },
-            // A session manager sends each request through one prover, which mppx reads at each
-            // send, so the prover keeps no `retry`, and a streamed body has no copy in memory.
-            resend: false,
+            resend: () => streaming.count === 0,
           }).session(answered(parameters, { paying })),
           { paying },
         )
@@ -2049,18 +2112,27 @@ export function mpp(options: mpp.Options = {}) {
             },
           },
           fetch: {
-            value: (...args: Parameters<mpp.SessionManager['fetch']>) =>
-              funded(() => manager.fetch(...args), {
+            value: async (...args: Parameters<mpp.SessionManager['fetch']>) => {
+              // The resend check and the manager must read the same body, even from a getter.
+              if (args[1]) args[1] = Init.membersOf(args[1], { session: true })
+              return funded(() => sending(args, () => manager.fetch(...args)), {
                 replayable: () => resendable(...args),
                 signal: SessionManager.signalOf(...args),
-              }),
+              })
+            },
           },
           sse: {
-            value: (...args: Parameters<mpp.SessionManager['sse']>) =>
-              funded(() => manager.sse(...args), {
+            value: async (...args: Parameters<mpp.SessionManager['sse']>) => {
+              // The copy preserves the narrower signal type of the stream options.
+              if (args[1])
+                args[1] = Init.membersOf(args[1], {
+                  session: true,
+                }) as (typeof args)[1]
+              return funded(() => sending(args, () => manager.sse(...args)), {
                 replayable: () => resendable(...args),
                 signal: SessionManager.signalOf(...args),
-              }),
+              })
+            },
           },
           topUp: {
             value: (...args: Parameters<mpp.SessionManager['topUp']>) => {
@@ -2122,12 +2194,15 @@ export declare namespace mpp {
      * sends no request if the store holds tokens received after the request, such as from another
      * process on the same store. If the endpoint refuses those tokens too, the tokens refresh once
      * more with a request, and the request goes again. If an endpoint refuses a DPoP
-     * proof with `use_dpop_nonce`, an unpaid request goes again once with the nonce of its
-     * `DPoP-Nonce` header. Each later DPoP request to the origin signs one proof with the nonce
-     * of its last `DPoP-Nonce` header. A paid request to an endpoint
-     * without mppx's `requiresAuth`, which takes the credential in `Authorization`, carries no
-     * identity. A payer of a fixed `session` or a named `account` sends none. Defaults to no
-     * identity.
+     * proof with `use_dpop_nonce`, the request goes again once with the nonce of its `DPoP-Nonce`
+     * header. A paid request then carries the same payment credential, which pays once only, and
+     * a new challenge in the answer pays nothing more. An x402 payment, and a payment of an MCP call
+     * over HTTP, go out once. Each later DPoP request to the origin signs one proof with the nonce
+     * of its last `DPoP-Nonce` header. The requests of a session manager go again as those of
+     * `fetch` do, except one with a `Blob`, which goes out once. A request with a streamed body goes
+     * out once. A paid request to an endpoint without mppx's `requiresAuth`, which takes the
+     * credential in `Authorization`, carries no identity. A payer of a fixed `session` or a named
+     * `account` sends none. Defaults to no identity.
      *
      * @example
      * ```ts
@@ -2445,7 +2520,9 @@ export declare namespace mpp {
      *   holds the access key revoked or expired, or does not hold it, with the chain's refusal as
      *   `cause`, after a retry of the `accessKey` kind, if one runs. If no such retry, payment page,
      *   or dialog pays a charge of a revoked access key, a later charge of the same access key throws
-     *   it at its challenge, before the access key signs or any read of the chain. In a browser,
+     *   it at its challenge, before the access key signs or any read of the chain.
+     *   For a charge outside the signed limits, once the read of the chain's limits finds the
+     *   access key revoked, without a `cause`. In a browser,
      *   Tempo ID's payment page pays a charge of such an instance's session, if one transfer in
      *   `push` mode pays the charge. The error is then thrown only once a challenge needs an access
      *   key.
@@ -2723,6 +2800,39 @@ function owns(
   return [current.accessKey, ...(current.accessKeys ?? [])].some(
     (held) => held && Address.isEqual(held.account, account),
   )
+}
+
+/**
+ * Returns whether mppx reads the request as an MCP call over HTTP: a JSON-RPC request with an ID in
+ * the body, beside an `Mcp-Method` header or an `Accept` header of JSON and an event stream. A
+ * challenge can name `Accept` as the header of the credential, which then replaces the one that mppx
+ * reads, so the body alone decides. Reads the body of a copy, and only with one of these headers.
+ */
+async function rpc(request: Request) {
+  const accept = request.headers.get('accept')?.toLowerCase() ?? ''
+  if (
+    !request.headers.has('mcp-method') &&
+    !(
+      accept.includes('application/json') &&
+      accept.includes('text/event-stream')
+    ) &&
+    Credential.extractPaymentScheme(accept) === null
+  )
+    return false
+  try {
+    const message = JSON.parse(await request.clone().text()) as {
+      id?: unknown
+      jsonrpc?: unknown
+      method?: unknown
+    } | null
+    return (
+      message?.jsonrpc === '2.0' &&
+      typeof message.method === 'string' &&
+      (typeof message.id === 'string' || typeof message.id === 'number')
+    )
+  } catch {
+    return false
+  }
 }
 
 /** Returns whether `request` carries an x402 payment header, which mppx counts as paid. */
@@ -3022,8 +3132,11 @@ declare namespace maxDepositOf {
  * chain in one round confirms it. The chain registers an access key that it does not hold yet with
  * the signed limits. For an access key that it holds, its remaining limit decides, since
  * `updateLimit` can raise it. A limit of `options.fee` pays only network fees, so it covers no
- * charge, unless the chain holds more than the signed limit. A failed read, or a revoked access
- * key, throws nothing, so the charge reports the chain's own refusal.
+ * charge, unless the chain holds more than the signed limit. A failed read throws nothing, so the
+ * charge reports the chain's own refusal.
+ *
+ * @throws {Accounts.AccessKeyRequiredError} For an access key that the chain holds revoked, of which
+ *   no limit covers a charge.
  */
 async function assertLimit(options: {
   account: Account.AccessKeyAccount
@@ -3054,11 +3167,14 @@ async function assertLimit(options: {
   if (!read) return
   const [metadata, { remaining }] = read
 
+  // The chain clears the address of an access key that it holds revoked.
+  // The access key signed nothing. A replacement with the same limits cannot pay this charge.
+  if (metadata.isRevoked) throw new Accounts.AccessKeyRequiredError()
   const held = Address.isEqual(metadata.address, account.accessKeyAddress)
   // No scope calls the token of a limit that pays only fees, so what is left of the signed limit
   // sends nothing. More than the signed limit is a limit that the chain raised.
   const sends = fee === undefined || remaining > fee
-  if (held && (metadata.isRevoked || (sends && amount <= remaining))) return
+  if (held && sends && amount <= remaining) return
   // The chain holds no limit of a token that the signed limits do not name, unless `updateLimit`
   // raised one. It reads 0 both for no limit and for a raised limit that is spent, so the error
   // names no limit for either. Its message states only that no limit spends the token, which also
@@ -3109,7 +3225,7 @@ function create(options: {
   fetch: typeof globalThis.fetch | undefined
   getClient: (parameters: { chainId?: number | undefined }) => Client
   /** Sends the session's Tempo ID identity with each request. Absent, the payer sends none. */
-  identity: ReturnType<typeof TempoId.Client.prover> | undefined
+  identity: readonly ReturnType<typeof TempoId.Client.prover>[] | undefined
   /**
    * Records the registration that a signed transaction attached, once the chain confirms it, after
    * the endpoint reports that the transaction landed.
@@ -3138,6 +3254,8 @@ function create(options: {
         transfer: Charge.Transfer,
       ) => Promise<{ account: Address.Address; hash: Hex.Hex }>)
     | undefined
+  /** The HTTP request of each charge's signer and fill. */
+  payments: viem.Registrations['payments']
   resolveAccount: mpp.ResolveAccount | undefined
   /** Signs a subscription's access key for the Tempo Account. Absent, the payer pays no subscription. */
   subscribe:
@@ -3177,6 +3295,7 @@ function create(options: {
     mode,
     orderChallenges,
     pay,
+    payments,
     resolveAccount,
     subscribe,
     turn,
@@ -3325,7 +3444,10 @@ function create(options: {
           })
         } catch (error) {
           // The access key cannot pay the charge, so the payment page pays it from the account.
-          if (!(error instanceof LimitError) || !remote) throw error
+          const uncovered =
+            error instanceof LimitError ||
+            error instanceof Accounts.AccessKeyRequiredError
+          if (!uncovered || !remote) throw error
           return await remote()
         }
     }
@@ -3346,6 +3468,7 @@ function create(options: {
     account: Account.AccessKeyAccount | Account.RootAccount,
     options: {
       challenge: Challenge.Challenge
+      payment?: object | undefined
       signal?: AbortSignal | undefined
     },
   ) {
@@ -3356,6 +3479,7 @@ function create(options: {
         if (challenge.expires) Expires.assert(challenge.expires, challenge.id)
       },
     })
+    if (options.payment) payments.set(signing, options.payment)
     if (signal) signals.set(signing, signal)
     return signing
   }
@@ -3421,7 +3545,7 @@ function create(options: {
   const http = MppxTransport.http()
   const mppx = Mppx.create({
     ...(fetch ? { fetch } : {}),
-    ...(identity ? { identity: [identity] } : {}),
+    ...(identity ? { identity } : {}),
     // mppx flattens the nested arrays. Each type holds its method without the method too, so the
     // type of `orderChallenges` admits both offers.
     methods: [
@@ -3494,6 +3618,7 @@ function create(options: {
       request.credential ??= createCredential({
         account: signer(keyed ?? account, {
           challenge,
+          payment: request.call,
           signal: request.signal,
         }),
       })
@@ -4537,7 +4662,47 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
   // A null or absent `init.body` keeps the body of the `Request`.
   if (init?.body !== undefined && init.body !== null)
     return Api.resendable(init.body as RequestInit['body'])
-  return !(input instanceof Request && input.body instanceof ReadableStream)
+  // A `Request` or a stream of another realm, such as of an iframe, fails `instanceof`, so the shape
+  // of its body decides.
+  const body =
+    typeof input === 'object' && 'body' in input ? input.body : undefined
+  return typeof body?.getReader !== 'function'
+}
+
+/**
+ * Returns whether mppx can copy a request of a session manager for the identity's resend. A copy of a
+ * `Blob` or a `File`, also in a `FormData`, holds the whole upload in memory, and the `Request` of
+ * React Native reads an empty body as it copies it.
+ */
+function repeatable(
+  input: RequestInfo | URL,
+  init?: { body?: unknown; method?: string | undefined },
+) {
+  if (!copyable(input, init)) return false
+  const body = init?.body
+  // The `Request` of React Native does not expose its body, so any that can hold one can be empty.
+  const opaque =
+    (body === undefined || body === null) &&
+    input instanceof Request &&
+    !Reflect.has(input, 'body') &&
+    !/^(?:get|head)$/i.test(init?.method ?? input.method)
+  if (body === '' || opaque) {
+    const request = new Request('https://localhost', {
+      body: '',
+      method: 'POST',
+    })
+    request.clone()
+    return !request.bodyUsed
+  }
+  const blob = (value: unknown) =>
+    typeof (value as Partial<Blob> | null | undefined)?.stream === 'function'
+  // The `FormData` of React Native lists no values, so one goes out once.
+  if (typeof FormData !== 'undefined' && body instanceof FormData)
+    return (
+      typeof (body as Partial<FormData>).values === 'function' &&
+      ![...body.values()].some(blob)
+    )
+  return !blob(body)
 }
 
 /**
@@ -4546,7 +4711,9 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
  */
 function resendable(input: RequestInfo | URL, init?: { body?: unknown }) {
   return (
-    !(init?.body instanceof ReadableStream) &&
+    // React Native has no global `ReadableStream`, so the shape of the body decides.
+    typeof (init?.body as Partial<ReadableStream> | null | undefined)
+      ?.getReader !== 'function' &&
     !(input instanceof Request && input.bodyUsed)
   )
 }
@@ -4574,7 +4741,10 @@ function shortfall(error: unknown): Retry.Failure | undefined {
  * access key that it holds revoked. A revoked access key never registers again, so Viem's own
  * preparation would read the nonce and the fees, then the node would refuse its estimate too.
  */
-function settled(chain: Chain): Chain {
+function settled(
+  chain: Chain,
+  payments: viem.Registrations['payments'],
+): Chain {
   const prepare = (chain as { prepareTransactionRequest?: unknown })
     .prepareTransactionRequest
   if (!Array.isArray(prepare)) return chain
@@ -4583,8 +4753,25 @@ function settled(chain: Chain): Chain {
     (request: unknown, args: { error?: unknown; phase: string }) => unknown,
     unknown,
   ]
+  const formatter = chain.formatters?.transactionRequest
   return {
     ...chain,
+    // Only the formatter sees both the request's signer and the RPC object. Keep the payment
+    // identity off the wire and out of the transaction that the access key signs.
+    ...(formatter && {
+      formatters: {
+        ...chain.formatters,
+        transactionRequest: {
+          ...formatter,
+          format(request: { account?: object }, action?: string) {
+            const rpc = formatter.format(request, action)
+            const payment = request.account && payments.get(request.account)
+            if (payment) payments.set(rpc, payment)
+            return rpc
+          },
+        },
+      },
+    }),
     prepareTransactionRequest: [
       (request: unknown, args: { error?: unknown; phase: string }) => {
         if (

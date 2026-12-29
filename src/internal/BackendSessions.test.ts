@@ -1729,6 +1729,31 @@ describe('BackendSessions.create', () => {
     `)
   }, 30_000)
 
+  test('drops the record of a send that Tempo ID answered without new tokens, so the next refresh sends a refused token once', async () => {
+    const issuer = await rotating({ unanswered: ['429', 'invalid_grant'] })
+    const store = Store.memory()
+    const sessions = BackendSessions.create(issuer.auth, { store })
+    const { id } = await expired(sessions)
+
+    const limited = await sessions.get({ id }).catch((error) => error.status)
+    const stored = await store.getItem(`tempo-id:session:${id}`)
+    const session = await sessions.get({ id })
+
+    expect({
+      limited,
+      recorded: Object.hasOwn(stored as object, 'refreshSentAt'),
+      sends: issuer.sent.length,
+      session,
+    }).toMatchInlineSnapshot(`
+      {
+        "limited": 429,
+        "recorded": false,
+        "sends": 2,
+        "session": undefined,
+      }
+    `)
+  })
+
   test('counts the lifetime of the tokens of a resend from the first send', async () => {
     const issuer = await rotating({ unanswered: ['503'] })
     const sessions = BackendSessions.create(issuer.auth, {
@@ -2534,7 +2559,7 @@ async function refusing() {
  * `drop` with a closed connection, `invalid_grant` as during an overlap, and `stall` never.
  */
 async function rotating(options: {
-  unanswered: readonly ('503' | 'drop' | 'invalid_grant' | 'stall')[]
+  unanswered: readonly ('429' | '503' | 'drop' | 'invalid_grant' | 'stall')[]
 }) {
   const sent: string[] = []
   const received = Promise.withResolvers<void>()
@@ -2549,7 +2574,11 @@ async function rotating(options: {
         return
       }
       const status =
-        answer === '503' ? 503 : answer === 'invalid_grant' ? 400 : 200
+        answer === '429' || answer === '503'
+          ? Number(answer)
+          : answer === 'invalid_grant'
+            ? 400
+            : 200
       response.writeHead(status, { 'content-type': 'application/json' })
       response.end(
         JSON.stringify(

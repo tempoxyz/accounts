@@ -570,9 +570,24 @@ export function create(
     let interrupted = sentAt !== undefined
     let refusal: RequestError | undefined
     let unanswered: RequestError | undefined
+    // Whether this refresh wrote the time of its first send, which stays only without an outcome.
+    let recorded = false
     const changed = Symbol('changed')
     const expired = (at: number) =>
       sentAt !== undefined && at - sentAt > InternalSession.replayWindow
+
+    /**
+     * Drops the time of the first send once Tempo ID answered it without a rotation, or no request
+     * went out, so the next refresh reads no interrupted send. A failed write changes nothing else.
+     */
+    async function settled() {
+      if (!recorded || unanswered) return
+      const { refreshSentAt: _, ...next } = options.stored
+      await replace(id, {
+        matches: (current) => refreshTokenOf(current) === refreshToken,
+        next,
+      }).catch(() => undefined)
+    }
 
     for (const delay of resendDelays) {
       let dispatchedAt: number | undefined
@@ -592,8 +607,10 @@ export function create(
             performance.now() - readAt <= InternalSession.replayWindow
           )
             return
+          const records = sentAt === undefined && !shared
+          if (records) recorded = true
           const stored = await (
-            sentAt === undefined && !shared
+            records
               ? replace(id, {
                   matches: (current) =>
                     refreshTokenOf(current) === refreshToken,
@@ -645,7 +662,10 @@ export function create(
       if (error === refusal) return { tokens: undefined }
       // An attempt that sent no request, such as one whose client assertion failed, goes once. A
       // refusal before it rotated nothing, so only an unanswered send leaves the outcome unknown.
-      if (dispatchedAt === undefined && !unanswered) return { unsent: error }
+      if (dispatchedAt === undefined && !unanswered) {
+        await settled()
+        return { unsent: error }
+      }
       if (dispatchedAt === undefined || !(error instanceof RequestError))
         throw unanswered ?? error
       // A server error carries no answer, also with `invalid_grant`.
@@ -664,6 +684,7 @@ export function create(
         expired(performance.now() + delay)
       ) {
         if (refuses) return { tokens: undefined }
+        await settled()
         throw unanswered ?? error
       }
       await new Promise((resolve) => setTimeout(resolve, delay))
@@ -2094,7 +2115,7 @@ type StoredTempoId = Omit<BackendSession, 'account' | 'id' | 'method'> & {
   refreshToken?: string | undefined
   /**
    * When a refresh first sent the refresh token, in milliseconds. A refresh writes it before the
-   * send, and its new tokens drop it, so it stays only after a send without a recorded outcome.
+   * send, and the outcome drops it, so it stays only after a send without a recorded outcome.
    * Absent before the first refresh, and in a store that other processes share.
    */
   refreshSentAt?: number | undefined

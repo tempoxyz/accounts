@@ -515,9 +515,9 @@ export async function revoke(
     // sent. It is never sent again here, since a rejection can also follow a revocation that reached
     // Tempo ID, so it counts as one without an answer, which a later sign-out sends again.
     const response = await send(keepalive).catch((error: unknown) => {
-      // A revocation that the timer aborts can have reached Tempo ID, and a second revocation counts
-      // as a reuse, which revokes the app's tokens on the user's other devices. It counts as
-      // answered, as one that a page's unload aborts does.
+      // A revocation that the timer aborts can have reached Tempo ID, and a second revocation of a
+      // rotated token counts as a reuse, which can revoke the app's tokens on the user's other
+      // devices. It counts as answered, as one that a page's unload aborts does.
       if (controller.signal.aborted) return undefined
       throw new RequestError({
         cause: error,
