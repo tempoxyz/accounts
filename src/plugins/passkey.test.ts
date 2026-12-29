@@ -8,8 +8,9 @@ import * as Fs from 'node:fs'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { P256, PublicKey, Secp256k1 } from 'ox'
-import { Authentication } from 'ox/webauthn'
+import { Address, P256, PublicKey, Secp256k1 } from 'ox'
+import { Authentication, Registration } from 'ox/webauthn'
+import { Account } from 'viem/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Dpop from '../internal/Dpop.js'
@@ -1205,6 +1206,165 @@ describe('passkey', () => {
     `)
   })
 
+  /**
+   * Returns the name of the error of a prepared `signIn` whose user closes the prompt, the paths of
+   * its options requests, and the session that the page restored. An earlier visit saved a session
+   * whose access key expires in `expiresIn` seconds. The page prepares the sign-in `before` or
+   * `after` its first read of the store.
+   */
+  async function returning(options: {
+    expiresIn: number
+    prepares: 'after' | 'before'
+    /** Whether another user signs in before the click. Defaults to `false`. */
+    switches?: boolean | undefined
+    /** Whether the access key expires before the click. Defaults to `false`. */
+    waits?: boolean | undefined
+  }) {
+    const paths: string[] = []
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: async (input, init) => {
+          const { pathname } = new URL(
+            input instanceof Request ? input.url : input,
+          )
+          if (pathname !== '/v1/auth/passkey/options') return fetch(input, init)
+          paths.push(pathname)
+          return Response.json({
+            options: Authentication.serializeOptions(
+              Authentication.getOptions({
+                challenge: '0x01',
+                rpId: 'example.com',
+              }),
+            ),
+          })
+        },
+        plugins: [
+          passkey({
+            getFn: () =>
+              Promise.reject(
+                Object.assign(new Error('The user closed the prompt.'), {
+                  name: 'NotAllowedError',
+                }),
+              ),
+          }),
+          Plugin.from({
+            actions: (context) => ({
+              commit: (id: string) =>
+                context.session.change().commit(
+                  Session.from({
+                    accessKey: {
+                      account: '0x1111111111111111111111111111111111111111',
+                      chainId: 42431n,
+                      keyAuthorization: {
+                        chainId: '0xa5bf',
+                        expiry: `0x${(
+                          Math.floor(Date.now() / 1000) + options.expiresIn
+                        ).toString(16)}`,
+                        keyId: '0x2222222222222222222222222222222222222222',
+                        keyType: 'p256',
+                        signature: { type: 'p256' } as never,
+                      },
+                    } as never,
+                    accessToken: 'access-token',
+                    expiresAt: Date.now() + 60 * 60 * 1000,
+                    user: { email: 'user@example.com', id },
+                  }),
+                ),
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await create().test.commit('user_1')
+
+    const accounts = create()
+    // A status subscription loads the session, and leaves an expired one in the instance.
+    if (options.prepares === 'after')
+      await new Promise<void>((resolve) =>
+        onTestFinished(
+          accounts.session.status.subscribe(() => {
+            resolve()
+          }),
+        ),
+      )
+    const prepared = accounts.passkey.prepare({
+      accessKey: false,
+      available: true,
+    })
+    const session = await accounts.session.get()
+    await expect.poll(() => paths.length).toBe(1)
+    if (options.switches) await accounts.test.commit('user_2')
+    if (options.waits)
+      await expect
+        .poll(() => accounts.session.status.get().status, { timeout: 5_000 })
+        .toBe('signedOut')
+    const error = await prepared.signIn().catch((error: Error) => error.name)
+    return { error, paths, user: session?.user?.id }
+  }
+
+  test('prepare keeps its options at signIn once the stored session loads after the request, so a form that mounts with the page sends none at the click', async () => {
+    expect(await returning({ expiresIn: 60 * 60, prepares: 'before' }))
+      .toMatchInlineSnapshot(`
+      {
+        "error": "AbortError",
+        "paths": [
+          "/v1/auth/passkey/options",
+        ],
+        "user": "user_1",
+      }
+    `)
+  })
+
+  test('prepare keeps its options at signIn once `session.get` empties a session whose access key expired before the request', async () => {
+    expect(await returning({ expiresIn: -60, prepares: 'after' }))
+      .toMatchInlineSnapshot(`
+      {
+        "error": "AbortError",
+        "paths": [
+          "/v1/auth/passkey/options",
+        ],
+        "user": undefined,
+      }
+    `)
+  })
+
+  test('prepare keeps its options at signIn once the access key of the session expires after the request', async () => {
+    expect(await returning({ expiresIn: 2, prepares: 'after', waits: true }))
+      .toMatchInlineSnapshot(`
+      {
+        "error": "AbortError",
+        "paths": [
+          "/v1/auth/passkey/options",
+        ],
+        "user": "user_1",
+      }
+    `)
+  })
+
+  test('prepare requests new options at signIn once another user signs in after the stored session loads', async () => {
+    expect(
+      await returning({
+        expiresIn: 60 * 60,
+        prepares: 'before',
+        switches: true,
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "error": "AbortError",
+        "paths": [
+          "/v1/auth/passkey/options",
+          "/v1/auth/passkey/options",
+        ],
+        "user": "user_1",
+      }
+    `)
+  })
+
   test("prepare's signIn throws SupersededError, and sends no assertion, for a handle of the signed-in user that a signOut without everywhere in the same handler runs beside", async () => {
     const allows: unknown[] = []
     const paths: string[] = []
@@ -1464,12 +1624,15 @@ describe('passkey', () => {
     expect(bodies).toMatchInlineSnapshot(`
       [
         {
+          "chain": 42431,
           "session_id": "session_1",
         },
         {
+          "chain": 42431,
           "session_id": "session_2",
         },
         {
+          "chain": 42431,
           "session_id": "session_2",
         },
       ]
@@ -1506,8 +1669,8 @@ describe('passkey', () => {
     )
     expect(reads).toMatchInlineSnapshot(`
       [
-        "//app.example.com",42431]",
         "chain",
+        "//app.example.com",42431]",
         "signed-out",
         "logout",
       ]
@@ -2395,6 +2558,228 @@ describe('passkey', () => {
       }
     `)
   })
+
+  test('signIn, prepare, available, and register settle when a request receives no response, or no body, within 25 seconds', async () => {
+    const encode = (value: string) =>
+      new TextEncoder().encode(value).buffer as ArrayBuffer
+    const { publicKey } = await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const spki = await crypto.subtle.exportKey('spki', publicKey)
+    const credential = {
+      authenticatorAttachment: 'platform',
+      id: 'Y3JlZGVudGlhbC0x',
+      rawId: encode('credential-1'),
+      type: 'public-key',
+    }
+    const options = Authentication.serializeOptions(
+      Authentication.getOptions({ challenge: '0x01', rpId: 'example.com' }),
+    )
+    const registration = {
+      options: Registration.serializeOptions(
+        Registration.getOptions({
+          challenge: '0x02',
+          name: 'user@example.com',
+          rp: { id: 'example.com', name: 'Example' },
+        }),
+      ),
+      proof: { options },
+    }
+    // Answers each request except those to the path of the `stall` header, which stay open, before
+    // their headers or during their body.
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      const { pathname } = new URL(request.url!, 'http://localhost')
+      const [stalled, part] = String(request.headers['x-stall']).split(' ')
+      if (pathname === stalled) {
+        if (part !== 'body') return
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.write('{"options":')
+        return
+      }
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify(
+          pathname === '/v1/account/passkey/options'
+            ? registration
+            : { options, passkeys: true },
+        ),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+    const { port } = server.address() as { port: number }
+    const start = (stall: string) =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          // A transport that ignores the abort once the headers arrived, such as Expo's on iOS, and
+          // whose body never ends.
+          if (
+            stall === 'abort dropped' &&
+            new URL(String(input)).pathname === '/v1/auth/passkey/options'
+          )
+            return Promise.resolve(
+              new Response(
+                new ReadableStream({
+                  start: (controller) =>
+                    controller.enqueue(new TextEncoder().encode('{"options":')),
+                }),
+                { headers: { 'content-type': 'application/json' } },
+              ),
+            )
+          return fetch(input, {
+            ...init,
+            headers: {
+              ...(init?.headers as Record<string, string>),
+              'x-stall': stall,
+            },
+          })
+        },
+        plugins: [
+          passkey({
+            createFn: () =>
+              Promise.resolve({
+                ...credential,
+                response: {
+                  attestationObject: encode('attestation'),
+                  authenticatorData: encode('data'),
+                  clientDataJSON: encode('{"type":"webauthn.create"}'),
+                  getPublicKey: () => spki,
+                },
+              } as never),
+            getFn: () =>
+              Promise.resolve({
+                ...credential,
+                response: {
+                  authenticatorData: encode('data'),
+                  clientDataJSON: encode(
+                    '{"type":"webauthn.get","challenge":"AQ"}',
+                  ),
+                  signature: new Uint8Array([
+                    0x30,
+                    0x44,
+                    0x02,
+                    0x20,
+                    ...new Uint8Array(32).fill(0x11),
+                    0x02,
+                    0x20,
+                    ...new Uint8Array(32).fill(0x22),
+                  ]).buffer,
+                },
+              } as never),
+          }),
+        ],
+        store: Store.memory(),
+        url: `http://127.0.0.1:${port}`,
+      })
+    const { signal } = new AbortController()
+    const signInOptions = '/v1/auth/passkey/options'
+    const calls = {
+      available: start('/v1/realms').passkey.available(),
+      'available, body': start('/v1/realms body').passkey.available(),
+      // The handle then requests the options, and the server's verification holds no result.
+      'prepare, realms': start('/v1/realms')
+        .passkey.prepare({ accessKey: false })
+        .signIn(),
+      'register, options': start(
+        '/v1/account/passkey/options',
+      ).passkey.register(),
+      'register, verify': start(
+        '/v1/account/passkey/verify',
+      ).passkey.register(),
+      'signIn, options': start(signInOptions).passkey.signIn({
+        accessKey: false,
+      }),
+      'signIn, options body': start(`${signInOptions} body`).passkey.signIn({
+        accessKey: false,
+      }),
+      'signIn, options body, abort dropped': start(
+        'abort dropped',
+      ).passkey.signIn({ accessKey: false }),
+      'signIn, options body, signal': start(
+        `${signInOptions} body`,
+      ).passkey.signIn({ accessKey: false, signal }),
+      'signIn, options, signal': start(signInOptions).passkey.signIn({
+        accessKey: false,
+        signal,
+      }),
+      'signIn, verify': start('/v1/auth/passkey/verify').passkey.signIn({
+        accessKey: false,
+      }),
+    }
+    const settled: Record<string, unknown> = {}
+    for (const [name, call] of Object.entries(calls))
+      void (call as Promise<unknown>).then(
+        (value) => {
+          settled[name] = value
+        },
+        (error: Accounts.RequestError) => {
+          settled[name] = [error.code, error.status, error.message]
+        },
+      )
+
+    await expect
+      .poll(() => Object.keys(settled).toSorted(), { timeout: 30_000 })
+      .toEqual(Object.keys(calls))
+    expect(settled).toMatchInlineSnapshot(`
+      {
+        "available": false,
+        "available, body": false,
+        "prepare, realms": [
+          "server_error",
+          200,
+          "Invalid response: the sign-in response holds no result or no user. Check the instance's \`url\`, then sign in again.",
+        ],
+        "register, options": [
+          "server_error",
+          0,
+          "The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.",
+        ],
+        "register, verify": [
+          "server_error",
+          0,
+          "The registration received no response, and the passkey can be registered. Check the connection, then sign in with the passkey or register it again.",
+        ],
+        "signIn, options": [
+          "server_error",
+          0,
+          "The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.",
+        ],
+        "signIn, options body": [
+          "server_error",
+          0,
+          "The response ended before its body arrived. Check the connection, then retry the request.",
+        ],
+        "signIn, options body, abort dropped": [
+          "server_error",
+          0,
+          "The response ended before its body arrived. Check the connection, then retry the request.",
+        ],
+        "signIn, options body, signal": [
+          "server_error",
+          0,
+          "The response ended before its body arrived. Check the connection, then retry the request.",
+        ],
+        "signIn, options, signal": [
+          "server_error",
+          0,
+          "The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.",
+        ],
+        "signIn, verify": [
+          "server_error",
+          0,
+          "The sign-in received no response. Check the connection, and sign in again.",
+        ],
+      }
+    `)
+  }, 40_000)
 
   test('register throws RequestError with status 0 when the request receives no response', async () => {
     const accounts = create()
@@ -3290,15 +3675,19 @@ describe('passkey', () => {
     // of its options requests.
     const start = (
       options: {
-        mediation?: 'conditional' | undefined
-        onPrompt?: (() => void) | undefined
+        mediation?:
+          | 'conditional'
+          | readonly CredentialMediationRequirement[]
+          | undefined
+        onPrompt?: ((request: { signal?: AbortSignal }) => void) | undefined
+        store?: ReturnType<typeof Store.memory> | undefined
         timeout?: number | undefined
       } = {},
     ) => {
-      const { mediation, onPrompt, timeout } = options
+      const { mediation, onPrompt, store = Store.memory(), timeout } = options
       const ends: (() => void)[] = []
       const requests: string[] = []
-      const prompt = () =>
+      const prompt = (request: unknown) =>
         new Promise<never>((_, reject) => {
           ends.push(() =>
             reject(
@@ -3308,7 +3697,7 @@ describe('passkey', () => {
               ),
             ),
           )
-          onPrompt?.()
+          onPrompt?.(request as { signal?: AbortSignal })
         })
       const accounts = Accounts.create({
         chain: 42431,
@@ -3325,12 +3714,17 @@ describe('passkey', () => {
           )
           return Promise.resolve(
             Response.json({
-              options: { mediation, publicKey: { ...publicKey, timeout } },
+              options: {
+                mediation: Array.isArray(mediation)
+                  ? mediation[requests.length - 1]
+                  : mediation,
+                publicKey: { ...publicKey, timeout },
+              },
             }),
           )
         },
         plugins: [passkey({ createFn: prompt, getFn: prompt })],
-        store: Store.memory(),
+        store,
         url: 'https://id.example.com',
       })
       const signIn = (
@@ -3442,6 +3836,250 @@ describe('passkey', () => {
           "requests": [],
         }
       `)
+    })
+
+    test('keeps autofill but blocks another sign-in during a silent sign-in', async () => {
+      const signals: (AbortSignal | undefined)[] = []
+      const { ends, requests, signIn } = start({
+        mediation: ['conditional', 'silent'],
+        onPrompt: (request) => signals.push(request.signal),
+      })
+      const autofill = signIn({ mediation: 'conditional' })
+      await expect.poll(() => ends.length).toBe(1)
+      const silent = signIn({ mediation: 'silent' })
+      await expect.poll(() => ends.length).toBe(2)
+      const during = await signIn()
+      ends[1]!()
+      await silent
+
+      expect(during).toMatchInlineSnapshot(
+        `"AbortError: Another passkey prompt is pending on the page. Complete or close it, then try again."`,
+      )
+      expect(requests.length).toMatchInlineSnapshot(`2`)
+      expect(signals[0]?.aborted).toMatchInlineSnapshot(`false`)
+      ends[0]!()
+      await autofill
+    })
+
+    test('aborts autofill even when the caller stops propagation of the abort event', async () => {
+      const controller = new AbortController()
+      controller.signal.addEventListener('abort', (event) =>
+        event.stopImmediatePropagation(),
+      )
+      const signals: (AbortSignal | undefined)[] = []
+      const { ends, signIn } = start({
+        mediation: 'conditional',
+        onPrompt: (request) => signals.push(request.signal),
+      })
+      const autofill = signIn({ signal: controller.signal })
+      await expect.poll(() => ends.length).toBe(1)
+      controller.abort(new Error('Canceled.'))
+
+      expect(signals[0]?.aborted).toMatchInlineSnapshot(`true`)
+      expect(await autofill).toMatchInlineSnapshot(`"Error: Canceled."`)
+    })
+
+    test('ends an autofill sign-in once another prompt of the instance shows, also of a prepared sign-in, which takes no signal', async () => {
+      const settled = (promise: Promise<unknown>) =>
+        promise.then(
+          () => 'settled',
+          (error: Error) => error.name,
+        )
+      const register = (accounts: ReturnType<typeof start>['accounts']) =>
+        accounts.passkey.register({
+          registration: {
+            expiresAt: Date.now() + 60_000,
+            options: {
+              publicKey: {
+                challenge: `0x${'00'.repeat(16)}`,
+                pubKeyCredParams: [{ alg: -7, type: 'public-key' }],
+                rp: { id: 'app.example.com', name: 'Tempo' },
+                user: { displayName: 'user', id: 'AAAA', name: 'user' },
+              },
+            },
+          },
+        })
+
+      // The browser refuses a prompt while an autofill one is pending, so the autofill prompt ends
+      // before the next one shows.
+      const outcome = async (options: {
+        autofill: (accounts: ReturnType<typeof start>['accounts']) => unknown
+        next: (accounts: ReturnType<typeof start>['accounts']) => unknown
+      }) => {
+        const pending: boolean[] = []
+        const signals: (AbortSignal | undefined)[] = []
+        const { accounts, ends } = start({
+          mediation: 'conditional',
+          onPrompt: (request) => {
+            pending.push(signals.some((signal) => !signal?.aborted))
+            signals.push(request.signal)
+          },
+        })
+        const autofill = settled(options.autofill(accounts) as Promise<unknown>)
+        await expect.poll(() => ends.length).toBe(1)
+        const next = settled(options.next(accounts) as Promise<unknown>)
+        await expect.poll(() => ends.length).toBe(2)
+        ends.forEach((end) => end())
+        return {
+          autofill: await autofill,
+          next: await next,
+          pending: pending[1],
+        }
+      }
+
+      expect({
+        prepared: await outcome({
+          autofill: (accounts) =>
+            accounts.passkey
+              .prepare({
+                accessKey: false,
+                available: true,
+                mediation: 'conditional',
+              })
+              .signIn(),
+          next: register,
+        }),
+        signIn: await outcome({
+          autofill: (accounts) =>
+            accounts.passkey.signIn({
+              accessKey: false,
+              mediation: 'conditional',
+            }),
+          next: register,
+        }),
+      }).toMatchInlineSnapshot(`
+        {
+          "prepared": {
+            "autofill": "AbortError",
+            "next": "AbortError",
+            "pending": false,
+          },
+          "signIn": {
+            "autofill": "AbortError",
+            "next": "AbortError",
+            "pending": false,
+          },
+        }
+      `)
+    })
+
+    test('ends an autofill sign-in once the next one shows, so a form that mounts again keeps its autofill', async () => {
+      const signals: (AbortSignal | undefined)[] = []
+      const { ends, signIn } = start({
+        mediation: 'conditional',
+        onPrompt: (request) => signals.push(request.signal),
+      })
+      const first = signIn({ mediation: 'conditional' })
+      await expect.poll(() => ends.length).toBe(1)
+      const second = signIn({ mediation: 'conditional' })
+      await expect.poll(() => ends.length).toBe(2)
+
+      expect(await first).toMatchInlineSnapshot(
+        `"AbortError: The user closed the passkey prompt."`,
+      )
+      expect(signals.map((signal) => signal?.aborted)).toMatchInlineSnapshot(`
+        [
+          true,
+          false,
+        ]
+      `)
+      ends[1]!()
+      await second
+    })
+
+    test('shows no prompt for a sign-in that the end of an autofill sign-in aborts', async () => {
+      const controller = new AbortController()
+      const { ends, signIn } = start({
+        mediation: ['conditional', 'optional'],
+        onPrompt: (request) =>
+          request.signal?.addEventListener('abort', () =>
+            controller.abort(new Error('Canceled.')),
+          ),
+      })
+      void signIn({ mediation: 'conditional' })
+      await expect.poll(() => ends.length).toBe(1)
+
+      expect(await signIn({ signal: controller.signal })).toMatchInlineSnapshot(
+        `"Error: Canceled."`,
+      )
+      expect(ends.length).toMatchInlineSnapshot(`1`)
+    })
+
+    test('keeps the `getFn` of the instance where the plugin holds another one', async () => {
+      const prompts: string[] = []
+      const prompt = (name: string) => () => {
+        prompts.push(name)
+        return Promise.reject(new Error('The prompt closed.'))
+      }
+      const accounts = Accounts.create({
+        clientId: 'https://app.example.com',
+        getFn: prompt('instance'),
+        plugins: [passkey({ getFn: prompt('plugin') })],
+        store: Store.memory(),
+      })
+
+      await accounts.config.getFn!({}).catch(() => undefined)
+
+      expect(prompts).toMatchInlineSnapshot(`
+        [
+          "instance",
+        ]
+      `)
+    })
+
+    test('ends an autofill sign-in once the account of a restored session signs', async () => {
+      const store = Store.memory()
+      const signals: (AbortSignal | undefined)[] = []
+      const publicKey = PublicKey.toHex(P256.createKeyPair().publicKey)
+      const owner = Address.fromPublicKey(PublicKey.fromHex(publicKey))
+      const account = {
+        ...Account.serialize(
+          Account.fromConfig({ owners: [{ owner, weight: 1 }], threshold: 1 }),
+        ),
+        keys: [
+          {
+            address: owner,
+            credential: { id: 'credential-1', publicKey, rpId: 'example.com' },
+            type: 'webAuthn',
+          },
+        ],
+        owner: 'webAuthn',
+        realm: { id: 'default', name: 'Tempo' },
+      }
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify(['https://id.example.com', 'https://app.example.com', 42431])}`,
+        {
+          state: {
+            session: {
+              ...Session.from({
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+              account,
+            },
+          },
+          version: 0,
+        },
+      )
+      const { accounts, ends, signIn } = start({
+        mediation: 'conditional',
+        onPrompt: (request) => signals.push(request.signal),
+        store,
+      })
+      const autofill = signIn({ mediation: 'conditional' })
+      await expect.poll(() => ends.length).toBe(1)
+      const session = await accounts.session.get()
+
+      const signing = session!.account!.sign({ hash: `0x${'00'.repeat(32)}` })
+      await expect.poll(() => ends.length).toBe(2)
+
+      expect(signals[0]?.aborted).toMatchInlineSnapshot(`true`)
+      expect(await autofill).toMatchInlineSnapshot(
+        `"AbortError: The user closed the passkey prompt."`,
+      )
+      ends[1]!()
+      await signing.catch(() => undefined)
     })
 
     test('sends no request of a registration during the prompt of a sign-in or of a registration', async () => {

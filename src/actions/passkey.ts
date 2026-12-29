@@ -18,9 +18,11 @@ import type * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Callback from '../internal/Callback.js'
+import * as Chains from '../internal/Chains.js'
 import * as Headless from '../internal/Headless.js'
 import * as RegistrationOptions from '../internal/Registration.js'
 import { request } from '../internal/Request.js'
+import * as SignIn from '../internal/SignIn.js'
 import type { TempoAccount } from '../internal/TempoAccount.js'
 import * as User from '../internal/User.js'
 import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
@@ -30,8 +32,9 @@ import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
  * is on one of the app's redirect URI origins, and a realm's passkeys cover the page and Tempo ID.
  * The handle of {@link prepare} requests options only where it returns `true`, so no options request
  * fails. Returns `false` from a server that does not report it, and where the browser cannot read
- * the response, such as on a page of no first-party app, which receives no CORS grant. Never
- * rejects, also for a `fetch` that throws before it returns a promise.
+ * the response, such as on a page of no first-party app, which receives no CORS grant. Also returns
+ * `false` when the response and its body do not arrive within 25 seconds. Never rejects, also for a
+ * `fetch` that throws before it returns a promise.
  *
  * @example
  * ```ts
@@ -39,23 +42,31 @@ import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
  * ```
  */
 export async function available(auth: Config): Promise<boolean> {
-  // A `fetch` can throw before it returns a promise, such as a wrapper that checks its input, so the
-  // call runs in an async function, whose rejection reads as no passkey.
-  const response = await (async () =>
-    (auth.fetch ?? fetch)(
-      new URL(
-        `/v1/realms?${new URLSearchParams({ client_id: auth.clientId })}`,
-        auth.url,
-      ),
-    ))().catch(() => undefined)
-  // The browser refuses a response without a CORS grant, as to a page of no first-party app, where
-  // the options request would fail too.
-  if (!response) return false
-  // A refusal or an unreadable body, such as during an outage, offers no passkey either.
-  const body = await Api.json<{ passkeys?: boolean | undefined }>(
-    response,
-  ).catch(() => undefined)
-  return body?.passkeys === true
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), Api.authorizeTimeout)
+  try {
+    // A `fetch` can throw before it returns a promise, such as a wrapper that checks its input, so
+    // the call runs in an async function, whose rejection reads as no passkey.
+    const response = await (async () =>
+      (auth.fetch ?? fetch)(
+        new URL(
+          `/v1/realms?${new URLSearchParams({ client_id: auth.clientId })}`,
+          auth.url,
+        ),
+        { signal: controller.signal },
+      ))().catch(() => undefined)
+    // The browser refuses a response without a CORS grant, as to a page of no first-party app, where
+    // the options request would fail too.
+    if (!response) return false
+    // A refusal or an unreadable body, such as during an outage, offers no passkey either.
+    const body = await Api.json<{ passkeys?: boolean | undefined }>(
+      response,
+    ).catch(() => undefined)
+    return body?.passkeys === true
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**
@@ -272,8 +283,9 @@ export declare namespace prepare {
  * the authenticator creates the passkey, then the new passkey signs a proof challenge, so call it
  * from a click.
  *
- * The new passkey owns an account of its own. `chain` names the chain of the address that the call
- * returns.
+ * The new passkey owns an account of its own on `chain`, which defaults to the `chainId` of `auth`.
+ * The call returns the address of that account. On another chain, the passkey's account has another
+ * address, and waits for an upgrade.
  *
  * With `accessKey`, the proof's one assertion also signs the access key for the account that the
  * new passkey owns, as `signIn` does, and the call returns the authorization in `authorization`. On
@@ -300,7 +312,7 @@ export async function register<
   auth: Config,
   options: register.Options<accessKey> = {},
 ): Promise<register.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>> {
-  const { createFn, getFn } = options
+  const { createFn, getFn, superseded } = options
   // Only the access key's registration selects the new passkey's account, which signs the challenge.
   if (options.challenge !== undefined && !options.accessKey)
     throw new RequestError({
@@ -310,11 +322,8 @@ export async function register<
         "Invalid options: `challenge` signs as the new passkey's account, which only a registration with `accessKey` selects. Pass `accessKey`, or sign in with the challenge.",
       status: 0,
     })
-  // Tempo ID reads a chain ID in `chain` as it reads a name. It decides whether the access key's chain
-  // takes an owner, so the page reads no chain list.
-  const { chain } = options
   // The access key's chain selects the new passkey's account, so `chain` names no other one.
-  if (options.accessKey && chain !== undefined)
+  if (options.accessKey && options.chain !== undefined)
     throw new RequestError({
       code: 'invalid_request',
       field: 'accessKey',
@@ -322,6 +331,10 @@ export async function register<
         'Invalid options: `accessKey` signs for the account that the new passkey owns on its own chain. Pass `accessKey` without `chain`.',
       status: 0,
     })
+  // Tempo ID registers a passkey whose request names no chain on Tempo mainnet, where its account has
+  // another address than on the instance's chain. Tempo ID reads a chain ID in `chain` as it reads a
+  // name, so the page reads no chain list.
+  const named = options.accessKey ? undefined : (options.chain ?? auth.chainId)
   // The options carry the authorization request, so the proof challenge is its access key's digest.
   // Its witness is the hash of the challenge, so the proof signs the challenge too.
   const headless = options.accessKey
@@ -333,28 +346,57 @@ export async function register<
     : undefined
   // A sign-in's registration options save the options request while their challenge lasts. Their
   // proof signs no access key, so a registration with `accessKey` requests its own, unless the
-  // sign-in's options already sign that access key, as a new user's passkey account's do.
-  const prepared =
-    options.registration &&
-    RegistrationOptions.usable(options.registration) &&
-    (!headless || RegistrationOptions.bound(options.registration))
-      ? options.registration
-      : await RegistrationOptions.request(
-          Api.answered(auth, unregisteredOptions),
-          {
-            authorize: headless?.authorize,
-            sessionId: options.sessionId,
-          },
-        )
+  // sign-in's options already sign that access key, as a new user's passkey account's do. A Tempo ID
+  // can leave out a chain that is not built in. Only the options request refuses it before the
+  // ceremonies, so a registration on such a chain requests its own options too.
+  if (superseded?.()) throw new SupersededError()
+  const { chain, prepared } = await (async () => {
+    const { registration } = options
+    if (
+      registration &&
+      RegistrationOptions.usable(registration) &&
+      (headless
+        ? RegistrationOptions.bound(registration)
+        : named === undefined || Chains.builtIn(named))
+    )
+      return { chain: named, prepared: registration }
+    const requested = async (chain: number | string | undefined) => ({
+      chain,
+      prepared: await RegistrationOptions.request(
+        Api.answered(auth, unregisteredOptions),
+        {
+          authorize: headless?.authorize,
+          chain,
+          sessionId: options.sessionId,
+        },
+      ),
+    })
+    return await requested(named).catch((error: unknown) => {
+      // The app named no chain, so an instance on a chain that Tempo ID does not list registers the
+      // passkey without one, as Tempo ID does for a request without a chain.
+      if (
+        named === undefined ||
+        options.chain !== undefined ||
+        !SignIn.unlisted(error, { field: 'chain' })
+      )
+        throw error
+      // The sign-in requested its options without a chain, so they serve this registration.
+      if (registration && RegistrationOptions.usable(registration))
+        return { chain: undefined, prepared: registration }
+      return requested(undefined)
+    })
+  })()
+  if (superseded?.()) throw new SupersededError()
   const deserialized = Registration.deserializeOptions(prepared.options)
   const passkey = await Registration.create(
     // ox reads `createFn` beside creation options at runtime, which its types admit only beside flat options.
     createFn ? ({ ...deserialized, createFn } as never) : deserialized,
-  ).catch((error: unknown) =>
-    excluded(error, {
+  ).catch((error: unknown) => {
+    if (superseded?.()) throw new SupersededError()
+    return excluded(error, {
       excludes: (deserialized.publicKey?.excludeCredentials?.length ?? 0) > 0,
-    }),
-  )
+    })
+  })
   const credential = Credential.serialize(passkey)
 
   const created = {
@@ -371,8 +413,10 @@ export async function register<
   // that binds the account, which the new passkey's public key derives, so the page derives that
   // proof challenge. A server without either returns the proof step. A failure before the proof
   // leaves the passkey unstored, so the authenticator drops it.
-  const assertion = await (async () => {
+  const { assertion, headers } = await (async () => {
     try {
+      // A change during the creation prompt leaves the passkey unstored.
+      if (superseded?.()) throw new SupersededError()
       const proof = await (async () => {
         if (prepared.proof)
           return Authentication.deserializeOptions({
@@ -396,22 +440,27 @@ export async function register<
         const { next } = await Api.json<{
           next: { options: Types.CredentialRequestOptions<true> }
         }>(
-          await Api.post(
-            Api.answered(auth, unregistered),
-            '/v1/account/passkey',
-            {
-              json: { credential },
-            },
-          ),
+          await Headless.send(Api.answered(auth, unregistered), {
+            json: { credential },
+            path: '/v1/account/passkey',
+          }),
         )
         return Authentication.deserializeOptions(next.options)
       })()
-      return Authentication.serializeResponse(
-        await Authentication.sign(
-          // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.
-          getFn ? ({ ...proof, getFn } as never) : proof,
-        ).catch(Headless.closed),
-      )
+      if (superseded?.()) throw new SupersededError()
+      const signed = await Authentication.sign(
+        // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.
+        getFn ? ({ ...proof, getFn } as never) : proof,
+      ).catch((error: unknown) => {
+        if (superseded?.()) throw new SupersededError()
+        return Headless.closed(error)
+      })
+      // The authorization's code redeems in the verify request.
+      const headers = headless ? await Headless.redemption(auth) : undefined
+      // Tempo ID stores the passkey at the verify request, so a change during the prompt or the
+      // proof of the redemption leaves none stored.
+      if (superseded?.()) throw new SupersededError()
+      return { assertion: Authentication.serializeResponse(signed), headers }
     } catch (error) {
       forget(created)
       throw error
@@ -425,20 +474,19 @@ export async function register<
   const sentAt = Date.now()
   // A request that receives no response throws here, and the authenticator keeps the passkey,
   // since Tempo ID may have stored it.
-  const response = await Api.post(
+  const response = await Headless.send(
     Api.answered(auth, {
       message:
         'The registration received no response, and the passkey can be registered. Check the connection, then sign in with the passkey or register it again.',
     }),
-    '/v1/account/passkey/verify',
     {
-      // The authorization's code redeems in the same request.
-      ...(headless ? { headers: await Headless.redemption(auth) } : {}),
+      ...(headers ? { headers } : {}),
       json: {
         assertion,
         ...(chain !== undefined ? { chain } : {}),
         ...(single ? { credential } : {}),
       },
+      path: '/v1/account/passkey/verify',
     },
   )
   const registered = await (async () => {
@@ -522,6 +570,7 @@ export async function register<
             account: registered.address,
             challenge: options.challenge,
             getFn,
+            superseded,
             userId: authorization.user.id,
           },
         )
@@ -570,6 +619,7 @@ async function challenge(auth: Config, options: challenge.Options) {
         account: options.account,
         challenge: options.challenge,
       }),
+      superseded: options.superseded,
     })
     const body = await Api.json<Api.Headless>(response)
     // Refused tokens hold no session either, so their refresh token goes too.
@@ -593,6 +643,7 @@ async function challenge(auth: Config, options: challenge.Options) {
             "Account mismatch: Tempo ID signed the challenge as another account or user than the new passkey's. The passkey is registered, so sign in with it and the challenge.",
           status: 200,
         })
+      if (options.superseded?.()) throw new SupersededError()
       return signed
     } finally {
       // The registration's tokens hold the session, so this grant's refresh token goes.
@@ -625,6 +676,8 @@ declare namespace challenge {
     challenge: string
     /** Runs the passkey's ceremony. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
+    /** Returns whether a later change superseded the registration, as `register.Options` describes it. */
+    superseded?: Headless.complete.Options['superseded']
     /** The user that the registration signed in. */
     userId: string
   }
@@ -641,7 +694,8 @@ export declare namespace register {
     /**
      * The registration options that `Actions.email.signIn` returned with `registration: true`,
      * which save the options request. Options older than 4 minutes, or absent, are requested. A
-     * registration with `accessKey` requests its own.
+     * registration with `accessKey` requests its own, and so does one on a chain other than Tempo
+     * mainnet and Tempo testnet, which Tempo ID can refuse.
      */
     registration?: Registration | undefined
     /**
@@ -651,6 +705,14 @@ export declare namespace register {
      * session. Requested options only.
      */
     sessionId?: string | undefined
+    /**
+     * Returns whether a later change, such as a sign-out, superseded the registration. If it returns
+     * `true` before the request that stores the passkey, the call throws
+     * `Accounts.SupersededError`, and Tempo ID stores none. After that request, the call shows no
+     * prompt for `challenge`, and returns the authorization with `challengeError`, so the caller can
+     * revoke its tokens. Absent, nothing supersedes the registration.
+     */
+    superseded?: Headless.complete.Options['superseded']
   } & (Options.WithAccessKey<accessKey> | Options.WithoutAccessKey)
 
   namespace Options {
@@ -693,9 +755,10 @@ export declare namespace register {
     type WithoutAccessKey = {
       accessKey?: undefined
       /**
-       * The chain of the address that the call returns, by its name in `GET /v1/chains`, such as
-       * `testnet`, or its ID. Defaults to the passkey's own address. Tempo ID refuses an unknown
-       * chain with `invalid_field` at the last request, after both ceremonies.
+       * The chain on which the passkey owns its account, and whose address the call returns, by its
+       * name in `GET /v1/chains`, such as `testnet`, or its ID. Tempo ID refuses an unknown chain with
+       * `invalid_field` before any ceremony. Defaults to the chain of the instance, or to Tempo
+       * mainnet if Tempo ID does not list that chain.
        */
       chain?: number | string | undefined
       challenge?: undefined
@@ -903,13 +966,14 @@ export async function signInNative(
   const prepared = await Api.json<{
     options: Types.CredentialRequestOptions<true>
   }>(
-    await Api.post(offline(auth), '/v1/auth/passkey/options', {
+    await Headless.send(offline(auth), {
       credentials: 'omit',
       headers: await headers(),
       json: {
         allow: { type: 'all' },
         continue: { authorize, type: 'authorize' },
       },
+      path: '/v1/auth/passkey/options',
     }),
   )
   const ceremony = Authentication.deserializeOptions(prepared.options)
@@ -932,10 +996,11 @@ export async function signInNative(
     | { result: Headless.Completion; user: { id: string } }
     | { next: signIn.EmailStep }
   >(
-    await Api.post(offline(auth), '/v1/auth/passkey/verify', {
+    await Headless.send(offline(auth), {
       credentials: 'omit',
       headers: { ...proof, ...redemption },
       json: { assertion, tempo: false },
+      path: '/v1/auth/passkey/verify',
     }),
   )
   if (
@@ -1169,13 +1234,14 @@ async function requestOptions(
   const requested = await Api.json<{
     options: Types.CredentialRequestOptions<true>
   }>(
-    await Api.post(unprepared(auth), '/v1/auth/passkey/options', {
+    await Headless.send(unprepared(auth), {
       json: {
         ...(allow ? { allow } : {}),
         // The realms of the request's app decide the relying party, which must cover the page's origin.
         continue: { authorize, type: 'authorize' },
         ...(mediation === undefined ? {} : { mediation }),
       },
+      path: '/v1/auth/passkey/options',
     }),
   )
   return {
@@ -1220,7 +1286,7 @@ async function verify(auth: Config, options: verify.Options) {
       }
     | { next: signIn.EmailStep }
   >(
-    await Api.post(offline(auth), '/v1/auth/passkey/verify', {
+    await Headless.send(offline(auth), {
       // The prepared authorization's code redeems in the same request.
       headers: await Headless.redemption(auth),
       json: {
@@ -1231,6 +1297,7 @@ async function verify(auth: Config, options: verify.Options) {
             ? { account: { chain } }
             : {}),
       },
+      path: '/v1/auth/passkey/verify',
     }),
   )
   if ('next' in body)

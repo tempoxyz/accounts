@@ -10,6 +10,7 @@ import { Bytes, Hash, WebCryptoP256 } from 'ox'
 import postgres from 'postgres'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as Api from '../internal/Api.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -1740,6 +1741,43 @@ describe('Store.postgres', () => {
       }
     `)
   })
+
+  test('behavior: a replica takes the lock of a crashed replica while Tempo ID still replays the tokens of its refresh', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    // The first replica loses its database during the hold, as after a crash, so it neither renews
+    // nor releases the lock.
+    let lost = false
+    const first = Postgres.create({
+      async query(text, values) {
+        if (lost) throw new Error('connection lost')
+        return await database.query(text, [...values])
+      },
+    })
+    const second = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    let start = 0
+    await first.lock!('key', () => {
+      start = performance.now()
+      lost = true
+      return Promise.resolve()
+    })
+
+    const waited = await second.lock!('key', () =>
+      Promise.resolve(performance.now() - start),
+    )
+
+    // Tempo ID replays the tokens for 30 seconds, of which the refresh needs some to send the token.
+    // No other replica takes the lock during the refresh request's deadline.
+    expect({ replayed: waited < 28_500, waited: waited > Api.refreshTimeout })
+      .toMatchInlineSnapshot(`
+      {
+        "replayed": true,
+        "waited": true,
+      }
+    `)
+  }, 60_000)
 
   test('behavior: the check of a hold passes while the hold keeps its lease, and throws once another replica took it', async () => {
     const database = new PGlite()

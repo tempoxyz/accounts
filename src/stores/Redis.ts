@@ -13,6 +13,7 @@ import {
 import * as Broadcast from '../internal/Broadcast.js'
 import * as Clock from '../internal/Clock.js'
 import * as Lock from '../internal/Lock.js'
+import * as Signal from '../internal/Signal.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import type * as Store from '../Store.js'
 
@@ -22,12 +23,16 @@ import type * as Store from '../Store.js'
  * milliseconds, so a fraction rounds up. The store sends `GET`, `SET`, and `DEL` with each key as it
  * is, such as `tempo-id:session:<id>`. `takeItem` reads and deletes with one `GETDEL`, so replicas
  * that share the database take each value once. `lock` holds the key `<key>:lock` with a lease of
- * 30 seconds, set to a token of the hold with `SET` and `NX`, renews the lease each 10 seconds
- * while the hold runs, until the lease ends 120 seconds after the hold starts, and releases it with
+ * 27 seconds, set to a token of the hold with `SET` and `NX`, renews the lease each 9 seconds
+ * while the hold runs, until the lease ends 117 seconds after the hold starts, and releases it with
  * an `EVAL` that deletes only that token. The holds of a key on the stores of one `client` wait in
- * memory, so each sends one `SET`, and only a hold that waits for another process sends one each 10
- * milliseconds. If an attempt gets no answer within 1 second, the next hold sends its own. A
- * crashed holder's lock expires within 30 seconds, and a hung holder's at about 120 seconds.
+ * memory, so each sends one `SET`, and only a hold that waits for another process sends more. Its
+ * pause before each further `SET` is a twentieth of its wait so far, from 10 to 100 milliseconds. If
+ * an attempt gets no answer within 1 second, the next hold sends its own. A crashed holder's lock
+ * expires within 27 seconds, and a hung holder's at about 117 seconds. If the holder crashed after
+ * Tempo ID answered its refresh within 9 seconds, the next refresh thus still receives the new
+ * tokens, which Tempo ID returns again for 30 seconds. A slower answer renews the lease, so the lock
+ * can outlast them.
  * `update` reads with `GET` and writes with an `EVAL` that sets
  * the key only if it still holds the value read and no `lock` holds the key, and reads again otherwise. On
  * Redis Cluster, where the key and its lock occupy two hash slots, `update` writes under `lock`,
@@ -102,7 +107,7 @@ export function create(client: create.Client): Store.Store {
 
   // The holds of a key on the stores of the client wait in memory, so each takes the lock in Redis
   // with one attempt, and only a hold that waits for another process polls. Each answer of Redis to
-  // the hold renews its turn: an attempt for `attemptLease`, and the lock and each renewal that
+  // the hold renews its turn: a refusal for the pause plus `attemptLease`, and the lock and each renewal that
   // Redis confirms until the lock in Redis expires, counted from the command's start. The release
   // gets `attemptLease`. So a hold whose command gets no answer, or whose lock in Redis expired,
   // frees the queue no later than Redis.
@@ -134,8 +139,6 @@ export function create(client: create.Client): Store.Store {
     // Each hold sets a token of its own, so a holder whose lease expired deletes no lock that
     // another replica took since.
     const token = crypto.randomUUID()
-    // A waiter that gave up takes no lock, and sends no further attempt.
-    options.signal?.throwIfAborted()
     // A failed attempt can still have taken the lock, such as one whose reply the connection lost,
     // so it gives the lock back before it rejects, and no later hold waits on its lease.
     const attempt = () =>
@@ -148,14 +151,28 @@ export function create(client: create.Client): Store.Store {
     // The start of the attempt that took the lock, from which its lease in Redis runs. The turn in
     // memory counts on the monotonic clock, which a step of the wall clock does not move.
     const taken = await (async () => {
+      const waiting = performance.now()
       while (true) {
+        // A waiter that gave up during the pause sends no further attempt.
+        options.signal?.throwIfAborted()
         const at = performance.now()
         if ((await attempt()) === 'OK') return at
-        // The holds of the key on the stores of the client keep waiting while this hold polls for
-        // another process.
-        options.renew(attemptLease)
-        await new Promise((resolve) => setTimeout(resolve, 10))
-        options.signal?.throwIfAborted()
+        // The next attempt needs its full lease after the pause. Otherwise a slow reply lets a
+        // second caller start a poll for the same lock.
+        const delay = pause(performance.now() - waiting)
+        options.renew(delay + attemptLease)
+        // An abort ends the pause at once, and its timer, which would keep the process alive.
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          await Signal.abortable(
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, delay)
+            }),
+            { signal: options.signal },
+          )
+        } finally {
+          clearTimeout(timer)
+        }
       }
     })()
     // An attempt in flight at the abort can still take the lock, which then goes back at once, so a
@@ -412,10 +429,23 @@ const crossSlot =
 const attemptLease = 1_000
 
 /**
- * Milliseconds that a `lock` holds without a renewal, so the lock of a crashed holder expires. A
- * holder renews it each third of the lease while its `fn` runs.
+ * Returns the milliseconds until the next attempt of a hold that has waited `waited` milliseconds
+ * for another process. The pause adds at most a twentieth to the wait. A long wait, such as for a
+ * payment at a slow endpoint, sends few commands.
  */
-const lease = 30_000
+function pause(waited: number) {
+  return Math.min(100, Math.max(10, waited / 20))
+}
+
+/**
+ * Milliseconds that a `lock` holds without a renewal, so the lock of a crashed holder expires. A
+ * holder renews it each third of the lease while its `fn` runs. The lease is longer
+ * than `refreshTimeout` in `Api.ts`, so no other replica sends the token of a refresh in flight, also if
+ * each renewal fails. It is shorter than the 30 seconds in which a rotated token returns the same
+ * tokens, so a refresh that waited for the lock of a holder that crashed before its first renewal
+ * still recovers them.
+ */
+const lease = 27_000
 
 /**
  * Milliseconds after the start of a hold past which no renewal extends its lease, so a hold whose
@@ -478,9 +508,9 @@ export declare namespace create {
 export namespace machines {
   /**
    * The machine of the renewals of one hold of `lock`. In `renewing`, each `renewalInterval` renews
-   * the lease while the renewed lease ends within `holdLimit` of the start of the hold. The ninth
-   * renewal, at 90 seconds, extends the lease to 120 seconds, so a hold whose `fn` never settles
-   * frees the lock at about 120 seconds.
+   * the lease while the renewed lease ends within `holdLimit` of the start of the hold. The tenth
+   * renewal, at 90 seconds, extends the lease to 117 seconds, so a hold whose `fn` never settles
+   * frees the lock at about 117 seconds.
    *
    * | State      | Meaning                                                            |
    * | ---------- | ------------------------------------------------------------------ |

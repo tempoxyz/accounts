@@ -13,7 +13,7 @@
 import { Accounts } from 'accounts'
 import { Actions } from 'accounts/internal'
 import { Accounts as Lite } from 'accounts/lite'
-import { dialog } from 'accounts/plugins'
+import { dialog, local } from 'accounts/plugins'
 import { react } from 'accounts/react'
 import { Addresses } from 'viem/tempo'
 import * as App from '../App.js'
@@ -74,6 +74,14 @@ export async function start() {
     actions: {
       'Count live readers': () =>
         Promise.resolve(readers.filter((reader) => reader.deref()).length),
+      'Create a local account': async () => {
+        const peer = Lite.create({
+          ...(await App.options()),
+          plugins: [local()],
+        })
+        const { address } = await peer.local.create()
+        return { address }
+      },
       'Defer the isolated callback': () => {
         const options = {
           redirectUri: new URL('/isolated/', location.origin).href,
@@ -82,6 +90,10 @@ export async function start() {
         Actions.dialog.preload(accounts.config, options)
         options.redirectUri = '/callback'
         return Promise.resolve()
+      },
+      'Disconnect the guest account': async () => {
+        const peer = Lite.create({ ...(await App.options()), guest: true })
+        await peer.guest.disconnect()
       },
       'Drop instances': async () => {
         const options = await App.options()
@@ -143,6 +155,11 @@ export async function start() {
         accounts.dialog.signMessage({ message: App.message() }),
       'Sign a message from a function': () =>
         accounts.dialog.signMessage({ message: App.issue }),
+      // A backend's JSON can hold a value that no request parameter takes.
+      'Sign a message that is no text': () =>
+        accounts.dialog.signMessage({
+          message: () => Promise.resolve(Object.create(null) as string),
+        }),
       'Sign a message in a popup': () =>
         accounts.dialog.signMessage({ message: App.message(), mode: 'popup' }),
       'Sign in': async () =>
@@ -187,6 +204,8 @@ export async function start() {
             accessKey: App.permissions({ limit: '5' }),
           }),
         ),
+      'Sign in with a message from a function': async () =>
+        App.describe(await accounts.dialog.signIn({ challenge: App.issue })),
       'Sign in with a signal': async () =>
         App.describe(await accounts.dialog.signIn({ signal: App.signal() })),
       'Sign in with a signal and no access key': async () =>
