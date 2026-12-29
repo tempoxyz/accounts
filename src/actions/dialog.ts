@@ -28,6 +28,7 @@ import type {
   WithAccount,
   WithAddress,
 } from '../Permissions.js'
+import * as Bounds from '../internal/Bounds.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
@@ -558,7 +559,13 @@ async function authorize<
           throw new OriginError({ origin: window.location.origin, redirectUri })
         // A refused expiry or funding hint throws before the popup or the dialog opens, as it does before
         // any request.
-        if (rest.accessKey) permissions(auth, { accessKey: rest.accessKey })
+        if (rest.accessKey) {
+          permissions(auth, { accessKey: rest.accessKey })
+          // The frame and the popup both refuse an access key without bounds, and neither names the
+          // reason, so the call throws it in place of the offer of a popup that refuses it too.
+          const refusal = Bounds.refusal(rest.accessKey)
+          if (refusal) throw refusal
+        }
         fundingParameters(rest.funding)
         // The page takes clicks while a popup is open, and until a frame's dialog shows, so a sign-in in
         // either mode ends when the next one starts.
