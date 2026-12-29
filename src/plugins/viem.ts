@@ -284,7 +284,8 @@ export declare namespace RetryClosedError {
  * spent limit, or an access key that the chain does not hold shows Tempo ID's screen that fixes it,
  * then sends again, unless `retry` turns it off. An expired access key first renews through the
  * browser's Tempo ID session, with no screen, while the session's status is `reauthorizing`. If the
- * session's account names a passkey as its owner, the screen shows at once in that status. With
+ * session's account names a passkey as its owner, the screen shows at once in that status.
+ * Without a matching account, the screen shows at once if every owner signed the access key with a passkey. With
  * that retry, the node receives no transaction of
  * an expired access key that this app holds. Outside a page, a transaction of an access key that
  * this app holds on the client's chain, and that expired, rejects before the node receives it, with
@@ -4473,7 +4474,7 @@ export declare namespace viem {
          * An access key that the chain does not hold, expired, or revoked, signs in for a new one
          * with the same limits and scopes: the node's `ExpiryInPast`, `KeyNotFound`, `KeyExpired`,
          * and `KeyAlreadyRevoked`. The embedded sign-in shows. An expired access key renews with no
-         * screen first.
+         * screen first, unless only a passkey can sign the new one.
          *
          * A session with an access key on another chain, such as after `accounts.switchChain`,
          * signs no transaction on a chain without one. The account rejects with
