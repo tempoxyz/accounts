@@ -11728,6 +11728,149 @@ describe('session.get', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('calls reauthorize once when the local logout ends during a restore hook', async () => {
+    const requested = Promise.withResolvers<void>()
+    const logout = Promise.withResolvers<void>()
+    const restoring = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const calls: string[] = []
+    const store = Store.memory()
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/v1/auth/logout') {
+        requested.resolve()
+        // The test releases this response after the restore hook starts.
+        void logout.promise.then(() => response.end('{}'))
+        return
+      }
+      response.end('{}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            async restore() {
+              calls.push('restore')
+              restoring.resolve()
+              await release.promise
+            },
+          },
+          id: 'callback',
+        }),
+      ],
+      store,
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    })
+
+    try {
+      const signedOut = accounts.signOut({ everywhere: true })
+      await requested.promise
+      const read = accounts.session.get({
+        reauthorize() {
+          calls.push('reauthorize')
+          return Promise.resolve(undefined)
+        },
+      })
+      await restoring.promise
+      logout.resolve()
+      await signedOut
+      // Only a logout outside a browser leaves a mark after its answer.
+      await store.removeItem(
+        `tempo-id:session:["${accounts.config.url}","client_test",42431]:signed-out`,
+      )
+      release.resolve()
+      await read
+
+      expect(calls).toMatchInlineSnapshot(`
+        [
+          "restore",
+          "reauthorize",
+        ]
+      `)
+    } finally {
+      logout.resolve()
+      release.resolve()
+      server.close()
+    }
+  })
+
+  test('keeps the status `signedOut`, with no `pending`, at `reauthorize` during the logout of a sign-out with `everywhere`, in each instance on the store', async () => {
+    let respond = () => {}
+    const requested = new Promise<void>((resolve) => {
+      respond = resolve
+    })
+    let release = () => {}
+    const server = Http.createServer((request, response) => {
+      // The logout holds its answer until every read settled, as on a slow network.
+      if (request.url !== '/v1/auth/logout') {
+        response.end()
+        return
+      }
+      release = () => response.end('{}')
+      respond()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const store = Store.memory()
+    await store.setItem(`tempo-id:session:["${url}","client_test",42431]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const create = () =>
+      Accounts.create({ chain: 42431, clientId: 'client_test', store, url })
+    const instances = { other: create(), own: create() }
+    const statuses: Record<string, string[]> = { other: [], own: [] }
+    for (const [name, accounts] of Object.entries(instances)) {
+      await accounts.session.get()
+      accounts.session.status.subscribe((status) =>
+        statuses[name]!.push(status.status),
+      )
+    }
+    const authorized: string[] = []
+
+    // The end of a logout whose start came before the instances existed ends no later logout.
+    const post = store.connect!(
+      `tempo-id:session:["${url}","client_test",42431]`,
+      () => {},
+    )
+    post({ at: 1, id: 'earlier', logout: true, signOut: false })
+    const signedOut = instances.own.signOut({ everywhere: true })
+    await requested
+    // A signed-out screen that mounts now reads the session again, as `useSession` does.
+    for (const [name, accounts] of Object.entries(instances))
+      await accounts.session.get({
+        reauthorize: () => {
+          authorized.push(name)
+          return Promise.resolve(undefined)
+        },
+      })
+    release()
+    await signedOut
+    server.close()
+
+    expect(authorized).toMatchInlineSnapshot(`[]`)
+    expect(statuses).toMatchInlineSnapshot(`
+      {
+        "other": [
+          "signedOut",
+        ],
+        "own": [
+          "signedOut",
+        ],
+      }
+    `)
+  })
+
   test('returns the session of another instance on the store that authorizes, at `reauthorize` where no authorization runs', async () => {
     const name = 'tempo-id:session:["http://127.0.0.1:9","cli:mercator",4217]'
     const store = Store.memory()
@@ -20824,6 +20967,50 @@ describe('Plugin.Context.session.refresh', () => {
   })
 })
 
+describe('Plugin.Context.session.exclusive', () => {
+  test('orders a Web Lock holder with a caller that has only the memory store lock', async () => {
+    const store = Store.memory()
+    const order: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            run: () =>
+              context.session.exclusive(async () => {
+                const next = store.lock!(
+                  'tempo-id:session:["http://127.0.0.1:9","client_test",42431]:store',
+                  () => {
+                    order.push('store')
+                    return Promise.resolve()
+                  },
+                )
+                // A free lock starts its callback in the next microtask.
+                await Promise.resolve()
+                order.push('exclusive')
+                return { next }
+              }),
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const { next } = await accounts.test.run()
+    await next
+
+    expect(order).toMatchInlineSnapshot(`
+      [
+        "exclusive",
+        "store",
+      ]
+    `)
+  })
+})
+
 describe('Plugin.Context.session.reload', () => {
   test('adopts no session that a refusal ended, while its end waits for the lock, and runs no hook', async () => {
     const name =
@@ -20950,6 +21137,7 @@ describe('Plugin.Context.session.reload', () => {
       {
         "calls": [
           "getItem ",
+          "lock :store",
         ],
         "reloaded": undefined,
       }
