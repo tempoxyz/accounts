@@ -4193,15 +4193,19 @@ export function create(options: create.Options): create.ReturnType {
       // The instance's session is read after the store, so a sign-in that commits during the read
       // counts as this instance's later sign-in, which the sign-out never ends.
       const current = actor ? context().session : undefined
-      const ending = machines.ending({
-        before,
-        current,
-        failed: unsaved,
-        local,
-        stored,
-        successor: (token) =>
-          entries ? rotations.successor(entries, token) : undefined,
-      })
+      const endingOf = (sessions: {
+        current: Session.Any | undefined
+        stored: Session.Any | undefined
+      }) =>
+        machines.ending({
+          ...sessions,
+          before,
+          failed: unsaved,
+          local,
+          successor: (token) =>
+            entries ? rotations.successor(entries, token) : undefined,
+        })
+      const ending = endingOf({ current, stored })
       // The store then holds the instance's session again, or none.
       if (ending.empty)
         actor?.send(
@@ -4390,14 +4394,24 @@ export function create(options: create.Options): create.ReturnType {
           // A later sign-in in this instance owns the Tempo ID session, so the sign-out then ends no
           // logout. The revocations run first, and a sign-in can commit during them, so the decision
           // reads the count of sign-ins before the logout. A restore reads the session that the
-          // sign-out ends, so it counts as no sign-in.
-          logout: () =>
-            machines.logout({
-              everywhere: options.everywhere,
-              kept: ending.kept,
-              signIns: actor ? context().signIns : 0,
-              started: ownSignIns,
-            }),
+          // sign-out ends, so it counts as no sign-in. Another context's sign-in can commit during
+          // them too, and its message defers its adoption here. Only then, and only while the first
+          // read still allows a logout, the store is read again.
+          logout: async () => {
+            const decide = (kept: boolean) =>
+              machines.logout({
+                everywhere: options.everywhere,
+                kept,
+                signIns: actor ? context().signIns : 0,
+                started: ownSignIns,
+              })
+            if (!decide(ending.kept)) return false
+            if (!actor || !context().arrival) return true
+            const latest = await read()
+            return decide(
+              endingOf({ current: context().session, stored: latest }).kept,
+            )
+          },
           // The machine counts the logout that succeeded, and the one of unknown outcome, which a
           // restore that the sign-out overtook reads. Only after a logout that Tempo ID refused,
           // that restore revokes its own tokens.
@@ -4676,7 +4690,7 @@ export declare namespace create {
          * Whether the Tempo ID session ends too, or a function that returns it, which the sign-out
          * calls after the revocations, before the logout. Defaults to `true`.
          */
-        logout?: boolean | (() => boolean) | undefined
+        logout?: boolean | (() => Promise<boolean>) | undefined
         /** Runs once the logout succeeds, which ended the Tempo ID session and revoked its tokens. */
         onLoggedOut?: (() => void) | undefined
         /** Receives the sign-in page that the logout started for `returnTo`. */

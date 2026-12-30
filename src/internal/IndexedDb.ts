@@ -27,11 +27,12 @@ export function create(): create.ReturnType {
         // A deletion waits until every connection closes, and each later `open`, such as a new
         // tab's, waits for the deletion. The transactions that started still complete. An open page
         // can hold the stored DPoP key, and a new database would keep its next tokens without the
-        // key that binds them. The owner key of the `local` plugin has no other copy, and its account
-        // can hold funds. Every page then keeps its connection: one that closed its own would wait for
-        // the deletion, which the others block. So every page takes the decision that the first one
-        // records. The browser runs readwrite transactions of one store one at a time, also those of
-        // other tabs, so a key write lands before the decision, which then keeps it, or after it.
+        // key that binds them. The owner key of the `local` plugin and the key pair of a guest account
+        // have no other copy, and the account of each can hold funds. Every page then keeps its
+        // connection: one that closed its own would wait for the deletion, which the others block. So
+        // every page takes the decision that the first one records. The browser runs readwrite
+        // transactions of one store one at a time, also those of other tabs, so a key write lands
+        // before the decision, which then keeps it, or after it.
         connection.onversionchange = () => {
           let keep = true
           const transaction = connection.transaction(store, 'readwrite')
@@ -141,15 +142,17 @@ export function create(): create.ReturnType {
       }
       // The write reads the decision of a deletion in its own transaction. After a decision to
       // let the deletion through, the database ends, so the key goes to the next one.
-      const recorded = await run('readwrite', (objectStore) => {
+      let written = false
+      await run('readwrite', (objectStore) => {
         const request = objectStore.get(deletionKey)
         request.onsuccess = () => {
-          if (current(request.result)?.keep !== false)
-            objectStore.put(value, key)
+          if (current(request.result)?.keep === false) return
+          objectStore.put(value, key)
+          written = true
         }
         return request
       })
-      if (current(recorded)?.keep !== false) return
+      if (written) return
       // The next connection opens once the deletion completes, so it holds a new database.
       const closing = database
       database = undefined
@@ -188,6 +191,9 @@ export const dpopKey = 'tempo-id:dpop'
 /** The start of each entry that holds an owner key of the `local` plugin. The app's client ID follows. */
 export const ownerKeyPrefix = 'tempo-id:local:'
 
+/** The start of each entry that holds the key pair of a guest account. The deployment and the app follow. */
+export const guestKeyPrefix = 'tempo-id:guest:'
+
 /** The decision of the pages on a deletion of the database, which the first page records. */
 type Decision = {
   /** When the page recorded it, in milliseconds since the epoch. */
@@ -215,11 +221,14 @@ function current(value: unknown): Decision | undefined {
 }
 
 /**
- * Returns whether the entry `key` holds a key that no new database could replace: the DPoP key, or
- * an owner key, but not the mark of a removed owner key.
+ * Returns whether the entry `key` holds a key that no new database could replace: the DPoP key, the
+ * key pair of a guest account, or an owner key, but not the mark of a removed owner key.
  */
 function isKey(key: IDBValidKey, value: unknown) {
   if (key === dpopKey) return true
+  // The count of a guest account's sessions stays under the prefix after its key pair goes.
+  if (String(key).startsWith(guestKeyPrefix))
+    return !String(key).endsWith(':revision')
   if (!String(key).startsWith(ownerKeyPrefix)) return false
   return !(typeof value === 'object' && value !== null && 'removed' in value)
 }

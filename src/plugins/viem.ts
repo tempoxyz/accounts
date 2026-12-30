@@ -5914,7 +5914,9 @@ function holds(
  * amount, such as after the transfer's own fee spent the rest. For a balance below the amount, it
  * returns Viem's `TokenInsufficientBalanceError`, as the node's refusal of a fill reads, with
  * `error` as its cause. Viem replays a reverted transfer on the parent block, which holds neither
- * the fee nor an earlier transfer of the block, so its own error names no balance.
+ * the fee nor an earlier transfer of the block, so its own error names no balance. A revert that the
+ * replay names, such as one of a transfer policy, stands. The balance is the one after the
+ * transfer's block, so a later transfer changes nothing.
  *
  * The limit and the balance take one round, only for a reverted receipt. A failed read, and an
  * access key without limits, return `undefined`, so the error stands.
@@ -5936,7 +5938,10 @@ async function reverted_shortage(
     current = current.cause
   }
   if (!(current instanceof Error) || seen.has(current)) return undefined
+  if (ExecutionError.from(error as Error).errorName !== 'unknown')
+    return undefined
 
+  const { receipt } = current as Error & { receipt: { blockNumber: bigint } }
   const accessKey = accessKeyOn(session, { chainId })
   if (!accessKey?.keyAuthorization.limits) return undefined
   // A balance short of the amount reverts the transfer too, and a grant of a limit funds no
@@ -5953,6 +5958,7 @@ async function reverted_shortage(
     Actions.token
       .getBalance(client, {
         account: accessKey.account,
+        blockNumber: receipt.blockNumber,
         decimals: 6,
         token: transfer.token,
       })

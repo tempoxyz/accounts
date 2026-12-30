@@ -238,6 +238,68 @@ test.describe('custom', () => {
     })
   })
 
+  test('keeps the sign-in of one tab during the revocation of another tab’s sign-out with `everywhere`, which then sends no logout', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    const other = `other-${email}`
+    const custom = Web.url()
+    const tab = await context.newPage()
+    await Promise.all([page.goto(custom), tab.goto(custom)])
+    const requests = record(page)
+
+    await test.step('signs the first user in, in both tabs', async () => {
+      await page.getByLabel('Email').fill(email)
+      await Playwright.run(page, { name: 'Send code' })
+      await page.getByLabel('Code', { exact: true }).fill(await code(email))
+      expect(
+        await Playwright.run(page, { name: 'Sign in without an access key' }),
+      ).toMatchObject({ state: 'fulfilled', value: { email } })
+      await expect(tab.locator('#email')).toHaveText(email)
+      await capture('signed in')
+    })
+
+    await test.step('signs another user in, in the second tab, while the revocation has no answer', async () => {
+      await tab.getByLabel('Email').fill(other)
+      await Playwright.run(tab, { name: 'Send code' })
+      await tab.getByLabel('Code', { exact: true }).fill(await code(other))
+
+      let release = () => {}
+      const held = new Promise<void>((resolve) => (release = resolve))
+      await page.route(`${TempoId.url}/oauth2/revoke`, async (route) => {
+        await held
+        await route.continue()
+      })
+      await Playwright.start(page, { name: 'Sign out everywhere' })
+      await expect(tab.locator('#status')).toHaveText('signedOut')
+      await expect
+        .poll(() => requests.filter((entry) => entry.includes('/revoke')))
+        .toHaveLength(1)
+      expect(
+        await Playwright.run(tab, { name: 'Sign in without an access key' }),
+      ).toMatchObject({ state: 'fulfilled', value: { email: other } })
+      release()
+
+      expect(
+        (await Playwright.outcome(page, { name: 'Sign out everywhere' })).state,
+      ).toBe('fulfilled')
+      expect(requests).not.toContain('POST /v1/auth/logout')
+      await expect(page.locator('#email')).toHaveText(other)
+      await capture('second user signed in')
+    })
+
+    await test.step('refreshes the tokens of the second user', async () => {
+      expect(await Playwright.run(tab, { name: 'Refresh' })).toMatchObject({
+        state: 'fulfilled',
+        value: { email: other },
+      })
+      await capture('refreshed', tab)
+    })
+  })
+
   test('rejects a code request and a sign-in without a response after 25 seconds, then signs in with the same form', async ({
     capture,
     code,
