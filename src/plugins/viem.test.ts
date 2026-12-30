@@ -16,7 +16,7 @@ import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { AbortController as NativeAbortController } from 'abort-controller'
-import { Address, Base64, Hex, P256, Secp256k1 } from 'ox'
+import { AbiFunction, Address, Base64, Hex, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
   type BaseError,
@@ -5279,6 +5279,74 @@ describe('viem', () => {
     `)
   })
 
+  test('rejects a payment that the chain reverts for a low balance with the balance, such as one of the whole balance, whose fee leaves less', async () => {
+    const sent: string[] = []
+    const token = Tokens.ousd(4217).address
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({ store: Store.memory() }),
+        viem({
+          transport: payTransport({
+            balance: 999_884n,
+            sent,
+            sponsored: false,
+          }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [{ limit: 100_000_000n, token }],
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: 'ousd',
+      })
+      .catch((error: BaseError) => error)
+
+    const decoded = TempoViem.ExecutionError.from(error as Error)
+    expect({
+      args: 'args' in decoded ? decoded.args : undefined,
+      cause: ((error as BaseError).cause as BaseError).name,
+      errorName: decoded.errorName,
+      message: (error as BaseError).shortMessage,
+      name: (error as BaseError).name,
+      sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "args": [
+          999884n,
+          1000000n,
+          "0x20c0000000000000000000006a37DA5C996874BE",
+        ],
+        "cause": "ContractFunctionExecutionError",
+        "errorName": "InsufficientBalance",
+        "message": "Insufficient balance of token "0x20c0000000000000000000006a37DA5C996874BE".",
+        "name": "TokenInsufficientBalanceError",
+        "sent": [
+          "eth_fillTransaction",
+          "eth_sendRawTransactionSync",
+          "eth_call",
+          "eth_call",
+          "eth_call",
+        ],
+      }
+    `)
+  })
+
   test('attaches the key authorization again after a refused fill whose transaction the node then refuses at the send, because the chain does not hold the access key', async () => {
     const store = Store.memory()
     const log: string[] = []
@@ -8535,10 +8603,15 @@ async function stalled() {
 function payTransport(options: {
   /** Whether the node takes the transaction but answers before its receipt (EIP-7966). */
   accepted?: boolean | undefined
-  /** Receives the calldata of each call that the node receives. */
-  data?: string[] | undefined
   /** The key authorization that the fill attaches. */
   authorization?: object | undefined
+  /**
+   * The balance of the account after its transaction, in base units, which the node answers beside
+   * a limit of 100. Absent, the node answers neither read.
+   */
+  balance?: bigint | undefined
+  /** Receives the calldata of each call that the node receives. */
+  data?: string[] | undefined
   /** The fee token that the fill names. */
   feeToken?: string | undefined
   /** The chain ID of the fill. Defaults to mainnet. */
@@ -8561,6 +8634,22 @@ function payTransport(options: {
     if (args.method === 'eth_getTransactionReceipt') {
       if (first !== `0x${'11'.repeat(32)}`) return null
       return receipt(undefined)
+    }
+    if (args.method === 'eth_call' && options.balance !== undefined) {
+      const { calls } = first as { calls: readonly { data: Hex.Hex }[] }
+      const selector = calls[0]!.data.slice(0, 10)
+      if (selector === AbiFunction.getSelector('function balanceOf(address)'))
+        return Hex.fromNumber(options.balance, { size: 32 })
+      if (
+        selector ===
+        AbiFunction.getSelector('function transfer(address, uint256)')
+      )
+        // The replay runs on the parent block, where the balance still holds the amount.
+        return Hex.fromNumber(1, { size: 32 })
+      return Hex.concat(
+        Hex.fromNumber(100_000_000n, { size: 32 }),
+        Hex.fromNumber(0, { size: 32 }),
+      )
     }
     if (args.method === 'eth_call' && options.preferred) {
       if ((first as { to?: string }).to)

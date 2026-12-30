@@ -6,11 +6,13 @@
 import { Address } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import {
+  type BaseError,
   type Chain,
   type Client,
   concat,
   custom,
   defineChain,
+  encodeErrorResult,
   formatUnits,
   http,
   type LocalAccount,
@@ -21,10 +23,12 @@ import {
 } from 'viem'
 import { getTransaction, getTransactionReceipt } from 'viem/actions'
 import {
+  Abis,
   type Account,
   Actions,
   Addresses,
   createClient,
+  ExecutionError,
   type KeyAuthorizationManager,
   withRelay,
 } from 'viem/tempo'
@@ -4327,8 +4331,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `Actions.account.PageRequiredError`, whose cause is the refusal, except a low balance, which
        * rejects as it is, and a revoked access key, which rejects with
        * `Accounts.AccessKeyRequiredError`, whose cause is the refusal. A transfer that the chain reverts since its fee spent the rest of the
-       * limit counts as a spent limit, once one read of the limit confirms it. With `raises`, outside
-       * a page, such a transfer retries through the client's retry once, such as a device grant.
+       * limit counts as a spent limit, once one read of the limit confirms it. One that the chain
+       * reverts for a low balance rejects with Viem's `TokenInsufficientBalanceError`. With `raises`,
+       * outside a page, a transfer above the limit retries through the client's retry once, such as a device grant.
        * Any other failure rejects, since the node may have taken the transaction.
        */
       async function send(
@@ -4485,17 +4490,18 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             retry.classify(error) !== undefined ||
             retry.errorName(error) === 'CallNotAllowed'
           // The chain takes a transfer whose fee spends the rest of its limit, and reverts it. Only
-          // a reverted receipt reads the limit that is left, which tells a spent limit from another
-          // revert.
-          const limited =
-            !resolvable &&
-            (await reverted_limit(error, {
-              chainId,
-              client,
-              session: after,
-              transfer,
-            }))
-          if (!resolvable && !limited) throw error
+          // a reverted receipt reads the limit and the balance that are left, which tell a spent
+          // limit and a low balance from another revert.
+          const shortage = resolvable
+            ? undefined
+            : await reverted_shortage(error, {
+                chainId,
+                client,
+                session: after,
+                transfer,
+              })
+          const limited = shortage === 'limit'
+          if (!resolvable && !limited) throw shortage ?? error
           if (page) return undefined
           // The node's estimate holds a transfer whose fee the limit lacks. After the first
           // transaction of the access key, no retry of the client sees a refusal. Outside a page, a
@@ -5903,12 +5909,20 @@ function holds(
 }
 
 /**
- * Returns whether `error` is the revert of a transfer of `options.transfer` that the limit left to
- * the access key of `options.session` no longer holds, such as after its own fee spent the rest. It
- * reads the limit in one round, only for a reverted receipt. A failed read returns `false`, so
- * the error stands.
+ * Returns what the transfer of `options.transfer` lacked, if `error` is the revert of its receipt.
+ * `limit` stands for a limit of the access key of `options.session` that no longer holds the
+ * amount, such as after the transfer's own fee spent the rest. For a balance below the amount, it
+ * returns Viem's `TokenInsufficientBalanceError`, as the node's refusal of a fill reads, with
+ * `error` as its cause. Viem replays a reverted transfer on the parent block, which holds neither
+ * the fee nor an earlier transfer of the block, so its own error names no balance.
+ *
+ * The limit and the balance take one round, only for a reverted receipt. A failed read, and an
+ * access key without limits, return `undefined`, so the error stands.
  */
-async function reverted_limit(error: unknown, options: reverted_limit.Options) {
+async function reverted_shortage(
+  error: unknown,
+  options: reverted_shortage.Options,
+) {
   const { chainId, client, session, transfer } = options
   const seen = new Set<unknown>()
   let current = error
@@ -5921,10 +5935,10 @@ async function reverted_limit(error: unknown, options: reverted_limit.Options) {
     seen.add(current)
     current = current.cause
   }
-  if (!(current instanceof Error) || seen.has(current)) return false
+  if (!(current instanceof Error) || seen.has(current)) return undefined
 
   const accessKey = accessKeyOn(session, { chainId })
-  if (!accessKey?.keyAuthorization.limits) return false
+  if (!accessKey?.keyAuthorization.limits) return undefined
   // A balance short of the amount reverts the transfer too, and a grant of a limit funds no
   // payment, so only an account that holds the amount reads a spent limit.
   const [read, balance] = await Promise.all([
@@ -5944,15 +5958,26 @@ async function reverted_limit(error: unknown, options: reverted_limit.Options) {
       })
       .catch(() => undefined),
   ])
-  return (
-    read !== undefined &&
-    balance !== undefined &&
-    read.remaining < transfer.amount &&
-    balance.amount >= transfer.amount
-  )
+  if (!balance) return undefined
+  if (balance.amount < transfer.amount)
+    return new Actions.token.TokenInsufficientBalanceError({
+      cause: error as BaseError,
+      decimals: 6,
+      error: ExecutionError.from(
+        encodeErrorResult({
+          abi: Abis.tip20,
+          args: [balance.amount, transfer.amount, transfer.token],
+          errorName: 'InsufficientBalance',
+        }),
+      ) as ConstructorParameters<
+        typeof Actions.token.TokenInsufficientBalanceError
+      >[0]['error'],
+      hints: ['Fund the account or lower the amount.'],
+    })
+  return read && read.remaining < transfer.amount ? 'limit' : undefined
 }
 
-declare namespace reverted_limit {
+declare namespace reverted_shortage {
   type Options = {
     /** The chain of the transfer. */
     chainId: number
