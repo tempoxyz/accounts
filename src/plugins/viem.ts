@@ -991,18 +991,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       function mark(registration: Registration) {
         const { expiresAt, name } = registration
         // A change names only the limits that it sets, so the limits of an earlier change stay.
-        const limits = registration.limits
-          ? [
-              ...registration.limits,
-              ...(registrations.get(name) ?? []).filter(
-                (entry) =>
-                  !registration.limits!.some((limit) =>
-                    Address.isEqual(limit.token, entry.token),
-                  ),
-              ),
-            ]
-          : registrations.get(name)
-        const value = { expiresAt, ...(limits ? { limits } : {}) }
+        const limits = joinLimits([
+          registration.limits,
+          registrations.get(name),
+        ])
         // The chain holds the access key, so no later fill carries its authorization.
         filling.get(name)?.send({ type: 'registered' })
         filling.delete(name)
@@ -1019,15 +1011,34 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // rejects it.
         if (!registrations.has(name) || registration.limits)
           try {
-            listen(name)?.(value)
+            listen(name)?.({ expiresAt, ...(limits ? { limits } : {}) })
           } catch {}
         remember(name, limits)
         trust(name)
         // The write only saves a request of a later instance, and a remote store such as Redis
         // takes a round trip, so nothing awaits it, and a failed write changes nothing else.
-        write(name, async () =>
-          store()?.setItem(name, value, expiresAt ? { expiresAt } : {}),
-        )
+        write(name, async () => {
+          const held = store()
+          // Another tab can have saved limits that this instance never read, since the default store
+          // of a page sends no messages. Only a page changes limits, so no other write reads first.
+          const saved =
+            page || registration.limits
+              ? await (async () => held?.getItem(name))().catch(() => undefined)
+              : undefined
+          const joined = joinLimits([
+            registration.limits,
+            (saved as Partial<Registration> | undefined)?.limits,
+            limits,
+          ])
+          // A mark that `forget` dropped since stays dropped.
+          if (joined && registrations.has(name))
+            remember(name, joinLimits([registrations.get(name), joined]))
+          await held?.setItem(
+            name,
+            { expiresAt, ...(joined ? { limits: joined } : {}) },
+            expiresAt ? { expiresAt } : {},
+          )
+        })
       }
 
       /**
@@ -1144,7 +1155,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               const { expiresAt, limits } = held as Partial<Registration>
               if (expiresAt && expiresAt <= Date.now()) return forget(name)
               // A change during the read set newer limits than the store held.
-              remember(name, registrations.get(name) ?? limits)
+              remember(name, joinLimits([registrations.get(name), limits]))
             },
             () => undefined,
           )
@@ -5832,6 +5843,24 @@ function lapsedCause(error: unknown) {
     )
       return cause
   return error
+}
+
+/**
+ * Returns the limits of `lists`, where the first limit of each token wins, or `undefined` if no list
+ * holds one.
+ */
+function joinLimits(
+  lists: readonly Registration['limits'][],
+): Registration['limits'] {
+  const joined = lists
+    .flatMap((limits) => limits ?? [])
+    .filter(
+      (entry, index, entries) =>
+        entries.findIndex((other) =>
+          Address.isEqual(other.token, entry.token),
+        ) === index,
+    )
+  return joined.length > 0 ? joined : undefined
 }
 
 /** Returns the store key of the registration of the session's access key `accessKey`. */

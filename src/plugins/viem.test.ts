@@ -555,6 +555,55 @@ describe('viem', () => {
     )
   })
 
+  test('keeps the limits of an earlier change that the store holds at a change of another token during the first read of the store', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const store = Store.memory()
+    const a = sharedInstance({ log: [], name: 'a', owner, store })
+    await a.dialog.signIn()
+    const accessKey = (await a.session.get())!.accessKey!
+    const key = {
+      accessKey: accessKey.keyAuthorization.keyId,
+      address: accessKey.account,
+      chainId: accessKey.chainId,
+    }
+    const name = `tempo-id:registered:${JSON.stringify([42431, key.address.toLowerCase(), key.accessKey.toLowerCase()])}`
+    const earlier = Tokens.pathusd(42431).address
+    const later = Tokens.alphausd(42431).address
+    await store.setItem(name, {
+      expiresAt: 0,
+      limits: [{ limit: '0x2faf080', token: earlier }],
+    })
+    const read = Promise.withResolvers<void>()
+    const b = sharedInstance({
+      log: [],
+      name: 'b',
+      owner,
+      store: Store.from({
+        ...store,
+        async getItem(key) {
+          if (key === name) await read.promise
+          return store.getItem(key)
+        },
+      }),
+    })
+    await b.session.get()
+    const { registrations } = b.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+
+    registrations.change(key, { limits: [{ limit: 1_000_000n, token: later }] })
+    read.resolve()
+
+    await expect
+      .poll(async () => {
+        const mark = (await store.getItem(name)) as {
+          limits: readonly { limit: string }[]
+        }
+        return mark.limits.map((entry) => entry.limit)
+      })
+      .toEqual(['0xf4240', '0x2faf080'])
+  })
+
   test('keeps the authorization of the first transaction after a message without an expiry at the topic of its registration', async () => {
     const log: string[] = []
     const store = Store.memory()

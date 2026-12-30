@@ -312,6 +312,56 @@ test.describe('access keys', () => {
       })
     })
 
+    test('keeps the new limit of an update after a transfer of another tab that opened before it', async ({
+      capture,
+      code,
+      context,
+      email,
+      page,
+    }) => {
+      const name = 'Update the access key to a limit of 50'
+      await Web.enter_dialog(page, {
+        capture,
+        code,
+        email,
+        name: 'Sign in with a limit of 5',
+      })
+      const other = await context.newPage()
+      await other.goto(page.url())
+      await expect(other.locator('#status')).toHaveText('signedIn')
+
+      await test.step('approves a limit of 50 OUSD in the first tab', async () => {
+        await page.bringToFront()
+        await Playwright.start(page, { name })
+        await Playwright.approve(await Playwright.dialog(page))
+        const update = await Playwright.outcome(page, { name })
+
+        expect(update.state).toBe('fulfilled')
+        await capture('updated')
+      })
+
+      await test.step('sends 1 OUSD in the other tab, which marks the access key too', async () => {
+        const transfer = await Playwright.send(other, {
+          amount: '1',
+          to: privateKeyToAddress(generatePrivateKey()),
+        })
+
+        expect(transfer.state).toBe('fulfilled')
+        await capture('sent in the other tab', other)
+      })
+
+      await test.step('pays 5 OUSD with the access key after a reload', async () => {
+        await page.bringToFront()
+        await page.reload()
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await Playwright.start(page, { name: 'Pay 5 OUSD' })
+        const payment = await Playwright.outcome(page, { name: 'Pay 5 OUSD' })
+
+        expect(payment.state).toBe('fulfilled')
+        await capture('paid')
+      })
+    })
+
     test('updates the access key in a popup', async ({
       capture,
       code,

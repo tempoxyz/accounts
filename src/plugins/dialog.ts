@@ -1011,6 +1011,8 @@ export function create<const options extends dialog.Options = {}>(
               reserved,
             )
             handed = true
+            // The app can change its array while the approval is open.
+            const changed = parameters.limits?.map((entry) => ({ ...entry }))
             const result = await AccountActions.updateAccessKey(config, next)
             // The chain now holds the access key with other permissions than the session's key
             // authorization, which the `viem` plugin reads.
@@ -1023,7 +1025,7 @@ export function create<const options extends dialog.Options = {}>(
                 address: updated.account,
                 chainId: updated.chainId,
               },
-              { limits: parameters.limits },
+              { limits: changed },
             )
             return result
           } finally {
