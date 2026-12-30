@@ -1334,8 +1334,11 @@ export type Accounts<
      * such as one above its limits, throws `Actions.account.PageRequiredError` once the access key's
      * attempt ends. A payment above what is left of a limit, which only the node knows, throws it
      * with the node's refusal as its `cause`. So does a call outside the access key's scopes, with
-     * a message that names the scopes. A payment of a token that the access key's limits leave out
-     * throws it without a viem transaction attempt. Without `session`, resolving the payer can
+     * a message that names the scopes. A payment above the account's balance throws Viem's
+     * `TokenInsufficientBalanceError` with the balance. With an access key that has limits, so does a
+     * payment that the chain reverts, such as one of the whole balance, whose fee leaves less. A
+     * payment of a token that the access key's limits leave out throws
+     * `Actions.account.PageRequiredError` without a viem transaction attempt. Without `session`, resolving the payer can
      * first read Tempo ID.
      * A payment of an access key that the chain holds revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
      * the node's refusal. Examples are a revocation on Tempo ID's connections page, and a device

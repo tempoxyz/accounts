@@ -16,10 +16,19 @@ import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { AbortController as NativeAbortController } from 'abort-controller'
-import { Address, Base64, Hex, P256, Secp256k1 } from 'ox'
+import {
+  AbiError,
+  AbiFunction,
+  Address,
+  Base64,
+  Hex,
+  P256,
+  Secp256k1,
+} from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
   type BaseError,
+  RpcRequestError,
   custom,
   decodeFunctionData,
   encodeErrorResult,
@@ -27,7 +36,6 @@ import {
   encodeFunctionResult,
   http,
   multicall3Abi,
-  RpcRequestError,
 } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import * as TempoViem from 'viem/tempo'
@@ -5361,6 +5369,166 @@ describe('viem', () => {
     `)
   })
 
+  test('keeps the cause of a payment that the chain reverts, such as a transfer policy, if the balance is low too', async () => {
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({ store: Store.memory() }),
+        viem({
+          transport: payTransport({
+            balance: 1n,
+            revert: 'error PolicyForbids()',
+            sent: [],
+            sponsored: false,
+          }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [{ limit: 100_000_000n, token: Tokens.ousd(4217).address }],
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: 'ousd',
+      })
+      .catch((error: BaseError) => error)
+
+    expect(
+      TempoViem.ExecutionError.from(error as Error).errorName,
+    ).toMatchInlineSnapshot(`"PolicyForbids"`)
+  })
+
+  test('rejects a payment that the chain reverts for a low balance with the balance, such as one of the whole balance, whose fee leaves less', async () => {
+    const blocks: unknown[] = []
+    const sent: string[] = []
+    const token = Tokens.ousd(4217).address
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({ store: Store.memory() }),
+        viem({
+          transport: payTransport({
+            balance: 999_884n,
+            blocks,
+            sent,
+            sponsored: false,
+          }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [{ limit: 100_000_000n, token }],
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: 'ousd',
+      })
+      .catch((error: BaseError) => error)
+
+    const decoded = TempoViem.ExecutionError.from(error as Error)
+    expect({
+      args: 'args' in decoded ? decoded.args : undefined,
+      // The block of the receipt, so a later transfer changes no cause.
+      blocks,
+      cause: ((error as BaseError).cause as BaseError).name,
+      errorName: decoded.errorName,
+      message: (error as BaseError).shortMessage,
+      name: (error as BaseError).name,
+      sent,
+    }).toMatchInlineSnapshot(`
+      {
+        "args": [
+          999884n,
+          1000000n,
+          "0x20c0000000000000000000006a37DA5C996874BE",
+        ],
+        "blocks": [
+          "0x1",
+        ],
+        "cause": "ContractFunctionExecutionError",
+        "errorName": "InsufficientBalance",
+        "message": "Insufficient balance of token "0x20c0000000000000000000006a37DA5C996874BE".",
+        "name": "TokenInsufficientBalanceError",
+        "sent": [
+          "eth_fillTransaction",
+          "eth_sendRawTransactionSync",
+          "eth_call",
+          "eth_call",
+          "eth_call",
+          "eth_call",
+        ],
+      }
+    `)
+  })
+
+  test('keeps the revert of a payment whose cause only its own block holds, such as a new transfer policy, if the balance is low after the block', async () => {
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({ store: Store.memory() }),
+        viem({
+          transport: payTransport({
+            balance: 1n,
+            revertAfter: 'error PolicyForbids()',
+            sent: [],
+            sponsored: false,
+          }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [{ limit: 100_000_000n, token: Tokens.ousd(4217).address }],
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: 'ousd',
+      })
+      .catch((error: BaseError) => error)
+
+    expect((error as BaseError).name).toMatchInlineSnapshot(
+      `"ContractFunctionExecutionError"`,
+    )
+  })
+
   test('attaches the key authorization again after a refused fill whose transaction the node then refuses at the send, because the chain does not hold the access key', async () => {
     const store = Store.memory()
     const log: string[] = []
@@ -8791,10 +8959,17 @@ async function stalled() {
 function payTransport(options: {
   /** Whether the node takes the transaction but answers before its receipt (EIP-7966). */
   accepted?: boolean | undefined
-  /** Receives the calldata of each call that the node receives. */
-  data?: string[] | undefined
   /** The key authorization that the fill attaches. */
   authorization?: object | undefined
+  /**
+   * The balance of the account after its transaction, in base units, which the node answers beside
+   * a limit of 100. Absent, the node answers neither read.
+   */
+  balance?: bigint | undefined
+  /** Receives the block of each read of the balance. */
+  blocks?: unknown[] | undefined
+  /** Receives the calldata of each call that the node receives. */
+  data?: string[] | undefined
   /** The fee token that the fill names. */
   feeToken?: string | undefined
   /** The chain ID of the fill. Defaults to mainnet. */
@@ -8803,6 +8978,10 @@ function payTransport(options: {
   metadata?: boolean | undefined
   /** The fee token of the fee manager. Absent, the node answers no read of it or of a token. */
   preferred?: `0x${string}` | undefined
+  /** The error, without arguments, that the replay of a reverted transfer reverts with. Absent, the replay succeeds. */
+  revert?: `error ${string}()` | undefined
+  /** The error, without arguments, that the replay after the block of the transfer reverts with. Absent, the balance decides. */
+  revertAfter?: `error ${string}()` | undefined
   sent: string[]
   sponsored: boolean
 }) {
@@ -8810,13 +8989,59 @@ function payTransport(options: {
   // The transfer succeeds if its fee spends none of its limit.
   const succeeds = sponsored || feeToken !== undefined
   const respond = (args: { method: string; params?: unknown }) => {
-    const [first] = (args.params ?? []) as readonly unknown[]
+    const [first, block] = (args.params ?? []) as readonly unknown[]
     sent.push(args.method)
     if (args.method === 'eth_chainId') return '0x1079'
     if (args.method === 'eth_blockNumber') return '0x1'
     if (args.method === 'eth_getTransactionReceipt') {
       if (first !== `0x${'11'.repeat(32)}`) return null
       return receipt(undefined)
+    }
+    if (args.method === 'eth_call' && options.balance !== undefined) {
+      // The replay after the block sends its call without a list.
+      const request = first as {
+        calls?: readonly { data: Hex.Hex }[]
+        data?: Hex.Hex
+      }
+      const calldata = request.calls?.[0]?.data ?? request.data!
+      const selector = calldata.slice(0, 10)
+      if (selector === AbiFunction.getSelector('function balanceOf(address)')) {
+        options.blocks?.push(block)
+        return Hex.fromNumber(options.balance, { size: 32 })
+      }
+      if (
+        selector ===
+        AbiFunction.getSelector('function transfer(address, uint256)')
+      ) {
+        // A replay on the parent block, where the balance still holds the amount, succeeds.
+        const after = block === '0x1'
+        const revert = after ? options.revertAfter : options.revert
+        const [, amount] = AbiFunction.decodeData(
+          AbiFunction.from('function transfer(address, uint256)'),
+          calldata,
+        )
+        const data = (() => {
+          if (revert) return AbiError.encode(AbiError.from(revert))
+          if (!after || options.balance >= amount) return undefined
+          return AbiError.encode(
+            AbiError.from(
+              'error InsufficientBalance(uint256, uint256, address)',
+            ),
+            [options.balance, amount, Tokens.ousd(4217).address],
+          )
+        })()
+        if (data)
+          throw new RpcRequestError({
+            body: args,
+            error: { code: 3, data, message: 'execution reverted' },
+            url: '',
+          })
+        return Hex.fromNumber(1, { size: 32 })
+      }
+      return Hex.concat(
+        Hex.fromNumber(100_000_000n, { size: 32 }),
+        Hex.fromNumber(0, { size: 32 }),
+      )
     }
     if (args.method === 'eth_call' && options.preferred) {
       if ((first as { to?: string }).to)

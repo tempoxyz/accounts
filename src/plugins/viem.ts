@@ -6,25 +6,31 @@
 import { Address } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import {
+  type BaseError,
   type Chain,
   type Client,
   concat,
   custom,
   defineChain,
+  encodeErrorResult,
   formatUnits,
   http,
+  isHash,
+  keccak256,
   type LocalAccount,
   maxUint256,
   parseUnits,
   RpcRequestError,
   type Transport,
 } from 'viem'
-import { getTransaction, getTransactionReceipt } from 'viem/actions'
+import { call, getTransaction, getTransactionReceipt } from 'viem/actions'
 import {
+  Abis,
   type Account,
   Actions,
   Addresses,
   createClient,
+  ExecutionError,
   type KeyAuthorizationManager,
   withRelay,
 } from 'viem/tempo'
@@ -555,6 +561,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         string,
         { address: string; claim: NonceClaim | undefined }
       >()
+      // The access key that signed each transaction, by the signed transaction, then by its hash once
+      // the node took it. A revert reads the limit of that access key.
+      const signers = new Map<string, string>()
       // The claim of each account's protocol nonce among the instances of the origin, by the name
       // that `claimName` returns, which the instance's transaction that takes that nonce holds until
       // its send settles.
@@ -1495,6 +1504,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           keyAuthorizationManager: tracked,
           async signTransaction(transaction, options) {
             const signed = await account.signTransaction(transaction, options)
+            const signer = (account as { accessKeyAddress?: string })
+              .accessKeyAddress
+            if (signer) {
+              if (signers.size >= registeredLimit)
+                signers.delete(signers.keys().next().value!)
+              signers.set(signed, signer)
+            }
             // A transaction that is signed but never sent stays, so the oldest goes first.
             if (senders_signed.size >= registeredLimit)
               senders_signed.delete(senders_signed.keys().next().value!)
@@ -1750,6 +1766,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
               }
               if (carried && signal?.aborted) throw Signal.aborted(signal)
+              const signer =
+                sends.has(args.method) && typeof signed === 'string'
+                  ? signers.get(signed)
+                  : undefined
               const result = await instance
                 .request(args, options)
                 // The node holds a sent transaction once the send settles, so a later fill reads the
@@ -1808,8 +1828,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       recovering.delete(recovering.values().next().value!)
                     recovering.add(carried)
                   }
+                  // The node took the transaction, and Viem waits for its receipt by this hash.
+                  if (signer) {
+                    const hash = pendingHash(error, signed as `0x${string}`)
+                    if (hash) {
+                      signers.delete(signed as string)
+                      signers.set(hash.toLowerCase(), signer)
+                    }
+                  }
                   throw error
                 })
+              if (signer) {
+                signers.delete(signed as string)
+                const hash =
+                  typeof result === 'string'
+                    ? result
+                    : (result as { transactionHash?: unknown } | null)
+                        ?.transactionHash
+                if (typeof hash === 'string')
+                  signers.set(hash.toLowerCase(), signer)
+              }
               if (held) {
                 if (signal?.aborted) throw Signal.aborted(signal)
                 const key = machines.fillName(carried!, {
@@ -4397,8 +4435,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `Actions.account.PageRequiredError`, whose cause is the refusal, except a low balance, which
        * rejects as it is, and a revoked access key, which rejects with
        * `Accounts.AccessKeyRequiredError`, whose cause is the refusal. A transfer that the chain reverts since its fee spent the rest of the
-       * limit counts as a spent limit, once one read of the limit confirms it. With `raises`, outside
-       * a page, such a transfer retries through the client's retry once, such as a device grant.
+       * limit counts as a spent limit, once one read of the limit confirms it. One that the chain
+       * reverts for a low balance rejects with Viem's `TokenInsufficientBalanceError`. With `raises`,
+       * outside a page, a transfer above the limit retries through the client's retry once, such as a device grant.
        * Any other failure rejects, since the node may have taken the transaction.
        */
       async function send(
@@ -4555,17 +4594,24 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             retry.classify(error) !== undefined ||
             retry.errorName(error) === 'CallNotAllowed'
           // The chain takes a transfer whose fee spends the rest of its limit, and reverts it. Only
-          // a reverted receipt reads the limit that is left, which tells a spent limit from another
-          // revert.
-          const limited =
-            !resolvable &&
-            (await reverted_limit(error, {
-              chainId,
-              client,
-              session: after,
-              transfer,
-            }))
-          if (!resolvable && !limited) throw error
+          // a reverted receipt reads the limit and the balance that are left, which tell a spent
+          // limit and a low balance from another revert.
+          const shortage = resolvable
+            ? undefined
+            : await reverted_shortage(error, {
+                chainId,
+                client,
+                memo,
+                // The session can hold another access key than the one that signed, such as after a
+                // new sign-in during the send. The payment's own session keeps its access key.
+                sessions: session ? [session] : [after, started],
+                signer: (hash) =>
+                  hash ? signers.get(hash.toLowerCase()) : undefined,
+                to,
+                transfer,
+              })
+          const limited = shortage === 'limit'
+          if (!resolvable && !limited) throw shortage ?? error
           if (page) return undefined
           // The node's estimate holds a transfer whose fee the limit lacks. After the first
           // transaction of the access key, no retry of the client sees a refusal. Outside a page, a
@@ -5670,6 +5716,24 @@ function reverted(error: unknown) {
 }
 
 /**
+ * Returns the hash of the transaction `signed` if `error` shows that the node took it and stopped
+ * waiting for its receipt, as EIP-7966 defines. A relay can change the bytes that it sends, so the
+ * hash of the node goes first, as in Viem.
+ */
+function pendingHash(error: unknown, signed: `0x${string}`) {
+  for (
+    let cause: unknown = error;
+    cause;
+    cause = (cause as { cause?: unknown }).cause
+  ) {
+    const { code, data } = cause as { code?: unknown; data?: unknown }
+    if (code !== 4) continue
+    return typeof data === 'string' && isHash(data) ? data : keccak256(signed)
+  }
+  return undefined
+}
+
+/**
  * Returns the name of the transaction of the registration `name` whose fill failed, which Viem
  * sends without the fill's nonce.
  */
@@ -5993,13 +6057,26 @@ function holds(
 }
 
 /**
- * Returns whether `error` is the revert of a transfer of `options.transfer` that the limit left to
- * the access key of `options.session` no longer holds, such as after its own fee spent the rest. It
- * reads the limit in one round, only for a reverted receipt. A failed read returns `false`, so
- * the error stands.
+ * Returns what the transfer of `options.transfer` lacked, if `error` is the revert of its receipt.
+ * `limit` stands for a limit of the access key that signed the transfer and that no longer holds the
+ * amount, such as after the transfer's own fee spent the rest. For a balance below the amount, it
+ * returns Viem's `TokenInsufficientBalanceError`, as the node's refusal of a fill reads, with
+ * `error` as its cause. Viem replays a reverted transfer on the parent block, which holds neither
+ * the fee nor an earlier transfer of the block, so its own error names no balance. A revert that the
+ * replay names, such as one of a transfer policy, stands. The limit and the balance are those after
+ * the transfer's block, so a transfer of a later block changes nothing. If both are below the amount,
+ * the cause is unknown, so it returns `undefined`. For a low balance, a second replay after the block
+ * must name the balance too, since the block can hold another cause, such as a new transfer policy.
+ *
+ * The limit and the balance take one round, only for a reverted receipt, and the second replay one
+ * more, only for a low balance. A failed read, and an
+ * access key without limits, return `undefined`, so the error stands.
  */
-async function reverted_limit(error: unknown, options: reverted_limit.Options) {
-  const { chainId, client, session, transfer } = options
+async function reverted_shortage(
+  error: unknown,
+  options: reverted_shortage.Options,
+) {
+  const { chainId, client, memo, sessions, signer, to, transfer } = options
   const seen = new Set<unknown>()
   let current = error
   // Several copies of Viem can load, so the error's name identifies it.
@@ -6011,10 +6088,32 @@ async function reverted_limit(error: unknown, options: reverted_limit.Options) {
     seen.add(current)
     current = current.cause
   }
-  if (!(current instanceof Error) || seen.has(current)) return false
+  if (!(current instanceof Error) || seen.has(current)) return undefined
+  // A credit earlier in the block can fund a transfer that the replay refuses for a low balance.
+  const { errorName } = ExecutionError.from(error as Error)
+  if (errorName !== 'unknown' && errorName !== 'InsufficientBalance')
+    return undefined
 
-  const accessKey = accessKeyOn(session, { chainId })
-  if (!accessKey?.keyAuthorization.limits) return false
+  const { receipt } = current as Error & {
+    receipt: {
+      blockNumber: bigint
+      /** Absent in a receipt of a node that names no hash. */
+      transactionHash?: string | null | undefined
+    }
+  }
+  const keyId = signer(receipt.transactionHash)
+  const accessKeys = sessions.flatMap(
+    (session) => accessKeyOn(session, { chainId }) ?? [],
+  )
+  // Without a known signer, only an access key that every session holds is known to have signed.
+  const signedBy = (keyId ??
+    accessKeys[0]?.keyAuthorization.keyId) as `0x${string}`
+  const matches = accessKeys.filter((accessKey) =>
+    Address.isEqual(accessKey.keyAuthorization.keyId, signedBy),
+  )
+  if (!keyId && matches.length < accessKeys.length) return undefined
+  const [accessKey] = matches
+  if (!accessKey?.keyAuthorization.limits) return undefined
   // A balance short of the amount reverts the transfer too, and a grant of a limit funds no
   // payment, so only an account that holds the amount reads a spent limit.
   const [read, balance] = await Promise.all([
@@ -6022,6 +6121,7 @@ async function reverted_limit(error: unknown, options: reverted_limit.Options) {
       .getRemainingLimit(client, {
         accessKey: accessKey.keyAuthorization.keyId,
         account: accessKey.account,
+        blockNumber: receipt.blockNumber,
         token: transfer.token,
       })
       .catch(() => undefined),
@@ -6029,27 +6129,70 @@ async function reverted_limit(error: unknown, options: reverted_limit.Options) {
     Actions.token
       .getBalance(client, {
         account: accessKey.account,
+        blockNumber: receipt.blockNumber,
         decimals: 6,
         token: transfer.token,
       })
       .catch(() => undefined),
   ])
-  return (
-    read !== undefined &&
-    balance !== undefined &&
-    read.remaining < transfer.amount &&
-    balance.amount >= transfer.amount
-  )
+  if (!balance || !read) return undefined
+  if (balance.amount < transfer.amount) {
+    // Viem's error names the low balance already.
+    if (errorName === 'InsufficientBalance') return undefined
+    // A later transfer of the block can lower the balance after a spent limit reverted this one. With
+    // both short, neither is known as the cause.
+    if (read.remaining < transfer.amount) return undefined
+    // The token checks its pause and its transfer policy before the balance.
+    const { data } = Actions.token.transfer.call(client, {
+      ...transfer,
+      ...(memo ? { memo } : {}),
+      to,
+    })
+    const refusal = await call(client, {
+      account: accessKey.account,
+      blockNumber: receipt.blockNumber,
+      data,
+      to: transfer.token,
+    }).then(
+      () => undefined,
+      (error: Error) => ExecutionError.from(error),
+    )
+    if (refusal?.errorName !== 'InsufficientBalance') return undefined
+    return new Actions.token.TokenInsufficientBalanceError({
+      cause: error as BaseError,
+      decimals: 6,
+      error: ExecutionError.from(
+        encodeErrorResult({
+          abi: Abis.tip20,
+          args: [balance.amount, transfer.amount, transfer.token],
+          errorName: 'InsufficientBalance',
+        }),
+      ) as ConstructorParameters<
+        typeof Actions.token.TokenInsufficientBalanceError
+      >[0]['error'],
+      hints: ['Fund the account or lower the amount.'],
+    })
+  }
+  return read.remaining < transfer.amount ? 'limit' : undefined
 }
 
-declare namespace reverted_limit {
+declare namespace reverted_shortage {
   type Options = {
     /** The chain of the transfer. */
     chainId: number
     /** The client that sent the transfer, which reads the limit. */
     client: Client
-    /** The session whose access key sent the transfer. */
-    session: Pick<Session.Any, 'accessKey' | 'accessKeys'> | undefined
+    /** The memo of the transfer. */
+    memo?: Payment['memo']
+    /** The sessions that can hold the access key that signed the transfer, the likeliest first. */
+    sessions: readonly (
+      | Pick<Session.Any, 'accessKey' | 'accessKeys'>
+      | undefined
+    )[]
+    /** Returns the access key that signed the transaction of `hash`, if known. */
+    signer: (hash: string | null | undefined) => string | undefined
+    /** The recipient of the transfer. */
+    to: Payment['to']
     /** The transfer, in base units, as `Token.payable` returns it. */
     transfer: Token.payable.ReturnType
   }
