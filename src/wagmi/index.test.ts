@@ -954,6 +954,186 @@ describe('tempoId', () => {
     `)
   })
 
+  test.each(['before', 'after'])(
+    "keeps each tab's Tempo Account on its own chain after the other tab, which switched its chain %s the sign-in, refreshes a session without an access key",
+    async (phase) => {
+      const store = Store.memory()
+      const url = 'http://127.0.0.1:9'
+      // The user's Tempo Account has another address on each chain.
+      const addresses: Record<string, Address.Address> = {
+        [tempoLocalnet.id]: '0x1111111111111111111111111111111111111111',
+        [tempoModerato.id]: '0x2222222222222222222222222222222222222222',
+      }
+      const requests: string[] = []
+      /** Opens a tab on the store, with a wagmi storage of its own. */
+      function open(name: string) {
+        const events: string[] = []
+        const values = new Map<string, string>()
+        let context: Plugin.Context
+        let refreshes = 0
+        const config = createConfig({
+          chains: [tempoLocalnet, tempoModerato],
+          connectors: [
+            tempoId({
+              clientId: 'client_1',
+              fetch: (input) => {
+                const { pathname, searchParams } = new URL(String(input))
+                const chain = searchParams.get('chain')
+                requests.push([name, pathname, chain].filter(Boolean).join(' '))
+                if (pathname === '/oauth2/token') {
+                  refreshes += 1
+                  return Promise.resolve(
+                    Response.json({
+                      access_token: `access-token-${name}-${refreshes}`,
+                      expires_in: 3600,
+                      refresh_token: `refresh-token-${name}-${refreshes}`,
+                      token_type: 'Bearer',
+                    }),
+                  )
+                }
+                const address = addresses[chain!]!
+                return Promise.resolve(
+                  Response.json({
+                    id: 'user_1',
+                    tempo: [
+                      {
+                        address,
+                        config: {
+                          owners: [
+                            { owner: address, type: 'privy', weight: 1 },
+                          ],
+                          salt: `0x${'00'.repeat(32)}`,
+                          threshold: 1,
+                          version: '0x0',
+                        },
+                        realm: { id: 'default', name: 'Tempo' },
+                      },
+                    ],
+                  }),
+                )
+              },
+              plugins: [
+                Plugin.from({
+                  id: 'context',
+                  setup(value) {
+                    context = value
+                  },
+                }),
+              ],
+              store,
+              url,
+            }),
+          ],
+          storage: createStorage({
+            storage: {
+              getItem: (key) => values.get(key) ?? null,
+              removeItem: (key) => void values.delete(key),
+              setItem: (key, value) => void values.set(key, value),
+            },
+          }),
+          transports: {
+            [tempoLocalnet.id]: http(),
+            [tempoModerato.id]: http(),
+          },
+        })
+        const connector = config.connectors[0]!
+        connector.emitter.on('disconnect', () => events.push('disconnect'))
+        return { config, connector, context: () => context, events }
+      }
+      /** Returns the chain and the address of a tab's wagmi connection. */
+      function shown(tab: ReturnType<typeof open>) {
+        const { address, chainId } = getConnection(tab.config)
+        return `${chainId} ${address}`
+      }
+      const first = open('first')
+      const second = open('second')
+      await Promise.all([
+        first.connector.getChainId(),
+        second.connector.getChainId(),
+      ])
+      if (phase === 'before')
+        await second.connector.switchChain!({ chainId: tempoModerato.id })
+      await first
+        .context()
+        .session.change()
+        .commit(
+          Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        )
+      await expect
+        .poll(() => getConnection(first.config).status)
+        .toBe('connected')
+      await reconnect(second.config)
+      /** Refreshes the tokens in `tab`, and waits until `other` holds them. */
+      async function refresh(
+        tab: ReturnType<typeof open>,
+        other: ReturnType<typeof open>,
+      ) {
+        const instance = await tab.connector.getInstance()
+        await instance.session.refresh()
+        const accessToken = tab.context().session.get()?.accessToken
+        await expect
+          .poll(() => other.context().session.get()?.accessToken)
+          .toBe(accessToken)
+      }
+
+      // The second tab selects Tempo testnet, and reads the user's account there.
+      if (phase === 'after')
+        await second.connector.switchChain!({ chainId: tempoModerato.id })
+      await refresh(first, second)
+      const afterFirst = [shown(first), shown(second)]
+      await refresh(second, first)
+      const afterSecond = [shown(first), shown(second)]
+      // A new tab starts on the stored chain, which the second tab selected.
+      const third = open('third')
+      await reconnect(third.config)
+      // The second tab returns to the first tab's chain, so the store holds that chain's account.
+      await second.connector.switchChain!({ chainId: tempoLocalnet.id })
+      await refresh(first, second)
+      const fourth = open('fourth')
+      await reconnect(fourth.config)
+
+      expect({
+        afterFirst,
+        afterSecond,
+        events: [first.events, second.events],
+        fourth: shown(fourth),
+        third: shown(third),
+      }).toMatchInlineSnapshot(`
+      {
+        "afterFirst": [
+          "1337 0x1111111111111111111111111111111111111111",
+          "42431 0x2222222222222222222222222222222222222222",
+        ],
+        "afterSecond": [
+          "1337 0x1111111111111111111111111111111111111111",
+          "42431 0x2222222222222222222222222222222222222222",
+        ],
+        "events": [
+          [],
+          [],
+        ],
+        "fourth": "1337 0x1111111111111111111111111111111111111111",
+        "third": "42431 0x2222222222222222222222222222222222222222",
+      }
+    `)
+      expect(requests).toMatchInlineSnapshot(`
+      [
+        "first /v1/account 1337",
+        "second /v1/account 42431",
+        "first /oauth2/token",
+        "second /oauth2/token",
+        "second /v1/account 1337",
+        "first /oauth2/token",
+      ]
+    `)
+    },
+  )
+
   test('keeps a sign-out during the read of the stored chain after the account read of a session without an access key', async () => {
     const clientId = 'client_1'
     const url = 'http://127.0.0.1:9'

@@ -1926,7 +1926,9 @@ export type Accounts<
      * on the same chains, such as at a refresh, keeps this instance's choice of `accessKey` and its
      * account, with the saved tokens and access key authorizations. Any other session that the
      * instance reads from the store holds its access key on the instance's chain as `accessKey`
-     * when it has one, and drops the account of the other chain.
+     * when it has one, and drops the account of the other chain. Without an access key on any chain,
+     * the instance keeps the account of its own chain, or holds none until its next read of the
+     * account.
      *
      * If `from` is set, the switch selects `chainId` only if the selected chain is still `from`
      * when the switch runs, after the earlier switches. Otherwise it resolves and selects nothing.
