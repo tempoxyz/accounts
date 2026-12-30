@@ -604,6 +604,58 @@ describe('viem', () => {
       .toEqual(['0xf4240', '0x2faf080'])
   })
 
+  test('joins the limits of a message with the limits of an earlier change, and leaves out a malformed limit', async () => {
+    const store = Store.memory()
+    const accounts = sharedInstance({
+      log: [],
+      name: 'a',
+      owner: Secp256k1.randomPrivateKey(),
+      store,
+    })
+    await accounts.dialog.signIn()
+    const accessKey = (await accounts.session.get())!.accessKey!
+    const key = {
+      accessKey: accessKey.keyAuthorization.keyId,
+      address: accessKey.account,
+      chainId: accessKey.chainId,
+    }
+    const name = `tempo-id:registered:${JSON.stringify([42431, key.address.toLowerCase(), key.accessKey.toLowerCase()])}`
+    const { registrations } = accounts.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+    registrations.change(key, {
+      limits: [{ limit: 1_000_000n, token: Tokens.pathusd(42431).address }],
+    })
+    await expect.poll(() => store.getItem(name)).toBeDefined()
+    const received: unknown[] = []
+    const observer = store.connect!(name, (message) => received.push(message))
+    const post = store.connect!(name, () => {})
+
+    post({
+      expiresAt: 0,
+      limits: [
+        null,
+        { limit: '1', token: Tokens.pathusd(42431).address },
+        { limit: '0x1', token: 'ousd' },
+        { limit: '0x2', token: Tokens.alphausd(42431).address },
+      ],
+    })
+    await expect.poll(() => received.length).toBe(1)
+    await store.removeItem(name)
+    // The next mark writes the limits that the instance holds.
+    registrations.change(key, {})
+
+    expect(typeof observer).toMatchInlineSnapshot(`"function"`)
+    await expect
+      .poll(async () => {
+        const mark = (await store.getItem(name)) as
+          | { limits: readonly { limit: string }[] }
+          | undefined
+        return mark?.limits.map((entry) => entry.limit)
+      })
+      .toEqual(['0x2', '0xf4240'])
+  })
+
   test('keeps the authorization of the first transaction after a message without an expiry at the topic of its registration', async () => {
     const log: string[] = []
     const store = Store.memory()

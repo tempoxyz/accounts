@@ -1056,13 +1056,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // The store delivers any value that a peer posts, and a throw here would reach no caller.
           const { expiresAt, limits } = (message ?? {}) as {
             expiresAt?: unknown
-            limits?: Registration['limits']
+            limits?: unknown
           }
           if (typeof expiresAt !== 'number') return
           // An access key that left the session since keeps no mark.
           if (departed.has(name)) return
           if (expiresAt && expiresAt <= Date.now()) return
-          remember(name, Array.isArray(limits) ? limits : undefined)
+          remember(name, joinLimits([limits, registrations.get(name)]))
         })
         if (!post) return undefined
         // The oldest entry goes first, so a long-running backend holds a bounded map.
@@ -5847,13 +5847,20 @@ function lapsedCause(error: unknown) {
 
 /**
  * Returns the limits of `lists`, where the first limit of each token wins, or `undefined` if no list
- * holds one.
+ * holds one. A list from the store or a message can hold any value, so a malformed limit is left out.
  */
-function joinLimits(
-  lists: readonly Registration['limits'][],
-): Registration['limits'] {
+function joinLimits(lists: readonly unknown[]): Registration['limits'] {
   const joined = lists
-    .flatMap((limits) => limits ?? [])
+    .flatMap((limits) => (Array.isArray(limits) ? (limits as unknown[]) : []))
+    .filter((entry): entry is NonNullable<Registration['limits']>[number] => {
+      const { limit, token } = (entry ?? {}) as Record<string, unknown>
+      return (
+        typeof limit === 'string' &&
+        /^0x[0-9a-f]+$/i.test(limit) &&
+        typeof token === 'string' &&
+        Address.validate(token, { strict: false })
+      )
+    })
     .filter(
       (entry, index, entries) =>
         entries.findIndex((other) =>
