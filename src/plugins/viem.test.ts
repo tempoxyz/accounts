@@ -5400,9 +5400,52 @@ describe('viem', () => {
           "eth_call",
           "eth_call",
           "eth_call",
+          "eth_call",
         ],
       }
     `)
+  })
+
+  test('keeps the revert of a payment whose cause only its own block holds, such as a new transfer policy, if the balance is low after the block', async () => {
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({ store: Store.memory() }),
+        viem({
+          transport: payTransport({
+            balance: 1n,
+            revertAfter: 'error PolicyForbids()',
+            sent: [],
+            sponsored: false,
+          }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [{ limit: 100_000_000n, token: Tokens.ousd(4217).address }],
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: 'ousd',
+      })
+      .catch((error: BaseError) => error)
+
+    expect((error as BaseError).name).toMatchInlineSnapshot(
+      `"ContractFunctionExecutionError"`,
+    )
   })
 
   test('attaches the key authorization again after a refused fill whose transaction the node then refuses at the send, because the chain does not hold the access key', async () => {
@@ -8682,6 +8725,8 @@ function payTransport(options: {
   preferred?: `0x${string}` | undefined
   /** The error, without arguments, that the replay of a reverted transfer reverts with. Absent, the replay succeeds. */
   revert?: `error ${string}()` | undefined
+  /** The error, without arguments, that the replay after the block of the transfer reverts with. Absent, the balance decides. */
+  revertAfter?: `error ${string}()` | undefined
   sent: string[]
   sponsored: boolean
 }) {
@@ -8698,8 +8743,13 @@ function payTransport(options: {
       return receipt(undefined)
     }
     if (args.method === 'eth_call' && options.balance !== undefined) {
-      const { calls } = first as { calls: readonly { data: Hex.Hex }[] }
-      const selector = calls[0]!.data.slice(0, 10)
+      // The replay after the block sends its call without a list.
+      const request = first as {
+        calls?: readonly { data: Hex.Hex }[]
+        data?: Hex.Hex
+      }
+      const calldata = request.calls?.[0]?.data ?? request.data!
+      const selector = calldata.slice(0, 10)
       if (selector === AbiFunction.getSelector('function balanceOf(address)')) {
         options.blocks?.push(block)
         return Hex.fromNumber(options.balance, { size: 32 })
@@ -8708,17 +8758,29 @@ function payTransport(options: {
         selector ===
         AbiFunction.getSelector('function transfer(address, uint256)')
       ) {
-        if (options.revert)
+        // A replay on the parent block, where the balance still holds the amount, succeeds.
+        const after = block === '0x1'
+        const revert = after ? options.revertAfter : options.revert
+        const [, amount] = AbiFunction.decodeData(
+          AbiFunction.from('function transfer(address, uint256)'),
+          calldata,
+        )
+        const data = (() => {
+          if (revert) return AbiError.encode(AbiError.from(revert))
+          if (!after || options.balance >= amount) return undefined
+          return AbiError.encode(
+            AbiError.from(
+              'error InsufficientBalance(uint256, uint256, address)',
+            ),
+            [options.balance, amount, Tokens.ousd(4217).address],
+          )
+        })()
+        if (data)
           throw new RpcRequestError({
             body: args,
-            error: {
-              code: 3,
-              data: AbiError.encode(AbiError.from(options.revert)),
-              message: 'execution reverted',
-            },
+            error: { code: 3, data, message: 'execution reverted' },
             url: '',
           })
-        // The replay runs on the parent block, where the balance still holds the amount.
         return Hex.fromNumber(1, { size: 32 })
       }
       return Hex.concat(

@@ -23,7 +23,7 @@ import {
   RpcRequestError,
   type Transport,
 } from 'viem'
-import { getTransaction, getTransactionReceipt } from 'viem/actions'
+import { call, getTransaction, getTransactionReceipt } from 'viem/actions'
 import {
   Abis,
   type Account,
@@ -4531,11 +4531,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             : await reverted_shortage(error, {
                 chainId,
                 client,
+                memo,
                 // The session can hold another access key than the one that signed, such as after a
-                // new sign-in during the send.
-                sessions: [after, started],
+                // new sign-in during the send. The payment's own session keeps its access key.
+                sessions: session ? [session] : [after, started],
                 signer: (hash) =>
                   hash ? signers.get(hash.toLowerCase()) : undefined,
+                to,
                 transfer,
               })
           const limited = shortage === 'limit'
@@ -5973,16 +5975,18 @@ function holds(
  * the fee nor an earlier transfer of the block, so its own error names no balance. A revert that the
  * replay names, such as one of a transfer policy, stands. The limit and the balance are those after
  * the transfer's block, so a transfer of a later block changes nothing. If both are below the amount,
- * the cause is unknown, so it returns `undefined`.
+ * the cause is unknown, so it returns `undefined`. For a low balance, a second replay after the block
+ * must name the balance too, since the block can hold another cause, such as a new transfer policy.
  *
- * The limit and the balance take one round, only for a reverted receipt. A failed read, and an
+ * The limit and the balance take one round, only for a reverted receipt, and the second replay one
+ * more, only for a low balance. A failed read, and an
  * access key without limits, return `undefined`, so the error stands.
  */
 async function reverted_shortage(
   error: unknown,
   options: reverted_shortage.Options,
 ) {
-  const { chainId, client, sessions, signer, transfer } = options
+  const { chainId, client, memo, sessions, signer, to, transfer } = options
   const seen = new Set<unknown>()
   let current = error
   // Several copies of Viem can load, so the error's name identifies it.
@@ -6048,6 +6052,22 @@ async function reverted_shortage(
     // A later transfer of the block can lower the balance after a spent limit reverted this one. With
     // both short, neither is known as the cause.
     if (read.remaining < transfer.amount) return undefined
+    // The token checks its pause and its transfer policy before the balance.
+    const { data } = Actions.token.transfer.call(client, {
+      ...transfer,
+      ...(memo ? { memo } : {}),
+      to,
+    })
+    const refusal = await call(client, {
+      account: accessKey.account,
+      blockNumber: receipt.blockNumber,
+      data,
+      to: transfer.token,
+    }).then(
+      () => undefined,
+      (error: Error) => ExecutionError.from(error),
+    )
+    if (refusal?.errorName !== 'InsufficientBalance') return undefined
     return new Actions.token.TokenInsufficientBalanceError({
       cause: error as BaseError,
       decimals: 6,
@@ -6072,6 +6092,8 @@ declare namespace reverted_shortage {
     chainId: number
     /** The client that sent the transfer, which reads the limit. */
     client: Client
+    /** The memo of the transfer. */
+    memo?: Payment['memo']
     /** The sessions that can hold the access key that signed the transfer, the likeliest first. */
     sessions: readonly (
       | Pick<Session.Any, 'accessKey' | 'accessKeys'>
@@ -6079,6 +6101,8 @@ declare namespace reverted_shortage {
     )[]
     /** Returns the access key that signed the transaction of `hash`, if known. */
     signer: (hash: string | null | undefined) => string | undefined
+    /** The recipient of the transfer. */
+    to: Payment['to']
     /** The transfer, in base units, as `Token.payable` returns it. */
     transfer: Token.payable.ReturnType
   }
