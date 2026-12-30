@@ -559,9 +559,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // that `claimName` returns, which the instance's transaction that takes that nonce holds until
       // its send settles.
       const claims = new Map<string, machines.claim.Actor>()
-      // The transaction that took each claim, and its nonce, by the claim's name, until its signature.
-      // Only that transaction's send ends the claim, and not one of an explicit nonce.
-      const claimants = new Map<string, { claim: NonceClaim; nonce: string }>()
+      // The claim of each transaction that took one, and its nonce, by its holder, until its signature
+      // or its refusal. Only that transaction's send ends the claim, and not one of an explicit nonce.
+      const claimants = new Map<symbol, { claim: NonceClaim; nonce: string }>()
 
       /**
        * Adds a transaction of the account `address` to `sending`. Returns its entry, and whether
@@ -592,11 +592,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         else sending.delete(address)
       }
 
-      /** Removes the earliest transaction of the account `address` from `sending`. */
+      /**
+       * Removes the earliest transaction of the account `address` that took no claim from `sending`.
+       * One that took a claim removes its own entry.
+       */
       function endSend(address: string) {
-        const [, ...rest] = sending.get(address) ?? []
-        if (rest.length > 0) sending.set(address, rest)
-        else sending.delete(address)
+        const entry = sending.get(address)?.find((entry) => !entry.claimed)
+        if (entry) dropSend(address, entry)
       }
 
       /**
@@ -609,6 +611,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const { account, [claimOf]: claim } = request
         if (!claim || typeof account?.address !== 'string') return
         dropSend(account.address.toLowerCase(), claim.entry)
+        claimants.delete(claim.holder)
         claims
           .get(claim.name)
           ?.send({ holder: claim.holder, type: 'fill.refused' })
@@ -756,7 +759,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 if (claim && prepared.nonce !== undefined) {
                   if (claimants.size >= registeredLimit)
                     claimants.delete(claimants.keys().next().value!)
-                  claimants.set(claim.name, {
+                  claimants.set(claim.holder, {
                     claim,
                     nonce: String(prepared.nonce),
                   })
@@ -860,6 +863,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // transaction counts as in flight for the whole wait, and another transaction of the
                 // instance takes an expiring nonce in place of the same claim. Its send limit starts
                 // once it holds the claim.
+                entry.claimed = true
                 entry.expiresAt = Date.now() + claimLimit + sendLimit
                 const taken = await claim(name)
                 entry.expiresAt = Date.now() + sendLimit
@@ -1486,16 +1490,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 : undefined
             // Only the transaction that took the claim holds it, and not another one of the protocol
             // nonce, such as one of an explicit nonce.
-            const claimant =
-              named === undefined ? undefined : claimants.get(named)
-            const claim =
-              claimant?.nonce === String(transaction.nonce)
-                ? claimant.claim
-                : undefined
-            if (claim) claimants.delete(claim.name)
+            // The latest one goes first, since an earlier one of the nonce can have expired unsigned.
+            const claim = [...claimants.values()]
+              .reverse()
+              .find(
+                (claimant) =>
+                  claimant.claim.name === named &&
+                  claimant.nonce === String(transaction.nonce),
+              )?.claim
+            if (claim) claimants.delete(claim.holder)
             senders_signed.set(signed, { address, claim })
             if (claim)
-              claims.get(claim.name)?.send({ type: 'transaction.signed' })
+              claims
+                .get(claim.name)
+                ?.send({ holder: claim.holder, type: 'transaction.signed' })
             const { keyAuthorization } = transaction as {
               keyAuthorization?: KeyAuthorization.KeyAuthorization | undefined
             }
@@ -5431,6 +5439,8 @@ const claimOf = Symbol('claim')
 
 /** A transaction in flight. Its identity tells apart two that expire at once. */
 type Sending = {
+  /** Whether the transaction takes the claim of the protocol nonce. */
+  claimed?: boolean | undefined
   /** When the transaction counts as in flight no longer, in milliseconds. */
   expiresAt: number
 }
@@ -6075,9 +6085,15 @@ export namespace machines {
     },
     delays: { sendLimit, turnLimit },
     guards: {
+      /** Whether the transaction of the event holds the claim, and another one does too. */
+      another: (args) => {
+        assertEvent(args.event, ['fill.refused', 'send.end'])
+        const { holders } = args.context
+        return holders.length > 1 && holders.includes(args.event.holder)
+      },
       /** Whether the transaction of the event holds the claim. */
       holds: (args) => {
-        assertEvent(args.event, ['fill.refused', 'send.end'])
+        assertEvent(args.event, 'transaction.signed')
         return args.context.holders.includes(args.event.holder)
       },
       /** Whether the transaction of the event is the only one that holds the claim. */
@@ -6119,7 +6135,7 @@ export namespace machines {
             { guard: 'last', target: 'releasing' },
             { actions: 'drop' },
           ],
-          'transaction.signed': { target: 'sending' },
+          'transaction.signed': { guard: 'holds', target: 'sending' },
         },
       },
       releasing: {
@@ -6130,12 +6146,15 @@ export namespace machines {
         after: { sendLimit: { target: 'releasing' } },
         on: {
           'claim.start': { actions: 'take', target: 'held' },
-          'fill.refused': { actions: 'drop' },
+          'fill.refused': [
+            { guard: 'last', target: 'releasing' },
+            { actions: 'drop' },
+          ],
           'lock.end': { target: 'free' },
           // Another transaction that shares the claim still prepares, or waits for its signature.
           'send.end': [
             { guard: 'last', target: 'releasing' },
-            { actions: 'drop', guard: 'holds', target: 'held' },
+            { actions: 'drop', guard: 'another', target: 'held' },
           ],
         },
       },
@@ -6178,6 +6197,8 @@ export namespace machines {
           type: 'send.end'
         }
       | {
+          /** The signed transaction. */
+          holder: symbol
           /** The access key signed a transaction with the protocol nonce. */
           type: 'transaction.signed'
         }

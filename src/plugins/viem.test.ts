@@ -7377,7 +7377,7 @@ describe('machines.claim', () => {
 
     const claiming = step(initial, { holder: first, type: 'claim.start' })
     const held = step(claiming, { type: 'lock.taken' })
-    const sending = step(held, { type: 'transaction.signed' })
+    const sending = step(held, { holder: first, type: 'transaction.signed' })
     const releasing = step(sending, { holder: first, type: 'send.end' })
 
     expect(
@@ -7428,7 +7428,7 @@ describe('machines.claim', () => {
       { holder: second, type: 'claim.start' },
       { type: 'lock.taken' },
     )
-    const signed = step(shared, { type: 'transaction.signed' })
+    const signed = step(shared, { holder: first, type: 'transaction.signed' })
 
     expect({
       both: step(refused, { holder: second, type: 'fill.refused' }).value,
@@ -7437,12 +7437,15 @@ describe('machines.claim', () => {
       ended: step(later, { holder: first, type: 'fill.refused' }).value,
       later: step(shared, { holder: second, type: 'fill.refused' }).value,
       sent: step(signed, { holder: first, type: 'send.end' }).value,
-      signed: step(signed, { holder: first, type: 'fill.refused' }).value,
+      // Its signature came after its claim ended, so the later one keeps its state.
+      late: step(later, { holder: first, type: 'transaction.signed' }).value,
+      signed: step(signed, { holder: second, type: 'fill.refused' }).value,
     }).toMatchInlineSnapshot(`
       {
         "both": "releasing",
         "earlier": "held",
         "ended": "held",
+        "late": "held",
         "later": "held",
         "sent": "held",
         "signed": "sending",
@@ -7536,7 +7539,7 @@ describe('machines.claim', () => {
     'lock.taken': (snapshot) =>
       snapshot.matches('claiming') ? [{ type: 'lock.taken' }] : [],
     'send.end': () => [{ holder: first, type: 'send.end' }],
-    'transaction.signed': () => [{ type: 'transaction.signed' }],
+    'transaction.signed': () => [{ holder: first, type: 'transaction.signed' }],
     'xstate.after.sendLimit.claim.sending': (snapshot) =>
       snapshot.matches('sending') ? [expiries.sending] : [],
     'xstate.after.turnLimit.claim.held': (snapshot) =>
