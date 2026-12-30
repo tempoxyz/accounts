@@ -173,6 +173,67 @@ test.describe('chains', () => {
     })
   })
 
+  test('stays signed in at a switch back to a chain whose access key expired, and at the next load', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
+    const key = await Web.enter_dialog(page, {
+      capture,
+      code,
+      email,
+      expiry: '15s',
+      path: Apps.web.paths.chains,
+    })
+    const revocations: string[] = []
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/oauth2/revoke')
+        revocations.push(request.url())
+    })
+
+    await test.step('switches to the second chain before the access key expires', async () => {
+      expect(
+        (await Playwright.run(page, { name: 'Switch to the second chain' }))
+          .state,
+      ).toBe('fulfilled')
+      // No state of the page shows the expiry of an access key on another chain.
+      await expect
+        .poll(() => Date.now() > key.expiry! * 1000, { timeout: 20_000 })
+        .toBe(true)
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('expired on the first chain')
+    })
+
+    await test.step('switches back, and keeps the session without an access key', async () => {
+      expect(
+        (await Playwright.run(page, { name: 'Switch to the first chain' }))
+          .state,
+      ).toBe('fulfilled')
+
+      await expect(page.locator('#chain')).toHaveText(String(first))
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      expect(await Playwright.run(page, { name: 'Account' })).toMatchObject({
+        state: 'fulfilled',
+        value: { address: key.account },
+      })
+      await capture('switched back')
+    })
+
+    await test.step('restores the session at a reload, and revokes no token', async () => {
+      await page.reload()
+
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
+      expect(await Playwright.run(page, { name: 'Session' })).toMatchObject({
+        state: 'fulfilled',
+        value: { email, key: null },
+      })
+      expect(revocations).toEqual([])
+      await capture('restored')
+    })
+  })
+
   test('restores no chain outside `chains`, and refuses the switch to it', async ({
     capture,
     code,

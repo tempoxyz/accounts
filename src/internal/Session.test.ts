@@ -3595,6 +3595,20 @@ describe('machines.session', () => {
 
         expect(result).toBe(expected)
       })
+
+    test("returns true for the instance's own tokens only when the stored copy outlives its access key and no write failed", () => {
+      const replaces = (failed: boolean, outlived: boolean) =>
+        machines.replaces({
+          current: expired,
+          failed,
+          outlived,
+          stored: expired,
+        })
+
+      expect(replaces(false, true)).toMatchInlineSnapshot(`true`)
+      expect(replaces(false, false)).toMatchInlineSnapshot(`false`)
+      expect(replaces(true, true)).toMatchInlineSnapshot(`false`)
+    })
   })
 
   describe('revokesReplaced', () => {

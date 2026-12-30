@@ -6,25 +6,31 @@
 import { Address } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import {
+  type BaseError,
   type Chain,
   type Client,
   concat,
   custom,
   defineChain,
+  encodeErrorResult,
   formatUnits,
   http,
+  isHash,
+  keccak256,
   type LocalAccount,
   maxUint256,
   parseUnits,
   RpcRequestError,
   type Transport,
 } from 'viem'
-import { getTransaction, getTransactionReceipt } from 'viem/actions'
+import { call, getTransaction, getTransactionReceipt } from 'viem/actions'
 import {
+  Abis,
   type Account,
   Actions,
   Addresses,
   createClient,
+  ExecutionError,
   type KeyAuthorizationManager,
   withRelay,
 } from 'viem/tempo'
@@ -257,9 +263,9 @@ export declare namespace RetryClosedError {
  * transaction of the same account is in flight in the instance, takes an expiring nonce, as Viem's
  * own transactions do within one turn of the event loop. Where Web Locks exist, a transaction that
  * takes the protocol nonce while another tab of the origin prepares or sends one with it waits until
- * that send settles, for at most 35 seconds, then fills the next nonce, so the two keep their order.
- * A transaction with a fee payer does not wait. A client of a fixed `session` takes an
- * expiring nonce for each such transaction that attaches no key authorization, since another
+ * that send settles, or until a refusal ends it, for at most 35 seconds. It then fills the next
+ * nonce, so the two keep their order. A transaction with a fee payer does not wait.
+ * A client of a fixed `session` takes an expiring nonce for each such transaction that attaches no key authorization, since another
  * instance, such as that of another request of a Worker, can send for the session at once. Outside
  * a page, so does each client of an instance with `shared`, such as one of several processes on
  * `Store.postgres`. On a `store` with `lock`, a sent transaction that attaches it takes one too. A transaction with an
@@ -544,8 +550,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const filled = new Map<string, { hold: number; key: string }>()
       // The transactions in flight of each access key's account, by account, as the expiry of each:
       // from the start of its preparation until its send settles. A send that never follows, such as
-      // after a refused fill, leaves its entry until it expires.
-      const sending = new Map<string, readonly number[]>()
+      // of a prepared request that the app never sends, leaves its entry until it expires.
+      const sending = new Map<string, readonly Sending[]>()
       // The fills whose expiring nonce and deadline `coordinate` chose, by the name that
       // `deadlineName` returns, so a second fill of one starts its deadline again.
       const expiring_filled = new Set<string>()
@@ -553,53 +559,72 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // `sending`, and the name of its claim if it takes the protocol nonce, which its send ends too.
       const senders_signed = new Map<
         string,
-        { address: string; claim: string | undefined }
+        { address: string; claim: NonceClaim | undefined }
       >()
+      // The access key that signed each transaction, by the signed transaction, then by its hash once
+      // the node took it. A revert reads the limit of that access key.
+      const signers = new Map<string, string>()
       // The claim of each account's protocol nonce among the instances of the origin, by the name
       // that `claimName` returns, which the instance's transaction that takes that nonce holds until
       // its send settles.
       const claims = new Map<string, machines.claim.Actor>()
-      // The nonce of the transaction that took each claim, by the claim's name, until its signature.
-      // Only that transaction's send ends the claim, and not one of an explicit nonce.
-      const claimants = new Map<string, string>()
+      // The claim of each transaction that took one, and its nonce, by its holder, until its signature
+      // or its refusal. Only that transaction's send ends the claim, and not one of an explicit nonce.
+      const claimants = new Map<symbol, { claim: NonceClaim; nonce: string }>()
 
       /**
-       * Adds a transaction of the account `address` to `sending`, and returns whether another
-       * transaction of the account is in flight.
+       * Adds a transaction of the account `address` to `sending`. Returns its entry, and whether
+       * another transaction of the account is in flight.
        */
       function startSend(address: string) {
         const now = Date.now()
         const live = (sending.get(address) ?? []).filter(
-          (expiresAt) => expiresAt > now,
+          (entry) => entry.expiresAt > now,
         )
         // The oldest account goes first, so a long-running backend holds a bounded map.
         if (!sending.has(address) && sending.size >= registeredLimit)
           sending.delete(sending.keys().next().value!)
-        const expiresAt = now + sendLimit
-        sending.set(address, [...live, expiresAt])
-        return { concurrent: live.length > 0, expiresAt }
+        const entry: Sending = { expiresAt: now + sendLimit }
+        sending.set(address, [...live, entry])
+        return { concurrent: live.length > 0, entry }
       }
 
       /**
-       * Moves the expiry `from` of a transaction of the account `address` in `sending` to `to`,
-       * and returns `to`.
+       * Removes `entry`, of a transaction of the account `address`, from `sending`. It changes nothing
+       * once the entry is gone, such as after its expiry.
        */
-      function restartSend(address: string, from: number, to: number) {
-        const entries = sending.get(address)
-        const index = entries?.indexOf(from) ?? -1
-        if (entries && index >= 0)
-          sending.set(
-            address,
-            entries.map((entry, i) => (i === index ? to : entry)),
-          )
-        return to
-      }
-
-      /** Removes the earliest transaction of the account `address` from `sending`. */
-      function endSend(address: string) {
-        const [, ...rest] = sending.get(address) ?? []
+      function dropSend(address: string, entry: Sending) {
+        const rest = (sending.get(address) ?? []).filter(
+          (other) => other !== entry,
+        )
         if (rest.length > 0) sending.set(address, rest)
         else sending.delete(address)
+      }
+
+      /**
+       * Removes the earliest transaction of the account `address` that took no claim from `sending`.
+       * One that took a claim removes its own entry.
+       */
+      function endSend(address: string) {
+        const entry = sending.get(address)?.find((entry) => !entry.claimed)
+        if (entry) dropSend(address, entry)
+      }
+
+      /**
+       * Ends the claim of the protocol nonce that `request` took, and its entry in `sending`, once a
+       * refusal ended its preparation. No signature and no send follows, so another instance of the
+       * origin waits no longer. The claim stays while another transaction of the instance holds it. A
+       * request without a claim changes nothing.
+       */
+      function abandon(request: Prepare.Request) {
+        const { account, [claimOf]: claim } = request
+        if (!claim || claim.prepared || typeof account?.address !== 'string')
+          return
+        dropSend(account.address.toLowerCase(), claim.entry)
+        claimants.delete(claim.holder)
+        claims
+          .get(claim.name)
+          ?.send({ holder: claim.holder, type: 'fill.refused' })
       }
 
       /**
@@ -609,13 +634,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * instance's claim ends once its send settles, so the fill then reads the next nonce, and the
        * transactions keep their order. The claim is a Web Lock, so it adds no request. A wait for a
        * holder past {@link claimLimit}, such as a suspended tab, ends, and the fill starts without the
-       * claim. Without Web Locks, such as on a Worker, no instance claims.
+       * claim. Without Web Locks, such as on a Worker, no instance claims. Returns the claim, whose
+       * `holder` stands for the transaction.
        */
-      async function claim(name: string) {
+      async function claim(name: string): Promise<Omit<NonceClaim, 'entry'>> {
+        const taken = { holder: Symbol('holder'), name }
         const locks = (
           globalThis.navigator as { locks?: LockManager } | undefined
         )?.locks
-        if (!locks) return
+        if (!locks) return taken
         const actor =
           claims.get(name) ??
           createActor(
@@ -634,8 +661,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // The lock of the instance's last transaction ends just after its send, so the next
         // transaction waits for that end, and keeps the protocol nonce.
         await waitFor(actor, (snapshot) => !snapshot.matches('releasing'))
-        actor.send({ type: 'claim.start' })
+        actor.send({ holder: taken.holder, type: 'claim.start' })
         await waitFor(actor, (snapshot) => !snapshot.matches('claiming'))
+        return taken
       }
 
       /**
@@ -693,12 +721,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 if (
                   refused(args.error, { refusals }) ||
                   refusedWith(args.error, { name: 'KeyAlreadyRevoked' })
-                )
+                ) {
+                  abandon(request)
                   throw args.error
+                }
                 const refilled = (await fn(request, args)) as
                   | Prepare.Request
                   | undefined
-                if (!refilled) return reattach(request, args)
+                if (!refilled) {
+                  const reattached = await reattach(request, args)
+                  // Viem ends the preparation at a reverted fill, such as one of a transfer above the
+                  // spending limit. After any other refusal, it reads the fields itself, and sends.
+                  if (!reattached && reverted(args.error)) abandon(request)
+                  return reattached
+                }
                 // The refused fill can have waited for the store's lock for most of the time that its
                 // deadline allows, so a deadline that this hook chose starts again.
                 return expiring_filled.delete(deadlineName(request))
@@ -723,14 +759,36 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       tokens,
                     }).catch(() => undefined),
                 })
-                if (error) throw error
+                if (error) {
+                  abandon(request)
+                  throw error
+                }
                 // The fill holds the nonce of the transaction that took the claim, which its
                 // signature names.
-                const name = request[claimOf]
-                if (name && prepared.nonce !== undefined) {
+                const claim = request[claimOf]
+                if (
+                  claim &&
+                  !claim.prepared &&
+                  prepared.nonceKey !== undefined &&
+                  prepared.nonceKey !== 0n
+                ) {
+                  // Viem gave the transaction another nonce key, such as at two transfers at once. It
+                  // needs no claim, and its send ends its entry as that of one without a claim.
+                  claim.entry.claimed = false
+                  claims
+                    .get(claim.name)
+                    ?.send({ holder: claim.holder, type: 'fill.refused' })
+                } else if (
+                  claim &&
+                  !claim.prepared &&
+                  prepared.nonce !== undefined
+                ) {
                   if (claimants.size >= registeredLimit)
                     claimants.delete(claimants.keys().next().value!)
-                  claimants.set(name, String(prepared.nonce))
+                  claimants.set(claim.holder, {
+                    claim,
+                    nonce: String(prepared.nonce),
+                  })
                 }
                 return prepared
               }
@@ -782,7 +840,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 !follows_bound(request.account as LocalAccount, bound)
               )
                 throw new AccountChangedError()
-              const prepared = bound ? { ...request, account: bound } : request
+              // A prepared request that an app changes and prepares again, with its nonce, is another
+              // transaction. Its refusal leaves the claim to the first one, and its signature still
+              // takes the claim.
+              const claimed = request[claimOf]
+              const marked =
+                args.phase === 'beforeFillTransaction' && claimed
+                  ? { ...request, [claimOf]: { ...claimed, prepared: true } }
+                  : request
+              const prepared = bound ? { ...marked, account: bound } : marked
               const { account } = prepared
               // Only a transaction whose nonce the node fills takes the protocol nonce. Viem's
               // estimate prepares no nonce, and sends nothing.
@@ -797,7 +863,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 return fn(prepared, args)
               const sender = account.address.toLowerCase()
               const chainId = prepared.chainId ?? prepared.chain?.id
-              const { concurrent, expiresAt } = startSend(sender)
+              const { concurrent, entry } = startSend(sender)
               const expiring = await (async () => {
                 // An expiring nonce would end the transaction before its caller expects it to land.
                 if (outlasts(prepared)) return false
@@ -823,14 +889,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // transaction counts as in flight for the whole wait, and another transaction of the
                 // instance takes an expiring nonce in place of the same claim. Its send limit starts
                 // once it holds the claim.
-                const waiting = restartSend(
-                  sender,
-                  expiresAt,
-                  Date.now() + claimLimit + sendLimit,
+                entry.claimed = true
+                entry.expiresAt = Date.now() + claimLimit + sendLimit
+                const taken = await claim(name)
+                entry.expiresAt = Date.now() + sendLimit
+                return fn(
+                  {
+                    ...prepared,
+                    [claimOf]: { ...taken, entry },
+                  },
+                  args,
                 )
-                await claim(name)
-                restartSend(sender, waiting, Date.now() + sendLimit)
-                return fn({ ...prepared, [claimOf]: name }, args)
               }
               const filled = (await fn(
                 { ...prepared, nonceKey: 'expiring' },
@@ -1435,6 +1504,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           keyAuthorizationManager: tracked,
           async signTransaction(transaction, options) {
             const signed = await account.signTransaction(transaction, options)
+            const signer = (account as { accessKeyAddress?: string })
+              .accessKeyAddress
+            if (signer) {
+              if (signers.size >= registeredLimit)
+                signers.delete(signers.keys().next().value!)
+              signers.set(signed, signer)
+            }
             // A transaction that is signed but never sent stays, so the oldest goes first.
             if (senders_signed.size >= registeredLimit)
               senders_signed.delete(senders_signed.keys().next().value!)
@@ -1447,14 +1523,21 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 : undefined
             // Only the transaction that took the claim holds it, and not another one of the protocol
             // nonce, such as one of an explicit nonce.
+            const taken = (
+              transaction as Pick<Prepare.Request, typeof claimOf>
+            )[claimOf]
+            const claimant = taken && claimants.get(taken.holder)
             const claim =
-              named !== undefined &&
-              claimants.get(named) === String(transaction.nonce)
-                ? named
+              claimant?.claim.name === named &&
+              claimant?.nonce === String(transaction.nonce)
+                ? claimant?.claim
                 : undefined
-            if (claim) claimants.delete(claim)
+            if (claim) claimants.delete(claim.holder)
             senders_signed.set(signed, { address, claim })
-            if (claim) claims.get(claim)?.send({ type: 'transaction.signed' })
+            if (claim)
+              claims
+                .get(claim.name)
+                ?.send({ holder: claim.holder, type: 'transaction.signed' })
             const { keyAuthorization } = transaction as {
               keyAuthorization?: KeyAuthorization.KeyAuthorization | undefined
             }
@@ -1683,15 +1766,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
               }
               if (carried && signal?.aborted) throw Signal.aborted(signal)
+              const signer =
+                sends.has(args.method) && typeof signed === 'string'
+                  ? signers.get(signed)
+                  : undefined
               const result = await instance
                 .request(args, options)
                 // The node holds a sent transaction once the send settles, so a later fill reads the
                 // next nonce.
                 .finally(() => {
                   if (!sender) return
-                  endSend(sender.address)
+                  if (sender.claim) dropSend(sender.address, sender.claim.entry)
+                  else endSend(sender.address)
                   if (sender.claim)
-                    claims.get(sender.claim)?.send({ type: 'send.end' })
+                    claims
+                      .get(sender.claim.name)
+                      ?.send({ holder: sender.claim.holder, type: 'send.end' })
                 })
                 .catch((error: unknown) => {
                   // Viem sends the transaction of a failed fill, unless the node reverted it, or
@@ -1738,8 +1828,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       recovering.delete(recovering.values().next().value!)
                     recovering.add(carried)
                   }
+                  // The node took the transaction, and Viem waits for its receipt by this hash.
+                  if (signer) {
+                    const hash = pendingHash(error, signed as `0x${string}`)
+                    if (hash) {
+                      signers.delete(signed as string)
+                      signers.set(hash.toLowerCase(), signer)
+                    }
+                  }
                   throw error
                 })
+              if (signer) {
+                signers.delete(signed as string)
+                const hash =
+                  typeof result === 'string'
+                    ? result
+                    : (result as { transactionHash?: unknown } | null)
+                        ?.transactionHash
+                if (typeof hash === 'string')
+                  signers.set(hash.toLowerCase(), signer)
+              }
               if (held) {
                 if (signal?.aborted) throw Signal.aborted(signal)
                 const key = machines.fillName(carried!, {
@@ -4327,8 +4435,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `Actions.account.PageRequiredError`, whose cause is the refusal, except a low balance, which
        * rejects as it is, and a revoked access key, which rejects with
        * `Accounts.AccessKeyRequiredError`, whose cause is the refusal. A transfer that the chain reverts since its fee spent the rest of the
-       * limit counts as a spent limit, once one read of the limit confirms it. With `raises`, outside
-       * a page, such a transfer retries through the client's retry once, such as a device grant.
+       * limit counts as a spent limit, once one read of the limit confirms it. One that the chain
+       * reverts for a low balance rejects with Viem's `TokenInsufficientBalanceError`. With `raises`,
+       * outside a page, a transfer above the limit retries through the client's retry once, such as a device grant.
        * Any other failure rejects, since the node may have taken the transaction.
        */
       async function send(
@@ -4485,17 +4594,24 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             retry.classify(error) !== undefined ||
             retry.errorName(error) === 'CallNotAllowed'
           // The chain takes a transfer whose fee spends the rest of its limit, and reverts it. Only
-          // a reverted receipt reads the limit that is left, which tells a spent limit from another
-          // revert.
-          const limited =
-            !resolvable &&
-            (await reverted_limit(error, {
-              chainId,
-              client,
-              session: after,
-              transfer,
-            }))
-          if (!resolvable && !limited) throw error
+          // a reverted receipt reads the limit and the balance that are left, which tell a spent
+          // limit and a low balance from another revert.
+          const shortage = resolvable
+            ? undefined
+            : await reverted_shortage(error, {
+                chainId,
+                client,
+                memo,
+                // The session can hold another access key than the one that signed, such as after a
+                // new sign-in during the send. The payment's own session keeps its access key.
+                sessions: session ? [session] : [after, started],
+                signer: (hash) =>
+                  hash ? signers.get(hash.toLowerCase()) : undefined,
+                to,
+                transfer,
+              })
+          const limited = shortage === 'limit'
+          if (!resolvable && !limited) throw shortage ?? error
           if (page) return undefined
           // The node's estimate holds a transfer whose fee the limit lacks. After the first
           // transaction of the access key, no retry of the client sees a refusal. Outside a page, a
@@ -5370,8 +5486,8 @@ const turnLimit = 5_000
 
 /**
  * How long a transaction of an access key counts as in flight without its send, in milliseconds. A
- * preparation that no send follows, such as after a refused fill, then gives the next transaction
- * of the account the protocol nonce again.
+ * preparation that no send follows, such as of a request that the app never sends, then gives the next
+ * transaction of the account the protocol nonce again.
  */
 const sendLimit = 30_000
 
@@ -5382,8 +5498,28 @@ const sendLimit = 30_000
  */
 const claimLimit = turnLimit + sendLimit
 
-/** The key of a prepared request that names the claim of the protocol nonce that it took. */
+/** The key of a prepared request that holds the claim of the protocol nonce that it took. */
 const claimOf = Symbol('claim')
+
+/** A transaction in flight. Its identity tells apart two that expire at once. */
+type Sending = {
+  /** Whether the transaction takes the claim of the protocol nonce. */
+  claimed?: boolean | undefined
+  /** When the transaction counts as in flight no longer, in milliseconds. */
+  expiresAt: number
+}
+
+/** A transaction's claim of an account's protocol nonce. */
+type NonceClaim = {
+  /** The entry of the transaction in `sending`. */
+  entry: Sending
+  /** The transaction, among those of the instance that share the claim. */
+  holder: symbol
+  /** The name of the claim, as `claimName` returns it. */
+  name: string
+  /** Whether an earlier preparation of the request took the claim. */
+  prepared?: boolean | undefined
+}
 
 /**
  * Returns the name of the Web Lock that claims the protocol nonce of the account `address` on the
@@ -5580,6 +5716,24 @@ function reverted(error: unknown) {
 }
 
 /**
+ * Returns the hash of the transaction `signed` if `error` shows that the node took it and stopped
+ * waiting for its receipt, as EIP-7966 defines. A relay can change the bytes that it sends, so the
+ * hash of the node goes first, as in Viem.
+ */
+function pendingHash(error: unknown, signed: `0x${string}`) {
+  for (
+    let cause: unknown = error;
+    cause;
+    cause = (cause as { cause?: unknown }).cause
+  ) {
+    const { code, data } = cause as { code?: unknown; data?: unknown }
+    if (code !== 4) continue
+    return typeof data === 'string' && isHash(data) ? data : keccak256(signed)
+  }
+  return undefined
+}
+
+/**
  * Returns the name of the transaction of the registration `name` whose fill failed, which Viem
  * sends without the fill's nonce.
  */
@@ -5664,8 +5818,8 @@ declare namespace Prepare {
     chain?: { id: number } | undefined
     /** The chain ID of the request. */
     chainId?: number | undefined
-    /** The name of the claim of the protocol nonce that the request took. Absent for none. */
-    [claimOf]?: string | undefined
+    /** The claim of the protocol nonce that the request took. Absent for none. */
+    [claimOf]?: NonceClaim | undefined
     /** The fee payer of the transaction, absent when the account pays the fee. */
     feePayer?: unknown
     /** The key authorization that the transaction carries. Absent before the fill attaches one. */
@@ -5903,13 +6057,26 @@ function holds(
 }
 
 /**
- * Returns whether `error` is the revert of a transfer of `options.transfer` that the limit left to
- * the access key of `options.session` no longer holds, such as after its own fee spent the rest. It
- * reads the limit in one round, only for a reverted receipt. A failed read returns `false`, so
- * the error stands.
+ * Returns what the transfer of `options.transfer` lacked, if `error` is the revert of its receipt.
+ * `limit` stands for a limit of the access key that signed the transfer and that no longer holds the
+ * amount, such as after the transfer's own fee spent the rest. For a balance below the amount, it
+ * returns Viem's `TokenInsufficientBalanceError`, as the node's refusal of a fill reads, with
+ * `error` as its cause. Viem replays a reverted transfer on the parent block, which holds neither
+ * the fee nor an earlier transfer of the block, so its own error names no balance. A revert that the
+ * replay names, such as one of a transfer policy, stands. The limit and the balance are those after
+ * the transfer's block, so a transfer of a later block changes nothing. If both are below the amount,
+ * the cause is unknown, so it returns `undefined`. For a low balance, a second replay after the block
+ * must name the balance too, since the block can hold another cause, such as a new transfer policy.
+ *
+ * The limit and the balance take one round, only for a reverted receipt, and the second replay one
+ * more, only for a low balance. A failed read, and an
+ * access key without limits, return `undefined`, so the error stands.
  */
-async function reverted_limit(error: unknown, options: reverted_limit.Options) {
-  const { chainId, client, session, transfer } = options
+async function reverted_shortage(
+  error: unknown,
+  options: reverted_shortage.Options,
+) {
+  const { chainId, client, memo, sessions, signer, to, transfer } = options
   const seen = new Set<unknown>()
   let current = error
   // Several copies of Viem can load, so the error's name identifies it.
@@ -5921,10 +6088,32 @@ async function reverted_limit(error: unknown, options: reverted_limit.Options) {
     seen.add(current)
     current = current.cause
   }
-  if (!(current instanceof Error) || seen.has(current)) return false
+  if (!(current instanceof Error) || seen.has(current)) return undefined
+  // A credit earlier in the block can fund a transfer that the replay refuses for a low balance.
+  const { errorName } = ExecutionError.from(error as Error)
+  if (errorName !== 'unknown' && errorName !== 'InsufficientBalance')
+    return undefined
 
-  const accessKey = accessKeyOn(session, { chainId })
-  if (!accessKey?.keyAuthorization.limits) return false
+  const { receipt } = current as Error & {
+    receipt: {
+      blockNumber: bigint
+      /** Absent in a receipt of a node that names no hash. */
+      transactionHash?: string | null | undefined
+    }
+  }
+  const keyId = signer(receipt.transactionHash)
+  const accessKeys = sessions.flatMap(
+    (session) => accessKeyOn(session, { chainId }) ?? [],
+  )
+  // Without a known signer, only an access key that every session holds is known to have signed.
+  const signedBy = (keyId ??
+    accessKeys[0]?.keyAuthorization.keyId) as `0x${string}`
+  const matches = accessKeys.filter((accessKey) =>
+    Address.isEqual(accessKey.keyAuthorization.keyId, signedBy),
+  )
+  if (!keyId && matches.length < accessKeys.length) return undefined
+  const [accessKey] = matches
+  if (!accessKey?.keyAuthorization.limits) return undefined
   // A balance short of the amount reverts the transfer too, and a grant of a limit funds no
   // payment, so only an account that holds the amount reads a spent limit.
   const [read, balance] = await Promise.all([
@@ -5932,6 +6121,7 @@ async function reverted_limit(error: unknown, options: reverted_limit.Options) {
       .getRemainingLimit(client, {
         accessKey: accessKey.keyAuthorization.keyId,
         account: accessKey.account,
+        blockNumber: receipt.blockNumber,
         token: transfer.token,
       })
       .catch(() => undefined),
@@ -5939,27 +6129,70 @@ async function reverted_limit(error: unknown, options: reverted_limit.Options) {
     Actions.token
       .getBalance(client, {
         account: accessKey.account,
+        blockNumber: receipt.blockNumber,
         decimals: 6,
         token: transfer.token,
       })
       .catch(() => undefined),
   ])
-  return (
-    read !== undefined &&
-    balance !== undefined &&
-    read.remaining < transfer.amount &&
-    balance.amount >= transfer.amount
-  )
+  if (!balance || !read) return undefined
+  if (balance.amount < transfer.amount) {
+    // Viem's error names the low balance already.
+    if (errorName === 'InsufficientBalance') return undefined
+    // A later transfer of the block can lower the balance after a spent limit reverted this one. With
+    // both short, neither is known as the cause.
+    if (read.remaining < transfer.amount) return undefined
+    // The token checks its pause and its transfer policy before the balance.
+    const { data } = Actions.token.transfer.call(client, {
+      ...transfer,
+      ...(memo ? { memo } : {}),
+      to,
+    })
+    const refusal = await call(client, {
+      account: accessKey.account,
+      blockNumber: receipt.blockNumber,
+      data,
+      to: transfer.token,
+    }).then(
+      () => undefined,
+      (error: Error) => ExecutionError.from(error),
+    )
+    if (refusal?.errorName !== 'InsufficientBalance') return undefined
+    return new Actions.token.TokenInsufficientBalanceError({
+      cause: error as BaseError,
+      decimals: 6,
+      error: ExecutionError.from(
+        encodeErrorResult({
+          abi: Abis.tip20,
+          args: [balance.amount, transfer.amount, transfer.token],
+          errorName: 'InsufficientBalance',
+        }),
+      ) as ConstructorParameters<
+        typeof Actions.token.TokenInsufficientBalanceError
+      >[0]['error'],
+      hints: ['Fund the account or lower the amount.'],
+    })
+  }
+  return read.remaining < transfer.amount ? 'limit' : undefined
 }
 
-declare namespace reverted_limit {
+declare namespace reverted_shortage {
   type Options = {
     /** The chain of the transfer. */
     chainId: number
     /** The client that sent the transfer, which reads the limit. */
     client: Client
-    /** The session whose access key sent the transfer. */
-    session: Pick<Session.Any, 'accessKey' | 'accessKeys'> | undefined
+    /** The memo of the transfer. */
+    memo?: Payment['memo']
+    /** The sessions that can hold the access key that signed the transfer, the likeliest first. */
+    sessions: readonly (
+      | Pick<Session.Any, 'accessKey' | 'accessKeys'>
+      | undefined
+    )[]
+    /** Returns the access key that signed the transaction of `hash`, if known. */
+    signer: (hash: string | null | undefined) => string | undefined
+    /** The recipient of the transfer. */
+    to: Payment['to']
     /** The transfer, in base units, as `Token.payable` returns it. */
     transfer: Token.payable.ReturnType
   }
@@ -5970,8 +6203,10 @@ export namespace machines {
   /**
    * The machine of an instance's claim of one account's protocol nonce, among the instances of the
    * origin. The transaction that takes the nonce holds the claim until its send settles, and at most
-   * {@link sendLimit}. One that no signature follows, such as after a refused fill, holds it for at
-   * most {@link turnLimit}. The `lock` actor asks for the lock in `claiming`, and waits for
+   * {@link sendLimit}. A refusal that ends its preparation, such as for a spent limit, ends the claim,
+   * unless another transaction of the instance took the claim over and still holds it.
+   * One that no signature follows otherwise, such as a prepared request that the app never sends,
+   * holds it for at most {@link turnLimit}. The `lock` actor asks for the lock in `claiming`, and waits for
    * another instance's claim, at most {@link claimLimit}. It holds the lock in `held` and
    * `sending`.
    *
@@ -5979,47 +6214,115 @@ export namespace machines {
    * | ----------- | ---------------------------------------------------------------------------- |
    * | `claiming`  | Asked for by a transaction of the instance, until another instance ends it   |
    * | `free`      | Claimed by no transaction of the instance, or by one whose wait or lock ended |
-   * | `held`      | Held by a transaction in preparation, so other instances wait                |
+   * | `held`      | Held only by transactions in preparation, so other instances wait            |
    * | `releasing` | Given up, until the lock ends                                                |
-   * | `sending`   | Held by a signed transaction, until its send settles                         |
+   * | `sending`   | Held by a signed transaction, until the send of the last one settles         |
    */
   export const claim = setup({
     actions: {
+      /** Forgets every transaction, once the lock ended. */
+      clear: assign({ holders: [], signed: [] }),
+      /** Drops the transaction of the event. */
+      drop: assign((args) => {
+        assertEvent(args.event, ['fill.refused', 'send.end'])
+        const { holder } = args.event
+        return {
+          holders: args.context.holders.filter((value) => value !== holder),
+          signed: args.context.signed.filter((value) => value !== holder),
+        }
+      }),
       /** Tells `lock` to end the lock. It reports the end with `lock.end`. */
       end: sendTo('lock', { type: 'release' }),
+      /** Drops the signed transactions, whose sends took the whole limit. */
+      expire: assign((args) => ({
+        holders: args.context.holders.filter(
+          (value) => !args.context.signed.includes(value),
+        ),
+        signed: [],
+      })),
       /** Starts `lock`, which asks for the lock. */
       lock: spawnChild('lock', { id: 'lock' }),
+      /** Counts the transaction of the event as signed. */
+      sign: assign((args) => {
+        assertEvent(args.event, 'transaction.signed')
+        return { signed: [...args.context.signed, args.event.holder] }
+      }),
       /** Stops `lock`. */
       stop: stopChild('lock'),
+      /** Adds the transaction that takes the claim. */
+      take: assign((args) => {
+        assertEvent(args.event, 'claim.start')
+        return { holders: [...args.context.holders, args.event.holder] }
+      }),
     },
     actors: {
       /** Asks for the lock and holds it. The runner provides it with `claiming`. */
       lock: fromCallback<EventObject>(() => {}),
     },
     delays: { sendLimit, turnLimit },
-    types: { events: {} as claim.Event },
+    guards: {
+      /** Whether the transaction of the event holds the claim, and is not signed yet. */
+      holds: (args) => {
+        assertEvent(args.event, 'transaction.signed')
+        const { holders, signed } = args.context
+        const { holder } = args.event
+        return holders.includes(holder) && !signed.includes(holder)
+      },
+      /** Whether the transaction of the event is the only one that holds the claim. */
+      last: (args) => {
+        assertEvent(args.event, ['fill.refused', 'send.end'])
+        const { holders } = args.context
+        return holders.length === 1 && holders[0] === args.event.holder
+      },
+      /** Whether the transaction of the event is the only signed one that holds the claim. */
+      lastSigned: (args) => {
+        assertEvent(args.event, ['fill.refused', 'send.end'])
+        const { signed } = args.context
+        return signed.length === 1 && signed[0] === args.event.holder
+      },
+      /** Whether a transaction that holds the claim is not signed yet. */
+      preparing: (args) =>
+        args.context.holders.some(
+          (value) => !args.context.signed.includes(value),
+        ),
+    },
+    types: { context: {} as claim.Context, events: {} as claim.Event },
   }).createMachine({
+    context: { holders: [], signed: [] },
     id: 'claim',
     initial: 'free',
     states: {
       claiming: {
         entry: 'lock',
         on: {
+          'claim.start': { actions: 'take' },
           'lock.end': { target: 'free' },
           'lock.taken': { target: 'held' },
         },
       },
       free: {
-        entry: 'stop',
-        on: { 'claim.start': { target: 'claiming' } },
+        entry: ['stop', 'clear'],
+        on: { 'claim.start': { actions: 'take', target: 'claiming' } },
       },
       held: {
         after: { turnLimit: { target: 'releasing' } },
         on: {
-          // The instance counts no transaction in flight, so the next one takes over the claim.
-          'claim.start': { reenter: true, target: 'held' },
+          // The next transaction shares the claim, such as one that outlasts an expiring nonce.
+          'claim.start': { actions: 'take', reenter: true, target: 'held' },
+          'fill.refused': [
+            { guard: 'last', target: 'releasing' },
+            { actions: 'drop' },
+          ],
           'lock.end': { target: 'free' },
-          'transaction.signed': { target: 'sending' },
+          'send.end': [
+            { guard: 'last', target: 'releasing' },
+            { actions: 'drop' },
+          ],
+          'transaction.signed': {
+            actions: 'sign',
+            guard: 'holds',
+            target: 'sending',
+          },
         },
       },
       releasing: {
@@ -6027,22 +6330,67 @@ export namespace machines {
         on: { 'lock.end': { target: 'free' } },
       },
       sending: {
-        after: { sendLimit: { target: 'releasing' } },
+        after: {
+          // A transaction that took the claim during the send still gets its own time to prepare.
+          sendLimit: [
+            { actions: 'expire', guard: 'preparing', target: 'held' },
+            { target: 'releasing' },
+          ],
+        },
         on: {
-          'claim.start': { target: 'held' },
+          // The signed transaction still sends, so the claim keeps its time. The next one's signature
+          // starts the time again.
+          'claim.start': { actions: 'take' },
+          // Once no signed transaction is left, another one that shares the claim still prepares, or
+          // waits for its signature.
+          'fill.refused': [
+            { guard: 'last', target: 'releasing' },
+            { actions: 'drop', guard: 'lastSigned', target: 'held' },
+            { actions: 'drop' },
+          ],
           'lock.end': { target: 'free' },
-          'send.end': { target: 'releasing' },
+          'send.end': [
+            { guard: 'last', target: 'releasing' },
+            { actions: 'drop', guard: 'lastSigned', target: 'held' },
+            { actions: 'drop' },
+          ],
+          // The send of each signed transaction gets the whole limit.
+          'transaction.signed': {
+            actions: 'sign',
+            guard: 'holds',
+            reenter: true,
+            target: 'sending',
+          },
         },
       },
     },
   })
 
   export declare namespace claim {
+    /** The data of a claim. */
+    type Context = {
+      /** The transactions of the instance that hold the claim, in the order in which they took it. */
+      holders: readonly symbol[]
+      /** Those of `holders` that the access key signed, whose sends have not settled. */
+      signed: readonly symbol[]
+    }
+
     /** An event of a claim. */
     type Event =
       | {
+          /** The transaction. */
+          holder: symbol
           /** A transaction of the instance asks for the protocol nonce. */
           type: 'claim.start'
+        }
+      | {
+          /** The refused transaction. */
+          holder: symbol
+          /**
+           * A refusal ended the preparation of a transaction that took the claim, or its preparation
+           * took another nonce key.
+           */
+          type: 'fill.refused'
         }
       | {
           /** The lock ended, or the wait or the request for it failed. */
@@ -6053,10 +6401,14 @@ export namespace machines {
           type: 'lock.taken'
         }
       | {
+          /** The sent transaction. */
+          holder: symbol
           /** The send of a transaction with the protocol nonce settled. */
           type: 'send.end'
         }
       | {
+          /** The signed transaction. */
+          holder: symbol
           /** The access key signed a transaction with the protocol nonce. */
           type: 'transaction.signed'
         }

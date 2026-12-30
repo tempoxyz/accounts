@@ -1334,8 +1334,11 @@ export type Accounts<
      * such as one above its limits, throws `Actions.account.PageRequiredError` once the access key's
      * attempt ends. A payment above what is left of a limit, which only the node knows, throws it
      * with the node's refusal as its `cause`. So does a call outside the access key's scopes, with
-     * a message that names the scopes. A payment of a token that the access key's limits leave out
-     * throws it without a viem transaction attempt. Without `session`, resolving the payer can
+     * a message that names the scopes. A payment above the account's balance throws Viem's
+     * `TokenInsufficientBalanceError` with the balance. With an access key that has limits, so does a
+     * payment that the chain reverts, such as one of the whole balance, whose fee leaves less. A
+     * payment of a token that the access key's limits leave out throws
+     * `Actions.account.PageRequiredError` without a viem transaction attempt. Without `session`, resolving the payer can
      * first read Tempo ID.
      * A payment of an access key that the chain holds revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
      * the node's refusal. Examples are a revocation on Tempo ID's connections page, and a device
@@ -1893,7 +1896,9 @@ export type Accounts<
      * Switches run one at a time, in call order, so the last call wins.
      *
      * An access key belongs to one chain. The session's access key on that chain becomes its
-     * `accessKey`, and its other access keys move to `accessKeys`. A session without an access key
+     * `accessKey`, and its other access keys move to `accessKeys`. If that access key expired while
+     * the session acted without an access key on another chain, the session drops it and stays
+     * signed in. A session without an access key
      * on the selected chain reads its account there before the selection, with the session's access
      * token, since an account's owners, and its address, can differ by chain. A third-party client ID,
      * such as an origin, sends no read, since Tempo ID returns the account only to a first-party app. A failed read rejects
@@ -4805,6 +4810,9 @@ export function create<
         // access token, so it returns the session user's account, never the account of another
         // user's Tempo ID cookie. A failed read rejects, and selects nothing.
         const held = previous === chainId ? undefined : await session.load()
+        // An expired access key on the selected chain never ends a session that acts without one.
+        const lapsing =
+          !!held && InternalSession.unlapsed(held, { chainId }) !== held
         // Tempo ID returns the account only for a first-party app's access token, and the page of a
         // third-party app has no CORS grant for the read, so the switch sends no read.
         const account =
@@ -4812,7 +4820,10 @@ export function create<
           // A local or guest session's account is the owner key's on every chain, so Tempo ID reads
           // none.
           Session.tempoId(held) &&
-          !InternalSession.toChain(held, { chainId }).accessKey &&
+          !InternalSession.toChain(
+            InternalSession.unlapsed(held, { chainId }),
+            { chainId },
+          ).accessKey &&
           !ClientId.thirdParty(config.clientId) &&
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
@@ -4915,7 +4926,10 @@ export function create<
             const latest = await session.reload()
             // A guest session's account is the same on every chain.
             if (!latest || Session.guest(latest)) return
-            const moved = InternalSession.toChain(latest, { chainId })
+            const moved = InternalSession.toChain(
+              InternalSession.unlapsed(latest, { chainId }),
+              { chainId },
+            )
             if (Session.guest(moved)) return
             // A session without access keys holds no account of another chain, also when the read
             // found none.
@@ -4929,7 +4943,8 @@ export function create<
               }
               return moved
             })()
-            if (next === latest) return
+            // The reload dropped a lapsed access key from this copy only, so the store takes it too.
+            if (next === latest && !lapsing) return
             await session
               .change({ hold, locked: true, update: true })
               .commit(next)

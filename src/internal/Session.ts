@@ -1214,6 +1214,11 @@ export function create(options: create.Options): create.ReturnType {
       return machines.replaces({
         current,
         failed: writes.failed(),
+        outlived:
+          !!current &&
+          !!stored &&
+          Session.expired(current) &&
+          !Session.expired(stored),
         stored,
       })
     })()
@@ -1229,7 +1234,8 @@ export function create(options: create.Options): create.ReturnType {
     const session_ = machines.arranged({
       chainId: loaded ? chainId() : undefined,
       current,
-      stored,
+      stored:
+        stored && loaded ? unlapsed(stored, { chainId: chainId() }) : stored,
     })
     actor.send({
       grantId: read?.grantId,
@@ -1443,7 +1449,8 @@ export function create(options: create.Options): create.ReturnType {
     const session = machines.arranged({
       chainId: loaded ? chainId() : undefined,
       current: held,
-      stored,
+      stored:
+        stored && loaded ? unlapsed(stored, { chainId: chainId() }) : stored,
     })
     const since = obtained
     const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
@@ -5208,6 +5215,42 @@ function selected(
   return toChain(session, { chainId })
 }
 
+/**
+ * Returns `session` without its expired access key on `chainId`, when it acts without an access
+ * key, such as after a switch to a chain without one. That access key would otherwise end the
+ * session on `chainId`, though its refresh token still renews its tokens. The account of the other
+ * chain drops too, since its address can differ by chain. A session without a refresh token, with an
+ * `accessKey`, or whose access key on another chain lives stays as it is.
+ *
+ * @example
+ * ```ts
+ * const next = toChain(unlapsed(session, { chainId }), { chainId })
+ * ```
+ */
+export function unlapsed(
+  session: Session.Any,
+  options: unlapsed.Options,
+): Session.Any {
+  if (!session.accessKeys || session.accessKey) return session
+  if (!session.refreshToken) return session
+  if (session.accessKeys.some((entry) => !AccessKeyMeta.expired(entry)))
+    return session
+
+  const kept = session.accessKeys.filter(
+    (entry) => Number(entry.chainId) !== options.chainId,
+  )
+  if (kept.length === session.accessKeys.length) return session
+  const { accessKeys: _accessKeys, account: _account, ...rest } = session
+  return { ...rest, ...(kept.length ? { accessKeys: kept } : {}) }
+}
+
+export declare namespace unlapsed {
+  type Options = {
+    /** The chain that the session acts on. */
+    chainId: number
+  }
+}
+
 /** Returns the sorted IDs of the access keys of `session`, on every chain, as one string. */
 function accessKeyIds(session: Session.Any) {
   return [session.accessKey, ...(session.accessKeys ?? [])]
@@ -8140,14 +8183,22 @@ export namespace machines {
   /**
    * Returns whether the stored session replaces the instance's, as {@link newer} decides. After a
    * failed write, the store can hold this instance's earlier copy, such as the session that a
-   * sign-out failed to empty, so only the same user's later tokens replace it.
+   * sign-out failed to empty, so only the same user's later tokens replace it. A stored copy of the
+   * instance's own tokens that outlives its access key replaces it too, such as the copy that another
+   * tab saved at a switch to a chain without an access key.
    */
   export function replaces(
     options: machines.replaces.Options,
   ): machines.replaces.ReturnType {
-    const { current, failed, stored } = options
-    if (!failed) return machines.newer(stored, current)
+    const { current, failed, outlived, stored } = options
+    if (!failed && machines.newer(stored, current)) return true
     if (!stored || !current) return false
+    if (!failed)
+      return (
+        !!outlived &&
+        !!stored.refreshToken &&
+        stored.refreshToken === current.refreshToken
+      )
     if (Session.subject(stored) !== Session.subject(current)) return false
     return later(stored, { other: current })
   }
@@ -8158,6 +8209,8 @@ export namespace machines {
       current: Session.Any | undefined
       /** Whether the last write to the store failed. */
       failed: boolean
+      /** Whether the instance's session expired, and the stored one did not. Defaults to `false`. */
+      outlived?: boolean | undefined
       /** The session that the store holds. */
       stored: Session.Any | undefined
     }
