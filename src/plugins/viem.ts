@@ -757,7 +757,23 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // The fill holds the nonce of the transaction that took the claim, which its
                 // signature names.
                 const claim = request[claimOf]
-                if (claim && !claim.prepared && prepared.nonce !== undefined) {
+                if (
+                  claim &&
+                  !claim.prepared &&
+                  prepared.nonceKey !== undefined &&
+                  prepared.nonceKey !== 0n
+                ) {
+                  // Viem gave the transaction another nonce key, such as at two transfers at once. It
+                  // needs no claim, and its send ends its entry as that of one without a claim.
+                  claim.entry.claimed = false
+                  claims
+                    .get(claim.name)
+                    ?.send({ holder: claim.holder, type: 'fill.refused' })
+                } else if (
+                  claim &&
+                  !claim.prepared &&
+                  prepared.nonce !== undefined
+                ) {
                   if (claimants.size >= registeredLimit)
                     claimants.delete(claimants.keys().next().value!)
                   claimants.set(claim.holder, {
@@ -6208,7 +6224,10 @@ export namespace machines {
       | {
           /** The refused transaction. */
           holder: symbol
-          /** A refusal ended the preparation of a transaction that took the claim. */
+          /**
+           * A refusal ended the preparation of a transaction that took the claim, or its preparation
+           * took another nonce key.
+           */
           type: 'fill.refused'
         }
       | {

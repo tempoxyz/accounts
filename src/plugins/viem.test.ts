@@ -824,6 +824,37 @@ describe('viem', () => {
     `)
   })
 
+  test('takes the protocol nonce again after two transfers at once that become valid later, to which Viem gives an expiring nonce', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const nonceKeys: string[] = []
+    const a = sharedInstance({ log, name: 'a', nonceKeys, owner, path })
+    await a.dialog.signIn()
+    // The chain registers the access key, so no later transaction waits for its registration.
+    await a.viem.sendTransactionSync(transaction)
+
+    const validAfter = Math.floor(Date.now() / 1000) + 5
+    await Promise.all([
+      a.viem.sendTransactionSync({ ...transaction, validAfter }),
+      a.viem.sendTransactionSync({ ...transaction, validAfter }),
+    ])
+    await a.viem.sendTransactionSync(transaction)
+
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "a:protocol",
+        "a:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "a:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "a:protocol",
+      ]
+    `)
+  })
+
   test('claims the protocol nonce of each chain apart, so a transfer of another chain waits for no claim of another instance on the origin', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     onTestFinished(() =>
