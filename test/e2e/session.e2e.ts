@@ -16,6 +16,7 @@ import * as Chain from '../Chain.js'
 import * as Playwright from '../Playwright.js'
 import { expect, test } from '../Playwright.js'
 import * as TempoId from '../TempoId.js'
+import * as Web from '../Web.js'
 
 /** The URL of the dialog page. */
 const url = `${Apps.web.url}${Apps.web.paths.dialog}`
@@ -177,11 +178,17 @@ test.describe('session', () => {
     capture,
     code,
     email,
+    errors,
     page,
   }) => {
+    // Only a saved session that holds an account loads the module at a restore. A sign-in through the
+    // app's own form saves one, and a sign-in through the dialog saves none.
+    const url = Web.url({ clientId: Apps.web.clientIdSign })
     await page.goto(url)
-    const before = await enter(page, { code, email })
-    // Only a saved session that holds an account loads the module at a restore.
+    expect((await Playwright.signIn_custom(page, { code, email })).state).toBe(
+      'fulfilled',
+    )
+    const before = (await Playwright.run(page, { name: 'Session' })).value
     expect(before.account).toMatch(/^0x[0-9a-fA-F]{40}$/)
     // The app imports a part of the module statically, whose file the page preloads. The build gives
     // the import on demand a file of its own.
@@ -213,6 +220,10 @@ test.describe('session', () => {
       )
       await capture('restored')
     })
+    // The console logs each request that the test aborts, and nothing else.
+    expect(new Set(errors.splice(0))).toEqual(
+      new Set(['Failed to load resource: net::ERR_FAILED']),
+    )
   })
 
   test('sets the session hint at a sign-in and a restore, and expires it at a sign-out and at a load without a session', async ({
