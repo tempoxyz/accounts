@@ -4534,7 +4534,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // The session can hold another access key than the one that signed, such as after a
                 // new sign-in during the send.
                 sessions: [after, started],
-                signer: (hash) => signers.get(hash.toLowerCase()),
+                signer: (hash) =>
+                  hash ? signers.get(hash.toLowerCase()) : undefined,
                 transfer,
               })
           const limited = shortage === 'limit'
@@ -6000,7 +6001,11 @@ async function reverted_shortage(
     return undefined
 
   const { receipt } = current as Error & {
-    receipt: { blockNumber: bigint; transactionHash: string }
+    receipt: {
+      blockNumber: bigint
+      /** Absent in a receipt of a node that names no hash. */
+      transactionHash?: string | null | undefined
+    }
   }
   const keyId = signer(receipt.transactionHash)
   const accessKeys = sessions.flatMap(
@@ -6073,7 +6078,7 @@ declare namespace reverted_shortage {
       | undefined
     )[]
     /** Returns the access key that signed the transaction of `hash`, if known. */
-    signer: (hash: string) => string | undefined
+    signer: (hash: string | null | undefined) => string | undefined
     /** The transfer, in base units, as `Token.payable` returns it. */
     transfer: Token.payable.ReturnType
   }
