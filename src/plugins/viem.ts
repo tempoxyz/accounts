@@ -5915,8 +5915,8 @@ function holds(
  * returns Viem's `TokenInsufficientBalanceError`, as the node's refusal of a fill reads, with
  * `error` as its cause. Viem replays a reverted transfer on the parent block, which holds neither
  * the fee nor an earlier transfer of the block, so its own error names no balance. A revert that the
- * replay names, such as one of a transfer policy, stands. The balance is the one after the
- * transfer's block, so a later transfer changes nothing.
+ * replay names, such as one of a transfer policy, stands. The limit and the balance are those after
+ * the transfer's block, so a later transfer changes nothing.
  *
  * The limit and the balance take one round, only for a reverted receipt. A failed read, and an
  * access key without limits, return `undefined`, so the error stands.
@@ -5938,7 +5938,9 @@ async function reverted_shortage(
     current = current.cause
   }
   if (!(current instanceof Error) || seen.has(current)) return undefined
-  if (ExecutionError.from(error as Error).errorName !== 'unknown')
+  // A credit earlier in the block can fund a transfer that the replay refuses for a low balance.
+  const { errorName } = ExecutionError.from(error as Error)
+  if (errorName !== 'unknown' && errorName !== 'InsufficientBalance')
     return undefined
 
   const { receipt } = current as Error & { receipt: { blockNumber: bigint } }
@@ -5951,6 +5953,7 @@ async function reverted_shortage(
       .getRemainingLimit(client, {
         accessKey: accessKey.keyAuthorization.keyId,
         account: accessKey.account,
+        blockNumber: receipt.blockNumber,
         token: transfer.token,
       })
       .catch(() => undefined),
@@ -5965,7 +5968,9 @@ async function reverted_shortage(
       .catch(() => undefined),
   ])
   if (!balance) return undefined
-  if (balance.amount < transfer.amount)
+  if (balance.amount < transfer.amount) {
+    // Viem's error names the low balance already.
+    if (errorName === 'InsufficientBalance') return undefined
     return new Actions.token.TokenInsufficientBalanceError({
       cause: error as BaseError,
       decimals: 6,
@@ -5980,6 +5985,7 @@ async function reverted_shortage(
       >[0]['error'],
       hints: ['Fund the account or lower the amount.'],
     })
+  }
   return read && read.remaining < transfer.amount ? 'limit' : undefined
 }
 
