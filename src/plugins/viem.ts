@@ -5916,7 +5916,8 @@ function holds(
  * `error` as its cause. Viem replays a reverted transfer on the parent block, which holds neither
  * the fee nor an earlier transfer of the block, so its own error names no balance. A revert that the
  * replay names, such as one of a transfer policy, stands. The limit and the balance are those after
- * the transfer's block, so a later transfer changes nothing.
+ * the transfer's block, so a transfer of a later block changes nothing. If both are below the amount,
+ * the cause is unknown, so it returns `undefined`.
  *
  * The limit and the balance take one round, only for a reverted receipt. A failed read, and an
  * access key without limits, return `undefined`, so the error stands.
@@ -5967,10 +5968,13 @@ async function reverted_shortage(
       })
       .catch(() => undefined),
   ])
-  if (!balance) return undefined
+  if (!balance || !read) return undefined
   if (balance.amount < transfer.amount) {
     // Viem's error names the low balance already.
     if (errorName === 'InsufficientBalance') return undefined
+    // A later transfer of the block can lower the balance after a spent limit reverted this one. With
+    // both short, neither is known as the cause.
+    if (read.remaining < transfer.amount) return undefined
     return new Actions.token.TokenInsufficientBalanceError({
       cause: error as BaseError,
       decimals: 6,
@@ -5986,7 +5990,7 @@ async function reverted_shortage(
       hints: ['Fund the account or lower the amount.'],
     })
   }
-  return read && read.remaining < transfer.amount ? 'limit' : undefined
+  return read.remaining < transfer.amount ? 'limit' : undefined
 }
 
 declare namespace reverted_shortage {
