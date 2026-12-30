@@ -7407,7 +7407,7 @@ describe('machines.claim', () => {
         "held",
         "releasing",
         "releasing",
-        "held",
+        "sending",
         "releasing",
         "free",
       ]
@@ -7449,6 +7449,36 @@ describe('machines.claim', () => {
         "later": "held",
         "sent": "held",
         "signed": "sending",
+      }
+    `)
+  })
+
+  test('keeps the claim for the send of each signed transaction, in any order', () => {
+    const [initial] = initialTransition(machines.claim)
+    const signed = step(
+      initial,
+      { holder: first, type: 'claim.start' },
+      { type: 'lock.taken' },
+      { holder: first, type: 'transaction.signed' },
+      { holder: second, type: 'claim.start' },
+      { holder: second, type: 'transaction.signed' },
+    )
+    const sent = step(signed, { holder: first, type: 'send.end' })
+
+    expect({
+      both: step(sent, { holder: second, type: 'send.end' }).value,
+      signed: signed.value,
+      // The end of a settled send again changes nothing.
+      twice: step(sent, { holder: first, type: 'send.end' }).value,
+      first: sent.value,
+      second: step(signed, { holder: second, type: 'send.end' }).value,
+    }).toMatchInlineSnapshot(`
+      {
+        "both": "releasing",
+        "first": "sending",
+        "second": "sending",
+        "signed": "sending",
+        "twice": "sending",
       }
     `)
   })
@@ -7554,7 +7584,11 @@ describe('machines.claim', () => {
         fn(snapshot),
       ) as readonly machines.claim.Event[],
     serializeState: (snapshot: machines.claim.Snapshot) =>
-      JSON.stringify([snapshot.value, snapshot.context.holders.length]),
+      JSON.stringify([
+        snapshot.value,
+        snapshot.context.holders.length,
+        snapshot.context.signed.length,
+      ]),
   }
 })
 

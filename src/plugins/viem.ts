@@ -609,7 +609,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        */
       function abandon(request: Prepare.Request) {
         const { account, [claimOf]: claim } = request
-        if (!claim || typeof account?.address !== 'string') return
+        if (!claim || claim.prepared || typeof account?.address !== 'string')
+          return
         dropSend(account.address.toLowerCase(), claim.entry)
         claimants.delete(claim.holder)
         claims
@@ -756,7 +757,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // The fill holds the nonce of the transaction that took the claim, which its
                 // signature names.
                 const claim = request[claimOf]
-                if (claim && prepared.nonce !== undefined) {
+                if (claim && !claim.prepared && prepared.nonce !== undefined) {
                   if (claimants.size >= registeredLimit)
                     claimants.delete(claimants.keys().next().value!)
                   claimants.set(claim.holder, {
@@ -815,14 +816,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               )
                 throw new AccountChangedError()
               // A prepared request that an app changes and prepares again, with its nonce, is another
-              // transaction. Its refusal leaves the claim to the first one.
-              const unclaimed =
-                args.phase === 'beforeFillTransaction' && request[claimOf]
-                  ? { ...request, [claimOf]: undefined }
+              // transaction. Its refusal leaves the claim to the first one, and its signature still
+              // takes the claim.
+              const claimed = request[claimOf]
+              const marked =
+                args.phase === 'beforeFillTransaction' && claimed
+                  ? { ...request, [claimOf]: { ...claimed, prepared: true } }
                   : request
-              const prepared = bound
-                ? { ...unclaimed, account: bound }
-                : unclaimed
+              const prepared = bound ? { ...marked, account: bound } : marked
               const { account } = prepared
               // Only a transaction whose nonce the node fills takes the protocol nonce. Viem's
               // estimate prepares no nonce, and sends nothing.
@@ -1490,14 +1491,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 : undefined
             // Only the transaction that took the claim holds it, and not another one of the protocol
             // nonce, such as one of an explicit nonce.
-            // The latest one goes first, since an earlier one of the nonce can have expired unsigned.
-            const claim = [...claimants.values()]
-              .reverse()
-              .find(
-                (claimant) =>
-                  claimant.claim.name === named &&
-                  claimant.nonce === String(transaction.nonce),
-              )?.claim
+            const taken = (
+              transaction as Pick<Prepare.Request, typeof claimOf>
+            )[claimOf]
+            const claimant = taken && claimants.get(taken.holder)
+            const claim =
+              claimant?.claim.name === named &&
+              claimant?.nonce === String(transaction.nonce)
+                ? claimant?.claim
+                : undefined
             if (claim) claimants.delete(claim.holder)
             senders_signed.set(signed, { address, claim })
             if (claim)
@@ -5453,6 +5455,8 @@ type NonceClaim = {
   holder: symbol
   /** The name of the claim, as `claimName` returns it. */
   name: string
+  /** Whether an earlier preparation of the request took the claim. */
+  prepared?: boolean | undefined
 }
 
 /**
@@ -6051,26 +6055,32 @@ export namespace machines {
    * | ----------- | ---------------------------------------------------------------------------- |
    * | `claiming`  | Asked for by a transaction of the instance, until another instance ends it   |
    * | `free`      | Claimed by no transaction of the instance, or by one whose wait or lock ended |
-   * | `held`      | Held by a transaction in preparation, so other instances wait                |
+   * | `held`      | Held only by transactions in preparation, so other instances wait            |
    * | `releasing` | Given up, until the lock ends                                                |
-   * | `sending`   | Held by a signed transaction, until its send settles                         |
+   * | `sending`   | Held by a signed transaction, until the send of the last one settles         |
    */
   export const claim = setup({
     actions: {
       /** Forgets every transaction, once the lock ended. */
-      clear: assign({ holders: [] }),
+      clear: assign({ holders: [], signed: [] }),
       /** Drops the transaction of the event. */
       drop: assign((args) => {
         assertEvent(args.event, ['fill.refused', 'send.end'])
         const { holder } = args.event
         return {
           holders: args.context.holders.filter((value) => value !== holder),
+          signed: args.context.signed.filter((value) => value !== holder),
         }
       }),
       /** Tells `lock` to end the lock. It reports the end with `lock.end`. */
       end: sendTo('lock', { type: 'release' }),
       /** Starts `lock`, which asks for the lock. */
       lock: spawnChild('lock', { id: 'lock' }),
+      /** Counts the transaction of the event as signed. */
+      sign: assign((args) => {
+        assertEvent(args.event, 'transaction.signed')
+        return { signed: [...args.context.signed, args.event.holder] }
+      }),
       /** Stops `lock`. */
       stop: stopChild('lock'),
       /** Adds the transaction that takes the claim. */
@@ -6085,16 +6095,12 @@ export namespace machines {
     },
     delays: { sendLimit, turnLimit },
     guards: {
-      /** Whether the transaction of the event holds the claim, and another one does too. */
-      another: (args) => {
-        assertEvent(args.event, ['fill.refused', 'send.end'])
-        const { holders } = args.context
-        return holders.length > 1 && holders.includes(args.event.holder)
-      },
-      /** Whether the transaction of the event holds the claim. */
+      /** Whether the transaction of the event holds the claim, and is not signed yet. */
       holds: (args) => {
         assertEvent(args.event, 'transaction.signed')
-        return args.context.holders.includes(args.event.holder)
+        const { holders, signed } = args.context
+        const { holder } = args.event
+        return holders.includes(holder) && !signed.includes(holder)
       },
       /** Whether the transaction of the event is the only one that holds the claim. */
       last: (args) => {
@@ -6102,10 +6108,16 @@ export namespace machines {
         const { holders } = args.context
         return holders.length === 1 && holders[0] === args.event.holder
       },
+      /** Whether the transaction of the event is the only signed one that holds the claim. */
+      lastSigned: (args) => {
+        assertEvent(args.event, ['fill.refused', 'send.end'])
+        const { signed } = args.context
+        return signed.length === 1 && signed[0] === args.event.holder
+      },
     },
     types: { context: {} as claim.Context, events: {} as claim.Event },
   }).createMachine({
-    context: { holders: [] },
+    context: { holders: [], signed: [] },
     id: 'claim',
     initial: 'free',
     states: {
@@ -6135,7 +6147,11 @@ export namespace machines {
             { guard: 'last', target: 'releasing' },
             { actions: 'drop' },
           ],
-          'transaction.signed': { guard: 'holds', target: 'sending' },
+          'transaction.signed': {
+            actions: 'sign',
+            guard: 'holds',
+            target: 'sending',
+          },
         },
       },
       releasing: {
@@ -6145,17 +6161,28 @@ export namespace machines {
       sending: {
         after: { sendLimit: { target: 'releasing' } },
         on: {
-          'claim.start': { actions: 'take', target: 'held' },
+          // The signed transaction still sends, so the claim outlasts the preparation of the next one.
+          'claim.start': { actions: 'take', reenter: true, target: 'sending' },
+          // Once no signed transaction is left, another one that shares the claim still prepares, or
+          // waits for its signature.
           'fill.refused': [
             { guard: 'last', target: 'releasing' },
+            { actions: 'drop', guard: 'lastSigned', target: 'held' },
             { actions: 'drop' },
           ],
           'lock.end': { target: 'free' },
-          // Another transaction that shares the claim still prepares, or waits for its signature.
           'send.end': [
             { guard: 'last', target: 'releasing' },
-            { actions: 'drop', guard: 'another', target: 'held' },
+            { actions: 'drop', guard: 'lastSigned', target: 'held' },
+            { actions: 'drop' },
           ],
+          // The send of each signed transaction gets the whole limit.
+          'transaction.signed': {
+            actions: 'sign',
+            guard: 'holds',
+            reenter: true,
+            target: 'sending',
+          },
         },
       },
     },
@@ -6166,6 +6193,8 @@ export namespace machines {
     type Context = {
       /** The transactions of the instance that hold the claim, in the order in which they took it. */
       holders: readonly symbol[]
+      /** Those of `holders` that the access key signed, whose sends have not settled. */
+      signed: readonly symbol[]
     }
 
     /** An event of a claim. */
