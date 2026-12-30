@@ -7,7 +7,7 @@
  * @module
  */
 import type { Page } from '@playwright/test'
-import { isAddress } from 'viem'
+import { Address } from 'ox'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -829,6 +829,7 @@ test.describe('wagmi', () => {
     })
 
     test('switches to a second chain of the config, and sends OUSD there with a new access key', async ({
+      authenticator,
       capture,
       code,
       email,
@@ -861,10 +862,10 @@ test.describe('wagmi', () => {
           await expect(status(page)).toHaveText('connected')
           // The passkey registered on the first chain, so its account there has a derived address. On
           // the second chain, the account has the passkey's own address.
-          await expect(page.locator('#account')).not.toHaveText(connected)
-          const account = await page.locator('#account').textContent()
-          if (!account || !isAddress(account))
-            throw new Error(`The page shows no account: ${account}`)
+          const [passkey] = await authenticator.credentials()
+          const account = Address.checksum(passkey!.address)
+          expect(account).not.toBe(connected)
+          await expect(page.locator('#account')).toHaveText(account)
           // The session holds no access key on the second chain before its first transaction there.
           expect(session).toMatchObject({
             state: 'fulfilled',

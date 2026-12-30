@@ -5,6 +5,7 @@
  * instance serves, and the `chains` option. Each case reads both nodes.
  * @module
  */
+import { Address } from 'ox'
 import { zeroAddress } from 'viem'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
@@ -35,6 +36,7 @@ async function balances(address: `0x${string}`) {
 
 test.describe('chains', () => {
   test('switches to a second chain, requests an access key there, and sends on each chain', async ({
+    authenticator,
     capture,
     code,
     email,
@@ -93,13 +95,13 @@ test.describe('chains', () => {
         })
         // The passkey registered on the first chain, so its account there has a derived address. On the
         // second chain, the account has the passkey's own address until its upgrade, which keeps it.
-        const account = await Playwright.run(page, { name: 'Account' })
-        expect(account).toMatchObject({
-          state: 'fulfilled',
-          value: { address: expect.stringMatching(/^0x[0-9a-fA-F]{40}$/) },
-        })
-        const address: `0x${string}` = account.value.address
+        const [passkey] = await authenticator.credentials()
+        const address = Address.checksum(passkey!.address)
         expect(address).not.toBe(key.account)
+        expect(await Playwright.run(page, { name: 'Account' })).toMatchObject({
+          state: 'fulfilled',
+          value: { address },
+        })
         await Chain.fund({ address, chainId: second })
         await capture('switched')
         return address
