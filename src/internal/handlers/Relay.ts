@@ -37,6 +37,19 @@ const methods = new Set([
   'relay_saveKeyAuthorization',
 ])
 
+/**
+ * The methods whose request broadcasts nothing and stores nothing, so the route ends it once its
+ * caller leaves. Any other request continues, since its transaction can still land.
+ */
+const cancelable = new Set([
+  'account_getConfig',
+  'account_getOperation',
+  'eth_fillTransaction',
+  'eth_getTransactionByHash',
+  'eth_getTransactionReceipt',
+  'eth_signRawTransaction',
+])
+
 /** The bytes that can precede a JSON value: white space, and those of a byte order mark. */
 const blanks = new Set([0x09, 0x0a, 0x0d, 0x20, 0xbb, 0xbf, 0xef])
 
@@ -525,6 +538,18 @@ async function read(request: Request) {
   return bytes
 }
 
+/** Returns the `method` of the JSON-RPC request in `body`, or `undefined` for a batch or another body. */
+function methodOf(body: Uint8Array) {
+  try {
+    const { method } = JSON.parse(new TextDecoder().decode(body)) as {
+      method?: unknown
+    }
+    return typeof method === 'string' ? method : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** Refuses a body that the route cannot read in full. */
 function unreadable() {
   return failure({
@@ -592,7 +617,9 @@ async function jsonBody(response: Response, options: { signal: AbortSignal }) {
  * Returns the handler of the Tempo API mode, which forwards each request of at most `maxBodySize`
  * bytes with the API key. A redirect of the Tempo API receives no request, and the route answers
  * it with 503. A response without JSON, such as the error page of a gateway, also becomes a 503. If
- * its status is a 4xx, such as a gateway's 429, it keeps the status.
+ * its status is a 4xx, such as a gateway's 429, it keeps the status. If the caller leaves before the
+ * response, the route ends a request of a {@link cancelable} method, so a Tempo API that never answers
+ * holds no connection.
  */
 function tempoApi(options: create.Options.TempoApi): Handler.Handler {
   const { apiKey, apiUrl = 'https://api.tempo.xyz', chainId } = options
@@ -605,6 +632,13 @@ function tempoApi(options: create.Options.TempoApi): Handler.Handler {
       const body = await read(request)
       if (body instanceof Response) return body
 
+      const controller = new AbortController()
+      // The route reads the method only once the caller leaves, so no other request parses its body.
+      const leave = () => {
+        if (cancelable.has(methodOf(body) ?? '')) controller.abort()
+      }
+      if (request.signal.aborted) leave()
+      request.signal.addEventListener('abort', leave, { once: true })
       const response = await fetch(
         new URL(`/rpc/sponsor/${chainId()}`, apiUrl),
         {
@@ -616,8 +650,11 @@ function tempoApi(options: create.Options.TempoApi): Handler.Handler {
           method: 'POST',
           // A redirect would send the API key to another origin.
           redirect: 'manual',
+          signal: controller.signal,
         },
-      ).catch(() => undefined)
+      )
+        .catch(() => undefined)
+        .finally(() => request.signal.removeEventListener('abort', leave))
       if (!response)
         return failure({
           message:

@@ -7,6 +7,7 @@
  */
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Consumers from 'node:stream/consumers'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { Base64, Bytes, Hash, Secp256k1 } from 'ox'
 import { KeyAuthorization, SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
@@ -371,6 +372,57 @@ describe('relay', () => {
       await expect.poll(() => closed).toBe(true)
     },
   )
+
+  test('ends the request to a Tempo API that never answers once the caller leaves, except a request that can broadcast a transaction', async () => {
+    const closed: string[] = []
+    const held = new Map<string, Http.ServerResponse>()
+    // The API reads each request and sends no header, as a stalled network does.
+    const accounts = await forwarding((request, response) => {
+      // A listener returns no promise. A read that fails leaves `held` short, which fails the test.
+      void Consumers.json(request).then((body) => {
+        const { method } = body as { method: string }
+        response.on('close', () => closed.push(method))
+        held.set(method, response)
+      })
+    })
+    const controller = new AbortController()
+    const send = (method: string) =>
+      accounts.relay.fetch(
+        new Request('https://app.example/api/relay', {
+          body: JSON.stringify({ id: 1, jsonrpc: '2.0', method, params: [] }),
+          method: 'POST',
+          signal: controller.signal,
+        }),
+      )
+
+    const fill = send('eth_fillTransaction')
+    const sign = send('eth_signRawTransaction')
+    const broadcast = send('eth_sendRawTransactionSync')
+    await expect.poll(() => held.size).toBe(3)
+    controller.abort()
+    await expect.poll(() => closed.length).toBe(2)
+    const ended = closed.toSorted()
+    held.get('eth_sendRawTransactionSync')!.writeHead(204).end()
+
+    expect({
+      ended,
+      statuses: (await Promise.all([fill, sign, broadcast])).map(
+        (response) => response.status,
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": [
+          "eth_fillTransaction",
+          "eth_signRawTransaction",
+        ],
+        "statuses": [
+          503,
+          503,
+          204,
+        ],
+      }
+    `)
+  })
 
   test('forwards a JSON response of the Tempo API without a content type, and a 204', async () => {
     const bodies = ['{"id":1,"jsonrpc":"2.0","result":"0x1"}', undefined]
@@ -1781,9 +1833,11 @@ async function forwarding(listener: Http.RequestListener) {
   await new Promise<void>((resolve) =>
     server.listen(0, '127.0.0.1', () => resolve()),
   )
-  onTestFinished(
-    () => new Promise<void>((resolve) => server.close(() => resolve())),
-  )
+  onTestFinished(async () => {
+    // A request that never receives its response would hold the server open.
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  })
   return Accounts.create({
     chain: 'testnet',
     clientId: 'https://app.example',
