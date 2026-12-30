@@ -484,7 +484,17 @@ export function redirect(options: redirect.Options = {}) {
          *     an access key that breaks a
          *     [rule](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#rules). Its
          *     `message` is the `error_description`, or without one, a message that states the fault
-         *     and the fix. Its `uri` is the `error_uri`. A refused `resource` has the `reason`
+         *     and the fix. Its `uri` is the `error_uri`. A rule that only Tempo ID checks sets the
+         *     `reason` and the `field`:
+         *     [`expiry_passed`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#expiry_passed)
+         *     for an expiry that has passed on Tempo ID's clock, such as from a slow device clock,
+         *     [`unsupported_token`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#unsupported_token)
+         *     for a limit on a token that Tempo ID does not list on the chain,
+         *     [`scope_without_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#scope_without_limit),
+         *     [`unsupported_call`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#unsupported_call),
+         *     or
+         *     [`invalid_recipients`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_recipients)
+         *     for a scope. A refused `resource` has the `reason`
          *     [`invalid_target`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_target),
          *     and another refused field, such as a `challenge` above 1,024 characters,
          *     [`invalid_field`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_field),
