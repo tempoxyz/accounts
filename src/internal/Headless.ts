@@ -519,12 +519,18 @@ export async function send(auth: Config, options: send.Options) {
       { signal: controller.signal },
     ).catch(() => false)
     if (read) return response
-    if (response.ok)
-      throw new RequestError({
+    if (response.ok) {
+      const error = new RequestError({
         code: 'server_error',
         message: Api.missingBody,
         status: 0,
       })
+      // The `Tempo-Id-Signed-In` header reports a started session, so the error is marked `signedIn`,
+      // as in `read`. Only the verification routes send it, so an error of the options has no mark.
+      if (response.headers.get('Tempo-Id-Signed-In') === 'true')
+        return Api.signedIn(error)
+      throw error
+    }
     // A refusal keeps its HTTP status, as for a body that ended.
     return new Response(null, {
       headers: [...response.headers],
