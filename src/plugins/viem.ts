@@ -1763,7 +1763,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     const hash = pendingHash(error, signed as `0x${string}`)
                     if (hash) {
                       signers.delete(signed as string)
-                      signers.set(hash, signer)
+                      signers.set(hash.toLowerCase(), signer)
                     }
                   }
                   throw error
@@ -1775,7 +1775,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     ? result
                     : (result as { transactionHash?: unknown } | null)
                         ?.transactionHash
-                if (typeof hash === 'string') signers.set(hash, signer)
+                if (typeof hash === 'string')
+                  signers.set(hash.toLowerCase(), signer)
               }
               if (held) {
                 if (signal?.aborted) throw Signal.aborted(signal)
@@ -4533,7 +4534,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // The session can hold another access key than the one that signed, such as after a
                 // new sign-in during the send.
                 sessions: [after, started],
-                signer: (hash) => signers.get(hash),
+                signer: (hash) => signers.get(hash.toLowerCase()),
                 transfer,
               })
           const limited = shortage === 'limit'
