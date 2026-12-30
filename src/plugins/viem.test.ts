@@ -502,6 +502,59 @@ describe('viem', () => {
     `)
   })
 
+  test('attaches no authorization after a change of the access key, in the instance, in another live instance, and in a later one', async () => {
+    const log: string[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const store = Store.memory()
+    const a = sharedInstance({ log, name: 'a', owner, store })
+    const b = sharedInstance({ log, name: 'b', owner, store })
+    await a.dialog.signIn()
+    await b.session.get()
+    const accessKey = (await a.session.get())!.accessKey!
+    const { registrations } = a.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+    const key = {
+      accessKey: accessKey.keyAuthorization.keyId,
+      address: accessKey.account,
+      chainId: accessKey.chainId,
+    }
+    const token = Tokens.pathusd(42431).address
+
+    registrations.change(key, { limits: [{ limit: 50_000_000n, token }] })
+    // A change of the scopes alone keeps the limits of the earlier change.
+    registrations.change(key, {})
+    await a.viem.sendTransactionSync(transaction)
+    await b.viem.sendTransactionSync(transaction)
+    const c = sharedInstance({ log, name: 'c', owner, store })
+    await c.session.get()
+    await c.viem.sendTransactionSync(transaction)
+
+    const name = `tempo-id:registered:${JSON.stringify([42431, key.address.toLowerCase(), key.accessKey.toLowerCase()])}`
+    expect(log.filter((entry) => entry.includes(':fill:')))
+      .toMatchInlineSnapshot(`
+        [
+          "a:fill:none",
+          "b:fill:none",
+          "c:fill:none",
+        ]
+      `)
+    expect(await store.getItem(name)).toMatchInlineSnapshot(
+      { expiresAt: expect.any(Number) },
+      `
+      {
+        "expiresAt": Any<Number>,
+        "limits": [
+          {
+            "limit": "0x2faf080",
+            "token": "0x20c0000000000000000000000000000000000000",
+          },
+        ],
+      }
+    `,
+    )
+  })
+
   test('keeps the authorization of the first transaction after a message without an expiry at the topic of its registration', async () => {
     const log: string[] = []
     const store = Store.memory()
