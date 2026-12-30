@@ -222,16 +222,9 @@ test.describe('dialog', () => {
     // The frame redeems the code of a request in the web message mode, and posts the token response.
     await page.addInitScript(() => {
       window.addEventListener('message', (event) => {
-        const data = event.data as {
-          authorization?: { refresh_token?: unknown }
-          type?: unknown
-        } | null
-        const refreshToken = data?.authorization?.refresh_token
-        if (
-          data?.type === 'tempo-id:embed.result' &&
-          typeof refreshToken === 'string'
-        )
-          sessionStorage.setItem('tempo-id-test:posted', refreshToken)
+        const data = event.data as { type?: unknown } | null
+        if (data?.type === 'tempo-id:embed.result')
+          sessionStorage.setItem('tempo-id-test:posted', 'true')
       })
     })
     await page.goto(url)

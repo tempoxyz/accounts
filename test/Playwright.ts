@@ -11,6 +11,7 @@
  * a new user. The `tempoApi` fixture starts the Tempo API for the tests that take it.
  * @module
  */
+import { createPrivateKey, createPublicKey } from 'node:crypto'
 import {
   test as base,
   type BrowserContext,
@@ -22,7 +23,7 @@ import {
   type Page,
 } from '@playwright/test'
 import * as TestPlaywright from 'accounts/test/playwright'
-import { Json } from 'ox'
+import { Address, Hex, Json } from 'ox'
 import * as TempoApi from './TempoApi.js'
 import * as TempoId from './TempoId.js'
 
@@ -269,6 +270,7 @@ export function authenticators(context: BrowserContext) {
           authenticatorId,
         })
         return credentials.map((credential) => ({
+          address: address(credential.privateKey),
           id: credential.credentialId,
           signCount: credential.signCount,
         }))
@@ -317,6 +319,8 @@ export declare namespace authenticators {
 export declare namespace authenticator {
   /** A passkey that the authenticator holds. */
   type Credential = {
+    /** The address of the passkey's public key, which is the address of its root account. */
+    address: `0x${string}`
     /** The credential ID, as base64. */
     id: string
     /** The number of assertions that the passkey signed. */
@@ -334,6 +338,21 @@ export declare namespace authenticator {
      */
     verifies: (isUserVerified: boolean) => Promise<void>
   }
+}
+
+/** Returns the address of the public key of a passkey's private key, which CDP returns as PKCS #8. */
+function address(privateKey: string) {
+  const key = createPrivateKey({
+    format: 'der',
+    key: Buffer.from(privateKey, 'base64'),
+    type: 'pkcs8',
+  })
+  const { x, y } = createPublicKey(key).export({ format: 'jwk' })
+  return Address.fromPublicKey({
+    prefix: 4,
+    x: Hex.toBigInt(Hex.fromBytes(Buffer.from(x!, 'base64url'))),
+    y: Hex.toBigInt(Hex.fromBytes(Buffer.from(y!, 'base64url'))),
+  })
 }
 
 /**

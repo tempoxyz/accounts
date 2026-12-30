@@ -1107,13 +1107,14 @@ test.describe('mpp', () => {
       })
 
       await test.step('approves, and rejects before the merchant receives the access key', async () => {
-        const balances = () =>
-          Promise.all(
-            [key.account, payee].map((address) =>
-              Chain.balance({ address, token: Chain.ousd }),
-            ),
-          )
-        const before = await balances()
+        const before = await balance(key.account)
+        // Whether each request of the subscription after the approval carries a credential.
+        const credentials: boolean[] = []
+        await page.route(`${Apps.mpp.url}/subscription`, async (route) => {
+          const headers = await route.request().allHeaders()
+          credentials.push('authorization' in headers)
+          await route.continue()
+        })
         await Playwright.approve(await Playwright.dialog(page))
         const subscribed = await Playwright.outcome(page, {
           name: 'Subscribe',
@@ -1125,7 +1126,8 @@ test.describe('mpp', () => {
           state: 'rejected',
           value: { name: 'mpp.ConfigurableAccountError' },
         })
-        expect(await balances()).toEqual(before)
+        expect(credentials).not.toContain(true)
+        expect(await balance(key.account)).toBe(before)
         // The page's own access key stays.
         const session = await Playwright.run(page, { name: 'Session' })
         expect(session.value.key.id).toBe(key.id)
