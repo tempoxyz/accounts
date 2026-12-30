@@ -6090,6 +6090,13 @@ export namespace machines {
       }),
       /** Tells `lock` to end the lock. It reports the end with `lock.end`. */
       end: sendTo('lock', { type: 'release' }),
+      /** Drops the signed transactions, whose sends took the whole limit. */
+      expire: assign((args) => ({
+        holders: args.context.holders.filter(
+          (value) => !args.context.signed.includes(value),
+        ),
+        signed: [],
+      })),
       /** Starts `lock`, which asks for the lock. */
       lock: spawnChild('lock', { id: 'lock' }),
       /** Counts the transaction of the event as signed. */
@@ -6130,6 +6137,11 @@ export namespace machines {
         const { signed } = args.context
         return signed.length === 1 && signed[0] === args.event.holder
       },
+      /** Whether a transaction that holds the claim is not signed yet. */
+      preparing: (args) =>
+        args.context.holders.some(
+          (value) => !args.context.signed.includes(value),
+        ),
     },
     types: { context: {} as claim.Context, events: {} as claim.Event },
   }).createMachine({
@@ -6175,7 +6187,13 @@ export namespace machines {
         on: { 'lock.end': { target: 'free' } },
       },
       sending: {
-        after: { sendLimit: { target: 'releasing' } },
+        after: {
+          // A transaction that took the claim during the send still gets its own time to prepare.
+          sendLimit: [
+            { actions: 'expire', guard: 'preparing', target: 'held' },
+            { target: 'releasing' },
+          ],
+        },
         on: {
           // The signed transaction still sends, so the claim keeps its time. The next one's signature
           // starts the time again.

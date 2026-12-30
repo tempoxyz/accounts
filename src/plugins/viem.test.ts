@@ -7554,6 +7554,43 @@ describe('machines.claim', () => {
     `)
   })
 
+  test('gives a transaction that takes the claim late in the send of another one its own time to prepare', () => {
+    const clock = new SimulatedClock()
+    const actor = createActor(machines.claim, { clock }).start()
+    onTestFinished(() => {
+      actor.stop()
+    })
+    actor.send({ holder: first, type: 'claim.start' })
+    actor.send({ type: 'lock.taken' })
+    actor.send({ holder: first, type: 'transaction.signed' })
+    clock.increment(29_000)
+    actor.send({ holder: second, type: 'claim.start' })
+    clock.increment(1_000)
+    const expired = actor.getSnapshot()
+    const signed = step(expired, { holder: second, type: 'transaction.signed' })
+    // The end of the first send comes after its time, so it ends nothing.
+    actor.send({ holder: first, type: 'send.end' })
+    clock.increment(4_000)
+    const preparing = actor.getSnapshot().value
+    clock.increment(1_000)
+
+    expect({
+      expired: expired.value,
+      preparing,
+      sent: step(signed, { holder: second, type: 'send.end' }).value,
+      signed: signed.value,
+      unsigned: actor.getSnapshot().value,
+    }).toMatchInlineSnapshot(`
+      {
+        "expired": "held",
+        "preparing": "held",
+        "sent": "releasing",
+        "signed": "sending",
+        "unsigned": "releasing",
+      }
+    `)
+  })
+
   test('frees a claim whose wait for another instance or whose lock ends, and claims again after it', () => {
     const [initial] = initialTransition(machines.claim)
     const claiming = step(initial, { holder: first, type: 'claim.start' })
