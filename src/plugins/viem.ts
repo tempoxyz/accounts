@@ -15,6 +15,8 @@ import {
   encodeErrorResult,
   formatUnits,
   http,
+  isHash,
+  keccak256,
   type LocalAccount,
   maxUint256,
   parseUnits,
@@ -1697,6 +1699,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
               }
               if (carried && signal?.aborted) throw Signal.aborted(signal)
+              const signer =
+                sends.has(args.method) && typeof signed === 'string'
+                  ? signers.get(signed)
+                  : undefined
               const result = await instance
                 .request(args, options)
                 // The node holds a sent transaction once the send settles, so a later fill reads the
@@ -1752,12 +1758,16 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       recovering.delete(recovering.values().next().value!)
                     recovering.add(carried)
                   }
+                  // The node took the transaction, and Viem waits for its receipt by this hash.
+                  if (signer) {
+                    const hash = pendingHash(error, signed as `0x${string}`)
+                    if (hash) {
+                      signers.delete(signed as string)
+                      signers.set(hash, signer)
+                    }
+                  }
                   throw error
                 })
-              const signer =
-                sends.has(args.method) && typeof signed === 'string'
-                  ? signers.get(signed)
-                  : undefined
               if (signer) {
                 signers.delete(signed as string)
                 const hash =
@@ -5612,6 +5622,24 @@ function reverted(error: unknown) {
 }
 
 /**
+ * Returns the hash of the transaction `signed` if `error` shows that the node took it and stopped
+ * waiting for its receipt, as EIP-7966 defines. A relay can change the bytes that it sends, so the
+ * hash of the node goes first, as in Viem.
+ */
+function pendingHash(error: unknown, signed: `0x${string}`) {
+  for (
+    let cause: unknown = error;
+    cause;
+    cause = (cause as { cause?: unknown }).cause
+  ) {
+    const { code, data } = cause as { code?: unknown; data?: unknown }
+    if (code !== 4) continue
+    return typeof data === 'string' && isHash(data) ? data : keccak256(signed)
+  }
+  return undefined
+}
+
+/**
  * Returns the name of the transaction of the registration `name` whose fill failed, which Viem
  * sends without the fill's nonce.
  */
@@ -5974,17 +6002,17 @@ async function reverted_shortage(
     receipt: { blockNumber: bigint; transactionHash: string }
   }
   const keyId = signer(receipt.transactionHash)
-  const accessKey = sessions
-    .map((session) => accessKeyOn(session, { chainId }))
-    .find(
-      (accessKey) =>
-        accessKey &&
-        (!keyId ||
-          Address.isEqual(
-            accessKey.keyAuthorization.keyId,
-            keyId as `0x${string}`,
-          )),
-    )
+  const accessKeys = sessions.flatMap(
+    (session) => accessKeyOn(session, { chainId }) ?? [],
+  )
+  // Without a known signer, only an access key that every session holds is known to have signed.
+  const signedBy = (keyId ??
+    accessKeys[0]?.keyAuthorization.keyId) as `0x${string}`
+  const matches = accessKeys.filter((accessKey) =>
+    Address.isEqual(accessKey.keyAuthorization.keyId, signedBy),
+  )
+  if (!keyId && matches.length < accessKeys.length) return undefined
+  const [accessKey] = matches
   if (!accessKey?.keyAuthorization.limits) return undefined
   // A balance short of the amount reverts the transfer too, and a grant of a limit funds no
   // payment, so only an account that holds the amount reads a spent limit.
