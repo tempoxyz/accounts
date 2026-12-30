@@ -1,12 +1,14 @@
 /**
  * Tests that the account actions that send a credential to Tempo ID follow no redirect, so a redirect never
- * sends the request on to another origin, and the machine of an approval page's readiness and its
+ * sends the request on to another origin, that a stalled disconnection settles, and the machine of an approval page's readiness and its
  * guest account's one signature.
  * @module
  */
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { createActor, fromPromise, waitFor } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Session from '../Session.js'
 import * as AccountActions from './account.js'
@@ -198,6 +200,38 @@ describe('Actions.account.disconnect', () => {
       }
     `)
   })
+
+  test('throws `server_error` with status 0 after 25 seconds for a disconnection whose response stalls', async () => {
+    // The server accepts the request and never answers, as a stalled network does.
+    const server = Http.createServer(() => {})
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+    const { port } = server.address() as AddressInfo
+    const auth = Accounts.from({
+      clientId: 'client_test',
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    const result = await Promise.race([
+      AccountActions.disconnect(auth, { accessToken: 'token' }).catch(
+        (error: Accounts.RequestError) => ({
+          code: error.code,
+          status: error.status,
+        }),
+      ),
+      new Promise((resolve) => setTimeout(() => resolve('pending'), 30_000)),
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "status": 0,
+      }
+    `)
+  }, 35_000)
 })
 
 describe('Actions.account.get', () => {

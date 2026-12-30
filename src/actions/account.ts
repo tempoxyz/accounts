@@ -352,7 +352,8 @@ export async function connections(
  * those that APIs hold for it. The account's passkey revokes them on Tempo ID's connections page.
  *
  * @throws {Accounts.RequestError} With `server_error` and status 0, when the disconnection
- *   receives no response, such as offline. `cause` holds the platform's error. Disconnect again.
+ *   receives no response and body within 25 seconds, such as offline. `cause` holds the platform's
+ *   error of a request without a response. Disconnect again.
  *
  * @example
  * ```ts
@@ -368,6 +369,7 @@ export async function disconnect(
   const offline = Api.answered(auth, {
     message:
       'The disconnection received no response. Check the connection, and disconnect again.',
+    timeout: Api.disconnectTimeout,
   })
   const body = await Api.json<disconnect.Response>(
     await Api.post(offline, path, {

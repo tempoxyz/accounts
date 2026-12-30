@@ -163,7 +163,7 @@ export const accounts = Accounts.create({
 
 ### Disconnect the app
 
-<SourceLink name="backend.disconnect" path="src/plugins/backend.ts">`backend.disconnect`</SourceLink> ends the connection of the app and the session's user at Tempo ID. It then deletes the session without a revocation.
+<SourceLink name="backend.disconnect" path="src/plugins/backend.ts">`backend.disconnect`</SourceLink> ends the connection of the app and the session's user at Tempo ID. It then deletes the session without a revocation. If Tempo ID does not answer within 25 seconds, the call throws <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> with status 0, and the session stays.
 
 :::code-group
 

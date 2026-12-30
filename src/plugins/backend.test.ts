@@ -3768,6 +3768,66 @@ describe('backend', () => {
       }
     `)
   })
+
+  test('disconnect throws RequestError with status 0 and keeps the session after 25 seconds, when the response or the body stalls', async () => {
+    // One Tempo ID accepts each request and never answers. The other one stalls within the body.
+    const disconnect = async (stall: 'body' | 'response') => {
+      const url = await listen((request, response) => {
+        request.resume()
+        if (stall === 'response') return
+        response.setHeader('content-type', 'application/json')
+        response.write('{')
+      })
+      const store = Store.memory()
+      const accounts = Accounts.create({
+        clientId: 'https://app.example.com',
+        plugins: [backend({ store })],
+        url,
+      })
+      const { id } = await accounts.backend.save({
+        session: session({ expiry: 3_600 }),
+      })
+
+      const result = await Promise.race([
+        accounts.backend.disconnect({ id }).then(
+          () => 'fulfilled',
+          (error: Accounts.RequestError) => ({
+            code: error.code,
+            message: error.message,
+            status: error.status,
+          }),
+        ),
+        new Promise((resolve) => setTimeout(() => resolve('pending'), 30_000)),
+      ])
+      return { kept: !!(await accounts.backend.get({ id })), result }
+    }
+
+    const [response, body] = await Promise.all([
+      disconnect('response'),
+      disconnect('body'),
+    ])
+
+    expect({ body, response }).toMatchInlineSnapshot(`
+      {
+        "body": {
+          "kept": true,
+          "result": {
+            "code": "server_error",
+            "message": "The response ended before its body arrived. Check the connection, then retry the request.",
+            "status": 0,
+          },
+        },
+        "response": {
+          "kept": true,
+          "result": {
+            "code": "server_error",
+            "message": "The disconnection received no response. Check the connection, and disconnect again.",
+            "status": 0,
+          },
+        },
+      }
+    `)
+  }, 35_000)
 })
 
 describe('session.get', () => {
@@ -3959,9 +4019,11 @@ function session(options: {
 async function listen(handler: Http.RequestListener) {
   const server = Http.createServer(handler)
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  onTestFinished(
-    () => new Promise<void>((resolve) => server.close(() => resolve())),
-  )
+  onTestFinished(async () => {
+    // A request that never receives its response would hold the server open.
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  })
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 }
 

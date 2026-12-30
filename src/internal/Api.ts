@@ -429,6 +429,13 @@ export const authorizeTimeout = 25_000
 export const deviceCodeTimeout = 25_000
 
 /**
+ * Milliseconds that a disconnection of an app waits for its response and body, so a stalled request
+ * settles, and the app offers the disconnection again. The request ends the user's tokens, so the
+ * deadline is as long as {@link exchangeTimeout}, and a slow answer still arrives.
+ */
+export const disconnectTimeout = 25_000
+
+/**
  * Milliseconds that each request of an emailed-code sign-in waits for its response and body, so a
  * stalled request settles, and the app's form accepts another try. The request can issue tokens, so
  * the deadline is as long as {@link exchangeTimeout}, and a slow answer still arrives.

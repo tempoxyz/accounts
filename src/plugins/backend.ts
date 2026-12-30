@@ -218,8 +218,8 @@ export function backend(options: backend.Options) {
          * session cookie itself.
          * @throws {Accounts.RequestError} With `invalid_token` or `invalid_dpop_proof` for an access
          *   token that Tempo ID refuses, `rate_limited` for too many requests, and `server_error`
-         *   with status 0 when the disconnection receives no response. The session stays. Also when a
-         *   refresh fails, as `get` describes.
+         *   with status 0 when the disconnection receives no response and body within 25 seconds. The
+         *   session stays. Also when a refresh fails, as `get` describes.
          *
          * @example
          * ```ts
@@ -246,6 +246,7 @@ export function backend(options: backend.Options) {
           const offline = Api.answered(config, {
             message:
               'The disconnection received no response. Check the connection, and disconnect again.',
+            timeout: Api.disconnectTimeout,
           })
           const body = await Api.json<AccountActions.disconnect.Response>(
             await Api.post(offline, path, {
