@@ -595,6 +595,19 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         return to
       }
 
+      /**
+       * Removes the transaction with the expiry `expiresAt` of the account `address` from `sending`. It
+       * changes nothing once that transaction expired.
+       */
+      function dropSend(address: string, expiresAt: number) {
+        const entries = sending.get(address) ?? []
+        const index = entries.indexOf(expiresAt)
+        if (index < 0) return
+        const rest = entries.toSpliced(index, 1)
+        if (rest.length > 0) sending.set(address, rest)
+        else sending.delete(address)
+      }
+
       /** Removes the earliest transaction of the account `address` from `sending`. */
       function endSend(address: string) {
         const [, ...rest] = sending.get(address) ?? []
@@ -611,7 +624,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       function abandon(request: Prepare.Request) {
         const { account, [claimOf]: claim } = request
         if (!claim || typeof account?.address !== 'string') return
-        endSend(account.address.toLowerCase())
+        dropSend(account.address.toLowerCase(), claim.expiresAt)
         claims
           .get(claim.name)
           ?.send({ holder: claim.holder, type: 'fill.refused' })
@@ -627,7 +640,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * claim. Without Web Locks, such as on a Worker, no instance claims. Returns the claim, whose
        * `holder` stands for the transaction.
        */
-      async function claim(name: string): Promise<NonceClaim> {
+      async function claim(
+        name: string,
+      ): Promise<Omit<NonceClaim, 'expiresAt'>> {
         const taken = { holder: Symbol('holder'), name }
         const locks = (
           globalThis.navigator as { locks?: LockManager } | undefined
@@ -814,7 +829,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 !follows_bound(request.account as LocalAccount, bound)
               )
                 throw new AccountChangedError()
-              const prepared = bound ? { ...request, account: bound } : request
+              // A prepared request that an app changes and prepares again, with its nonce, is another
+              // transaction. Its refusal leaves the claim to the first one.
+              const unclaimed =
+                args.phase === 'beforeFillTransaction' && request[claimOf]
+                  ? { ...request, [claimOf]: undefined }
+                  : request
+              const prepared = bound
+                ? { ...unclaimed, account: bound }
+                : unclaimed
               const { account } = prepared
               // Only a transaction whose nonce the node fills takes the protocol nonce. Viem's
               // estimate prepares no nonce, and sends nothing.
@@ -861,8 +884,18 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   Date.now() + claimLimit + sendLimit,
                 )
                 const taken = await claim(name)
-                restartSend(sender, waiting, Date.now() + sendLimit)
-                return fn({ ...prepared, [claimOf]: taken }, args)
+                const sendingUntil = restartSend(
+                  sender,
+                  waiting,
+                  Date.now() + sendLimit,
+                )
+                return fn(
+                  {
+                    ...prepared,
+                    [claimOf]: { ...taken, expiresAt: sendingUntil },
+                  },
+                  args,
+                )
               }
               const filled = (await fn(
                 { ...prepared, nonceKey: 'expiring' },
@@ -5423,6 +5456,8 @@ const claimOf = Symbol('claim')
 
 /** A transaction's claim of an account's protocol nonce. */
 type NonceClaim = {
+  /** The expiry of the transaction in `sending`, which names its entry. */
+  expiresAt: number
   /** The transaction, among those of the instance that share the claim. */
   holder: symbol
   /** The name of the claim, as `claimName` returns it. */
@@ -6059,6 +6094,11 @@ export namespace machines {
     },
     delays: { sendLimit, turnLimit },
     guards: {
+      /** Whether the transaction of the event holds the claim. */
+      holds: (args) => {
+        assertEvent(args.event, ['fill.refused', 'send.end'])
+        return args.context.holders.includes(args.event.holder)
+      },
       /** Whether the transaction of the event is the only one that holds the claim. */
       last: (args) => {
         assertEvent(args.event, ['fill.refused', 'send.end'])
@@ -6111,7 +6151,11 @@ export namespace machines {
           'claim.start': { actions: 'take', target: 'held' },
           'fill.refused': { actions: 'drop' },
           'lock.end': { target: 'free' },
-          'send.end': { target: 'releasing' },
+          // Another transaction that shares the claim still prepares, or waits for its signature.
+          'send.end': [
+            { guard: 'last', target: 'releasing' },
+            { actions: 'drop', guard: 'holds', target: 'held' },
+          ],
         },
       },
     },

@@ -7436,6 +7436,7 @@ describe('machines.claim', () => {
       // The claim of the refused transaction ended before, and a later one took the claim again.
       ended: step(later, { holder: first, type: 'fill.refused' }).value,
       later: step(shared, { holder: second, type: 'fill.refused' }).value,
+      sent: step(signed, { holder: first, type: 'send.end' }).value,
       signed: step(signed, { holder: first, type: 'fill.refused' }).value,
     }).toMatchInlineSnapshot(`
       {
@@ -7443,6 +7444,7 @@ describe('machines.claim', () => {
         "earlier": "held",
         "ended": "held",
         "later": "held",
+        "sent": "held",
         "signed": "sending",
       }
     `)
