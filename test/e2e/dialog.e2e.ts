@@ -232,12 +232,15 @@ test.describe('dialog', () => {
     const held = new Promise<void>((resolve) => {
       release = resolve
     })
-    const verifying = new Promise<void>((resolve) => {
+    const authorized = new Promise<boolean>((resolve) => {
       void page.route(
         `${TempoId.url}/v1/account/passkey/verify`,
         async (route) => {
           const response = await route.fetch()
-          resolve()
+          const body = (await response.json()) as {
+            web_message?: { authorization?: unknown }
+          }
+          resolve(Boolean(body.web_message?.authorization))
           await held
           await route.fulfill({ response })
         },
@@ -252,7 +255,8 @@ test.describe('dialog', () => {
         code,
         email,
       })
-      await verifying
+      // The held response carries the authorization that the frame would post.
+      expect(await authorized).toBe(true)
       await capture('verifying')
     })
 
