@@ -3769,6 +3769,155 @@ describe('backend', () => {
     `)
   })
 
+  test('disconnect ends the session at a retry after a disconnection whose response never arrived, and disconnects with new tokens when only the access token is refused', async () => {
+    const run = async (options: { disconnected: boolean }) => {
+      const requests: string[] = []
+      const url = await listen((request, response) => {
+        request.resume()
+        const token = request.headers.authorization
+        requests.push(`${request.url}${token ? ` ${token}` : ''}`)
+        // Tempo ID disconnects the app, and the connection drops before its response.
+        if (options.disconnected && requests.length === 1)
+          return request.socket.destroy()
+        const [status, body] = (() => {
+          if (request.url === '/oauth2/token')
+            return options.disconnected
+              ? [400, { error: 'invalid_grant' }]
+              : [
+                  200,
+                  {
+                    access_token: 'renewed',
+                    expires_in: 300,
+                    refresh_token: 'refresh-2',
+                    token_type: 'Bearer',
+                  },
+                ]
+          return token === 'Bearer renewed'
+            ? [200, { remaining: [] }]
+            : [401, { error: 'invalid_token', reason: 'invalid_token' }]
+        })() as [number, object]
+        response.writeHead(status, { 'content-type': 'application/json' })
+        response.end(JSON.stringify(body))
+      })
+      const accounts = Accounts.create({
+        clientId: 'https://app.example.com',
+        plugins: [backend({ store: Store.memory() })],
+        url,
+      })
+      const { id } = await accounts.backend.save({
+        session: session({ expiry: 3_600, refreshToken: 'refresh-1' }),
+      })
+      const disconnect = () =>
+        accounts.backend
+          .disconnect({ id })
+          .catch((error: Accounts.RequestError) => error.status)
+
+      const first = await disconnect()
+      const second = await disconnect()
+      return {
+        first,
+        kept: !!(await accounts.backend.get({ id })),
+        requests,
+        second,
+      }
+    }
+
+    const [lost, refused] = await Promise.all([
+      run({ disconnected: true }),
+      run({ disconnected: false }),
+    ])
+
+    expect(lost).toMatchInlineSnapshot(`
+      {
+        "first": 0,
+        "kept": false,
+        "requests": [
+          "/v1/connection/disconnect Bearer access-token",
+          "/v1/connection/disconnect Bearer access-token",
+          "/oauth2/token",
+          "/oauth2/token",
+        ],
+        "second": undefined,
+      }
+    `)
+    expect(refused).toMatchInlineSnapshot(`
+      {
+        "first": {
+          "remaining": [],
+        },
+        "kept": false,
+        "requests": [
+          "/v1/connection/disconnect Bearer access-token",
+          "/oauth2/token",
+          "/v1/connection/disconnect Bearer renewed",
+        ],
+        "second": undefined,
+      }
+    `)
+  })
+
+  test("disconnect keeps the connection of another user's session that a sign-in saves under the ID while Tempo ID refuses the access token", async () => {
+    const token = (sub: string) =>
+      [
+        'e30',
+        Base64.fromString(JSON.stringify({ sub }), { pad: false, url: true }),
+        'sig',
+      ].join('.')
+    const id = 'existing_session'
+    const requests: string[] = []
+    const url = await listen((request, response) => {
+      request.resume()
+      requests.push(request.url!)
+      const refuse = () =>
+        response
+          .writeHead(401, { 'content-type': 'application/json' })
+          .end(
+            JSON.stringify({ error: 'invalid_token', reason: 'invalid_token' }),
+          )
+      // The other user signs in under the same ID before the refusal arrives.
+      accounts.backend
+        .save({
+          id,
+          session: {
+            ...session({ expiry: 3_600, refreshToken: 'refresh-2' }),
+            accessToken: token('user_2'),
+          },
+        })
+        .then(refuse, refuse)
+    })
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store: Store.memory() })],
+      url,
+    })
+    await accounts.backend.save({
+      id,
+      session: {
+        ...session({ expiry: 3_600, refreshToken: 'refresh-1' }),
+        accessToken: token('user_1'),
+      },
+    })
+
+    const reason = await accounts.backend
+      .disconnect({ id })
+      .catch((error: Accounts.RequestError) => error.reason)
+    const kept = await accounts.backend.get({ id })
+
+    expect({
+      kept: kept?.method === 'tempo-id' && kept.accessToken === token('user_2'),
+      reason,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": true,
+        "reason": "invalid_token",
+        "requests": [
+          "/v1/connection/disconnect",
+        ],
+      }
+    `)
+  })
+
   test('disconnect throws RequestError with status 0 and keeps the session after 25 seconds, when the response or the body stalls', async () => {
     // One Tempo ID accepts each request and never answers. The other one stalls within the body.
     const disconnect = async (stall: 'body' | 'response') => {

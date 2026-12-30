@@ -216,10 +216,16 @@ export function backend(options: backend.Options) {
          * ID issued its tokens in a later second than the tokens of the request. Returns `undefined`
          * without a session, and for a SIWE session, and sends no request. The app deletes the
          * session cookie itself.
-         * @throws {Accounts.RequestError} With `invalid_token` or `invalid_dpop_proof` for an access
-         *   token that Tempo ID refuses, `rate_limited` for too many requests, and `server_error`
-         *   with status 0 when the disconnection receives no response and body within 25 seconds. The
-         *   session stays. Also when a refresh fails, as `get` describes.
+         *
+         * If Tempo ID refuses the access token with `invalid_token`, the call refreshes the session
+         * once, and disconnects with the new tokens. If Tempo ID refuses the refresh token too, such
+         * as after a disconnection whose response never arrived, the session ends, and the call
+         * returns `undefined`.
+         * @throws {Accounts.RequestError} With `invalid_token` for an access token that Tempo ID
+         *   refuses and no refresh renews, `invalid_dpop_proof` for a DPoP proof that it refuses,
+         *   `rate_limited` for too many requests, and `server_error` with status 0 when the
+         *   disconnection receives no response and body within 25 seconds. The session stays. Also
+         *   when a refresh fails, as `get` describes.
          *
          * @example
          * ```ts
@@ -233,28 +239,62 @@ export function backend(options: backend.Options) {
           const path = '/v1/connection/disconnect'
           // The sessions sign the request with the configuration that redeemed the tokens, such as a
           // Durable Object's, whose DPoP key bound them.
-          const tokenHeaders = await sessions.headers({
-            id,
-            method: 'POST',
-            tempoId: true,
-            url: new URL(path, config.url).href,
-          })
-          if (!tokenHeaders) return undefined
-          // A session that a sign-in stores under the ID during the request holds tokens that Tempo ID
-          // issued later, so the end keeps it.
-          const issuedAt = BackendSessions.issuedAt(accessTokenOf(tokenHeaders))
+          const headers = (options: { refused?: string | undefined } = {}) =>
+            sessions.headers({
+              id,
+              method: 'POST',
+              refused: options.refused,
+              tempoId: true,
+              url: new URL(path, config.url).href,
+            })
           const offline = Api.answered(config, {
             message:
               'The disconnection received no response. Check the connection, and disconnect again.',
             timeout: Api.disconnectTimeout,
           })
-          const body = await Api.json<AccountActions.disconnect.Response>(
-            await Api.post(offline, path, {
-              credentials: 'omit',
-              headers: tokenHeaders,
-              json: { client_id: config.clientId },
-            }),
+          const send = async (tokenHeaders: Record<string, string>) => ({
+            body: await Api.json<AccountActions.disconnect.Response>(
+              await Api.post(offline, path, {
+                credentials: 'omit',
+                headers: tokenHeaders,
+                json: { client_id: config.clientId },
+              }),
+            ),
+            // A session that a sign-in stores under the ID during the request holds tokens that Tempo
+            // ID issued later, so the end keeps it.
+            issuedAt: BackendSessions.issuedAt(accessTokenOf(tokenHeaders)),
+          })
+          const tokenHeaders = await headers()
+          if (!tokenHeaders) return undefined
+          const sent = await send(tokenHeaders).catch(
+            async (error: unknown) => {
+              // An earlier disconnection without a response can have revoked the tokens. One refresh
+              // tells that from a refused access token, as `connection.disconnect` does on a page. A
+              // refused refresh token ends the session. Tempo ID always refuses the token of another
+              // resource, which a refresh keeps.
+              const refused = accessTokenOf(tokenHeaders)
+              if (
+                !(error instanceof RequestError) ||
+                error.reason !== 'invalid_token' ||
+                !refused ||
+                Api.grant(config, refused).resource
+              )
+                throw error
+              const renewed = await headers({ refused })
+              if (!renewed) return undefined
+              // Another user's sign-in can replace the session under the ID, and keeps its connection.
+              const token = accessTokenOf(renewed)
+              if (
+                !token ||
+                token === refused ||
+                subjectOf(token) !== subjectOf(refused)
+              )
+                throw error
+              return await send(renewed)
+            },
           )
+          if (!sent) return undefined
+          const { body, issuedAt } = sent
           await sessions.end({ id, issuedAt, revoke: false })
           return { remaining: body.remaining ?? [] }
         },
@@ -1554,6 +1594,17 @@ function sameAudience(
   const token = accessTokenOf(headers)
   const other = accessTokenOf(options.other)
   return !token || !other || Api.sameAudience(token, { other })
+}
+
+/** Returns the user that an access token names as `sub`, or `undefined` for a token without one. */
+function subjectOf(token: string) {
+  const [, payload = ''] = token.split('.')
+  try {
+    const { sub } = JSON.parse(Base64.toString(payload)) as { sub?: unknown }
+    return typeof sub === 'string' ? sub : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** Returns the `nonce` claim of a DPoP proof, or `undefined` for a proof without one. */
