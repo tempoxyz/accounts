@@ -4228,6 +4228,66 @@ describe('authenticate', () => {
     `)
   })
 
+  test("checks a session without an access key with prompt=none, and names no organization, after Tempo ID's presence mark changes, unless the page names the organization or the session has none", async () => {
+    const accounts = instance()
+    const { id } = await accounts.backend.save({
+      session: Session.from({
+        ...session(),
+        user: {
+          email: 'user@example.com',
+          id: 'user_1',
+          organization: { id: 'org_aaaaaaaaaaaaaaaaaaaaaaaa', role: 'admin' },
+        },
+      }),
+    })
+    const plain = await accounts.backend.save({ session: session() })
+    const authenticate = async (
+      saved: string,
+      options: { organization?: string; session?: string } = {},
+    ) => {
+      const result = await accounts.handler.authenticate(
+        new Request(page, {
+          headers: {
+            ...navigate,
+            cookie: `__Host-tempo-id.sid=${options.session ?? id}; tempo-id-signed-in=b; __Host-tempo-id.presence=${saved}`,
+          },
+        }),
+        { accessKey: { expiry: '1d' }, organization: options.organization },
+      )
+      if (result.type !== 'response') return result.type
+      const { searchParams } = new URL(result.response.headers.get('location')!)
+      return ['organization', 'prompt'].map((name) => searchParams.get(name))
+    }
+
+    expect({
+      changed: await authenticate('a'),
+      named: await authenticate('a', {
+        organization: 'org_aaaaaaaaaaaaaaaaaaaaaaaa',
+      }),
+      none: await authenticate('a', { session: plain.id }),
+      same: await authenticate('b'),
+    }).toMatchInlineSnapshot(`
+      {
+        "changed": [
+          null,
+          "none",
+        ],
+        "named": [
+          "org_aaaaaaaaaaaaaaaaaaaaaaaa",
+          null,
+        ],
+        "none": [
+          null,
+          null,
+        ],
+        "same": [
+          "org_aaaaaaaaaaaaaaaaaaaaaaaa",
+          null,
+        ],
+      }
+    `)
+  })
+
   test('returns a stored session only for its organization, signs in again for another or none, and checks a switch of the Tempo ID session without one', async () => {
     const accounts = instance()
     const member = await accounts.backend.save({

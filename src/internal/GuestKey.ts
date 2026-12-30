@@ -9,6 +9,7 @@ import { type Config, SignedOutError } from '../Accounts.js'
 import type * as Session from '../Session.js'
 import type { Store } from '../Store.js'
 import * as DefaultStore from './DefaultStore.js'
+import * as IndexedDb from './IndexedDb.js'
 
 /**
  * The guest account's key pair, as the store keeps it: a non-extractable WebCrypto key pair in a
@@ -111,7 +112,7 @@ export function decode(value: unknown): Key {
  * app. The JSON tuple keeps the entry unique, since an origin and a client ID can both hold a colon.
  */
 export function keyOf(auth: Config) {
-  return `tempo-id:guest:${JSON.stringify([new URL(auth.url).origin, auth.clientId])}`
+  return `${IndexedDb.guestKeyPrefix}${JSON.stringify([new URL(auth.url).origin, auth.clientId])}`
 }
 
 /** Returns the public key of `key`. */

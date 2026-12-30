@@ -5900,7 +5900,7 @@ describe('create', () => {
       signOut: async (session, options) => {
         const logout =
           typeof options?.logout === 'function'
-            ? options.logout()
+            ? await options.logout()
             : options?.logout
         const pending: string[] = []
         for (const entry of options?.pending ?? []) {
@@ -7183,7 +7183,7 @@ describe('create', () => {
               await options?.onRevoked?.()
             }
             const { logout } = options ?? {}
-            if (typeof logout === 'function' ? logout() : logout) {
+            if (typeof logout === 'function' ? await logout() : logout) {
               requests.push('logout')
               options?.onLoggedOut?.()
             }

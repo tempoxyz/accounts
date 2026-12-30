@@ -54,7 +54,7 @@ export async function authorizeUrl(
   // Another party holds an access key named by its address, so the page keeps no material for it.
   const resolved =
     accessKey && !('address' in accessKey)
-      ? await (await import('./AccessKey.js')).resolve(accessKey)
+      ? await loadAccessKey().then((resolve) => resolve(accessKey))
       : undefined
   const authorization = (() => {
     if (!accessKey) return undefined
@@ -246,6 +246,15 @@ export declare namespace authorizeUrl {
     /** Where to send the browser. */
     url: string
   }
+}
+
+/**
+ * Loads the module that creates the access key of a request, and returns its `resolve` alone, so a
+ * bundler drops the rest of the module. A page that shows a sign-in calls it before the click, so
+ * {@link authorizeUrl} waits for no load.
+ */
+export async function loadAccessKey() {
+  return (await import('./AccessKey.js')).resolve
 }
 
 /**

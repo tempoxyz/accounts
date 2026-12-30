@@ -7368,13 +7368,17 @@ describe('members', () => {
 })
 
 describe('machines.claim', () => {
+  /** Two transactions of one instance. */
+  const first = Symbol('first')
+  const second = Symbol('second')
+
   test('holds the protocol nonce from a claim until its send ends or a limit passes, and is free once the lock ended', () => {
     const [initial] = initialTransition(machines.claim)
 
-    const claiming = step(initial, { type: 'claim.start' })
+    const claiming = step(initial, { holder: first, type: 'claim.start' })
     const held = step(claiming, { type: 'lock.taken' })
     const sending = step(held, { type: 'transaction.signed' })
-    const releasing = step(sending, { type: 'send.end' })
+    const releasing = step(sending, { holder: first, type: 'send.end' })
 
     expect(
       [initial, claiming, held, sending, releasing].map(
@@ -7391,10 +7395,10 @@ describe('machines.claim', () => {
     `)
     expect(
       [
-        step(held, { type: 'claim.start' }),
-        step(held, { type: 'fill.refused' }),
+        step(held, { holder: first, type: 'claim.start' }),
+        step(held, { holder: first, type: 'fill.refused' }),
         step(held, expiries.held),
-        step(sending, { type: 'claim.start' }),
+        step(sending, { holder: first, type: 'claim.start' }),
         step(sending, expiries.sending),
         step(releasing, { type: 'lock.end' }),
       ].map((snapshot) => snapshot.value),
@@ -7410,14 +7414,48 @@ describe('machines.claim', () => {
     `)
   })
 
+  test('keeps the claim at the refusal of a transaction while another one of the instance holds it', () => {
+    const [initial] = initialTransition(machines.claim)
+    const shared = step(
+      initial,
+      { holder: first, type: 'claim.start' },
+      { type: 'lock.taken' },
+      { holder: second, type: 'claim.start' },
+    )
+    const refused = step(shared, { holder: first, type: 'fill.refused' })
+    const later = step(
+      initial,
+      { holder: second, type: 'claim.start' },
+      { type: 'lock.taken' },
+    )
+    const signed = step(shared, { type: 'transaction.signed' })
+
+    expect({
+      both: step(refused, { holder: second, type: 'fill.refused' }).value,
+      earlier: refused.value,
+      // The claim of the refused transaction ended before, and a later one took the claim again.
+      ended: step(later, { holder: first, type: 'fill.refused' }).value,
+      later: step(shared, { holder: second, type: 'fill.refused' }).value,
+      signed: step(signed, { holder: first, type: 'fill.refused' }).value,
+    }).toMatchInlineSnapshot(`
+      {
+        "both": "releasing",
+        "earlier": "held",
+        "ended": "held",
+        "later": "held",
+        "signed": "sending",
+      }
+    `)
+  })
+
   test('frees a claim whose wait for another instance or whose lock ends, and claims again after it', () => {
     const [initial] = initialTransition(machines.claim)
-    const claiming = step(initial, { type: 'claim.start' })
+    const claiming = step(initial, { holder: first, type: 'claim.start' })
 
     const ended = step(claiming, { type: 'lock.end' })
 
     expect(
-      [ended, step(ended, { type: 'claim.start' })].map(
+      [ended, step(ended, { holder: first, type: 'claim.start' })].map(
         (snapshot) => snapshot.value,
       ),
     ).toMatchInlineSnapshot(`
@@ -7484,13 +7522,18 @@ describe('machines.claim', () => {
     'claim.start': (snapshot) =>
       snapshot.matches('claiming') || snapshot.matches('releasing')
         ? []
-        : [{ type: 'claim.start' }],
-    'fill.refused': () => [{ type: 'fill.refused' }],
+        : ([
+            { holder: first, type: 'claim.start' },
+            { holder: second, type: 'claim.start' },
+          ].filter(
+            ({ holder }) => !snapshot.context.holders.includes(holder),
+          ) as readonly Step[]),
+    'fill.refused': () => [{ holder: first, type: 'fill.refused' }],
     'lock.end': (snapshot) =>
       snapshot.matches('free') ? [] : [{ type: 'lock.end' }],
     'lock.taken': (snapshot) =>
       snapshot.matches('claiming') ? [{ type: 'lock.taken' }] : [],
-    'send.end': () => [{ type: 'send.end' }],
+    'send.end': () => [{ holder: first, type: 'send.end' }],
     'transaction.signed': () => [{ type: 'transaction.signed' }],
     'xstate.after.sendLimit.claim.sending': (snapshot) =>
       snapshot.matches('sending') ? [expiries.sending] : [],
@@ -7506,7 +7549,7 @@ describe('machines.claim', () => {
         fn(snapshot),
       ) as readonly machines.claim.Event[],
     serializeState: (snapshot: machines.claim.Snapshot) =>
-      JSON.stringify(snapshot.value),
+      JSON.stringify([snapshot.value, snapshot.context.holders.length]),
   }
 })
 
