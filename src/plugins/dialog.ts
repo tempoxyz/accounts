@@ -14,6 +14,7 @@ import * as Handler from '../internal/Handler.js'
 import * as Mount from '../internal/Mount.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
 import * as Popup from '../internal/Popup.js'
+import * as Request from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -52,7 +53,8 @@ const heldFor = 10_000
  *
  * A browser page without a session, or with an expired one, loads the dialog's frame, hidden, as
  * the instance is created, so the first sign-in shows at once. Every page without `backend` loads it
- * once its session ends. A sign-in that sets the instance's session, without `backend`, loads no
+ * once its session ends. The code that creates the access key loads beside the frame, so the click
+ * waits for no script. A sign-in that sets the instance's session, without `backend`, loads no
  * new frame in place of one that it did not keep, such as after a popup. A page without a saved session that an authorization in
  * progress restores
  * loads none, nor does one whose expired session that authorization renews, such as at the mount
@@ -1024,6 +1026,11 @@ export function create<const options extends dialog.Options = {}>(
           redirectUri,
           whenVisible: preload === 'visible',
         })
+        // The page creates the access key of its request before the dialog shows, so the module loads
+        // beside the frame, and the click waits for no load. A backend creates its own. After a
+        // failed load, the sign-in loads the module itself.
+        if (backend === undefined)
+          void Request.loadAccessKey().catch(() => undefined)
       }
       // Each end of the session shows a sign-in: a sign-out here or in another tab, a refused
       // token, an expired access key that no authorization renews, or an end during an

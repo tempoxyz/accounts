@@ -1396,6 +1396,43 @@ test.describe('dialog', () => {
     })
   })
 
+  test('shows the dialog at the first click with no wait for a script of the app', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    // The page loads the dialog's code and its frame before the click, once it found no session.
+    await page.goto(`${url}?default=1&store=memory`)
+    await expect(Playwright.frame(page)).toHaveCount(1)
+    await page.waitForLoadState('networkidle')
+
+    const held = Promise.withResolvers<void>()
+    await page.route(`${Apps.web.url}/assets/**`, async (route) => {
+      await held.promise
+      await route.continue()
+    })
+
+    await test.step('shows the dialog while each later script of the app waits', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+
+      await expect(
+        page.locator('dialog[data-tempo-id-dialog][open]'),
+      ).toBeVisible()
+      await capture('dialog')
+    })
+
+    await test.step('signs in once the scripts load', async () => {
+      held.resolve()
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        { state: 'fulfilled', value: { email } },
+      )
+      await capture('signed in')
+    })
+  })
+
   test('deletes the item of a sign-in whose page closed, once the item expired', async ({
     capture,
     page,
