@@ -6177,8 +6177,9 @@ export namespace machines {
       sending: {
         after: { sendLimit: { target: 'releasing' } },
         on: {
-          // The signed transaction still sends, so the claim outlasts the preparation of the next one.
-          'claim.start': { actions: 'take', reenter: true, target: 'sending' },
+          // The signed transaction still sends, so the claim keeps its time. The next one's signature
+          // starts the time again.
+          'claim.start': { actions: 'take' },
           // Once no signed transaction is left, another one that shares the claim still prepares, or
           // waits for its signature.
           'fill.refused': [

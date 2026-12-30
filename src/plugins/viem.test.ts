@@ -7514,6 +7514,46 @@ describe('machines.claim', () => {
     `)
   })
 
+  test('keeps the time of a signed transaction once another one takes the claim, and starts it again at the signature of that one', () => {
+    const clock = new SimulatedClock()
+    const actor = createActor(machines.claim, { clock }).start()
+    onTestFinished(() => {
+      actor.stop()
+    })
+    actor.send({ holder: first, type: 'claim.start' })
+    actor.send({ type: 'lock.taken' })
+    actor.send({ holder: first, type: 'transaction.signed' })
+    clock.increment(20_000)
+    actor.send({ holder: second, type: 'claim.start' })
+    clock.increment(9_000)
+    actor.send({ holder: second, type: 'transaction.signed' })
+    clock.increment(29_000)
+    const signed = actor.getSnapshot().value
+    clock.increment(1_000)
+    const expired = actor.getSnapshot().value
+    actor.send({ type: 'lock.end' })
+
+    actor.send({ holder: first, type: 'claim.start' })
+    actor.send({ type: 'lock.taken' })
+    actor.send({ holder: first, type: 'transaction.signed' })
+    clock.increment(25_000)
+    actor.send({ holder: second, type: 'claim.start' })
+    actor.send({ holder: second, type: 'fill.refused' })
+    clock.increment(5_000)
+
+    expect({
+      expired,
+      refused: actor.getSnapshot().value,
+      signed,
+    }).toMatchInlineSnapshot(`
+      {
+        "expired": "releasing",
+        "refused": "releasing",
+        "signed": "sending",
+      }
+    `)
+  })
+
   test('frees a claim whose wait for another instance or whose lock ends, and claims again after it', () => {
     const [initial] = initialTransition(machines.claim)
     const claiming = step(initial, { holder: first, type: 'claim.start' })
