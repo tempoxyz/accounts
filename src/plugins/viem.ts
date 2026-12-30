@@ -545,7 +545,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The transactions in flight of each access key's account, by account, as the expiry of each:
       // from the start of its preparation until its send settles. A send that never follows, such as
       // of a prepared request that the app never sends, leaves its entry until it expires.
-      const sending = new Map<string, readonly number[]>()
+      const sending = new Map<string, readonly Sending[]>()
       // The fills whose expiring nonce and deadline `coordinate` chose, by the name that
       // `deadlineName` returns, so a second fill of one starts its deadline again.
       const expiring_filled = new Set<string>()
@@ -564,46 +564,30 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const claimants = new Map<string, { claim: NonceClaim; nonce: string }>()
 
       /**
-       * Adds a transaction of the account `address` to `sending`, and returns whether another
-       * transaction of the account is in flight.
+       * Adds a transaction of the account `address` to `sending`. Returns its entry, and whether
+       * another transaction of the account is in flight.
        */
       function startSend(address: string) {
         const now = Date.now()
         const live = (sending.get(address) ?? []).filter(
-          (expiresAt) => expiresAt > now,
+          (entry) => entry.expiresAt > now,
         )
         // The oldest account goes first, so a long-running backend holds a bounded map.
         if (!sending.has(address) && sending.size >= registeredLimit)
           sending.delete(sending.keys().next().value!)
-        const expiresAt = now + sendLimit
-        sending.set(address, [...live, expiresAt])
-        return { concurrent: live.length > 0, expiresAt }
+        const entry: Sending = { expiresAt: now + sendLimit }
+        sending.set(address, [...live, entry])
+        return { concurrent: live.length > 0, entry }
       }
 
       /**
-       * Moves the expiry `from` of a transaction of the account `address` in `sending` to `to`,
-       * and returns `to`.
+       * Removes `entry`, of a transaction of the account `address`, from `sending`. It changes nothing
+       * once the entry is gone, such as after its expiry.
        */
-      function restartSend(address: string, from: number, to: number) {
-        const entries = sending.get(address)
-        const index = entries?.indexOf(from) ?? -1
-        if (entries && index >= 0)
-          sending.set(
-            address,
-            entries.map((entry, i) => (i === index ? to : entry)),
-          )
-        return to
-      }
-
-      /**
-       * Removes the transaction with the expiry `expiresAt` of the account `address` from `sending`. It
-       * changes nothing once that transaction expired.
-       */
-      function dropSend(address: string, expiresAt: number) {
-        const entries = sending.get(address) ?? []
-        const index = entries.indexOf(expiresAt)
-        if (index < 0) return
-        const rest = entries.toSpliced(index, 1)
+      function dropSend(address: string, entry: Sending) {
+        const rest = (sending.get(address) ?? []).filter(
+          (other) => other !== entry,
+        )
         if (rest.length > 0) sending.set(address, rest)
         else sending.delete(address)
       }
@@ -624,7 +608,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       function abandon(request: Prepare.Request) {
         const { account, [claimOf]: claim } = request
         if (!claim || typeof account?.address !== 'string') return
-        dropSend(account.address.toLowerCase(), claim.expiresAt)
+        dropSend(account.address.toLowerCase(), claim.entry)
         claims
           .get(claim.name)
           ?.send({ holder: claim.holder, type: 'fill.refused' })
@@ -640,9 +624,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * claim. Without Web Locks, such as on a Worker, no instance claims. Returns the claim, whose
        * `holder` stands for the transaction.
        */
-      async function claim(
-        name: string,
-      ): Promise<Omit<NonceClaim, 'expiresAt'>> {
+      async function claim(name: string): Promise<Omit<NonceClaim, 'entry'>> {
         const taken = { holder: Symbol('holder'), name }
         const locks = (
           globalThis.navigator as { locks?: LockManager } | undefined
@@ -852,7 +834,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 return fn(prepared, args)
               const sender = account.address.toLowerCase()
               const chainId = prepared.chainId ?? prepared.chain?.id
-              const { concurrent, expiresAt } = startSend(sender)
+              const { concurrent, entry } = startSend(sender)
               const expiring = await (async () => {
                 // An expiring nonce would end the transaction before its caller expects it to land.
                 if (outlasts(prepared)) return false
@@ -878,21 +860,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // transaction counts as in flight for the whole wait, and another transaction of the
                 // instance takes an expiring nonce in place of the same claim. Its send limit starts
                 // once it holds the claim.
-                const waiting = restartSend(
-                  sender,
-                  expiresAt,
-                  Date.now() + claimLimit + sendLimit,
-                )
+                entry.expiresAt = Date.now() + claimLimit + sendLimit
                 const taken = await claim(name)
-                const sendingUntil = restartSend(
-                  sender,
-                  waiting,
-                  Date.now() + sendLimit,
-                )
+                entry.expiresAt = Date.now() + sendLimit
                 return fn(
                   {
                     ...prepared,
-                    [claimOf]: { ...taken, expiresAt: sendingUntil },
+                    [claimOf]: { ...taken, entry },
                   },
                   args,
                 )
@@ -1756,7 +1730,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // next nonce.
                 .finally(() => {
                   if (!sender) return
-                  endSend(sender.address)
+                  if (sender.claim) dropSend(sender.address, sender.claim.entry)
+                  else endSend(sender.address)
                   if (sender.claim)
                     claims
                       .get(sender.claim.name)
@@ -5454,10 +5429,16 @@ const claimLimit = turnLimit + sendLimit
 /** The key of a prepared request that holds the claim of the protocol nonce that it took. */
 const claimOf = Symbol('claim')
 
+/** A transaction in flight. Its identity tells apart two that expire at once. */
+type Sending = {
+  /** When the transaction counts as in flight no longer, in milliseconds. */
+  expiresAt: number
+}
+
 /** A transaction's claim of an account's protocol nonce. */
 type NonceClaim = {
-  /** The expiry of the transaction in `sending`, which names its entry. */
-  expiresAt: number
+  /** The entry of the transaction in `sending`. */
+  entry: Sending
   /** The transaction, among those of the instance that share the claim. */
   holder: symbol
   /** The name of the claim, as `claimName` returns it. */
