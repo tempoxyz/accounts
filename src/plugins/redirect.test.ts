@@ -1398,13 +1398,19 @@ describe('redirect', () => {
       })
       .catch((error: unknown) => error as Accounts.RequestError)
 
-    expect(error).toBeInstanceOf(Accounts.RequestError)
-    expect(error).toMatchObject({
-      code: 'invalid_authorization_details',
-      field: 'key_authorization.limits',
-      reason: 'unsupported_token',
-      status: 0,
-    })
+    const { code, field, message, name, reason, status } =
+      error as Accounts.RequestError
+    expect({ code, field, message, name, reason, status })
+      .toMatchInlineSnapshot(`
+      {
+        "code": "invalid_authorization_details",
+        "field": "key_authorization.limits",
+        "message": "Unsupported token on chain 42431: 0x20c00000000000000000000000000000000000ff. Use a supported token, such as OUSD.",
+        "name": "Accounts.RequestError",
+        "reason": "unsupported_token",
+        "status": 0,
+      }
+    `)
   })
 
   test("sends the sign-in's loginHint as login_hint, over the saved session's email", async () => {
