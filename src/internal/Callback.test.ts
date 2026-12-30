@@ -6,7 +6,9 @@
 import * as Esbuild from 'esbuild'
 import * as Vm from 'node:vm'
 import { describe, expect, test } from 'vite-plus/test'
+import * as Accounts from '../Accounts.js'
 import { RequestError } from '../Accounts.js'
+import * as RedirectActions from '../actions/redirect.js'
 import * as Callback from './Callback.js'
 
 describe('Callback.samePage', () => {
@@ -19,6 +21,37 @@ describe('Callback.samePage', () => {
     expect(
       Callback.samePage('https://other.example/app.example/callback', options),
     ).toMatchInlineSnapshot(`false`)
+  })
+})
+
+describe('Callback.stated', () => {
+  test('returns true for the state of each redirect of the package', async () => {
+    const accounts = Accounts.create({
+      clientId: 'example-web',
+      redirectUri: 'https://app.example/?state=CA',
+    })
+    const { pending } = await RedirectActions.createUrl(accounts.config)
+
+    expect(
+      Callback.stated(
+        new URL(
+          `${pending.redirectUri}&error=access_denied&state=${pending.state}`,
+        ),
+      ),
+    ).toMatchInlineSnapshot('true')
+  })
+
+  test.for([
+    '',
+    'state=',
+    'state=CA',
+    'state=6BLVzJ-tgtNba1pu54h-J',
+    'state=6BLVzJ-tgtNba1pu54h-Jgg',
+    'state=6BLVzJ.tgtNba1pu54h-Jg',
+  ])('returns false for %s', (query) => {
+    expect(
+      Callback.stated(new URL(`https://app.example/?${query}`)),
+    ).toMatchInlineSnapshot('false')
   })
 })
 

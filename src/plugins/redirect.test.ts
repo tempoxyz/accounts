@@ -4487,6 +4487,97 @@ describe('redirect', () => {
     }
   }, 20_000)
 
+  test('session.get restores the session without the redirect actions on a page whose code or state is the app’s own', async () => {
+    const directory = Fs.mkdtempSync(
+      Path.join(Os.tmpdir(), 'accounts-redirect-'),
+    )
+    // The program runs in a process of its own, with the globals of a page that Node lacks. Each
+    // page load is a new instance on the same file store, at the URL that the page loads.
+    await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      outdir: directory,
+      outExtension: { '.js': '.mjs' },
+      platform: 'node',
+      splitting: true,
+      stdin: {
+        contents: [
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { redirect } from './index.ts'",
+          "globalThis.document = { cookie: '' }",
+          'globalThis.window = globalThis',
+          'async function visit(href) {',
+          '  const { origin, pathname, search } = new URL(href)',
+          '  globalThis.location = { href, origin, pathname, search }',
+          '  const accounts = Accounts.create({',
+          '    chain: 42431,',
+          "    clientId: 'example-web',",
+          '    plugins: [redirect()],',
+          "    redirectUri: 'https://app.example/callback',",
+          '    store: Store.file(process.argv[2]),',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  return await accounts.session.get().then((session) => session?.user?.email ?? null, (error) => error.code)',
+          '}',
+          'console.log(JSON.stringify({',
+          "  code: await visit('https://app.example/offer?code=SUMMER'),",
+          "  otherProvider: await visit('https://app.example/integrations/github/callback?code=gh_code&state=gh_state'),",
+          "  redirectUri: await visit('https://app.example/callback?code=crafted'),",
+          "  returned: await visit('https://app.example/callback?code=code&state=6BLVzJ-tgtNba1pu54h-Jg'),",
+          "  state: await visit('https://app.example/stores?state=CA'),",
+          '}))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+    })
+
+    try {
+      // Without the file of the redirect actions, each page that loads them fails.
+      const actions = Fs.readdirSync(directory).filter((name) =>
+        name.startsWith('redirect-'),
+      )
+      expect(actions.length).toMatchInlineSnapshot('1')
+      for (const name of actions) Fs.rmSync(Path.join(directory, name))
+      const path = Path.join(directory, 'session.json')
+      await Store.file(path).setItem(
+        'tempo-id:session:["http://127.0.0.1:9","example-web",42431]',
+        {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 3_600_000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+
+      const result = ChildProcess.spawnSync(
+        process.execPath,
+        [Path.join(directory, 'stdin.mjs'), path],
+        { encoding: 'utf8' },
+      )
+
+      expect(result.stderr || JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+        {
+          "code": "user@example.com",
+          "otherProvider": "user@example.com",
+          "redirectUri": "ERR_MODULE_NOT_FOUND",
+          "returned": "ERR_MODULE_NOT_FOUND",
+          "state": "user@example.com",
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  }, 20_000)
+
   test('session.accessToken and session.fetch wait for the code exchange or the authorization of a session.get, and throw SignedOutError in a restore hook of another plugin, and after a refused code', async () => {
     const directory = Fs.mkdtempSync(
       Path.join(Os.tmpdir(), 'accounts-redirect-'),

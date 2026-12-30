@@ -923,6 +923,39 @@ test.describe('redirect', () => {
     })
   })
 
+  test('restores the session without the redirect actions on a page whose state is the app’s own', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    const actions: string[] = []
+    page.on('request', (request) => {
+      const { pathname } = new URL(request.url())
+      if (/\/redirect-[\w-]+\.js$/.test(pathname)) actions.push(pathname)
+    })
+    await page.goto(url)
+
+    await test.step('loads the actions for the sign-in', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.signIn(page, { code, email })
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      expect(actions.splice(0).length).toBeGreaterThan(0)
+      await capture('signed in')
+    })
+
+    await test.step('shows the saved session, and keeps the parameter', async () => {
+      await page.goto(`${url}?state=CA`)
+
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      expect(page.url()).toBe(`${url}?state=CA`)
+      expect(actions).toEqual([])
+      await capture('restored')
+    })
+  })
+
   test('drops a code that the page did not request', async ({
     capture,
     page,

@@ -98,7 +98,10 @@ export function complete(
         outcomes.get(pending)?.skipped ===
           url.origin + url.pathname + url.search &&
         url.searchParams.has('code') &&
-        returned(auth, url, [redirectUri])
+        Callback.returned(url, {
+          issuer: Api.issuer(auth),
+          redirectUris: [redirectUri],
+        })
       )
         clear(url, {
           mine: false,
@@ -212,10 +215,10 @@ export function complete(
     if (
       mine ||
       (url.searchParams.has('code') &&
-        returned(auth, url, [
-          ticket?.redirectUri,
-          auth.redirectUri ?? url.origin,
-        ]))
+        Callback.returned(url, {
+          issuer: Api.issuer(auth),
+          redirectUris: [ticket?.redirectUri, auth.redirectUri ?? url.origin],
+        }))
     ) {
       try {
         clear(url, { mine, registered })
@@ -1280,33 +1283,6 @@ function clear(
       window.history.replaceState(null, '', path)
     }
   }
-}
-
-/**
- * Returns whether `url` is a page that Tempo ID returns to: one of `redirectUris`, also with one
- * trailing slash, or a page whose `iss` names the instance's issuer, such as the per-request redirect
- * URI of a popup.
- */
-function returned(
-  auth: Config,
-  url: URL,
-  redirectUris: readonly (string | undefined)[],
-) {
-  const issuer = Api.issuer(auth)
-  if (
-    url.searchParams
-      .getAll('iss')
-      .some((iss) => URL.canParse(iss) && new URL(iss).origin === issuer)
-  )
-    return true
-  // One trailing slash, which a host adds, counts, in constant time for any path.
-  const trim = (path: string) => (path.endsWith('/') ? path.slice(0, -1) : path)
-  const path = trim(url.pathname)
-  return redirectUris.some((redirectUri) => {
-    if (redirectUri === undefined) return false
-    const target = new URL(redirectUri)
-    return target.origin === url.origin && trim(target.pathname) === path
-  })
 }
 
 /**

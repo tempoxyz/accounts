@@ -33,6 +33,9 @@ const fieldRefusal = /^Invalid request\. `([^`]+)`: /
 /** The default port of each web scheme, which a WHATWG `URL` leaves out of the host. */
 const webPorts: Record<string, string> = { http: ':80', https: ':443' }
 
+/** A `state` of the package: 16 random bytes in base64url, as `authorizeUrl` creates each one. */
+const statePattern = /^[\w-]{22}$/
+
 /** The path percent-encode set of WHATWG URL, and the non-ASCII characters. */
 const pathSet = /[^ -~]|[ "<>^`{}]/gu
 
@@ -441,6 +444,38 @@ export declare namespace parameter {
   }
 }
 
+/**
+ * Returns whether `url` is a page that Tempo ID returns to: one of `redirectUris`, also with one
+ * trailing slash, or a page whose `iss` names the instance's issuer, such as the per-request redirect
+ * URI of a popup.
+ */
+export function returned(url: URL, options: returned.Options) {
+  const { issuer, redirectUris } = options
+  if (
+    url.searchParams
+      .getAll('iss')
+      .some((iss) => URL.canParse(iss) && new URL(iss).origin === issuer)
+  )
+    return true
+  // One trailing slash, which a host adds, counts, in constant time for any path.
+  const trim = (path: string) => (path.endsWith('/') ? path.slice(0, -1) : path)
+  const path = trim(url.pathname)
+  return redirectUris.some((redirectUri) => {
+    if (redirectUri === undefined || !URL.canParse(redirectUri)) return false
+    const target = new URL(redirectUri)
+    return target.origin === url.origin && trim(target.pathname) === path
+  })
+}
+
+export declare namespace returned {
+  type Options = {
+    /** The origin of the instance's issuer. */
+    issuer: string
+    /** The redirect URIs of the instance and of its pending redirect, if any. */
+    redirectUris: readonly (string | undefined)[]
+  }
+}
+
 /** Compares the entire page URL with the absolute redirect URI, including its query and fragment. */
 export function samePage(href: string, options: samePage.Options) {
   return new URL(options.redirectUri).href === href
@@ -452,6 +487,17 @@ export declare namespace samePage {
     redirectUri: string
   }
 }
+
+/**
+ * Returns whether the last `state` of `url`, which the issuer sets, has the form of a `state` of the
+ * package. `false` for an app's own `state`, such as `?state=CA`.
+ */
+export function stated(url: URL) {
+  return statePattern.test(url.searchParams.getAll('state').at(-1) ?? '')
+}
+
+/** Where a redirect with the default store keeps its ticket in the tab's `sessionStorage`. */
+export const ticketKey = 'tempo-id:redirect'
 
 /**
  * Returns the callback URL `value` as a `URL`. Throws a `RequestError` for a value that is not a valid
