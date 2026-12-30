@@ -14,6 +14,7 @@ import * as Handler from '../internal/Handler.js'
 import * as Mount from '../internal/Mount.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
 import * as Popup from '../internal/Popup.js'
+import * as Request from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -52,8 +53,9 @@ const heldFor = 10_000
  *
  * A browser page without a session, or with an expired one, loads the dialog's frame, hidden, as
  * the instance is created, so the first sign-in shows at once. Every page without `backend` loads it
- * once its session ends. A sign-in that sets the instance's session, without `backend`, loads no
- * new frame in place of one that it did not keep, such as after a popup. A page without a saved session that an authorization in
+ * once its session ends. With `preload: true`, a page without a session also loads the code that
+ * creates the access key, so the click waits for no script. A sign-in that sets the instance's
+ * session, without `backend`, loads no new frame in place of one that it did not keep, such as after a popup. A page without a saved session that an authorization in
  * progress restores
  * loads none, nor does one whose expired session that authorization renews, such as at the mount
  * of `react`, since the renewal shows no sign-in. With `backend`, the page reads `GET {backend}/auth/session` once, and loads the frame
@@ -1025,13 +1027,21 @@ export function create<const options extends dialog.Options = {}>(
           whenVisible: preload === 'visible',
         })
       }
+      // A signed-out page creates the access key of its request before the dialog shows, so the
+      // module loads beside the frame, and the click waits for no load. A backend creates its own.
+      // With `preload: 'visible'`, a hidden page loads nothing ahead, so the click loads the module.
+      const prepare = () => {
+        load()
+        if (backend === undefined && preload === true)
+          void Request.loadAccessKey().catch(() => undefined)
+      }
       // Each end of the session shows a sign-in: a sign-out here or in another tab, a refused
       // token, an expired access key that no authorization renews, or an end during an
       // authorization. A renewal, at `reauthorizing`, is a request of the page, so it loads no
       // frame. A held frame stays, so a repeated status loads nothing.
       const follow = () => {
         context.session.status.subscribe((status) => {
-          if (status.status === 'signedOut') load()
+          if (status.status === 'signedOut') prepare()
         })
       }
 
@@ -1089,8 +1099,8 @@ export function create<const options extends dialog.Options = {}>(
           // Without an authorization, the instance can keep the expired session, which shows a
           // sign-in.
           const current = context.session.get()
-          if (!current || Session.expired(current)) load()
-        }, load)
+          if (!current || Session.expired(current)) prepare()
+        }, prepare)
       }
 
       return {}
