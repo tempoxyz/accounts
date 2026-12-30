@@ -27,6 +27,7 @@ import {
   encodeFunctionResult,
   http,
   multicall3Abi,
+  RpcRequestError,
 } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import * as TempoViem from 'viem/tempo'
@@ -823,6 +824,37 @@ describe('viem', () => {
     `)
   })
 
+  test('takes the protocol nonce again after two transfers at once that become valid later, to which Viem gives an expiring nonce', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const nonceKeys: string[] = []
+    const a = sharedInstance({ log, name: 'a', nonceKeys, owner, path })
+    await a.dialog.signIn()
+    // The chain registers the access key, so no later transaction waits for its registration.
+    await a.viem.sendTransactionSync(transaction)
+
+    const validAfter = Math.floor(Date.now() / 1000) + 5
+    await Promise.all([
+      a.viem.sendTransactionSync({ ...transaction, validAfter }),
+      a.viem.sendTransactionSync({ ...transaction, validAfter }),
+    ])
+    await a.viem.sendTransactionSync(transaction)
+
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "a:protocol",
+        "a:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "a:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "a:protocol",
+      ]
+    `)
+  })
+
   test('claims the protocol nonce of each chain apart, so a transfer of another chain waits for no claim of another instance on the origin', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     onTestFinished(() =>
@@ -901,6 +933,56 @@ describe('viem', () => {
         "b:protocol",
         "a:0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         "b:protocol",
+      ]
+    `)
+  })
+
+  test('ends the claim of the protocol nonce at a transfer that the node reverts, such as one above the spending limit, so a transfer of another instance on the origin starts at once', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const nonceKeys: string[] = []
+    const b = sharedInstance({ log, name: 'b', nonceKeys, owner, path })
+    await b.dialog.signIn()
+    // The chain registers the access key, so no later transaction waits for its registration.
+    await b.viem.sendTransactionSync(transaction)
+    // The node reverts only the second fill. The first transfer makes the access key known as
+    // registered to the instance, so no later fill waits for a registration.
+    const reverts = [false, true]
+    const a = sharedInstance({
+      log,
+      name: 'a',
+      nonceKeys,
+      owner,
+      path,
+      reverts: () => reverts.shift() ?? false,
+    })
+    await a.session.get()
+    await a.viem.sendTransactionSync(transaction)
+
+    const error = await a.viem
+      .sendTransactionSync(transaction)
+      .catch((error: BaseError) => error)
+    const startedAt = performance.now()
+    await b.viem.sendTransactionSync(transaction)
+    const waited = performance.now() - startedAt
+    await a.viem.sendTransactionSync(transaction)
+
+    expect(String(error)).toContain('SpendingLimitExceeded')
+    // The claim of a transaction without a signature ends after 5 seconds.
+    expect(waited).toBeLessThan(2_500)
+    // The refused transfer is in flight no more, so the next one of its instance keeps the order.
+    expect(nonceKeys).toMatchInlineSnapshot(`
+      [
+        "b:protocol",
+        "a:protocol",
+        "a:protocol",
+        "b:protocol",
+        "a:protocol",
       ]
     `)
   })
@@ -7317,13 +7399,17 @@ describe('members', () => {
 })
 
 describe('machines.claim', () => {
+  /** Two transactions of one instance. */
+  const first = Symbol('first')
+  const second = Symbol('second')
+
   test('holds the protocol nonce from a claim until its send ends or a limit passes, and is free once the lock ended', () => {
     const [initial] = initialTransition(machines.claim)
 
-    const claiming = step(initial, { type: 'claim.start' })
+    const claiming = step(initial, { holder: first, type: 'claim.start' })
     const held = step(claiming, { type: 'lock.taken' })
-    const sending = step(held, { type: 'transaction.signed' })
-    const releasing = step(sending, { type: 'send.end' })
+    const sending = step(held, { holder: first, type: 'transaction.signed' })
+    const releasing = step(sending, { holder: first, type: 'send.end' })
 
     expect(
       [initial, claiming, held, sending, releasing].map(
@@ -7340,9 +7426,10 @@ describe('machines.claim', () => {
     `)
     expect(
       [
-        step(held, { type: 'claim.start' }),
+        step(held, { holder: first, type: 'claim.start' }),
+        step(held, { holder: first, type: 'fill.refused' }),
         step(held, expiries.held),
-        step(sending, { type: 'claim.start' }),
+        step(sending, { holder: first, type: 'claim.start' }),
         step(sending, expiries.sending),
         step(releasing, { type: 'lock.end' }),
       ].map((snapshot) => snapshot.value),
@@ -7350,21 +7437,168 @@ describe('machines.claim', () => {
       [
         "held",
         "releasing",
-        "held",
+        "releasing",
+        "sending",
         "releasing",
         "free",
       ]
     `)
   })
 
+  test('keeps the claim at the refusal of a transaction while another one of the instance holds it', () => {
+    const [initial] = initialTransition(machines.claim)
+    const shared = step(
+      initial,
+      { holder: first, type: 'claim.start' },
+      { type: 'lock.taken' },
+      { holder: second, type: 'claim.start' },
+    )
+    const refused = step(shared, { holder: first, type: 'fill.refused' })
+    const later = step(
+      initial,
+      { holder: second, type: 'claim.start' },
+      { type: 'lock.taken' },
+    )
+    const signed = step(shared, { holder: first, type: 'transaction.signed' })
+
+    expect({
+      both: step(refused, { holder: second, type: 'fill.refused' }).value,
+      earlier: refused.value,
+      // The claim of the refused transaction ended before, and a later one took the claim again.
+      ended: step(later, { holder: first, type: 'fill.refused' }).value,
+      later: step(shared, { holder: second, type: 'fill.refused' }).value,
+      sent: step(signed, { holder: first, type: 'send.end' }).value,
+      // Its signature came after its claim ended, so the later one keeps its state.
+      late: step(later, { holder: first, type: 'transaction.signed' }).value,
+      signed: step(signed, { holder: second, type: 'fill.refused' }).value,
+    }).toMatchInlineSnapshot(`
+      {
+        "both": "releasing",
+        "earlier": "held",
+        "ended": "held",
+        "late": "held",
+        "later": "held",
+        "sent": "held",
+        "signed": "sending",
+      }
+    `)
+  })
+
+  test('keeps the claim for the send of each signed transaction, in any order', () => {
+    const [initial] = initialTransition(machines.claim)
+    const signed = step(
+      initial,
+      { holder: first, type: 'claim.start' },
+      { type: 'lock.taken' },
+      { holder: first, type: 'transaction.signed' },
+      { holder: second, type: 'claim.start' },
+      { holder: second, type: 'transaction.signed' },
+    )
+    const sent = step(signed, { holder: first, type: 'send.end' })
+
+    expect({
+      both: step(sent, { holder: second, type: 'send.end' }).value,
+      signed: signed.value,
+      // The end of a settled send again changes nothing.
+      twice: step(sent, { holder: first, type: 'send.end' }).value,
+      first: sent.value,
+      second: step(signed, { holder: second, type: 'send.end' }).value,
+    }).toMatchInlineSnapshot(`
+      {
+        "both": "releasing",
+        "first": "sending",
+        "second": "sending",
+        "signed": "sending",
+        "twice": "sending",
+      }
+    `)
+  })
+
+  test('keeps the time of a signed transaction once another one takes the claim, and starts it again at the signature of that one', () => {
+    const clock = new SimulatedClock()
+    const actor = createActor(machines.claim, { clock }).start()
+    onTestFinished(() => {
+      actor.stop()
+    })
+    actor.send({ holder: first, type: 'claim.start' })
+    actor.send({ type: 'lock.taken' })
+    actor.send({ holder: first, type: 'transaction.signed' })
+    clock.increment(20_000)
+    actor.send({ holder: second, type: 'claim.start' })
+    clock.increment(9_000)
+    actor.send({ holder: second, type: 'transaction.signed' })
+    clock.increment(29_000)
+    const signed = actor.getSnapshot().value
+    clock.increment(1_000)
+    const expired = actor.getSnapshot().value
+    actor.send({ type: 'lock.end' })
+
+    actor.send({ holder: first, type: 'claim.start' })
+    actor.send({ type: 'lock.taken' })
+    actor.send({ holder: first, type: 'transaction.signed' })
+    clock.increment(25_000)
+    actor.send({ holder: second, type: 'claim.start' })
+    actor.send({ holder: second, type: 'fill.refused' })
+    clock.increment(5_000)
+
+    expect({
+      expired,
+      refused: actor.getSnapshot().value,
+      signed,
+    }).toMatchInlineSnapshot(`
+      {
+        "expired": "releasing",
+        "refused": "releasing",
+        "signed": "sending",
+      }
+    `)
+  })
+
+  test('gives a transaction that takes the claim late in the send of another one its own time to prepare', () => {
+    const clock = new SimulatedClock()
+    const actor = createActor(machines.claim, { clock }).start()
+    onTestFinished(() => {
+      actor.stop()
+    })
+    actor.send({ holder: first, type: 'claim.start' })
+    actor.send({ type: 'lock.taken' })
+    actor.send({ holder: first, type: 'transaction.signed' })
+    clock.increment(29_000)
+    actor.send({ holder: second, type: 'claim.start' })
+    clock.increment(1_000)
+    const expired = actor.getSnapshot()
+    const signed = step(expired, { holder: second, type: 'transaction.signed' })
+    // The end of the first send comes after its time, so it ends nothing.
+    actor.send({ holder: first, type: 'send.end' })
+    clock.increment(4_000)
+    const preparing = actor.getSnapshot().value
+    clock.increment(1_000)
+
+    expect({
+      expired: expired.value,
+      preparing,
+      sent: step(signed, { holder: second, type: 'send.end' }).value,
+      signed: signed.value,
+      unsigned: actor.getSnapshot().value,
+    }).toMatchInlineSnapshot(`
+      {
+        "expired": "held",
+        "preparing": "held",
+        "sent": "releasing",
+        "signed": "sending",
+        "unsigned": "releasing",
+      }
+    `)
+  })
+
   test('frees a claim whose wait for another instance or whose lock ends, and claims again after it', () => {
     const [initial] = initialTransition(machines.claim)
-    const claiming = step(initial, { type: 'claim.start' })
+    const claiming = step(initial, { holder: first, type: 'claim.start' })
 
     const ended = step(claiming, { type: 'lock.end' })
 
     expect(
-      [ended, step(ended, { type: 'claim.start' })].map(
+      [ended, step(ended, { holder: first, type: 'claim.start' })].map(
         (snapshot) => snapshot.value,
       ),
     ).toMatchInlineSnapshot(`
@@ -7431,13 +7665,19 @@ describe('machines.claim', () => {
     'claim.start': (snapshot) =>
       snapshot.matches('claiming') || snapshot.matches('releasing')
         ? []
-        : [{ type: 'claim.start' }],
+        : ([
+            { holder: first, type: 'claim.start' },
+            { holder: second, type: 'claim.start' },
+          ].filter(
+            ({ holder }) => !snapshot.context.holders.includes(holder),
+          ) as readonly Step[]),
+    'fill.refused': () => [{ holder: first, type: 'fill.refused' }],
     'lock.end': (snapshot) =>
       snapshot.matches('free') ? [] : [{ type: 'lock.end' }],
     'lock.taken': (snapshot) =>
       snapshot.matches('claiming') ? [{ type: 'lock.taken' }] : [],
-    'send.end': () => [{ type: 'send.end' }],
-    'transaction.signed': () => [{ type: 'transaction.signed' }],
+    'send.end': () => [{ holder: first, type: 'send.end' }],
+    'transaction.signed': () => [{ holder: first, type: 'transaction.signed' }],
     'xstate.after.sendLimit.claim.sending': (snapshot) =>
       snapshot.matches('sending') ? [expiries.sending] : [],
     'xstate.after.turnLimit.claim.held': (snapshot) =>
@@ -7452,7 +7692,11 @@ describe('machines.claim', () => {
         fn(snapshot),
       ) as readonly machines.claim.Event[],
     serializeState: (snapshot: machines.claim.Snapshot) =>
-      JSON.stringify(snapshot.value),
+      JSON.stringify([
+        snapshot.value,
+        snapshot.context.holders.length,
+        snapshot.context.signed.length,
+      ]),
   }
 })
 
@@ -8312,6 +8556,8 @@ function sharedInstance(
     /** Receives the nonce key of each fill, or `protocol` for a fill without one. */
     nonceKeys?: string[] | undefined
     owner: `0x${string}`
+    /** Returns whether the node reverts a fill for a spent limit. Absent, it fills each one. */
+    reverts?: (() => boolean) | undefined
   } & ({ path: string } | { store: Store.Store }),
 ) {
   const { chain = 42431, lock = true, log, name, nonceKeys, owner } = options
@@ -8335,6 +8581,16 @@ function sharedInstance(
               nonceKeys?.push(
                 `${name}:${typeof request.nonceKey === 'string' ? request.nonceKey : 'protocol'}`,
               )
+              if (options.reverts?.())
+                throw new RpcRequestError({
+                  body: args,
+                  error: {
+                    code: 3,
+                    message:
+                      'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                  },
+                  url: '',
+                })
               return {
                 raw: '0x',
                 tx: {

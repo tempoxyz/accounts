@@ -988,6 +988,62 @@ test.describe('access keys', () => {
         await capture('above the limit')
       })
     })
+
+    test('sends a transfer of another tab at once after the node refuses a transfer above the limit', async ({
+      capture,
+      code,
+      context,
+      email,
+      page,
+    }) => {
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      await Web.enter_dialog(page, {
+        capture,
+        code,
+        email,
+        name: 'Sign in with a limit of 5',
+        retry: '0',
+      })
+      const other = await context.newPage()
+
+      await test.step('sends a transfer in each tab, which registers the access key', async () => {
+        await Playwright.send(page, { amount: '1', to: recipient })
+        await other.goto(page.url())
+        await expect(other.locator('#status')).toHaveText('signedIn')
+        const transfer = await Playwright.send(other, {
+          amount: '1',
+          to: recipient,
+        })
+
+        expect(transfer).toMatchObject({ state: 'fulfilled' })
+        await capture('sent in the second tab', other)
+      })
+
+      await test.step('sends in the second tab right after a refused transfer in the first', async () => {
+        const refused = await Playwright.send(page, {
+          amount: '6',
+          to: recipient,
+        })
+        const startedAt = Date.now()
+        const transfer = await Playwright.send(other, {
+          amount: '1',
+          to: recipient,
+          timeout: 10_000,
+        })
+
+        expect(refused).toMatchObject({
+          state: 'rejected',
+          value: { name: 'AccessKeySpendingLimitExceededError' },
+        })
+        expect(transfer).toMatchObject({ state: 'fulfilled' })
+        // The claim of the protocol nonce by a transfer without a signature lasts 5 seconds.
+        expect(Date.now() - startedAt).toBeLessThan(2_500)
+        expect(
+          await Chain.balance({ address: recipient, token: Chain.ousd }),
+        ).toBe(3_000_000n)
+        await capture('sent after the refusal', other)
+      })
+    })
   })
 
   test.describe('limits and expiry', () => {
