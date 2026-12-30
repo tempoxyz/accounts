@@ -74,29 +74,36 @@ test.describe('chains', () => {
       await capture('refused chain 1')
     })
 
-    await test.step('switches to the second chain, and keeps the session', async () => {
-      const switched = await Playwright.run(page, {
-        name: 'Switch to the second chain',
-      })
+    const account =
+      await test.step('switches to the second chain, and keeps the session', async () => {
+        const switched = await Playwright.run(page, {
+          name: 'Switch to the second chain',
+        })
 
-      expect(switched).toEqual({
-        state: 'fulfilled',
-        value: { chainId: second },
+        expect(switched).toEqual({
+          state: 'fulfilled',
+          value: { chainId: second },
+        })
+        await expect(page.locator('#chain')).toHaveText(String(second))
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        // The session holds no access key on the second chain.
+        expect(await Playwright.run(page, { name: 'Session' })).toMatchObject({
+          state: 'fulfilled',
+          value: { email, key: null },
+        })
+        // The passkey registered on the first chain, so its account there has a derived address. On the
+        // second chain, the account has the passkey's own address until its upgrade, which keeps it.
+        const account = await Playwright.run(page, { name: 'Account' })
+        expect(account).toMatchObject({
+          state: 'fulfilled',
+          value: { address: expect.stringMatching(/^0x[0-9a-fA-F]{40}$/) },
+        })
+        const address: `0x${string}` = account.value.address
+        expect(address).not.toBe(key.account)
+        await Chain.fund({ address, chainId: second })
+        await capture('switched')
+        return address
       })
-      await expect(page.locator('#chain')).toHaveText(String(second))
-      await expect(page.locator('#status')).toHaveText('signedIn')
-      // The session holds no access key on the second chain, and reads the same Tempo Account there.
-      expect(await Playwright.run(page, { name: 'Session' })).toMatchObject({
-        state: 'fulfilled',
-        value: { email, key: null },
-      })
-      expect(await Playwright.run(page, { name: 'Account' })).toMatchObject({
-        state: 'fulfilled',
-        value: { address: key.account },
-      })
-      await Chain.fund({ address: key.account, chainId: second })
-      await capture('switched')
-    })
 
     await test.step('sends OUSD on the second chain with the access key that the user approves', async () => {
       await Playwright.submit(page, { amount: '1', to: recipient })
@@ -111,7 +118,7 @@ test.describe('chains', () => {
       const session = await Playwright.run(page, { name: 'Session' })
       expect(session).toMatchObject({
         state: 'fulfilled',
-        value: { key: { account: key.account, chainId: second } },
+        value: { key: { account, chainId: second } },
       })
       const accessKey: `0x${string}` = session.value.key.id
       expect(accessKey).not.toBe(key.id)
@@ -119,7 +126,7 @@ test.describe('chains', () => {
       expect(
         await Chain.accessKey({
           accessKey,
-          address: key.account,
+          address: account,
           chainId: second,
         }),
       ).toMatchObject({ isRevoked: false })

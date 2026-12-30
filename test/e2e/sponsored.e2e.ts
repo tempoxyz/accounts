@@ -455,11 +455,12 @@ test.describe('sponsored', () => {
             status: 200,
           },
         })
+        // The token lists each address of the account: the passkey's own, and the one on this chain.
         expect(
           bearer.value.body.accounts.map((value: string) =>
             value.toLowerCase(),
           ),
-        ).toEqual([account.toLowerCase()])
+        ).toContain(account.toLowerCase())
         // The page of a backend session reads its storage the same way, and finds no token.
         expect(await Playwright.run(page, { name: 'Storage' })).toEqual({
           state: 'fulfilled',

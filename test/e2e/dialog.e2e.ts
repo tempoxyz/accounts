@@ -213,12 +213,11 @@ test.describe('dialog', () => {
     })
   })
 
-  test('revokes the refresh token that the frame posts after the user closes the dialog', async ({
+  test('keeps no session, and receives no authorization, when the passkey account is created after the user closes the dialog', async ({
     capture,
     code,
     email,
     page,
-    request,
   }) => {
     // The frame redeems the code of a request in the web message mode, and posts the token response.
     await page.addInitScript(() => {
@@ -241,17 +240,21 @@ test.describe('dialog', () => {
       release = resolve
     })
     const verifying = new Promise<void>((resolve) => {
-      void page.route(`${TempoId.url}/v1/auth/code/verify`, async (route) => {
-        const response = await route.fetch()
-        resolve()
-        await held
-        await route.fulfill({ response })
-      })
+      void page.route(
+        `${TempoId.url}/v1/account/passkey/verify`,
+        async (route) => {
+          const response = await route.fetch()
+          resolve()
+          await held
+          await route.fulfill({ response })
+        },
+      )
     })
 
-    await test.step('signs in in the frame, and holds the verification of the code', async () => {
+    await test.step('signs in in the frame, and holds the creation of the passkey account', async () => {
       await Playwright.start(page, { name: 'Sign in' })
-      // The test holds the verification's response, which `Playwright.signIn` awaits.
+      // A new user's passkey account posts the token response. The test holds the response of its
+      // creation, which `Playwright.signIn` awaits.
       await TestPlaywright.signIn(await Playwright.dialog(page), {
         code,
         email,
@@ -272,25 +275,24 @@ test.describe('dialog', () => {
       await capture('closed')
     })
 
-    await test.step('revokes the refresh token that the frame posts, and keeps no session', async () => {
-      // The response, not the request, shows that Tempo ID revoked the refresh token.
-      const revoked = page.waitForResponse(`${TempoId.url}/oauth2/revoke`)
-      release()
-      expect((await revoked).ok()).toBe(true)
-
-      const refreshToken = await page.evaluate(() =>
-        sessionStorage.getItem('tempo-id-test:posted'),
+    await test.step('receives no authorization once the account is created, and keeps no session', async () => {
+      const created = page.waitForResponse(
+        `${TempoId.url}/v1/account/passkey/verify`,
       )
-      const refreshed = await request.post(`${TempoId.url}/oauth2/token`, {
-        form: {
-          client_id: Apps.web.clientId,
-          grant_type: 'refresh_token',
-          refresh_token: refreshToken!,
-        },
-      })
-      expect(refreshed.status()).toBe(400)
+      release()
+      await (await created).finished()
+      // The page told the frame that the request ended, so the frame drops the token response. A
+      // later request in the same frame shows that the frame handled the response.
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.dialog(page)
+
+      expect(
+        await page.evaluate(() =>
+          sessionStorage.getItem('tempo-id-test:posted'),
+        ),
+      ).toBeNull()
       await expect(page.locator('#status')).toHaveText('signedOut')
-      await capture('revoked')
+      await capture('no session')
     })
   })
 

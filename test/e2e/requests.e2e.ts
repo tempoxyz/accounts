@@ -704,7 +704,7 @@ test.describe('requests', () => {
   })
 
   test.describe('with a passkey', () => {
-    test('signs a challenge alone with the one assertion of `passkey.signIn`', async ({
+    test('signs a challenge alone with the assertion after the one of `passkey.signIn`', async ({
       authenticator,
       capture,
       code,
@@ -722,7 +722,7 @@ test.describe('requests', () => {
         email,
       })
 
-      await test.step('returns the passkey’s account and its signature after one assertion', async () => {
+      await test.step('returns the passkey’s account and its signature after two assertions', async () => {
         await page.goto(
           Web.url({
             accessKey: false,
@@ -745,9 +745,10 @@ test.describe('requests', () => {
             key: null,
           },
         })
-        // The assertion that signs the user in also signs the challenge, with no second prompt.
+        // A configurable account's digest binds its address, which no sign-in names before its
+        // assertion. The first assertion signs the user in, and the second signs the challenge.
         const [after] = await authenticator.credentials()
-        expect(after?.signCount).toBe(before!.signCount + 1)
+        expect(after?.signCount).toBe(before!.signCount + 2)
         await capture('signed in')
       })
 
@@ -781,7 +782,7 @@ test.describe('requests', () => {
         email,
       })
 
-      await test.step('returns a session with an access key of the passkey’s account after one assertion', async () => {
+      await test.step('returns a session with an access key of the passkey’s account after two assertions', async () => {
         await Playwright.run(page, { name: 'Sign out' })
         await expect(page.locator('#status')).toHaveText('signedOut')
         const [before] = await authenticator.credentials()
@@ -795,9 +796,10 @@ test.describe('requests', () => {
             key: { account: passkey.account, chainId: Chain.chain.id },
           },
         })
-        // The assertion signs the key authorization, whose witness binds the challenge.
+        // The first assertion signs the user in, and the second signs the key authorization, whose
+        // witness binds the challenge.
         const [after] = await authenticator.credentials()
-        expect(after?.signCount).toBe(before!.signCount + 1)
+        expect(after?.signCount).toBe(before!.signCount + 2)
         await expect(Playwright.frame(page)).toHaveCount(0)
         await capture('signed in')
       })
