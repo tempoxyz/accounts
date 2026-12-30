@@ -739,14 +739,15 @@ describe('email', () => {
   })
 
   // Signs `user_1` in on an instance whose server verifies each code as `user_2`, and answers a
-  // revocation once `revoke` resolves.
+  // revocation once `revoke` resolves, and a logout once `logout` does.
   async function switching(
     options: {
+      logout?: Promise<void>
       revoke?: Promise<void>
       store?: ReturnType<typeof Store.memory>
     } = {},
   ) {
-    const { revoke, store = Store.memory() } = options
+    const { logout, revoke, store = Store.memory() } = options
     const requests: string[] = []
     const claims = { email: 'second@example.com', sub: 'user_2' }
     const server = Http.createServer((request, response) => {
@@ -755,6 +756,11 @@ describe('email', () => {
       response.setHeader('content-type', 'application/json')
       if (request.url === '/oauth2/revoke')
         return void Promise.resolve(revoke).then(() => response.end('{}'))
+      if (request.url === '/v1/auth/logout')
+        return void Promise.resolve(logout).then(() => {
+          requests.push('logout answered')
+          response.end('{}')
+        })
       if (request.url !== '/v1/auth/code/verify') return response.end('{}')
       const payload = {
         ...claims,
@@ -863,6 +869,42 @@ describe('email', () => {
         {
           "signedIn": "Accounts.SupersededError",
           "verified": false,
+        }
+      `)
+    } finally {
+      await close()
+    }
+  })
+
+  test('signIn sends the code once the logout of a signOut with `everywhere` settles, so its response ends no new Tempo ID session', async () => {
+    const answer = Promise.withResolvers<void>()
+    const { accounts, close, requests, signIn, url } = await switching({
+      logout: answer.promise,
+    })
+    try {
+      const signingOut = accounts.signOut({ everywhere: true })
+      await expect.poll(() => requests.includes('/v1/auth/logout')).toBe(true)
+      const signingIn = signIn()
+      // Each round trip leaves the sign-in the time to send its own request.
+      for (let index = 0; index < 5; index++) await fetch(`${url}/ping`)
+      answer.resolve()
+      const signedIn = await signingIn
+      await signingOut
+
+      expect({
+        requests: requests.filter((path) => path !== '/ping'),
+        session: (await accounts.session.get())?.user.id,
+        signedIn,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "/oauth2/revoke",
+            "/v1/auth/logout",
+            "logout answered",
+            "/v1/auth/code/verify",
+          ],
+          "session": "user_2",
+          "signedIn": "user_2",
         }
       `)
     } finally {

@@ -3860,6 +3860,10 @@ export function create(options: create.Options): create.ReturnType {
     },
     lapsed: () => !!actor && machines.lapsed(actor.getSnapshot()),
     load,
+    async loggedOut() {
+      if (!actor || context().logouts.running === 0) return
+      await waitFor(actor, (snapshot) => snapshot.context.logouts.running === 0)
+    },
     move(chainId) {
       actor?.send({ chainId, type: 'renewing.move' })
     },
@@ -4872,6 +4876,11 @@ export declare namespace create {
      * Starts the read that `load` shares. Resolves `false` after a failed read, and never rejects.
      */
     expiring: () => Promise<boolean>
+    /**
+     * Resolves once every sign-out with `everywhere` of the instance that runs now settles, with
+     * its logout. Resolves at once without one. Never rejects.
+     */
+    loggedOut: () => Promise<void>
     /**
      * Starts the one read of the saved session that `load` shares, such as beside a restore's own
      * reads. The next `load` takes its result, a failure too, and a later `load` reads again. Never

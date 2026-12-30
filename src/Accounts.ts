@@ -1790,7 +1790,9 @@ export type Accounts<
      * sign-out with the `redirect` plugin and `open` leaves the system browser's session. A
      * sign-in of the instance that commits before the logout starts, such as during the
      * revocation, holds the Tempo ID session, so the sign-out sends no logout. Another
-     * user's sign-in in another context on the store, such as another tab, holds it too. The
+     * user's sign-in in another context on the store, such as another tab, holds it too.
+     * `passkey.signIn` and `email.signIn` wait for the logout before they send the assertion or the
+     * code, so its response never ends their new Tempo ID session. The
      * store holds a signed-out mark of the logout until its answer, so a reload of the page during
      * the logout authorizes nothing. On a page or in a browser worker, a logout that ends the Tempo
      * ID session then clears the mark. Elsewhere, the mark stays until the next sign-in, since a
@@ -2668,6 +2670,7 @@ export function create<
         ])
         return loaded
       },
+      loggedOut: session.loggedOut,
       name,
       onSignOut(listener) {
         signOutListeners.add(listener)
