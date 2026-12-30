@@ -440,22 +440,30 @@ export function create(options: create.Options): create.ReturnType {
       read.method === 'tempo-id'
         ? read.user.organization?.id
         : undefined)
-    if (read && !(read instanceof RequestError) && member && !keyless) {
-      // A presence mark that differs from the one that the app saw shows that the browser switched
-      // to another Tempo ID session, such as another user's. A silent sign-in then follows that
-      // session. The start saves the mark, so a check runs once for each mark. A start that fails
-      // returns to the page once, which then renders the session, and checks again a minute later.
-      const presence = presenceOf(request)
-      if (
-        read.method !== 'tempo-id' ||
-        !navigation(request) ||
-        presence === undefined ||
-        presence ===
-          BackendCookie.get(request, {
-            name: BackendCookie.names.presence,
-            scope,
-          })
-      )
+    // A presence mark that differs from the one that the app saw shows that the browser switched
+    // to another Tempo ID session, such as another user's. A session without an access key runs the
+    // check of the switch only if its sign-in would name the session's own organization, so the new
+    // user's sign-in never names the earlier user's organization.
+    const presence = presenceOf(request)
+    const switched =
+      navigation(request) &&
+      presence !== undefined &&
+      presence !==
+        BackendCookie.get(request, {
+          name: BackendCookie.names.presence,
+          scope,
+        })
+    if (
+      read &&
+      !(read instanceof RequestError) &&
+      member &&
+      (!keyless ||
+        (switched && organization === undefined && target !== undefined))
+    ) {
+      // A silent sign-in follows the browser's Tempo ID session. The start saves the mark, so a
+      // check runs once for each mark. A start that fails returns to the page once, which then
+      // renders the session, and checks again a minute later.
+      if (read.method !== 'tempo-id' || !switched)
         return { session: read, type: 'session' }
       // The check names no organization, so a switch to a user who is no member replaces the
       // session, as any switch does. The next request then signs that user in for `organization`.
