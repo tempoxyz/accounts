@@ -254,6 +254,52 @@ describe('expo', () => {
     `)
   }, 20_000)
 
+  test('restores the session, sends a Bearer request, and signs with a DPoP key of the process, while the secure store refuses only the entry of the DPoP key', async () => {
+    // The entry fails at each read, such as one that the device can no longer decrypt.
+    const output = await run(
+      [
+        "import * as Accounts from './Accounts.ts'",
+        "import * as Dpop from './internal/Dpop.ts'",
+        "import * as Session from './Session.ts'",
+        "import * as Store from './Store.ts'",
+        "import { dpop } from './plugins/dpop.ts'",
+        "import { expo, secureStore } from './plugins/expo.ts'",
+        'const device = secureStore()',
+        'const store = Store.from({',
+        '  ...device,',
+        '  async getItem(key) {',
+        "    if (key === 'tempo-id:dpop') throw new Error('Could not decrypt the value.')",
+        '    return await device.getItem(key)',
+        '  },',
+        '})',
+        'const accounts = Accounts.create({',
+        '  chain: 1337,',
+        "  clientId: 'client_1',",
+        '  fetch: async () => Response.json({}),',
+        "  plugins: [expo({ redirectUri: 'com.example.app:/callback' }), await dpop({ store })],",
+        '  store,',
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        'await device.setItem(\'tempo-id:session:["http://127.0.0.1:9","client_1",1337]\', {',
+        "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+        '  version: 0,',
+        '})',
+        'const session = await accounts.session.get()',
+        "const { status } = await accounts.session.fetch({ url: 'https://api.example/me' })",
+        "const proof = await Dpop.proof(accounts.config.dpop, { method: 'POST', url: 'https://api.example/token' })",
+        'console.log(JSON.stringify({ proof: proof.split(".").length, status, user: session?.user.id }))',
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
+        "proof": 3,
+        "status": 200,
+        "user": "user_1",
+      }
+    `)
+  }, 20_000)
+
   test('replaces a DPoP key without valid JSON in the secure store, such as after a partial write, at the first proof', async () => {
     const output = await run(
       [

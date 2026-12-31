@@ -913,9 +913,9 @@ export function create(options: create.Options): create.ReturnType {
       lapsing = Promise.all([reading, selecting])
         .then(([record, loaded]) => ({ loaded, record }))
         .catch(() => undefined)
-      // A store that refused the first read of the DPoP key can answer now. The key loads with the
-      // session that it bound, so no restored session meets another DPoP key.
-      const [read, loaded] = await Promise.all([
+      // A store that refused the first read of the DPoP key can answer now, so the DPoP key loads
+      // beside the session that it bound.
+      const [read, loaded, keyed] = await Promise.all([
         reading.then(
           (value) => ({ value }),
           (error: unknown) => {
@@ -926,8 +926,14 @@ export function create(options: create.Options): create.ReturnType {
           },
         ),
         selecting,
-        loadDpop?.(),
+        loadDpop?.()?.then(
+          () => true,
+          () => false,
+        ),
       ])
+      // The store can answer between the two reads, such as at the unlock of a device. After the
+      // session's read, only a damaged entry still fails, and the session restores without it.
+      if (keyed === false) await loadDpop?.()?.catch(() => undefined)
       // A failed load of the account's module says nothing about the record, so it rejects as a
       // failed read of the store does. A record that the library cannot decode holds no session, as
       // before any save, and the next read tries again.
@@ -4665,9 +4671,9 @@ export declare namespace create {
      */
     loadChain?: (() => Promise<void>) | undefined
     /**
-     * Reads the DPoP key that its store refused at first, beside the first read of the session. The
-     * read of the session rejects with its error. Absent, or if it returns `undefined`, the DPoP
-     * key is read.
+     * Reads the DPoP key that its store refused at first, beside the first read of the session, and
+     * once more after it if it rejects. A second rejection leaves the session restored. Absent, or if
+     * it returns `undefined`, no DPoP key waits for its read.
      */
     loadDpop?: (() => Promise<void> | undefined) | undefined
     /** The key of the saved session in `store`. */

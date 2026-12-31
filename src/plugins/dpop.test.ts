@@ -171,7 +171,7 @@ describe('dpop', () => {
     }
   })
 
-  test('signs with the stored DPoP key once Store.file answers a read that it refused at first, and rejects before', async () => {
+  test('signs with the stored DPoP key once Store.file answers a read that it refused at first, and reads it once under the lock', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-dpop-'))
     const file = Path.join(directory, 'store.json')
     const request = { method: 'GET', url: 'https://api.example/me' }
@@ -179,11 +179,25 @@ describe('dpop', () => {
     try {
       const stored = keyOf(await dpop({ store: Store.file(file) }))
       Fs.chmodSync(file, 0o000)
-      const value = keyOf(await dpop({ store: Store.file(file) }))
-      const refused = await Dpop.proof(value, request).then(
+      const store = Store.file(file)
+      const reads: string[] = []
+      const value = keyOf(
+        await dpop({
+          store: Store.from({
+            ...store,
+            getItem(key) {
+              reads.push(key)
+              return store.getItem(key)
+            },
+          }),
+        }),
+      )
+      reads.length = 0
+      const refused = await value.load?.().then(
         () => undefined,
         (error: NodeJS.ErrnoException) => error.code,
       )
+      const refusedReads = reads.length
       Fs.chmodSync(file, 0o600)
       // Concurrent proofs share one read.
       const proofs = await Promise.all([
@@ -201,7 +215,9 @@ describe('dpop', () => {
       expect({
         bound: headers.map((jwk) => jwk?.x === stored.jwk.x),
         kept: Dpop.thumbprint(next) === Dpop.thumbprint(stored),
+        reads: reads.length,
         refused,
+        refusedReads,
       }).toMatchInlineSnapshot(`
         {
           "bound": [
@@ -209,7 +225,9 @@ describe('dpop', () => {
             true,
           ],
           "kept": true,
+          "reads": 2,
           "refused": "EACCES",
+          "refusedReads": 1,
         }
       `)
     } finally {

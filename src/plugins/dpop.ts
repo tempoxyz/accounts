@@ -49,7 +49,8 @@ const key = IndexedDb.dpopKey
  * The factory never rejects for its store or its lock, so an app that awaits it at load still loads.
  * Outside a browser, if a store that keeps the DPoP key rejects the read, such as the secure store of
  * a locked device, the instance reads the DPoP key again with the session, or at the first token
- * request. Until the store answers, that read or request rejects with the error of the store.
+ * request. If the store still refuses it at a token request, the DPoP key lasts as long as the
+ * process.
  * A page that refuses the lock, such as one without site storage, reads the store without it. If the
  * store of a page rejects the read, such as a closed IndexedDB, the factory creates a DPoP key for
  * the page, and writes nothing over the stored one. If the store rejects the write, such as on a full
@@ -239,15 +240,26 @@ async function unread(
       (await parse(store, { stored })) ?? (await exported(store))
     Object.assign(dpop, { jwk, load: undefined, privateKey })
   }
+  // Only a lock that rejects before it runs `load` leaves the read without it, so no refused read
+  // repeats, and no write runs beside the lock's holder.
+  const run = async () => {
+    if (!lock) return await load()
+    let started = false
+    await lock(async () => {
+      started = true
+      await load()
+    }).catch(async (error: unknown) => {
+      if (started) throw error
+      await load()
+    })
+  }
   let loading: Promise<void> | undefined
   const dpop = Dpop.from({
     ...(await Dpop.create()),
     load() {
-      loading ??= (lock ? lock(load).catch(() => load()) : load()).finally(
-        () => {
-          loading = undefined
-        },
-      )
+      loading ??= run().finally(() => {
+        loading = undefined
+      })
       return loading
     },
   })

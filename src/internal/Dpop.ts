@@ -58,9 +58,9 @@ export type Dpop = {
   lifetime?: 'process' | undefined
   /**
    * Reads the DPoP key again from a store that refused the first read, such as the secure store of a
-   * locked device, and replaces `jwk` and `privateKey` with it. The instance calls it before it
-   * reads the stored session, and {@link proof} before it signs. It rejects with the error of the
-   * store. Absent, the DPoP key is read.
+   * locked device, and replaces `jwk` and `privateKey` with it. The instance calls it beside
+   * the first read of the stored session, and {@link proof} before it signs. It rejects with the
+   * error of the store. Absent, the instance reads no DPoP key again.
    */
   load?: (() => Promise<void>) | undefined
   /** The private key, which signs each proof with ES256. */
@@ -259,7 +259,7 @@ export function thumbprint(dpop: Dpop): string {
  * ahead of its clock. A device clock up to 65 seconds fast, or 240 seconds slow, thus signs proofs
  * that Tempo ID accepts. A proof for any other API holds the device's current time, so a verifier
  * with a short window accepts it. If a store refused the first read of the DPoP key, the proof first
- * reads it again, and rejects with the error of the store.
+ * reads it again. If the store still refuses it, the DPoP key lasts as long as the process.
  *
  * @example
  * ```ts
@@ -277,7 +277,12 @@ export async function proof(
 ): Promise<string> {
   const { accessToken, issuer = false, method, nonce } = options
   const url = new URL(options.url)
-  if (dpop.load) await dpop.load()
+  // A store that still refuses the read leaves the DPoP key of the process. It stays, since a later
+  // read would replace the DPoP key that binds the tokens of this proof.
+  if (dpop.load)
+    await dpop.load().catch(() => {
+      dpop.load = undefined
+    })
 
   // The header names only the public members of the JWK, so a `jwk` that also holds the private
   // scalar `d`, such as an export of the private key, never leaves the device in a proof.
