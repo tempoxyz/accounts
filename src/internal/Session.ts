@@ -675,6 +675,8 @@ export function create(options: create.Options): create.ReturnType {
   const undecided = new Map<string, () => Promise<void>>()
   let signOuts = actor?.getSnapshot().context.signOuts
   actor?.subscribe((snapshot) => {
+    // A sign-out here takes the lock first, so it waits for none of these revocations.
+    if (snapshot.context.signingOut) return
     if (snapshot.context.signOuts === signOuts) return
     signOuts = snapshot.context.signOuts
     const runs = [...undecided.values()]
@@ -1868,12 +1870,24 @@ export function create(options: create.Options): create.ReturnType {
     if (!refreshToken) return
     const session = context().session
     if (refreshToken === session?.refreshToken) return
+    // A disconnection of the user's later session revoked the dropped token too, so it marks the entry.
+    const replacement: Replacement = {
+      disconnected: false,
+      session: current,
+      tokens: new Set([
+        refreshToken,
+        ...(session?.refreshToken && Session.same(session, current)
+          ? [session.refreshToken]
+          : []),
+      ]),
+    }
+    replacements.add(replacement)
     // A sign-out after the adoption can empty the store before the revocation reads it.
     const commit = {
       context: context(),
       grantId,
       obtained,
-      replacement: undefined,
+      replacement,
       successorGrantId: context().grant.id,
     }
     // Without a stored session, `machines.adopts` keeps every token, so the revocation would only
@@ -1897,8 +1911,10 @@ export function create(options: create.Options): create.ReturnType {
       if (
         entries &&
         rotations.successor(entries, refreshToken) === session.refreshToken
-      )
+      ) {
+        replacements.delete(replacement)
         return
+      }
       await revokeReplaced(current, { commit, since })
     })()
   }
@@ -2012,24 +2028,15 @@ export function create(options: create.Options): create.ReturnType {
         ) {
           // Another context's sign-out empties the store before its message arrives here, and it ends
           // only the sessions that it read. A context that keeps the token drops it at a sign-out too.
-          // So the revocation runs again once a later sign-out counts here. A refresh keeps the grant of
-          // its session, so only a session of another known grant holds no successor of the token,
-          // whose revocation then counts as a reuse. An empty store after a sign-out here is decided,
-          // such as by a logout that ended the token.
-          const grantId = stored ? record?.grantId : commit?.successorGrantId
-          const waits =
-            !!record &&
-            !!commit?.grantId &&
-            !!grantId &&
-            commit.grantId !== grantId &&
-            (!!stored || context().signOuts === commit.context.signOuts)
-          if (commit && waits)
-            undecided.set(refreshToken, () =>
-              revokeReplaced(session, options).finally(() => {
-                if (commit.replacement && !undecided.has(refreshToken))
-                  replacements.delete(commit.replacement)
-              }),
-            )
+          // So the revocation runs again once a later sign-out counts here.
+          if (
+            machines.waits({
+              commit,
+              current: context(),
+              record: record && { grantId: record.grantId, session: stored },
+            })
+          )
+            undecided.set(refreshToken, () => revokeReplaced(session, options))
           return
         }
         // The list marks the token before its revocation, so another context that still holds it, such
@@ -2073,6 +2080,9 @@ export function create(options: create.Options): create.ReturnType {
       },
       { counted: false },
     ).catch(() => undefined)
+    // A disconnection still marks the entry of a revocation that runs again.
+    if (commit?.replacement && !undecided.has(refreshToken))
+      replacements.delete(commit.replacement)
   }
 
   /**
@@ -3555,10 +3565,6 @@ export function create(options: create.Options): create.ReturnType {
                 successorGrantId: issued.grant.id,
               },
               since,
-            }).finally(() => {
-              // A disconnection still marks the entry of a revocation that runs again.
-              if (replacement && !undecided.has(revocable.refreshToken!))
-                replacements.delete(replacement)
             })
           if (overwriting)
             void overwriting.then(async (record) => {
@@ -4361,8 +4367,13 @@ export function create(options: create.Options): create.ReturnType {
         ],
         ended,
         entries,
-        held: [current, stored],
-        latest: { grantId: latest?.grantId, session: stored },
+        held: [
+          {
+            grantId: actor ? context().grant.id : undefined,
+            session: current,
+          },
+          { grantId: latest?.grantId, session: stored },
+        ],
         remote: !!actor && context().logouts.remote !== logouts,
         revoked: options.revoked,
         since,
@@ -4544,9 +4555,19 @@ export function create(options: create.Options): create.ReturnType {
           keepalive,
         }),
       )
+      // The rotations mark the replaced tokens beside their revocation, so the context that replaced
+      // them never revokes them again, also after a failed write of the revoked digests.
+      const marking = settle(
+        (async () => {
+          let list = entries
+          for (const from of replacedTokens)
+            list = await rotations.write(list, { from })
+        })(),
+      )
       const [signedOut, recorded] = await Promise.all([
         signingOut,
         ahead && unanswered.write(ahead),
+        marking,
       ])
       if (actor && deferredSuccessors.size > 0) {
         const after = context()
@@ -7305,25 +7326,26 @@ export namespace machines {
    * | ------------------------------------------------------------- | ------- |
    * | The sign-out ends no session                                  | no      |
    * | The sign-out follows a disconnection, which can have ended it | no      |
-   * | The store or the instance still holds it                      | no      |
-   * | Its grant is unknown, or the grant of `ended` is, or they match | no    |
+   * | Its grant, or one of a session that the store or the instance still holds, or of `ended`, is unknown | no |
+   * | One of those sessions has its grant, such as after a refresh  | no      |
    * | {@link revocable} refuses it, such as a rotated token         | no      |
    * | Otherwise                                                     | yes     |
    */
   export function replacedTokens(
     options: machines.replacedTokens.Options,
   ): machines.replacedTokens.ReturnType {
-    const { earlier, ended, entries, latest, revoked, successor } = options
+    const { earlier, ended, entries, revoked, successor } = options
     if (!ended?.refreshToken || revoked) return []
-    const grantId = [latest, ...earlier].find(
+    const held = options.held.filter((record) => record.session)
+    const ending = [...held, ...earlier].find(
       (record) => record.session?.refreshToken === ended.refreshToken,
-    )?.grantId
-    if (!grantId) return []
-    const held = options.held.map((session) => session?.refreshToken)
+    )
+    const grants = [ending, ...held].map((record) => record?.grantId)
+    if (grants.includes(undefined)) return []
     const tokens = earlier.flatMap((record) => {
       const token = record.session?.refreshToken
-      if (!token || held.includes(token)) return []
-      if (!record.grantId || record.grantId === grantId) return []
+      if (!token || !record.grantId || grants.includes(record.grantId))
+        return []
       const ends = revocable({
         entries,
         held: true,
@@ -7346,10 +7368,8 @@ export namespace machines {
       ended: Session.Any | undefined
       /** The rotations that the store records, oldest first, or `undefined` when the read failed. */
       entries: readonly Rotation[] | undefined
-      /** The sessions that the instance and the store hold once the sign-out holds the lock. */
-      held: readonly (Session.Any | undefined)[]
-      /** What the store holds once the sign-out holds the lock. */
-      latest: Record
+      /** What the instance and the store hold once the sign-out holds the lock. */
+      held: readonly Record[]
       /** Whether another tab's logout started since the instance obtained its session. */
       remote: boolean
       /** The refresh token that Tempo ID revoked already, such as at a disconnection. */
@@ -7369,6 +7389,55 @@ export namespace machines {
     }
 
     type ReturnType = readonly string[]
+  }
+
+  /**
+   * Returns whether the revocation of a replaced session, which another context can still hold, runs
+   * again at the next sign-out. A refresh keeps the grant of its session, so only a session of
+   * another known grant holds no successor of the token, whose revocation then counts as a reuse.
+   * The first row that applies decides.
+   *
+   * | What the revocation finds                                           | Result  |
+   * | ------------------------------------------------------------------- | ------- |
+   * | The caller names no commit, or the read of the store failed         | `false` |
+   * | The grant of the replaced session is unknown                        | `false` |
+   * | The grant of the stored session is unknown, or is the replaced one  | `false` |
+   * | A stored session of another grant                                   | `true`  |
+   * | An empty store, where the successor's grant is unknown or the same  | `false` |
+   * | An empty store after a sign-out, such as one whose logout ended it  | `false` |
+   * | An empty store with no sign-out here since the commit               | `true`  |
+   */
+  export function waits(
+    options: machines.waits.Options,
+  ): machines.waits.ReturnType {
+    const { commit, current, record } = options
+    if (!commit?.grantId || !record) return false
+    const grantId = record.session ? record.grantId : commit.successorGrantId
+    if (!grantId || grantId === commit.grantId) return false
+    if (record.session) return true
+    return current.signOuts === commit.context.signOuts
+  }
+
+  export declare namespace waits {
+    type Options = {
+      /** The commit that replaced the session, or `undefined` for another cause. */
+      commit:
+        | {
+            /** The instance's context at the commit. */
+            context: Pick<session.Context, 'signOuts'>
+            /** The grant of the replaced session, or `undefined` when unknown. */
+            grantId?: string | undefined
+            /** The grant of the session that replaced it, or `undefined` when unknown. */
+            successorGrantId?: string | undefined
+          }
+        | undefined
+      /** The instance's context now. */
+      current: Pick<session.Context, 'signOuts'>
+      /** What the store holds, or `undefined` when the read failed. */
+      record: replacedTokens.Record | undefined
+    }
+
+    type ReturnType = boolean
   }
 
   /**

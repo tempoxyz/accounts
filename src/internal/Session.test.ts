@@ -2851,8 +2851,7 @@ describe('machines.session', () => {
       earlier: [held],
       ended: latest.session,
       entries: [],
-      held: [undefined, latest.session],
-      latest,
+      held: [{ grantId: 'grant-1', session: undefined }, latest],
       remote: false,
       revoked: undefined,
       since: 2_000,
@@ -2873,13 +2872,16 @@ describe('machines.session', () => {
       ['nothing for its own session', { ended: held.session }, []],
       ['nothing for a disconnection', { revoked: 'other' }, []],
       [
-        'nothing for a token that the store holds',
-        { held: [undefined, held.session] },
+        'nothing for a refresh, which keeps the grant',
+        { earlier: [{ ...held, grantId: 'grant-2' }] },
         [],
       ],
       [
-        'nothing for a refresh, which keeps the grant',
-        { earlier: [{ ...held, grantId: 'grant-2' }] },
+        'nothing for the predecessor of a session that the store keeps',
+        {
+          earlier: [held, latest],
+          held: [{ grantId: 'grant-1', session: session('refreshed') }],
+        },
         [],
       ],
       [
@@ -2889,7 +2891,7 @@ describe('machines.session', () => {
       ],
       [
         'nothing for an ended session without a grant',
-        { latest: { ...latest, grantId: undefined } },
+        { held: [{ ...latest, grantId: undefined }] },
         [],
       ],
       ['nothing for a rotated token', { successor: () => 'rotated' }, []],
@@ -2901,6 +2903,75 @@ describe('machines.session', () => {
         const result = machines.replacedTokens({ ...base, ...values })
 
         expect(result).toEqual(expected)
+      })
+  })
+
+  describe('waits', () => {
+    const commit = {
+      context: { signOuts: 1 },
+      grantId: 'grant-1',
+      successorGrantId: 'grant-2',
+    }
+    const stored = (grantId: string | undefined) => ({
+      grantId,
+      session: Session.from({
+        accessToken: 'access',
+        expiresAt: 2,
+        refreshToken: 'refresh',
+        user: { email: 'tempo-id-test+session@example.org', id: 'user_1' },
+      }),
+    })
+    const empty = { grantId: undefined, session: undefined }
+    const cases: [
+      name: string,
+      values: Partial<machines.waits.Options>,
+      expected: boolean,
+    ][] = [
+      ['no commit', { commit: undefined }, false],
+      ['a failed read', { record: undefined }, false],
+      [
+        'a replaced session without a grant',
+        { commit: { ...commit, grantId: undefined } },
+        false,
+      ],
+      [
+        'a stored session without a grant',
+        { record: stored(undefined) },
+        false,
+      ],
+      [
+        'a stored session of the same grant',
+        { record: stored('grant-1') },
+        false,
+      ],
+      [
+        'a stored session of another grant',
+        { current: { signOuts: 2 }, record: stored('grant-3') },
+        true,
+      ],
+      [
+        'an empty store after a successor without a grant',
+        { commit: { ...commit, successorGrantId: undefined } },
+        false,
+      ],
+      [
+        'an empty store after a successor of the same grant',
+        { commit: { ...commit, successorGrantId: 'grant-1' } },
+        false,
+      ],
+      ['an empty store after a sign-out', { current: { signOuts: 2 } }, false],
+      ['an empty store without a sign-out', {}, true],
+    ]
+    for (const [name, values, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.waits({
+          commit,
+          current: { signOuts: 1 },
+          record: empty,
+          ...values,
+        })
+
+        expect(result).toBe(expected)
       })
   })
 
@@ -7463,6 +7534,52 @@ describe('create', () => {
     await expect.poll(() => revoked).toEqual(['refresh-0'])
     expect(before).toEqual([])
   })
+
+  for (const [name, disconnected, expected] of [
+    [
+      'revokes its own refresh token before one that a reload dropped',
+      false,
+      ['refresh-1', 'refresh-0'],
+    ],
+    [
+      'revokes no refresh token that a reload dropped, at a disconnection of the same user',
+      true,
+      [],
+    ],
+  ] as const)
+    test(name, async () => {
+      const revoked: string[] = []
+      const store = Store.memory()
+      const instance = create({
+        chainId: () => 1337,
+        enabled: true,
+        name: 'tempo-id:session',
+        signOut: async (session, options) => {
+          if (!session?.refreshToken) return
+          revoked.push(session.refreshToken)
+          await options?.onRevoked?.()
+        },
+        store,
+      })
+      const session = (id: string) =>
+        Session.from({
+          accessToken: `access-${id}`,
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: `refresh-${id}`,
+          user: { email: 'user@example.org', id: 'user' },
+        })
+      await instance.change({ signIn: true }).commit(session('0'))
+      // Another context's sign-out empties the store, and its message never arrives.
+      await store.setItem('tempo-id:session', { state: {}, version: 0 })
+      await instance.reload()
+      await instance.change({ signIn: true }).commit(session('1'))
+
+      await instance.signOut(disconnected ? { revoked: 'refresh-1' } : {})
+      // The revocation of the dropped session runs in the background, after the sign-out.
+      await instance.exclusive(() => Promise.resolve())
+
+      expect(revoked).toEqual(expected)
+    })
 
   test("revokes no refresh token of a replaced session that another tab's logout ended before the sign-in, when a sign-out empties the store before the revocation reads it", async () => {
     const revoked: string[] = []
