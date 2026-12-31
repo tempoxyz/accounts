@@ -5635,6 +5635,171 @@ describe('mpp', () => {
     expect(error).toBe(reason)
   })
 
+  test.each([
+    { call: 'fetch', stalls: 'eth_fillTransaction' },
+    { call: 'fetch', limit: 1_000_000, stalls: 'eth_call' },
+    { call: 'fetch', limit: 5_000_000, stalls: 'eth_call' },
+    { call: 'mcp', stalls: 'eth_fillTransaction' },
+    { call: 'mcp', limit: 1_000_000, stalls: 'eth_call' },
+    { call: 'mcp', limit: 5_000_000, stalls: 'eth_call' },
+  ] as const)(
+    "rejects a charge at once with the signal's reason, and sends no credential, once its signal aborts while the node answers no request: %j",
+    async (options) => {
+      const token = '0x20c0000000000000000000000000000000000000'
+      const controller = new AbortController()
+      const reason = new Error('The user left the page.')
+      // The node never answers the stalled method. It refuses each other fill for a spent limit, so
+      // the payer reads the limit that is left.
+      const transport = custom(
+        {
+          // oxlint-disable-next-line typescript/require-await
+          async request(request: { method: string }) {
+            if (request.method === options.stalls) {
+              controller.abort(reason)
+              return new Promise(() => undefined)
+            }
+            throw new RpcRequestError({
+              body: request,
+              error: {
+                code: 3,
+                data: encodeErrorResult({
+                  abi: Abis.accountKeychain,
+                  errorName: 'SpendingLimitExceeded',
+                }),
+                message: 'execution reverted',
+              },
+              url: 'http://127.0.0.1:9',
+            })
+          },
+        },
+        { retryCount: 0 },
+      )
+      const endpoint = server({ amount: '3' })
+      const payer = instance({ fetch: endpoint.fetch, transport }).mpp({
+        session: session({
+          expiry: 3600,
+          ...('limit' in options
+            ? { limits: [{ limit: BigInt(options.limit), token }] }
+            : {}),
+        }),
+      })
+      // The tool relays each call to the endpoint, with the credential of `_meta` in its header.
+      const client = {
+        async callTool(params: {
+          _meta?: Record<string, unknown> | undefined
+        }) {
+          const credential = params._meta?.['org.paymentauth/credential'] as
+            | Credential.Credential
+            | undefined
+          const response = await endpoint.fetch('http://mpp.test/fortune', {
+            headers: credential
+              ? { Authorization: Credential.serialize(credential) }
+              : {},
+          })
+          throw Object.assign(new Error('Payment Required'), {
+            code: -32042,
+            data: { challenges: [Challenge.fromResponse(response)] },
+          })
+        },
+      }
+
+      let outcome: unknown = 'pending'
+      const { signal } = controller
+      void (
+        options.call === 'fetch'
+          ? payer.fetch('http://mpp.test/fortune', { signal })
+          : payer
+              .mcp(client)
+              .callTool({ arguments: {}, name: 'fortune' }, undefined, {
+                signal,
+              })
+      ).catch((error: unknown) => {
+        outcome = error
+      })
+
+      await expect.poll(() => outcome).not.toBe('pending')
+      expect({ credentials: endpoint.credentials, outcome })
+        .toMatchInlineSnapshot(`
+          {
+            "credentials": [
+              false,
+            ],
+            "outcome": [Error: The user left the page.],
+          }
+        `)
+    },
+  )
+
+  test.each(['pull', 'push'] as const)(
+    'sends no credential of an aborted charge in `%s` mode once the node answers its fill after the abort',
+    async (mode) => {
+      const controller = new AbortController()
+      const answer = Promise.withResolvers<void>()
+      const methods: string[] = []
+      const node = fill()({ retryCount: 0 })
+      const transport = custom(
+        {
+          async request(request: { method: string; params?: unknown }) {
+            methods.push(request.method)
+            if (!controller.signal.aborted) {
+              controller.abort(new Error('The user left the page.'))
+              await answer.promise
+            }
+            return node.request(request as never)
+          },
+        },
+        { retryCount: 0 },
+      )
+      const endpoint = repriced({ amounts: ['1'] })
+      const accounts = instance({ fetch: endpoint.fetch, transport })
+      const fixed = session({ expiry: 3600 })
+
+      const error = await accounts
+        .mpp({ mode, session: fixed })
+        .fetch('http://mpp.test/fortune', { signal: controller.signal })
+        .catch((error: unknown) => error)
+      answer.resolve()
+      // The next charge of the access key waits until the aborted one settles.
+      const paid = await accounts
+        .mpp({ session: fixed })
+        .fetch('http://mpp.test/fortune')
+
+      expect({ amounts: endpoint.amounts, error, methods, status: paid.status })
+        .toMatchInlineSnapshot(`
+          {
+            "amounts": [
+              "1000000",
+            ],
+            "error": [Error: The user left the page.],
+            "methods": [
+              "eth_fillTransaction",
+              "eth_call",
+              "eth_fillTransaction",
+            ],
+            "status": 200,
+          }
+        `)
+    },
+  )
+
+  test("rejects a failed charge of `fetch` at once with the reason of the request's signal, and sends it no second time, once the signal aborts during the log read", async () => {
+    let outcome: Awaited<ReturnType<typeof registration>> | undefined
+    void registration({ during: 'abort', other: true }).then((result) => {
+      outcome = result
+    })
+
+    await expect.poll(() => outcome).toBeDefined()
+    expect({ credentials: outcome?.credentials, status: outcome?.status })
+      .toMatchInlineSnapshot(`
+        {
+          "credentials": [
+            true,
+          ],
+          "status": [Error: The user left the page.],
+        }
+      `)
+  })
+
   test("rejects a charge with RetryClosedError of kind 'balance', not mpp.BalanceError, once the user denies the device code of its deposit", async () => {
     const token = '0x20c0000000000000000000000000000000000000'
     // The node refuses each fill for the balance of the token, and reports a zero balance on reads.
@@ -8020,12 +8185,10 @@ describe('mpp', () => {
   test('rejects `fetch` with the reason of an abort while the resend of a payment credential waits for the refresh of the access token', async () => {
     const controller = new AbortController()
     const requests: string[] = []
-    // Tempo ID answers no refresh until the test ends, and the request aborts once the refresh
-    // reaches it.
+    // Tempo ID answers no refresh until the test ends.
     const stalled: Http.ServerResponse[] = []
     const server = Http.createServer((request, response) => {
       requests.push(`${request.method} ${request.url}`)
-      controller.abort(new Error('The request timed out.'))
       stalled.push(response)
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -8042,7 +8205,8 @@ describe('mpp', () => {
       state: { session: Session.Session }
     }
     const store = Store.memory()
-    // The access token refreshes within 5 seconds of its expiry, so only the read of the resend does.
+    // The token refreshes beside the request at once. A read waits for the refresh only within 5
+    // seconds of the expiry, so only the read of the resend does.
     const expiresAt = Date.now() + 8_000
     await store.setItem(
       `tempo-id:session:["${origin}","https://app.example.com",1337]`,
@@ -8069,6 +8233,10 @@ describe('mpp', () => {
             await expect
               .poll(() => expiresAt - Date.now(), { timeout: 10_000 })
               .toBeLessThan(5_000)
+            // The request aborts once the resend waits for the access token.
+            setImmediate(() =>
+              controller.abort(new Error('The request timed out.')),
+            )
             return new Response(null, {
               headers: {
                 'dpop-nonce': 'nonce-1',
@@ -10485,7 +10653,7 @@ async function registration(options: {
   /** Whether the next `fetch` starts beside the first one, and waits for its turn. */
   concurrent?: boolean | undefined
   /**
-   * What happens during the log read: an abort of the tool call, after which the node never answers,
+   * What happens during the log read: an abort of the call, after which the node never answers,
    * or a sign-in of another user on the store of the payer's instance.
    */
   during?: 'abort' | 'sign-in' | undefined
@@ -10712,7 +10880,7 @@ async function registration(options: {
     return { calls, credentials, ranges, status }
   }
   const first = payer
-    .fetch('http://mpp.test/paid')
+    .fetch('http://mpp.test/paid', { signal: controller.signal })
     .catch((error: unknown) => error)
   const beside = options.concurrent
     ? payer.fetch('http://mpp.test/paid')
