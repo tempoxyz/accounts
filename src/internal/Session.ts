@@ -612,7 +612,9 @@ export function create(options: create.Options): create.ReturnType {
                 args.event.update === true &&
                 !!args.context.session
               const expected =
-                args.event.type === 'set' ? args.event.expected : undefined
+                args.event.type === 'save' || args.event.type === 'set'
+                  ? args.event.expected
+                  : undefined
               writes
                 ?.save(name, args.context.session, args.context.grant.id, {
                   expected,
@@ -1437,7 +1439,21 @@ export function create(options: create.Options): create.ReturnType {
       failed,
       stored,
     })
-    if (!adopted) return undefined
+    if (!adopted) {
+      // Another instance can save tokens that it received before this instance's. It adopts this
+      // instance's session as `machines.newer` decides, so the store takes that session again, only
+      // while it still holds the earlier one. Both then hold one session. The instances of a `local`
+      // store read one clock. On a shared store, a clock that runs ahead would undo a later sign-in.
+      if (
+        store?.local &&
+        store.update &&
+        machines.retakes({ current: held, failed, stored })
+      ) {
+        actor.send({ expected: { session: stored }, type: 'save' })
+        await writes.flush().catch(() => undefined)
+      }
+      return undefined
+    }
     if (stored && Session.expired(stored)) return undefined
     // The hooks receive the session that the instance holds, with its own chain's access key.
     const session = machines.arranged({
@@ -6569,6 +6585,11 @@ export namespace machines {
           type: 'logout.unknown'
         }
       | {
+          /**
+           * The session that the store must still hold when the runner saves the current one. Absent,
+           * the runner saves it whatever the store holds.
+           */
+          expected?: CommitOptions['expected']
           /** Saves the current session again, such as after a sign-out read a stale copy in the store. */
           type: 'save'
         }
@@ -8159,6 +8180,37 @@ export namespace machines {
       /** Whether the last write to the store failed. */
       failed: boolean
       /** The session that the store holds. */
+      stored: Session.Any | undefined
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns whether the instance saves its session again over the `stored` one of another instance,
+   * which received its tokens earlier and saved them later. That instance then adopts the session, so
+   * it is one that a sign-in there yields to, as {@link yields} decides. Without `receivedAt` on both,
+   * the order of receipt is unknown, since a later sign-in's tokens can expire sooner. After a failed
+   * write, the store never took the instance's session, and a session whose access key expired cannot
+   * act. None of these replaces the stored one.
+   */
+  export function retakes(
+    options: machines.retakes.Options,
+  ): machines.retakes.ReturnType {
+    const { current, failed, stored } = options
+    if (failed || !stored || !current || Session.expired(current)) return false
+    if (current.receivedAt === undefined || stored.receivedAt === undefined)
+      return false
+    return machines.yields({ kept: stored, overwritten: current })
+  }
+
+  export declare namespace retakes {
+    type Options = {
+      /** The instance's session. */
+      current: Session.Any | undefined
+      /** Whether the last write to the store failed. */
+      failed: boolean
+      /** The session that the store holds, which the instance does not adopt. */
       stored: Session.Any | undefined
     }
 

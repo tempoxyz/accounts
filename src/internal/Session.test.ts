@@ -2279,6 +2279,55 @@ describe('machines.session', () => {
       })
   })
 
+  describe('retakes', () => {
+    // Without a refresh token, the session ends with its access token.
+    const lapsed = Session.from({
+      accessToken: 'lapsed',
+      expiresAt: 1,
+      receivedAt: 2,
+      user: expired.user,
+    })
+    const earlier = Session.from({ ...expired, receivedAt: 1 })
+    const later = Session.from({ ...renewed, receivedAt: 2 })
+    const cases = [
+      ['later tokens than the stored ones', later, earlier, false, true],
+      [
+        'tokens of the same millisecond that expire later',
+        Session.from({ ...renewed, receivedAt: 1 }),
+        earlier,
+        false,
+        true,
+      ],
+      ['earlier tokens than the stored ones', earlier, later, false, false],
+      ['the tokens that the store holds', later, later, false, false],
+      [
+        "another user's stored session",
+        Session.from({ ...other, receivedAt: 2 }),
+        earlier,
+        false,
+        false,
+      ],
+      ['later tokens after a failed write', later, earlier, true, false],
+      ['tokens without a time of receipt', renewed, expired, false, false],
+      ['an empty store', later, undefined, false, false],
+      ['no session', undefined, earlier, false, false],
+      [
+        'later tokens whose access key expired',
+        lapsed,
+        Session.from({ ...expired, expiresAt: 0, receivedAt: 1 }),
+        false,
+        false,
+      ],
+    ] as const
+
+    for (const [name, current, stored, failed, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.retakes({ current, failed, stored })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   describe('yields', () => {
     /** Returns an access token that the DPoP key of thumbprint `jkt` binds. */
     const bound = (jkt: string) =>
@@ -5099,6 +5148,65 @@ describe('create', () => {
 
     expect(restore.overtaken()).toMatchInlineSnapshot(`true`)
   })
+
+  for (const [name, options] of [
+    ['restore', { restore: true }],
+    ['sign-in', { signIn: true }],
+  ] as const)
+    test(`holds one session in every instance after a ${name} saves tokens that it received before the stored ones`, async () => {
+      const revoked: string[] = []
+      const store = Store.memory()
+      const expiresAt = Date.now() + 3_600_000
+      const session = (receivedAt: number) =>
+        Session.from({
+          accessToken: `access-${receivedAt}`,
+          address: '0xa',
+          expiresAt: expiresAt + receivedAt,
+          receivedAt,
+          refreshToken: `refresh-${receivedAt}`,
+          user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+        })
+      const instance = () =>
+        create({
+          chainId: () => 42431,
+          enabled: true,
+          name: 'tempo-id:session',
+          signOut: async (session, options) => {
+            if (session?.refreshToken) revoked.push(session.refreshToken)
+            await options?.onRevoked?.()
+          },
+          store,
+        })
+      const a = instance()
+      const b = instance()
+      await Promise.all([a.load(), b.load()])
+
+      const later = a.change(options)
+      const earlier = b.change(options)
+      await Promise.all([later.commit(session(2)), earlier.commit(session(1))])
+      await expect
+        .poll(() => [a.get()?.refreshToken, b.get()?.refreshToken])
+        .toEqual(['refresh-2', 'refresh-2'])
+      await expect.poll(() => revoked).toEqual(['refresh-1'])
+
+      expect({
+        a: a.get()?.refreshToken,
+        b: b.get()?.refreshToken,
+        revoked,
+        stored: JSON.stringify(await store.getItem('tempo-id:session')).match(
+          /refresh-\d/,
+        )?.[0],
+      }).toMatchInlineSnapshot(`
+        {
+          "a": "refresh-2",
+          "b": "refresh-2",
+          "revoked": [
+            "refresh-1",
+          ],
+          "stored": "refresh-2",
+        }
+      `)
+    })
 
   test('commits a sign-in that started while a sign-out without a logout ran', async () => {
     const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
