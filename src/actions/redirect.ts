@@ -834,8 +834,8 @@ async function finish_revoke(auth: Config, options: finish.Options) {
 /**
  * Returns the authorization of a redeemed code, with the access key of `pending`, or the tokens and
  * the user for a `Pending.WithoutAccessKey`. Throws a `RequestError` when a redirect with an access
- * key receives no key authorization, with the reason `expiry_passed` if the access key's expiry has
- * passed, or when the token response does not parse, such as one without an ID token. An ID token
+ * key receives no key authorization, with the reason `expiry_passed` if the expiry of the app's own
+ * access key has passed, or when the token response does not parse, such as one without an ID token. An ID token
  * whose `exp` has passed, or whose `aud` names another app than the redirect's `clientId`, throws too. Each such failure has `signedIn`. A fault of the app's own
  * access key throws as it is, without `signedIn`: `AccessKey.SignerRequiredError` for a callback
  * without `accessKey`, and `AccessKey.KeyTypeError` for an authorization of a configurable account.

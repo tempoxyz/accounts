@@ -805,7 +805,7 @@ export function create<const options extends dialog.Options = {}>(
          *   - With `invalid_grant`, when the code was already redeemed, expired, or carried no key
          *     authorization. Only the first redemption, within 10 minutes of the approval, returns
          *     the access key. Start the sign-in again.
-         *     If the access key expired before the redemption, the error has the `reason`
+         *     If the app's own access key expired before the redemption, the error has the `reason`
          *     [`expiry_passed`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#expiry_passed)
          *     and the `field` `accessKey.expiry`.
          *     With the `reason` `organization_app_access_required`,

@@ -1580,10 +1580,11 @@ test.describe('redirect', () => {
         .toBeGreaterThan(started + 16_000)
       await route.continue()
     })
+    await Playwright.start(page, { name: 'Sign in' })
+    // The expiry counts from the click, so the wait does too.
     const started = Date.now()
 
     await test.step('signs in, and returns with a code', async () => {
-      await Playwright.start(page, { name: 'Sign in' })
       await page.waitForURL(`${TempoId.url}/**`)
       await Playwright.signIn(page, { code, email })
       await page.waitForURL(url)
