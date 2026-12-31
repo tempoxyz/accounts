@@ -513,6 +513,61 @@ test.describe('session', () => {
     })
   })
 
+  test('stays signed in at a page load when Tempo ID refuses the resend while the interrupted refresh still runs', async ({
+    capture,
+    code,
+    email,
+    errors,
+    page,
+  }) => {
+    await page.goto(passive)
+    const before = await enter(page, { code, email })
+    const requests = grants(page)
+
+    await test.step('refuses the first resend of the next page', async () => {
+      const rotated = Promise.withResolvers<void>()
+      // Tempo ID refuses a token until its rotation returns. The first request receives no answer,
+      // the second one that refusal, and each later one reaches Tempo ID.
+      await page.route(
+        tokenUrl,
+        async (route) => {
+          if (requests.length > 1)
+            return route.fulfill({
+              json: { error: 'invalid_grant' },
+              status: 400,
+            })
+          await route.fetch()
+          rotated.resolve()
+        },
+        { times: 2 },
+      )
+      await Playwright.start(page, { name: 'Refresh' })
+      await rotated.promise
+      await page.goto(passive)
+      await expect.poll(() => requests.length).toBeGreaterThan(1)
+      await capture('refused')
+    })
+
+    await test.step('saves the rotated tokens at the next resend', async () => {
+      await expect
+        .poll(
+          async () =>
+            (await Playwright.run(page, { name: 'Session' })).value
+              ?.refreshToken ?? null,
+        )
+        .not.toBe(before.refreshToken)
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      expect(requests).toEqual([
+        'refresh_token',
+        'refresh_token',
+        'refresh_token',
+      ])
+      // The browser logs the refused request.
+      expect(errors.splice(0)).toEqual([expect.stringContaining('400')])
+      await capture('recovered')
+    })
+  })
+
   test('ends the session at a refresh whose refresh token Tempo ID revoked', async ({
     capture,
     code,

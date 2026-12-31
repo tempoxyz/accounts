@@ -37,7 +37,7 @@ export const accounts = Accounts.create({
 
 The first render of <SourceLink name="useSession" path="src/react/index.ts">`accounts.useSession`</SourceLink> reads the saved session. Without one, or after its [access key](/docs/guides/access-keys) expires, <SourceLink name="Status" path="src/Session.ts">`session`</SourceLink> is `undefined`.
 
-If the user left the last page during a refresh of the tokens, the instance completes that refresh in the background, so the user stays signed in.
+If the user left the last page during a token refresh, the instance completes it in the background. The user stays signed in.
 
 On a page of a first-party app, the first render also renews a missing or expired session from the browser's Tempo ID session, with no prompt. [Manage sessions](/docs/guides/react/manage-sessions#renew-without-an-access-key) shows the options of that renewal.
 

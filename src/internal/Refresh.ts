@@ -452,6 +452,10 @@ export async function refresh(
     // an unanswered attempt, Tempo ID can still be rotating the token, and refuses it until the
     // rotation returns, so that refusal is retried too.
     let rotating = false
+    // Whether the store holds a live send of the token without an answer, such as of a page that the
+    // user left. Tempo ID can still rotate the token for that send, so a refusal is retried, as after
+    // this call's own unanswered attempt. Outside a browser, a refusal keeps its own resend.
+    const interrupted = spansContexts && earlier !== undefined
     // Whether a refusal of the sent token was sent again already. Another process can rotate the
     // token then, so its rotation stays unknown, as after an unanswered attempt.
     let refused = false
@@ -526,7 +530,8 @@ export async function refresh(
           result.error.code === 'invalid_grant'
         const retry =
           unanswered(result.error) ||
-          (refusal && (rotating || (!refused && !(await finalRefusal()))))
+          (refusal &&
+            (rotating || interrupted || (!refused && !(await finalRefusal()))))
         // After Tempo ID refused the token, the refresh ends with that refusal, whatever answered
         // the attempts after it, so the session never keeps the token.
         if (!retry || delay === undefined) throw refusalError ?? result.error
@@ -736,12 +741,14 @@ export declare namespace refresh {
 }
 
 /**
- * Sends the refresh token of the loaded session again, and saves its tokens, if the store holds a
- * send of it without an answer within the replay window, such as of a page that the user left during
- * its refresh. Tempo ID can have rotated the token, and returns the same tokens only for 30 seconds
- * after it. A later send counts as a reuse, which revokes every token of the session. Without such a
- * send, sends no request. If another tab still refreshes the token, the call waits for the lock, and
- * then sends none either. Rejects as {@link refresh} does.
+ * Completes the refresh of a page that the user left. If the store holds a recent send of the
+ * session's refresh token without an answer, the call sends the token again, and saves the tokens.
+ *
+ * Tempo ID returns the tokens of a rotation for only 30 seconds. A later send counts as a reuse, which
+ * revokes every token of the session.
+ *
+ * Without such a send, the call sends no request. If another tab still refreshes the token, the call
+ * waits for the lock, and sends none either. Rejects as {@link refresh} does.
  */
 export async function resume(context: Plugin.Context): Promise<void> {
   const refreshToken = context.session.get()?.refreshToken
