@@ -80,13 +80,14 @@ export class NodeRequiredError extends Error {
  * Each write replaces the file atomically with mode `0600`, in a folder with mode `0700`, so a
  * crash leaves the earlier file and no other user reads it. Writes run in order. Each write reads
  * and replaces the file while it holds a lock file beside it, `<path>.lock`, so the writes of
- * several processes, such as two runs of a CLI, never overwrite each other. A lock older than 10
- * seconds belongs to a process that ended without releasing it, and the next write removes it. Each
- * write renames a temporary file beside the file, `<path>.<uuid>.tmp`, over it, and a failed write
- * removes that file. If a process ends before its rename, such as at a crash, the next write removes
- * its temporary file once it is older than 10 seconds, since it holds the tokens. Each value is
- * stored as ox's `Json`, so a `bigint` survives. Every string can name an entry, including
- * `constructor` and `__proto__`.
+ * several processes, such as two runs of a CLI, never overwrite each other. The lock file names its
+ * process. If that process ended without releasing the lock, such as at Ctrl+C, the next write on
+ * the same machine removes the lock at once. The next write also removes a lock older than 10
+ * seconds, such as the lock of a container that shares the folder. Each write renames a temporary
+ * file beside the file, `<path>.<uuid>.tmp`, over it, and a failed write removes that file. If a
+ * process ends before its rename, such as at a crash, the next write removes its temporary file
+ * once it is older than 10 seconds, since it holds the tokens. Each value is stored as ox's `Json`,
+ * so a `bigint` survives. Every string can name an entry, including `constructor` and `__proto__`.
  *
  * Parallel calls to `getItem` in one turn share a file read. Each call returns an independent value.
  * A read skips an expired entry, and a write deletes the expired entries.
@@ -96,7 +97,8 @@ export class NodeRequiredError extends Error {
  * the file, one takes each value. `lock` holds a lock file of its key beside the file,
  * `<path>.<SHA-256 of the key>.lock`, so the instances of several processes on the file send one
  * refresh. The hold renews the lock file for at most 30 seconds, so a slow refresh keeps it. The
- * lock of a crashed or stalled process goes to the next process 10 seconds after its last renewal.
+ * lock of a process that ended goes at once to the next process on the same machine. The lock of a
+ * stalled process goes to the next process 10 seconds after its last renewal.
  * If the signal already aborted, `lock` rejects with its reason without accessing the file system.
  * `connect` delivers each saved change to the other instances of the process on the file, also
  * through another store of its path, so a sign-out empties their sessions at once. Another process
@@ -434,8 +436,8 @@ onExit.registered = false
  * Runs `fn` while this process holds the lock of the file at `target`: a file beside it, which an
  * exclusive create makes in one step, and which holds a token of its owner. `fn` calls `check`
  * before it replaces the file, which throws {@link LockLostError} when another process took the
- * lock over, and the write then runs again. A lock older than {@link staleLock} belongs to a process
- * that ended before it released it, so another process takes it over.
+ * lock over, and the write then runs again. Another process takes the lock over once {@link ended}
+ * reports that its process ended, or once the lock is older than {@link staleLock}.
  */
 async function locked<value>(
   target: string,
@@ -445,11 +447,13 @@ async function locked<value>(
   const { Fs } = node()
   const lock = `${target}.lock`
   const started = Date.now()
+  const self = await owner()
 
   while (true) {
     // A waiter that gave up takes no lock, and schedules no further attempt.
     options.signal?.throwIfAborted()
-    const token = crypto.randomUUID()
+    const id = crypto.randomUUID()
+    const token = self ? `${id} ${self.pid} ${self.machine}` : id
     const acquired = await Fs.writeFile(lock, token, {
       flag: 'wx',
       mode: 0o600,
@@ -516,8 +520,9 @@ async function locked<value>(
       if (!handle) return undefined
       try {
         const stat = await handle.stat()
-        if (Date.now() - stat.mtimeMs <= staleLock) return undefined
-        return await handle.readFile('utf8')
+        const token = await handle.readFile('utf8')
+        if (Date.now() - stat.mtimeMs > staleLock) return token
+        return ended(token, { machine: self?.machine }) ? token : undefined
       } catch {
         return undefined
       } finally {
@@ -551,9 +556,74 @@ declare namespace locked {
 }
 
 /**
- * Removes the stale lock whose token is `options.token`. The rename moves one file in one step, so
- * of two processes that found the lock stale, only one moves it. A lock that another process created
- * since holds another token, so it goes back in place.
+ * Returns the ID of this process, and the machine on which the ID names it. Containers and other
+ * machines can share the folder, and each counts its own process IDs. So on Linux the machine holds
+ * the hostname, the boot, and the PID namespace. Returns `undefined` where the runtime names no
+ * process, or where Linux hides the boot or the namespace. The lock then ends only by its age.
+ */
+async function owner(): Promise<owner.ReturnType> {
+  const { Fs, Os } = node()
+  const process = Reflect.get(globalThis, 'process') as
+    | Partial<Pick<NodeJS.Process, 'pid' | 'platform'>>
+    | undefined
+  if (!process?.pid) return undefined
+  try {
+    const parts =
+      process.platform === 'linux'
+        ? await Promise.all([
+            Fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8'),
+            Fs.readlink('/proc/self/ns/pid'),
+          ])
+        : []
+    const machine = [Os.hostname(), ...parts].map((part) => part.trim())
+    return { machine: machine.join(' '), pid: process.pid }
+  } catch {
+    return undefined
+  }
+}
+
+declare namespace owner {
+  type ReturnType =
+    | {
+        /** The machine of the process ID. Only processes with the same machine check each other. */
+        machine: string
+        /** The process ID. */
+        pid: number
+      }
+    | undefined
+}
+
+/**
+ * Returns whether the process that `token` names ended. Returns `false` for a token without a process
+ * ID, such as of an earlier version, and for a process ID of another machine. Also returns `false`
+ * for a process ID that a later process reuses, and where the runtime refuses the check.
+ */
+function ended(token: string, options: ended.Options) {
+  const [, pid, machine] = /^\S+ (\d+) (.+)$/s.exec(token) ?? []
+  if (!pid || machine !== options.machine) return false
+  const process = Reflect.get(globalThis, 'process') as
+    | Partial<Pick<NodeJS.Process, 'kill'>>
+    | undefined
+  try {
+    // The signal 0 checks that the process exists, and sends nothing.
+    process?.kill?.(Number(pid), 0)
+    return false
+  } catch (error) {
+    return (error as { code?: unknown }).code === 'ESRCH'
+  }
+}
+
+declare namespace ended {
+  type Options = {
+    /** The machine of this process, from {@link owner}. Absent, no process ID can be checked. */
+    machine: string | undefined
+  }
+}
+
+/**
+ * Removes the stale lock whose token is `options.token`, or the lock of an ended process. The rename
+ * moves one file in one step, so of two processes that found the lock stale, only one moves it. A
+ * lock that another process created since holds another token, so it goes back in place.
  */
 async function takeOver(lock: string, options: takeOver.Options) {
   const { Fs } = node()
@@ -573,7 +643,7 @@ async function takeOver(lock: string, options: takeOver.Options) {
 
 declare namespace takeOver {
   type Options = {
-    /** The token that the stale lock held when the process found it stale. */
+    /** The token that the lock held when the process found it stale, or its owner ended. */
     token: string
   }
 }
