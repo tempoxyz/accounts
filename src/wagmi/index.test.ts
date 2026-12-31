@@ -4816,6 +4816,99 @@ describe('tempoId', () => {
     `)
   })
 
+  test('emits the failure of the Tempo Account read at `reconnect` as the `error` of the connector, and connects at the next `reconnect`, on a local chain', async () => {
+    const run = async (
+      refuse: (response: Http.ServerResponse) => void,
+      options: { signOut?: boolean | undefined } = {},
+    ) => {
+      let answered = false
+      const server = await serve(async (request, response) => {
+        if (request.url?.startsWith('/oauth2/revoke')) return response.end()
+        if (answered) return writeTempoAccount(response)
+        answered = true
+        // A sign-out during the read ends it, which is no failure of the read.
+        if (options.signOut) await instance.signOut()
+        refuse(response)
+      })
+      onTestFinished(server.close)
+      const store = Store.memory()
+      await saveSession(store, { url: server.url })
+      const config = createConfig({
+        chains: [tempoLocalnet],
+        connectors: [
+          tempoId({
+            clientId: 'client_1',
+            store,
+            url: server.url,
+          }),
+        ],
+        transports: { [tempoLocalnet.id]: http() },
+      })
+      const connector = config.connectors[0]!
+      const instance = await connector.getInstance()
+      const errors: unknown[] = []
+      connector.emitter.on('error', ({ error }) => {
+        errors.push(
+          error instanceof Accounts.RequestError
+            ? [error.name, error.reason, error.status]
+            : error.name,
+        )
+      })
+
+      await reconnect(config)
+      const first = getConnection(config).status
+      await reconnect(config)
+      return { errors, statuses: [first, getConnection(config).status] }
+    }
+
+    const [none, refused, signedOut] = await Promise.all([
+      run((response) => writeJson(response, 200, { tempo: [] })),
+      run((response) =>
+        writeJson(response, 503, {
+          error: 'server_error',
+          reason: 'upstream_unavailable',
+        }),
+      ),
+      run(writeTempoAccount, { signOut: true }),
+    ])
+
+    expect(none).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "wagmi.AccountUnavailableError",
+        ],
+        "statuses": [
+          "disconnected",
+          "connected",
+        ],
+      }
+    `)
+    expect(refused).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          [
+            "Accounts.RequestError",
+            "upstream_unavailable",
+            503,
+          ],
+        ],
+        "statuses": [
+          "disconnected",
+          "connected",
+        ],
+      }
+    `)
+    expect(signedOut).toMatchInlineSnapshot(`
+      {
+        "errors": [],
+        "statuses": [
+          "disconnected",
+          "disconnected",
+        ],
+      }
+    `)
+  })
+
   test('emits the refusal of a restore as one `error` for concurrent `isAuthorized` calls, as an `Error` for a value that is none, and as itself for an `AbortError` of the store', async () => {
     const refused = async (reason: unknown, count: number) => {
       let reads = 0

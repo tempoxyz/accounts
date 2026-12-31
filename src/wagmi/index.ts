@@ -417,6 +417,10 @@ export declare namespace tempoId {
      * A refused refresh token ends the session, and the read throws the refusal of the access
      * token.
      *
+     * wagmi's `reconnect` drops an error of this call. The connector therefore emits a failed read
+     * of the Tempo Account as wagmi's `error` at a reconnect, before it throws. If the
+     * session stays, the next `connect` or `reconnect` reads the account again.
+     *
      * @throws {AccountUnavailableError} When the session holds no access key, and Tempo ID returned
      *   no Tempo Account for the app. A third-party client ID, such as an origin, sends no read, so
      *   it throws for every session without an access key.
@@ -1311,9 +1315,17 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       })().catch(rethrowRejection)
       if (!session) throw new SignInIncompleteError()
 
-      const address = addressOf(await withAccount(session))
-      if (!address) throw new AccountUnavailableError()
-      return address
+      try {
+        const address = addressOf(await withAccount(session))
+        if (!address) throw new AccountUnavailableError()
+        return address
+      } catch (error) {
+        // wagmi drops an error of this call at its `reconnect`, as it drops one of `isAuthorized`. A
+        // sign-out or a sign-in that overtakes the read is no failure of it.
+        if (isReconnecting && !(error instanceof Accounts.SupersededError))
+          config.emitter.emit('error', { error: error as Error })
+        throw error
+      }
     }
 
     /**
