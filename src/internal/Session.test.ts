@@ -2837,6 +2837,73 @@ describe('machines.session', () => {
       })
   })
 
+  describe('replacedTokens', () => {
+    const session = (refreshToken: string) =>
+      Session.from({
+        accessToken: `access-${refreshToken}`,
+        expiresAt: 2,
+        refreshToken,
+        user: { email: 'tempo-id-test+session@example.org', id: 'user_1' },
+      })
+    const held = { grantId: 'grant-1', session: session('held') }
+    const latest = { grantId: 'grant-2', session: session('latest') }
+    const base: machines.replacedTokens.Options = {
+      earlier: [held],
+      ended: latest.session,
+      entries: [],
+      held: [undefined, latest.session],
+      latest,
+      remote: false,
+      revoked: undefined,
+      since: 2_000,
+      successor: (token) => token,
+    }
+    const cases: [
+      name: string,
+      values: Partial<machines.replacedTokens.Options>,
+      expected: string[],
+    ][] = [
+      ['the token of an earlier grant', {}, ['held']],
+      [
+        'a token that two records hold once',
+        { earlier: [held, held] },
+        ['held'],
+      ],
+      ['nothing for a sign-out that ends no session', { ended: undefined }, []],
+      ['nothing for its own session', { ended: held.session }, []],
+      ['nothing for a disconnection', { revoked: 'other' }, []],
+      [
+        'nothing for a token that the store holds',
+        { held: [undefined, held.session] },
+        [],
+      ],
+      [
+        'nothing for a refresh, which keeps the grant',
+        { earlier: [{ ...held, grantId: 'grant-2' }] },
+        [],
+      ],
+      [
+        'nothing for an earlier session without a grant',
+        { earlier: [{ ...held, grantId: undefined }] },
+        [],
+      ],
+      [
+        'nothing for an ended session without a grant',
+        { latest: { ...latest, grantId: undefined } },
+        [],
+      ],
+      ['nothing for a rotated token', { successor: () => 'rotated' }, []],
+      ['nothing without the rotations', { entries: undefined }, []],
+      ["nothing after another tab's logout", { remote: true }, []],
+    ]
+    for (const [name, values, expected] of cases)
+      test(`returns ${name}`, () => {
+        const result = machines.replacedTokens({ ...base, ...values })
+
+        expect(result).toEqual(expected)
+      })
+  })
+
   describe('revocable', () => {
     const rotation = { at: 5_000, from: 'digest', to: 'r2' }
     const base = {
@@ -7229,6 +7296,173 @@ describe('create', () => {
       ])
       expect(await store.getItem('tempo-id:session:unanswered')).toBeUndefined()
     })
+
+  for (const [name, read] of [
+    ['before', true],
+    ['after', false],
+  ] as const)
+    test(`revokes the refresh token of its own session beside the one that another context's sign-in saved ${name} the sign-out read the store`, async () => {
+      const revoked: string[] = []
+      // Each instance stands for a context of its own, such as another process on one Redis, so none
+      // hears the changes of the other.
+      const { connect: _, ...store } = Store.memory()
+      const make = () =>
+        create({
+          chainId: () => 1337,
+          enabled: true,
+          name: 'tempo-id:session',
+          signOut: async (session, options) => {
+            for (const entry of [
+              ...(session?.refreshToken
+                ? [
+                    {
+                      onRevoked: options?.onRevoked,
+                      refreshToken: session.refreshToken,
+                    },
+                  ]
+                : []),
+              ...(options?.pending ?? []),
+            ]) {
+              revoked.push(entry.refreshToken)
+              await entry.onRevoked?.()
+            }
+          },
+          store: Store.from(store),
+        })
+      const session = (id: string) =>
+        Session.from({
+          accessToken: `access-${id}`,
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: `refresh-${id}`,
+          user: { email: 'user@example.org', id: 'user' },
+        })
+      const other = make()
+      const instance = make()
+      await other.change({ signIn: true }).commit(session('0'))
+      await instance.load()
+      // A third context holds the lock, such as for a refresh, so the revocation of the replaced
+      // session reads the store only after the sign-out empties it.
+      let release = () => {}
+      const holding = make().exclusive(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve
+          }),
+      )
+
+      let signOut: Promise<unknown>
+      if (read) {
+        await other.change({ signIn: true }).commit(session('1'))
+        signOut = instance.signOut()
+        await expect
+          .poll(async () =>
+            JSON.stringify(await store.getItem('tempo-id:session')),
+          )
+          .not.toContain('refresh-1')
+      } else {
+        signOut = instance.signOut()
+        await expect.poll(() => instance.get()).toBeUndefined()
+        await other.change({ signIn: true }).commit(session('1'))
+      }
+      release()
+      await Promise.all([holding, signOut])
+      // The revocation of the replaced session runs in the background, so it takes the lock once more.
+      await other.exclusive(() => Promise.resolve())
+
+      expect(revoked.toSorted()).toEqual(['refresh-0', 'refresh-1'])
+      expect(await store.getItem('tempo-id:session:unanswered')).toBeUndefined()
+    })
+
+  test("revokes the refresh token that a sign-in replaced once another instance's sign-out arrives, after the revocation read the store that it emptied", async () => {
+    const revoked: string[] = []
+    const store = Store.memory()
+    // The messages to the instance that signs in, which arrive only at their delivery.
+    const messages: (() => void)[] = []
+    const make = (connect = store.connect) =>
+      create({
+        chainId: () => 1337,
+        enabled: true,
+        name: 'tempo-id:session',
+        signOut: async (session, options) => {
+          if (!session?.refreshToken) return
+          revoked.push(session.refreshToken)
+          await options?.onRevoked?.()
+        },
+        store: Store.from({ ...store, connect }),
+      })
+    const session = (id: string) =>
+      Session.from({
+        accessToken: `access-${id}`,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${id}`,
+        user: { email: 'user@example.org', id: 'user' },
+      })
+    const instance = make((name, listener) =>
+      store.connect!(name, (data) => messages.push(() => listener(data))),
+    )
+    await instance.change({ signIn: true }).commit(session('0'))
+    // Another instance holds the lock, such as for a refresh, so the revocation of the replaced
+    // session reads the store only after the sign-out empties it.
+    let release = () => {}
+    const holding = make().exclusive(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve
+        }),
+    )
+    await instance.change({ signIn: true }).commit(session('1'))
+
+    const signOut = make().signOut()
+    await expect
+      .poll(async () => JSON.stringify(await store.getItem('tempo-id:session')))
+      .not.toContain('refresh-1')
+    release()
+    await Promise.all([holding, signOut])
+    await instance.exclusive(() => Promise.resolve())
+    const before = [...revoked]
+    for (const deliver of messages) deliver()
+
+    await expect.poll(() => instance.get()).toBeUndefined()
+    await instance.exclusive(() => Promise.resolve())
+    expect(before).toEqual(['refresh-1'])
+    expect(revoked).toEqual(['refresh-1', 'refresh-0'])
+  })
+
+  test("revokes the refresh token that a reload dropped once another instance's sign-out arrives, which erased the session without a read of it", async () => {
+    const revoked: string[] = []
+    const store = Store.memory()
+    const name = 'tempo-id:session'
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name,
+      signOut: async (session, options) => {
+        if (!session?.refreshToken) return
+        revoked.push(session.refreshToken)
+        await options?.onRevoked?.()
+      },
+      store,
+    })
+    await instance.change({ signIn: true }).commit(
+      Session.from({
+        accessToken: 'access-0',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-0',
+        user: { email: 'user@example.org', id: 'user' },
+      }),
+    )
+    // Another instance's sign-out read the store before the sign-in here, and empties it after.
+    await store.setItem(name, { state: {}, version: 0 })
+    await instance.reload()
+    await instance.exclusive(() => Promise.resolve())
+    const before = [...revoked]
+    const post = store.connect!(name, () => {})
+
+    post({ at: Date.now(), cleanup: true, signOut: true })
+
+    await expect.poll(() => revoked).toEqual(['refresh-0'])
+    expect(before).toEqual([])
+  })
 
   test("revokes no refresh token of a replaced session that another tab's logout ended before the sign-in, when a sign-out empties the store before the revocation reads it", async () => {
     const revoked: string[] = []

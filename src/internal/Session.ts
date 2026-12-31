@@ -669,6 +669,19 @@ export function create(options: create.Options): create.ReturnType {
   // The replaced sessions whose revocation has not finished. Each entry holds the refresh tokens of
   // the session's user since then, so a disconnection of any of them marks the entry.
   const replacements = new Set<Replacement>()
+  // The revocations of replaced sessions that wait for the next sign-out, by refresh token. Each found
+  // a stored session that another context may not adopt, or an empty store with no sign-out here yet,
+  // which can be a stale read.
+  const undecided = new Map<string, () => Promise<void>>()
+  let signOuts = actor?.getSnapshot().context.signOuts
+  actor?.subscribe((snapshot) => {
+    if (snapshot.context.signOuts === signOuts) return
+    signOuts = snapshot.context.signOuts
+    const runs = [...undecided.values()]
+    undecided.clear()
+    // Each run waits for the lock, and rejects nothing.
+    for (const run of runs) void run()
+  })
   let held = actor?.getSnapshot().context.session
   actor?.subscribe((snapshot) => {
     if (snapshot.context.session === held) return
@@ -1224,6 +1237,7 @@ export function create(options: create.Options): create.ReturnType {
     if (!adopt) return current
     const since = obtained
     const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
+    const grantId = context().grant.id
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
     const hidden = machines.lapsed(actor.getSnapshot())
     const session_ = machines.arranged({
@@ -1243,6 +1257,7 @@ export function create(options: create.Options): create.ReturnType {
       type: 'adopt',
     })
     revokeDropped(current, {
+      grantId,
       obtained: logouts,
       read: options.rotations,
       since,
@@ -1447,6 +1462,7 @@ export function create(options: create.Options): create.ReturnType {
     })
     const since = obtained
     const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
+    const grantId = context().grant.id
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
     const hidden = machines.lapsed(actor.getSnapshot())
     actor.send({
@@ -1461,7 +1477,7 @@ export function create(options: create.Options): create.ReturnType {
       type: 'adopt',
     })
     // A session that the first read set came from the store too, so its drop revokes it as before.
-    revokeDropped(current, { obtained: logouts, read: listed, since })
+    revokeDropped(current, { grantId, obtained: logouts, read: listed, since })
     return machines.signsIn({ current: hidden ? undefined : held, session })
       ? () => runSignIn(session!)
       : undefined
@@ -1834,6 +1850,8 @@ export function create(options: create.Options): create.ReturnType {
   function revokeDropped(
     current: Session.Any | undefined,
     options: {
+      /** The grant of `current`, or `undefined` when unknown. */
+      grantId: string | undefined
       /** The counts of other tabs' logouts when the instance obtained `current`. */
       obtained: machines.covered.Options['obtained']
       /**
@@ -1845,16 +1863,28 @@ export function create(options: create.Options): create.ReturnType {
       since: number
     },
   ) {
-    const { obtained, read, since } = options
+    const { grantId, obtained, read, since } = options
     const refreshToken = current?.refreshToken
     if (!refreshToken) return
-    // Without a stored session, `machines.adopts` keeps every token, so the revocation would only
-    // take the lock and read the store.
     const session = context().session
-    if (!session) return
-    if (refreshToken === session.refreshToken) return
+    if (refreshToken === session?.refreshToken) return
     // A sign-out after the adoption can empty the store before the revocation reads it.
-    const commit = { context: context(), obtained, replacement: undefined }
+    const commit = {
+      context: context(),
+      grantId,
+      obtained,
+      replacement: undefined,
+      successorGrantId: context().grant.id,
+    }
+    // Without a stored session, `machines.adopts` keeps every token, so the revocation would only
+    // take the lock and read the store. The sign-out that emptied the store can have erased the
+    // session without a read of it, so the revocation runs once that sign-out counts here.
+    if (!session) {
+      undecided.set(refreshToken, () =>
+        revokeReplaced(current, { commit, since }),
+      )
+      return
+    }
     // A pending rotation names no successor, which matches a session without a refresh token, and its
     // refresh can withdraw it unsent. So a drop for such a session reads the rotations under the lock.
     if (!read || !session.refreshToken)
@@ -1908,7 +1938,8 @@ export function create(options: create.Options): create.ReturnType {
    *
    * A sign-out since the replacement can empty the store before the revocation reads it, and it
    * revokes only the later session, so the replaced token still ends here, as
-   * `machines.abandoned` decides.
+   * `machines.abandoned` decides. If another context can still hold the token, or the store
+   * is empty and no sign-out counts here yet, the revocation runs again at the next one.
    */
   async function revokeReplaced(
     session: Session.Any,
@@ -1916,8 +1947,12 @@ export function create(options: create.Options): create.ReturnType {
       /** The commit of the sign-in or the restore that replaced the session. */
       commit?:
         | (NonNullable<machines.abandoned.Options['commit']> & {
+            /** The grant of the replaced session, or `undefined` when unknown. */
+            grantId?: string | undefined
             /** The entry of the replaced session, which a disconnection marks. */
             replacement: Replacement | undefined
+            /** The grant of the session that replaced it, or `undefined` when unknown. */
+            successorGrantId?: string | undefined
           })
         | undefined
       /** When the instance obtained the session, in milliseconds since the epoch. */
@@ -1936,9 +1971,10 @@ export function create(options: create.Options): create.ReturnType {
           commit?.erased ? revoked.checked() : revoked.read(),
           rotations.read(),
           // A failed read resolves with undefined, unlike a read of an empty store.
-          (async () => ({
-            session: (await writes?.storage.getItem(name))?.session,
-          }))().catch(() => undefined),
+          (async () => {
+            const stored = await writes?.storage.getItem(name)
+            return { grantId: stored?.grantId, session: stored?.session }
+          })().catch(() => undefined),
           unanswered.read(),
         ])
         // A refresh in another context, such as another tab, can have rotated the token before the
@@ -1954,7 +1990,7 @@ export function create(options: create.Options): create.ReturnType {
         if (live === stored?.refreshToken) return
         if (revoked.has(digests, { refreshToken: live })) return
         // The sign-out that emptied the session received no answer, so the next one sends the token.
-        if (commit?.erased && earlier?.includes(live)) return
+        if ((commit?.erased || !stored) && earlier?.includes(live)) return
         // Another context can still hold the token, or the successor that it rotated the token to. It
         // adopts the stored session only as `newer` decides. Otherwise it keeps the token, and a
         // revocation of it counts as a reuse at its next refresh. After a sign-out, the store holds no
@@ -1973,8 +2009,29 @@ export function create(options: create.Options): create.ReturnType {
             refreshToken: live,
             stored,
           })
-        )
+        ) {
+          // Another context's sign-out empties the store before its message arrives here, and it ends
+          // only the sessions that it read. A context that keeps the token drops it at a sign-out too.
+          // So the revocation runs again once a later sign-out counts here. A refresh keeps the grant of
+          // its session, so only a session of another known grant holds no successor of the token,
+          // whose revocation then counts as a reuse. An empty store after a sign-out here is decided,
+          // such as by a logout that ended the token.
+          const grantId = stored ? record?.grantId : commit?.successorGrantId
+          const waits =
+            !!record &&
+            !!commit?.grantId &&
+            !!grantId &&
+            commit.grantId !== grantId &&
+            (!!stored || context().signOuts === commit.context.signOuts)
+          if (commit && waits)
+            undecided.set(refreshToken, () =>
+              revokeReplaced(session, options).finally(() => {
+                if (commit.replacement && !undecided.has(refreshToken))
+                  replacements.delete(commit.replacement)
+              }),
+            )
           return
+        }
         // The list marks the token before its revocation, so another context that still holds it, such
         // as a tab that never read the sign-in, never revokes it again, also after the revoked digests
         // drop it. A failed write leaves the token live.
@@ -3159,6 +3216,7 @@ export function create(options: create.Options): create.ReturnType {
           const readAt = Date.now()
           const since = obtained
           const obtainedAt = { ended: obtainedEnded, remote: obtainedLogouts }
+          const replacedGrantId = context().grant.id
           const kept = moved(session, {
             chainId: chainId(),
             startedChain,
@@ -3489,10 +3547,18 @@ export function create(options: create.Options): create.ReturnType {
           // waits for no round trip, and it rejects nothing.
           if (revocable)
             void revokeReplaced(revocable, {
-              commit: { context: issued, obtained: obtainedAt, replacement },
+              commit: {
+                context: issued,
+                grantId: replacedGrantId,
+                obtained: obtainedAt,
+                replacement,
+                successorGrantId: issued.grant.id,
+              },
               since,
             }).finally(() => {
-              if (replacement) replacements.delete(replacement)
+              // A disconnection still marks the entry of a revocation that runs again.
+              if (replacement && !undecided.has(revocable.refreshToken!))
+                replacements.delete(replacement)
             })
           if (overwriting)
             void overwriting.then(async (record) => {
@@ -4107,18 +4173,21 @@ export function create(options: create.Options): create.ReturnType {
       unread = true
     }
     let version = started
-    let before =
-      hydrated && started === 0 ? hydrated.stored : await read({ onError })
+    let record =
+      hydrated && started === 0
+        ? { grantId: hydrated.grantId, session: hydrated.stored }
+        : await readRecord({ onError })
     while (actor && context().version !== version) {
       version = await flushed()
       unread = false
-      before = await read({ onError })
+      record = await readRecord({ onError })
     }
     // The instance's session is read after the store, with no wait before the sign-out empties it.
     // A refresh here that commits during the read rotated the token of the earlier session, so the
     // sign-out ends the session that it empties.
     const local = actor ? context().session : undefined
-    if (unread) before = local
+    const localGrantId = actor ? context().grant.id : undefined
+    const before = unread ? local : record?.session
     // After a failed write, the store can hold an earlier copy of the session, or none, such as after
     // a sign-in whose save the store refused. The instance then holds the latest tokens.
     // Only the session that the failed write held counts, not one that the instance adopted since.
@@ -4151,8 +4220,11 @@ export function create(options: create.Options): create.ReturnType {
       // The revoked digests and the unanswered entry change only under the lock, so they are read
       // once, beside the store's session.
       let deferredReadError: unknown
-      const [{ failed, stored }, entry, digests, entries] = await Promise.all([
-        emptied.then(async (failed) => ({ failed, stored: await read() })),
+      const [{ failed, latest }, entry, digests, entries] = await Promise.all([
+        emptied.then(async (failed) => ({
+          failed,
+          latest: await readRecord(),
+        })),
         unanswered.read(),
         revoked.read(),
         rotations.read({
@@ -4161,6 +4233,7 @@ export function create(options: create.Options): create.ReturnType {
           },
         }),
       ])
+      const stored = latest?.session
       // After a failed write, another context without a shared channel, such as another process, can
       // have rotated the instance's token and signed out. A revocation of a rotated token counts as a
       // reuse, so the instance's own token ends only while the rotations show it unrotated.
@@ -4273,6 +4346,29 @@ export function create(options: create.Options): create.ReturnType {
       const unsavedToken = revocable(ending.unsaved?.refreshToken)
         ? ending.unsaved?.refreshToken
         : undefined
+      // Another context's sign-in can replace the session that this instance holds, or the one that
+      // the sign-out read, beside the sign-out. That context finds the store empty, so it cannot
+      // tell the sign-out from a stale read, and keeps the replaced token live. The replaced tokens
+      // thus end here, beside the ended session's.
+      const replacedTokens = machines.replacedTokens({
+        earlier: [
+          {
+            grantId: unread ? localGrantId : record?.grantId,
+            session: before,
+          },
+          // An unsaved session was never in the store, so no other context replaced it.
+          ...(unsaved ? [] : [{ grantId: localGrantId, session: local }]),
+        ],
+        ended,
+        entries,
+        held: [current, stored],
+        latest: { grantId: latest?.grantId, session: stored },
+        remote: !!actor && context().logouts.remote !== logouts,
+        revoked: options.revoked,
+        since,
+        successor: (token) =>
+          entries ? rotations.successor(entries, token) : undefined,
+      })
       // A retained token that entered under the mark of a logout follows {@link machines.outlived},
       // so a refused logout since keeps it.
       const unmarked = machines.resent({
@@ -4333,6 +4429,7 @@ export function create(options: create.Options): create.ReturnType {
           ...(earlier ?? []),
           ...resent,
           ...deferredTokens,
+          ...replacedTokens,
           ...(unsavedToken ? [unsavedToken] : []),
         ]),
       ].filter(
@@ -4545,6 +4642,7 @@ export function create(options: create.Options): create.ReturnType {
           ...(revoking?.refreshToken && !refusal
             ? [revoking.refreshToken]
             : []),
+          ...replacedTokens,
           ...(unsavedToken ? [unsavedToken] : []),
           ...(unsaved && local?.refreshToken ? [local.refreshToken] : []),
         ],
@@ -4564,6 +4662,7 @@ export function create(options: create.Options): create.ReturnType {
       const unsent = [
         ...(unsavedToken ? [unsavedToken] : []),
         ...deferredTokens,
+        ...replacedTokens,
         ...resent,
         ...(revoking ? [] : (earlier ?? [])),
       ]
@@ -7194,6 +7293,82 @@ export namespace machines {
     }
 
     type ReturnType = boolean
+  }
+
+  /**
+   * Returns the refresh tokens of the `earlier` sessions that another context's sign-in replaced
+   * with `ended`, which a sign-out revokes beside the token of `ended`. A refresh keeps the grant of
+   * its session, and a sign-in starts a new one. So only a token of another known grant counts, and
+   * a token that a refresh rotated without a record never does. The first row that applies decides.
+   *
+   * | The refresh token of an earlier session                       | Revoked |
+   * | ------------------------------------------------------------- | ------- |
+   * | The sign-out ends no session                                  | no      |
+   * | The sign-out follows a disconnection, which can have ended it | no      |
+   * | The store or the instance still holds it                      | no      |
+   * | Its grant is unknown, or the grant of `ended` is, or they match | no    |
+   * | {@link revocable} refuses it, such as a rotated token         | no      |
+   * | Otherwise                                                     | yes     |
+   */
+  export function replacedTokens(
+    options: machines.replacedTokens.Options,
+  ): machines.replacedTokens.ReturnType {
+    const { earlier, ended, entries, latest, revoked, successor } = options
+    if (!ended?.refreshToken || revoked) return []
+    const grantId = [latest, ...earlier].find(
+      (record) => record.session?.refreshToken === ended.refreshToken,
+    )?.grantId
+    if (!grantId) return []
+    const held = options.held.map((session) => session?.refreshToken)
+    const tokens = earlier.flatMap((record) => {
+      const token = record.session?.refreshToken
+      if (!token || held.includes(token)) return []
+      if (!record.grantId || record.grantId === grantId) return []
+      const ends = revocable({
+        entries,
+        held: true,
+        live: successor(token),
+        remote: options.remote,
+        revoked,
+        since: options.since,
+        token,
+      })
+      return ends ? [token] : []
+    })
+    return [...new Set(tokens)]
+  }
+
+  export declare namespace replacedTokens {
+    type Options = {
+      /** The sessions that the store and the instance held before the sign-out emptied them. */
+      earlier: readonly Record[]
+      /** The session whose tokens the sign-out ends. */
+      ended: Session.Any | undefined
+      /** The rotations that the store records, oldest first, or `undefined` when the read failed. */
+      entries: readonly Rotation[] | undefined
+      /** The sessions that the instance and the store hold once the sign-out holds the lock. */
+      held: readonly (Session.Any | undefined)[]
+      /** What the store holds once the sign-out holds the lock. */
+      latest: Record
+      /** Whether another tab's logout started since the instance obtained its session. */
+      remote: boolean
+      /** The refresh token that Tempo ID revoked already, such as at a disconnection. */
+      revoked: string | undefined
+      /** When the instance obtained its session, in milliseconds since the epoch. */
+      since: number
+      /** Returns the latest refresh token of a token's lineage, or `undefined` when unknown. */
+      successor: (token: string) => string | undefined
+    }
+
+    /** A session with its grant. */
+    type Record = {
+      /** The grant of the sign-in that started the session, or `undefined` when unknown. */
+      grantId: string | undefined
+      /** The session, or `undefined` for none. */
+      session: Session.Any | undefined
+    }
+
+    type ReturnType = readonly string[]
   }
 
   /**

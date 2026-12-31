@@ -1781,7 +1781,9 @@ export type Accounts<
      * with `reauthorize`, and the `react` plugin's first render, sign the user in again only
      * after the next sign-in, such as through `authorize`. Access tokens work until they expire,
      * at most 5 minutes, and the access key until its `expiry`, but the instance forgets both. A
-     * sign-in over a session revoked the refresh token of the session that it replaced already.
+     * sign-in over a session revoked the refresh token of the session that it replaced already. If
+     * another context on the store, such as another tab, replaces the session beside the sign-out, the
+     * sign-out ends both sessions, and one of the two contexts revokes the replaced refresh token.
      *
      * With `everywhere`, a first-party app also ends the user's Tempo ID session with
      * `POST /v1/auth/logout`, which signs the user out of every app that relies on it. Tempo ID
