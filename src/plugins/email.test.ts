@@ -1880,11 +1880,21 @@ describe('email', () => {
     `)
   })
 
-  describe('the module that registers the passkey of a new user', () => {
+  describe.each([
+    {
+      module: '/actions/passkey.ts',
+      name: 'the module that registers the passkey of a new user',
+    },
+    {
+      module: '/internal/TempoAccount.ts',
+      name: "the module that writes the session's account to the store",
+    },
+  ])('$name', ({ module }) => {
     // An instance from a bundle whose modules load as a page's chunks do, against a Tempo ID that
-    // answers each code with the creation of a new user's passkey. `remove` deletes the chunk that
-    // registers the passkey, as after a deploy, and `loaded` returns whether the instance loaded it.
-    async function bundled() {
+    // answers each code with the creation of a new user's passkey, or with `verified`. `remove`
+    // deletes the chunk of `module`, as after a deploy, and `loaded` returns whether the instance
+    // loaded it.
+    async function bundled(verified?: (url: string) => object) {
       const requests: string[] = []
       const server = Http.createServer((request, response) => {
         request.resume()
@@ -1892,6 +1902,10 @@ describe('email', () => {
           requests.push(request.url!)
           response.writeHead(200, { 'content-type': 'application/json' })
           if (request.url !== '/v1/auth/code/verify') return response.end('{}')
+          if (verified)
+            return response.end(
+              JSON.stringify(verified(`http://${request.headers.host}`)),
+            )
           response.end(
             JSON.stringify({
               next: {
@@ -1934,6 +1948,9 @@ describe('email', () => {
         ].join('\n'),
       )
       const build = await rolldown({
+        // Each dynamic import keeps a chunk of its own, as in the build of a larger app, whose
+        // chunks the bundler cannot merge.
+        experimental: { chunkOptimization: false },
         input,
         onLog: () => undefined,
         platform: 'node',
@@ -1942,8 +1959,7 @@ describe('email', () => {
       await build.close()
       const chunk = output.find(
         (chunk) =>
-          chunk.type === 'chunk' &&
-          chunk.facadeModuleId?.endsWith('/actions/passkey.ts'),
+          chunk.type === 'chunk' && chunk.facadeModuleId?.endsWith(module),
       )!
       const file = Path.join(directory, chunk.fileName)
       const mark = Symbol.for(directory)
@@ -2028,6 +2044,73 @@ describe('email', () => {
             "prompts": [],
             "requests": [
               "/v1/auth/code",
+            ],
+          }
+        `)
+      } finally {
+        await close()
+      }
+    })
+
+    test('keeps the session of a user with a Tempo Account when it no longer loads after sendCode', async () => {
+      const address = '0x1234567890123456789012345678901234567890'
+      const { accounts, close, loaded, remove, requests } = await bundled(
+        (url) => {
+          const claims = {
+            aud: 'tempo-example-web',
+            email: 'user@example.com',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            iss: url,
+            sub: 'user_1',
+          }
+          return {
+            result: {
+              authorization: {
+                tokens: {
+                  access_token: 'access-token',
+                  expires_in: 3600,
+                  id_token: `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.c2ln`,
+                  refresh_token: 'refresh-token',
+                },
+                type: 'tokens',
+              },
+              type: 'authorization',
+            },
+            tempo: [
+              {
+                address,
+                config: {
+                  chainId: 42431,
+                  owners: [{ owner: address, type: 'webAuthn', weight: 1 }],
+                  salt: `0x${'00'.repeat(32)}`,
+                  threshold: 1,
+                  version: '0x1',
+                },
+                realm: { id: 'default', name: 'Default' },
+              },
+            ],
+            user: { id: claims.sub },
+          }
+        },
+      )
+
+      try {
+        await accounts.email.sendCode({ email: 'user@example.com' })
+        await expect.poll(loaded).toBe(true)
+        remove()
+        const session = await accounts.email.signIn({
+          accessKey: false,
+          code: '123456',
+          email: 'user@example.com',
+        })
+
+        expect({ account: session.account?.address, requests })
+          .toMatchInlineSnapshot(`
+          {
+            "account": "0x1234567890123456789012345678901234567890",
+            "requests": [
+              "/v1/auth/code",
+              "/v1/auth/code/verify",
             ],
           }
         `)
