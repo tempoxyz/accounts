@@ -264,7 +264,9 @@ export declare namespace RetryClosedError {
  * own transactions do within one turn of the event loop. Where Web Locks exist, a transaction that
  * takes the protocol nonce while another tab of the origin prepares or sends one with it waits until
  * that send settles, or until a refusal ends it, for at most 35 seconds. It then fills the next
- * nonce, so the two keep their order. A transaction with a fee payer does not wait.
+ * nonce, so the two keep their order. On a `Store.file`, also the default store of a `cli:` client
+ * ID, the transactions of several processes, such as two runs of a CLI, wait for each other in the
+ * same way. A transaction with a fee payer does not wait.
  * A client of a fixed `session` takes an expiring nonce for each such transaction that attaches no key authorization, since another
  * instance, such as that of another request of a Worker, can send for the session at once. Outside
  * a page, so does each client of an instance with `shared`, such as one of several processes on
@@ -634,21 +636,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * instance's claim ends once its send settles, so the fill then reads the next nonce, and the
        * transactions keep their order. The claim is a Web Lock, so it adds no request. A wait for a
        * holder past {@link claimLimit}, such as a suspended tab, ends, and the fill starts without the
-       * claim. Without Web Locks, such as on a Worker, no instance claims. Returns the claim, whose
-       * `holder` stands for the transaction.
+       * claim. On a `Store.file`, the claim takes the file's lock too, so two processes, such as two
+       * runs of a CLI, wait for each other. Without either lock, such as on a Worker, no instance
+       * claims. Returns the claim, whose `holder` stands for the transaction.
        */
       async function claim(name: string): Promise<Omit<NonceClaim, 'entry'>> {
         const taken = { holder: Symbol('holder'), name }
-        const locks = (
-          globalThis.navigator as { locks?: LockManager } | undefined
-        )?.locks
-        if (!locks) return taken
+        const lock = claimLock(store())
+        if (!lock) return taken
         const actor =
           claims.get(name) ??
           createActor(
             machines.claim.provide({
               actors: {
-                lock: machines.claiming(locks, name),
+                lock: machines.claiming(lock, name),
               },
             }),
             { clock: Clock.unref },
@@ -4967,7 +4968,8 @@ export declare namespace viem {
      * transactions, so a transaction that depends on an earlier one waits for that one's receipt. A
      * transaction with an `owner`, a later `validAfter`, or a `validBefore` past 300 seconds keeps
      * the protocol nonce, and a prepared request expires 270 seconds after its preparation. A page
-     * ignores it. Defaults to `false`.
+     * ignores it. On a `Store.file`, the transactions of several processes land one after another
+     * without it. Defaults to `false`.
      */
     shared?: boolean | undefined
     /**
@@ -5783,11 +5785,37 @@ function markName(accessKey: NonNullable<Session.Any['accessKey']>) {
  * Web Locks. Its wait rejects once the current holder outlasts the longest hold, such as a suspended
  * tab, and the fill then starts without the lock.
  */
-function webLocks(): Pick<Store, 'lock'> | undefined {
+function webLocks(
+  options: webLocks.Options = {},
+): WebLock.create.ReturnType | undefined {
+  const { longest = holdLimit } = options
   const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
     ?.locks
   if (!locks) return undefined
-  return WebLock.create(locks, { longest: holdLimit })
+  return WebLock.create(locks, { longest })
+}
+
+declare namespace webLocks {
+  type Options = {
+    /** How long one holder may hold the lock, in milliseconds. Defaults to {@link holdLimit}. */
+    longest?: number | undefined
+  }
+}
+
+/**
+ * Returns the `lock` of a claim of the protocol nonce on `store`, or `undefined` where neither
+ * lock exists. A Web Lock orders the instances of the origin, or of one process outside a browser. A
+ * `private` store, such as `Store.file`, serves several processes of one user, so its own lock
+ * then orders those. The lock of a database adds round trips to each transaction, so its processes
+ * use `shared` instead.
+ */
+function claimLock(store: Store | undefined): Store['lock'] {
+  const web = webLocks({ longest: claimLimit })
+  if (!store?.private || store.local || !store.lock) return web?.lock
+  if (!web) return (key, fn, options) => store.lock!(key, fn, options)
+  // Every instance takes the Web Lock before the store's lock, so no two hold one each and wait.
+  return (key, fn, options) =>
+    web.lock(key, () => store.lock!(key, fn, options), options)
 }
 
 /** Returns the store key of the registration of the access key of `key` on its chain. */
@@ -6202,9 +6230,10 @@ declare namespace reverted_shortage {
 export namespace machines {
   /**
    * The machine of an instance's claim of one account's protocol nonce, among the instances of the
-   * origin. The transaction that takes the nonce holds the claim until its send settles, and at most
-   * {@link sendLimit}. A refusal that ends its preparation, such as for a spent limit, ends the claim,
-   * unless another transaction of the instance took the claim over and still holds it.
+   * origin, or of the processes on a `Store.file`. The transaction that takes the nonce holds the
+   * claim until its send settles, and at most {@link sendLimit}. A refusal that ends its preparation,
+   * such as for a spent limit, ends the claim, unless another transaction of the instance took the
+   * claim over and still holds it.
    * One that no signature follows otherwise, such as a prepared request that the app never sends,
    * holds it for at most {@link turnLimit}. The `lock` actor asks for the lock in `claiming`, and waits for
    * another instance's claim, at most {@link claimLimit}. It holds the lock in `held` and
@@ -6421,14 +6450,11 @@ export namespace machines {
   }
 
   /**
-   * Returns the actor that asks `locks` for the lock `name` for a claim. It waits for another
-   * holder until that holder held the lock for {@link claimLimit}, such as a suspended tab, then
-   * ends. It holds the lock until it receives an event or stops.
+   * Returns the actor that asks `lock`, of `claimLock`, for the lock `name` for a claim. It waits
+   * for another holder until the wait of `lock` rejects, such as for a suspended tab, then ends. It
+   * holds the lock until it receives an event or stops.
    */
-  export function claiming(
-    locks: Pick<LockManager, 'query' | 'request'>,
-    name: string,
-  ) {
+  export function claiming(lock: NonNullable<Store['lock']>, name: string) {
     return fromCallback<EventObject>((args) => {
       const controller = new AbortController()
       let release = () => {}
@@ -6437,16 +6463,14 @@ export namespace machines {
       })
       args.receive(() => release())
       const end = () => args.sendBack({ type: 'lock.end' })
-      WebLock.create(locks, { longest: claimLimit })
-        .lock(
-          name,
-          async () => {
-            args.sendBack({ type: 'lock.taken' })
-            await released
-          },
-          { signal: controller.signal },
-        )
-        .then(end, end)
+      lock(
+        name,
+        async () => {
+          args.sendBack({ type: 'lock.taken' })
+          await released
+        },
+        { signal: controller.signal },
+      ).then(end, end)
       return () => {
         controller.abort()
         release()

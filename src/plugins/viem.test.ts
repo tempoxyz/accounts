@@ -6,6 +6,7 @@
  * shared store, the machine of a retry's screen, and the machine of the hold of a registration.
  * @module
  */
+import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -765,6 +766,192 @@ describe('viem', () => {
       }
     `)
   })
+
+  test('lands the transfers that two processes on one `Store.file` send at once, such as two runs of a CLI, with one protocol nonce after the other', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    // The node counts the protocol nonce of the account, and refuses a transaction of an earlier one.
+    let nonce = 0
+    const fills: { nonce: number; nonceKey: string }[] = []
+    const node = Http.createServer((request, response) => {
+      void (async () => {
+        const { id, method, params } = (await Consumers.json(request)) as {
+          id: number
+          method: string
+          params: readonly [unknown]
+        }
+        const answer = (body: object) =>
+          response
+            .writeHead(200, { 'content-type': 'application/json' })
+            .end(JSON.stringify({ id, jsonrpc: '2.0', ...body }))
+        if (method === 'eth_chainId') return answer({ result: '0xa5bf' })
+        if (method === 'eth_fillTransaction') {
+          const [transaction] = params as readonly [{ nonceKey?: string }]
+          const { nonceKey = '0x0' } = transaction
+          fills.push({ nonce, nonceKey })
+          return answer({
+            result: {
+              raw: '0x',
+              tx: {
+                ...transaction,
+                chainId: '0xa5bf',
+                gas: '0x186a0',
+                maxFeePerGas: '0x3b9aca00',
+                maxPriorityFeePerGas: '0x1',
+                nonce: Hex.fromNumber(nonce),
+                nonceKey,
+                type: '0x76',
+              },
+            },
+          })
+        }
+        const [serialized] = params as readonly [TxEnvelopeTempo.Serialized]
+        const envelope = TxEnvelopeTempo.deserialize(serialized)
+        // The time of a block, in which the other process fills its transfer unless it waits.
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        if (Number(envelope.nonce ?? 0n) !== nonce)
+          return answer({ error: { code: -32000, message: 'nonce too low' } })
+        nonce++
+        answer({
+          result: {
+            blockHash: `0x${'22'.repeat(32)}`,
+            blockNumber: '0x1',
+            contractAddress: null,
+            cumulativeGasUsed: '0x5208',
+            effectiveGasPrice: '0x1',
+            from: `0x${'33'.repeat(20)}`,
+            gasUsed: '0x5208',
+            logs: [],
+            logsBloom: `0x${'00'.repeat(256)}`,
+            status: '0x1',
+            to: transaction.calls[0].to,
+            transactionHash: `0x${'11'.repeat(32)}`,
+            transactionIndex: '0x0',
+            type: '0x76',
+          },
+        })
+      })()
+    })
+    await new Promise<void>((resolve) => node.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => node.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(node.address() as { port: number }).port}`
+    await File.create(path).setItem(
+      'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 42431,
+              owner: Secp256k1.randomPrivateKey(),
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // Each process runs Node with its global `navigator`, whose Web Locks span only that process.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      splitting: false,
+      stdin: {
+        contents: [
+          "import * as Fs from 'node:fs/promises'",
+          "import * as Path from 'node:path'",
+          "import { http } from 'viem'",
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { viem } from './viem.ts'",
+          `const path = ${JSON.stringify(path)}`,
+          'const accounts = Accounts.create({',
+          '  chain: 42431,',
+          "  clientId: 'cli:acme-example',",
+          `  plugins: [viem({ transport: http(${JSON.stringify(url)}) })],`,
+          '  store: Store.file(path),',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'await accounts.session.get()',
+          'const send = () => accounts.viem.sendTransactionSync(',
+          `  ${JSON.stringify(transaction)},`,
+          ').then((receipt) => receipt.status, (error) => error.shortMessage)',
+          // The first transaction registers the access key, so no later one carries its authorization.
+          "if (process.argv.includes('register')) await send()",
+          'else {',
+          // Both processes send once both hold the stored session. The wait ends after 10 seconds.
+          "  await Fs.writeFile(Path.join(Path.dirname(path), 'ready-' + crypto.randomUUID()), '')",
+          '  for (let attempt = 0; ; attempt++) {',
+          "    const ready = (await Fs.readdir(Path.dirname(path))).filter((name) => name.startsWith('ready-'))",
+          '    if (ready.length === 2) break',
+          "    if (attempt > 1_000) throw new Error('The other process never loaded the session.')",
+          '    await new Promise((resolve) => setTimeout(resolve, 10))',
+          '  }',
+          '  console.log(await send())',
+          '}',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const run = (...args: readonly string[]) =>
+      new Promise<string>((resolve, reject) => {
+        const child = ChildProcess.spawn(process.execPath, [
+          '--input-type=module',
+          '-',
+          ...args,
+        ])
+        let stderr = ''
+        let stdout = ''
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString()
+        })
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString()
+        })
+        child.on('close', (code) => {
+          if (code === 0) resolve(stdout.trim())
+          else reject(new Error(stderr))
+        })
+        child.stdin.end(output.outputFiles[0]!.text)
+      })
+    await run('register')
+    fills.length = 0
+
+    const results = await Promise.all([run(), run()])
+    const locks = (await Fs.readdir(directory)).filter((name) =>
+      name.endsWith('.lock'),
+    )
+
+    expect({ fills, locks, results }).toMatchInlineSnapshot(`
+      {
+        "fills": [
+          {
+            "nonce": 1,
+            "nonceKey": "0x0",
+          },
+          {
+            "nonce": 2,
+            "nonceKey": "0x0",
+          },
+        ],
+        "locks": [],
+        "results": [
+          "success",
+          "success",
+        ],
+      }
+    `)
+  }, 60_000)
 
   test('keeps the claim of the protocol nonce at the end of a transfer of its own nonce key or of an explicit nonce, so another instance on the origin still waits for it', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
