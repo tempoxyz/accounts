@@ -314,7 +314,9 @@ export function backend(options: backend.Options) {
               reason: 'invalid_target',
               status: 0,
             })
-          const accessKey = SignIn.accessKey(context, parameters.accessKey)
+          const accessKey = SignIn.accessKey(context, parameters.accessKey, {
+            backend: true,
+          })
           const session = await BackendSessionActions.signIn(config, {
             ...(accessKey ? { accessKey } : {}),
             grant,
@@ -1341,8 +1343,9 @@ export declare namespace backend {
     type Parameters = {
       /**
        * The access key to request: what it may do, a function that returns it, or `false` for a
-       * sign-in without an access key. No page shows it, so it must fit the headless ceiling.
-       * Defaults to the instance's `accessKey`.
+       * sign-in without an access key. No page shows it, so it must fit the headless ceiling, and
+       * Tempo ID refuses it for an account that a passkey owns. Defaults to the instance's
+       * `accessKey`, or to none for an instance without one.
        */
       accessKey?: SignIn.AccessKeyOption
       /** The value of the browser's `__Secure-tempo-id-grant` cookie. */

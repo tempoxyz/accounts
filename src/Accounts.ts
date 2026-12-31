@@ -2108,8 +2108,9 @@ export declare namespace from {
  * instead.
  *
  * Without `accessKey`, each sign-in without a challenge requests an access key that may transfer up
- * to 5 OUSD, and expires a day after the sign-in. `accessKey: false` requests none. `account: false`
- * signs users in without a Tempo Account and without an access key.
+ * to 5 OUSD, and expires a day after the sign-in. A backend's sign-in without a page, such as with an
+ * emailed code, requests none. `accessKey: false` requests none. `account: false` signs users in
+ * without a Tempo Account and without an access key.
  *
  * @throws {TypeError} For `accessKey` beside `account: false`.
  * @throws {TypeError} For a DPoP key that lasts as long as the process, such as the `dpop` plugin's
@@ -5224,7 +5225,9 @@ export declare namespace create {
          * expires a day after the sign-in, as one of a sign-in's own `accessKey` does. Defaults to
          * an access key that may transfer up to 5 OUSD, and expires a day after the sign-in. The
          * default applies to no sign-in with a challenge, whose signature stays an EIP-191
-         * signature, and to no page whose `store` has `json`, which cannot keep the access key.
+         * signature, and to no page whose `store` has `json`, which cannot keep the access key. It
+         * also applies to no sign-in of a backend without a page: `email.signIn` with client
+         * authentication, and `backend.exchange`. Only a page signs an access key.
          */
         accessKey?:
           | Permissions

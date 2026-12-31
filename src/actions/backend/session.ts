@@ -17,9 +17,10 @@ export const cookie = BackendCookie.grant
 const grantType = 'urn:tempo:params:oauth:grant-type:session'
 
 /**
- * Exchanges the browser's session grant for the user's tokens, from the app's server. Each sign-in
- * creates the user's first Tempo Account if the user holds none. The access key must fit the
- * headless ceiling. The app needs backend sign-in, and its server needs the client secret or keys.
+ * Exchanges the browser's session grant for the user's tokens, from the app's server. The
+ * exchange creates no Tempo Account. The access key must fit the headless ceiling. A passkey-owned
+ * account throws `webauthn_required`, since no page signs its access key. The app needs backend
+ * sign-in, and its server needs the client secret or keys.
  *
  * @throws {Accounts.RequestError} With `invalid_client` and status 0, before any request, when the
  *   instance holds no `clientSecret` or `clientAssertion`. With `invalid_session_grant` for a

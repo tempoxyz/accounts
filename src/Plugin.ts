@@ -192,7 +192,8 @@ export type Context = {
   accessKey: () => Permissions | undefined
   /**
    * Returns the access key of a sign-in of an instance without `accessKey` that names none: up to 5
-   * OUSD for a day. `undefined` for an instance with `accessKey`, also `false`.
+   * OUSD for a day. `undefined` for an instance with `accessKey`, also `false`. A sign-in that no
+   * page signs, such as a backend's, requests none.
    */
   defaultAccessKey: () => Permissions | undefined
   /** The instance's chain, which `switchChain` selects. */
