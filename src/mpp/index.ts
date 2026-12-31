@@ -4312,6 +4312,7 @@ function create(options: {
             void paying.then(
               (late) => {
                 if (late.ok || !call.sent) call.end?.()
+                else if (call.credential) record(call.credential)
                 late.body?.cancel().catch(() => undefined)
               },
               () => undefined,
@@ -4492,6 +4493,15 @@ function create(options: {
           // as for `fetch`.
           const result = await Signal.abortable(paying, { signal }).catch(
             async (error: unknown) => {
+              // A client that ignores the signal can still return the receipt of the charge.
+              if (signal?.aborted)
+                void paying.then(
+                  (late) => {
+                    if (credential && late.receipt?.status === 'success')
+                      record(credential)
+                  },
+                  () => undefined,
+                )
               // Viem wraps the reason of an abort before a signature in its own error.
               if (signal?.aborted) throw Signal.aborted(signal)
               // mppx's error for offers that no method pays names the answer as its `cause`. Any other

@@ -5782,6 +5782,48 @@ describe('mpp', () => {
     },
   )
 
+  test('sends the next charge at once, without the key authorization, after an aborted charge that registered the access key and whose failed response arrives late', async () => {
+    const result = await registration({ late: true, next: true, other: false })
+    const next = 'next' in result ? result.next : undefined
+
+    // The turn of the aborted charge lasts 5 seconds, which the next charge must not wait for.
+    expect({
+      credentials: result.credentials,
+      first: result.status,
+      prompt: !!next && next.duration < 2_500,
+      status: next?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          true,
+          false,
+        ],
+        "first": [Error: The user left the page.],
+        "prompt": true,
+        "status": 200,
+      }
+    `)
+  }, 15_000)
+
+  test('calls an MCP tool without the key authorization after an aborted call that registered the access key and whose receipt arrives late', async () => {
+    const { credentials, status } = await registration({
+      late: true,
+      next: true,
+      other: false,
+      tool: 'result',
+    })
+
+    expect({ credentials, status }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          true,
+          false,
+        ],
+        "status": [Error: The user left the page.],
+      }
+    `)
+  })
+
   test("rejects a failed charge of `fetch` at once with the reason of the request's signal, and sends it no second time, once the signal aborts during the log read", async () => {
     let outcome: Awaited<ReturnType<typeof registration>> | undefined
     void registration({ during: 'abort', other: true }).then((result) => {
@@ -10657,6 +10699,11 @@ async function registration(options: {
    * or a sign-in of another user on the store of the payer's instance.
    */
   during?: 'abort' | 'sign-in' | undefined
+  /**
+   * Whether the call aborts once the endpoint receives its first credential, whose answer follows
+   * the rejection. The endpoint answers 500 to a `fetch`, and a tool call with a receipt.
+   */
+  late?: boolean | undefined
   /** Whether the height read reaches a node behind the block of the registration. */
   lag?: boolean | undefined
   /** Whether the access key holds a limit of the token. Defaults to `true`. */
@@ -10809,6 +10856,11 @@ async function registration(options: {
       registrations.push(Hash.keccak256(signed))
     if (credentials.length === 1 && options.lost)
       throw new TypeError('fetch failed')
+    if (credentials.length === 1 && options.late) {
+      controller.abort(new Error('The user left the page.'))
+      await new Promise((resolve) => setImmediate(resolve))
+      if (options.tool) return new Response('paid')
+    }
     if (credentials.length === 1)
       return new Response('The handler failed.', { status: 500 })
     return new Response('paid')
@@ -10821,6 +10873,8 @@ async function registration(options: {
     url: 'http://127.0.0.1:9',
   })
 
+  // Resolves once the tool answers its first paid call.
+  const answered = Promise.withResolvers<void>()
   // Whether each call that the tool received holds a credential of the payer.
   const calls: ('paid' | 'unpaid')[] = []
   const payer = accounts.mpp(
@@ -10849,7 +10903,21 @@ async function registration(options: {
         const text = await response.text()
         if (!response.ok && options.tool === 'error')
           throw Object.assign(new Error(text), { code: -32603 })
+        if (paid) answered.resolve()
         return {
+          ...(paid && options.late
+            ? {
+                _meta: {
+                  'org.paymentauth/receipt': {
+                    challengeId: credential.challenge.id,
+                    method: 'tempo',
+                    reference: `0x${'33'.repeat(32)}`,
+                    status: 'success',
+                    timestamp: new Date().toISOString(),
+                  },
+                },
+              }
+            : {}),
           content: [{ text, type: 'text' as const }],
           isError: !response.ok,
         }
@@ -10877,6 +10945,12 @@ async function registration(options: {
         (error: { code?: number | undefined }) =>
           error.code === -32603 ? 500 : error,
       )
+    if (options.next) {
+      await answered.promise
+      // The payer reads the answer after the tool returns it.
+      await new Promise((resolve) => setImmediate(resolve))
+      await payer.mcp(client).callTool({ arguments: {}, name: 'fortune' })
+    }
     return { calls, credentials, ranges, status }
   }
   const first = payer
