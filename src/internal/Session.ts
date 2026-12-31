@@ -2349,8 +2349,9 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * Revokes the refresh token of `session`, a restore's that a sign-out overtook, under the lock,
-   * unless a logout since `started` can have revoked it, a later change followed the sign-out, or a
-   * context revoked it. It ends no Tempo ID session. A revocation without an answer rejects, and
+   * unless a logout since `started` can have revoked it, or a context revoked it. A sign-in that
+   * followed the sign-out never held the token, so the restore revokes it then too. It ends no Tempo ID
+   * session. A revocation without an answer rejects, and
    * enters the unanswered entry, or the instance's retained tokens when the store refuses the entry,
    * so the next sign-out sends it again.
    */
@@ -2385,7 +2386,6 @@ export function create(options: create.Options): create.ReturnType {
           // A sign-out with `everywhere` that started since waits for the lock, so the restore
           // frees it, and waits for that logout's outcome.
           if (restored === undefined) return false
-          if (current.signedOut !== current.version) return true
           // The mark keeps a caller that discards the session after a later sign-in, such as a
           // retry's renewal, from a second revocation.
           const digests = await revoked.read()
