@@ -1565,6 +1565,43 @@ test.describe('redirect', () => {
     })
   })
 
+  test('throws expiry_passed at the return of a redirect whose access key expired before the code exchange', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
+    await page.goto(`${url}?expiry=15s`)
+    // The exchange reaches Tempo ID only after the expiry, as from a connection that returns late.
+    await page.route(`${TempoId.url}/oauth2/token`, async (route) => {
+      await expect
+        .poll(() => Date.now(), { timeout: 20_000 })
+        .toBeGreaterThan(started + 16_000)
+      await route.continue()
+    })
+    const started = Date.now()
+
+    await test.step('signs in, and returns with a code', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await page.waitForURL(`${TempoId.url}/**`)
+      await Playwright.signIn(page, { code, email })
+      await page.waitForURL(url)
+      await capture('returned')
+    })
+
+    await test.step('names the expiry of the access key', async () => {
+      await expect(page.locator('#failure')).toBeVisible({ timeout: 20_000 })
+      expect(await Playwright.failure(page)).toMatchObject({
+        code: 'invalid_grant',
+        reason: 'expiry_passed',
+        status: 400,
+      })
+      expect(page.url()).toBe(url)
+      await capture('expired')
+    })
+  })
+
   test('throws the reason of a challenge and of a resource that Tempo ID refuses', async ({
     capture,
     page,

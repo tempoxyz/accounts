@@ -501,6 +501,91 @@ describe('handleCallback', () => {
       ]
     `)
   })
+  test('names the expiry of an access key that passed before the code exchange, and revokes the refresh token', async () => {
+    const requests: string[] = []
+    // Tempo ID returns the tokens without the key authorization once the access key expired.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access',
+          expires_in: 300,
+          id_token: 'id',
+          refresh_token: 'refresh',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = from({
+      clientId: 'example-mobile',
+      redirectUri: 'com.example.app:/callback',
+      url: `http://127.0.0.1:${port}`,
+    })
+    const { pending } = await createUrl(auth, {
+      accessKey: { expiry: '1d', limits },
+    })
+    const url = new URL(pending.redirectUri)
+    url.search = new URLSearchParams({
+      code: 'code',
+      state: pending.state,
+    }).toString()
+
+    const errors: unknown[] = []
+    try {
+      for (const expiry of [1_700_000_000, pending.lifetime!.expiry]) {
+        const error = await handleCallback(auth, {
+          pending: { ...pending, lifetime: { expiry, seconds: 60 } },
+          url,
+        }).catch((error: unknown) => error)
+        errors.push(
+          error instanceof RequestError
+            ? {
+                code: error.code,
+                field: error.field,
+                message: error.message,
+                reason: error.reason,
+                signedIn: error.signedIn,
+                status: error.status,
+              }
+            : String(error),
+        )
+      }
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        {
+          "code": "invalid_grant",
+          "field": "accessKey.expiry",
+          "message": "Expired access key: its expiry, Tue, 14 Nov 2023 22:13:20 GMT, passed before the app redeemed the code. Start sign-in again, or request a later \`expiry\`.",
+          "reason": "expiry_passed",
+          "signedIn": true,
+          "status": 400,
+        },
+        {
+          "code": "invalid_grant",
+          "field": undefined,
+          "message": "Missing key authorization in the token response. The code was already redeemed, the access key expired, or the code did not request one. Start sign-in again.",
+          "reason": undefined,
+          "signedIn": true,
+          "status": 400,
+        },
+      ]
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /oauth2/token",
+        "POST /oauth2/revoke",
+        "POST /oauth2/token",
+        "POST /oauth2/revoke",
+      ]
+    `)
+  })
+
   test('reads a success response of the code exchange that holds JSON `null` as a token response without tokens, not as a fault before the request', async () => {
     const requests: string[] = []
     // A proxy in front of Tempo ID answers the code exchange with status 200 and the JSON `null`.

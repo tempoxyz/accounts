@@ -494,6 +494,9 @@ export function redirect(options: redirect.Options = {}) {
          *   - With `open`, with `invalid_grant`, when the code was already redeemed, expired, or
          *     carried no key authorization. Only the first redemption, within 10 minutes of the
          *     approval, returns the access key. Start the sign-in again.
+         *     If the access key expired before the redemption, the error has the `reason`
+         *     [`expiry_passed`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#expiry_passed)
+         *     and the `field` `accessKey.expiry`.
          *     For a refused code, the error keeps the issuer's `field`, `meta`, and `uri`.
          *     With the `reason` `organization_app_access_required`,
          *     `organization_membership_required`, or `sso_required`, Tempo ID refused the user's
