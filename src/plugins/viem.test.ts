@@ -1099,6 +1099,84 @@ describe('viem', () => {
     `)
   })
 
+  test('fills the next transaction once the asynchronous send that registers the access key lands, when the app reads its receipt with another client', async () => {
+    const hash = `0x${'11'.repeat(32)}`
+    const log: string[] = []
+    // The node returns no receipt for the first read, as before the block of the transaction.
+    let reads = 0
+    const respond = (args: { method: string; params?: unknown }) => {
+      const [first] = (args.params ?? []) as readonly unknown[]
+      if (args.method === 'eth_chainId') return '0x1079'
+      if (args.method === 'eth_sendRawTransaction') {
+        log.push('send')
+        return hash
+      }
+      if (args.method === 'eth_getTransactionReceipt') {
+        reads += 1
+        log.push(reads === 1 ? 'pending' : 'receipt')
+        return reads === 1 ? null : { status: '0x1', transactionHash: first }
+      }
+      const request = first as Record<string, unknown>
+      log.push(`fill:${request.keyAuthorization ? 'authorization' : 'none'}`)
+      return {
+        raw: '0x',
+        tx: {
+          ...request,
+          chainId: '0x1079',
+          gas: '0x186a0',
+          maxFeePerGas: '0x3b9aca00',
+          maxPriorityFeePerGas: '0x1',
+          nonce: request.nonce ?? '0x7',
+          nonceKey: request.nonceKey ?? '0x0',
+          type: '0x76',
+        },
+      }
+    }
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          transport: custom({
+            request: (args) => Promise.resolve().then(() => respond(args)),
+          }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const client = accounts.viem({
+      session: Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    await client.sendTransaction(transaction)
+    // Both wait for the first one, and share the reads of its receipt.
+    await Promise.all([
+      client.sendTransaction(transaction),
+      client.sendTransaction(transaction),
+    ])
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "fill:authorization",
+        "send",
+        "pending",
+        "receipt",
+        "fill:none",
+        "fill:none",
+        "send",
+        "send",
+      ]
+    `)
+  }, 15_000)
+
   test('sends the first transaction of an access key once the store ends the lock of its registration that a stopped process left', async () => {
     const { accounts, abandon } = await stalled()
     await abandon()
