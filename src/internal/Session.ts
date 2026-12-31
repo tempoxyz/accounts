@@ -1870,6 +1870,8 @@ export function create(options: create.Options): create.ReturnType {
     if (!refreshToken) return
     const session = context().session
     if (refreshToken === session?.refreshToken) return
+    // An earlier drop of the token waits for the next sign-out already.
+    if (!session && undecided.has(refreshToken)) return
     // A disconnection of the user's later session revoked the dropped token too, so it marks the entry.
     const replacement: Replacement = {
       disconnected: false,
@@ -4374,7 +4376,10 @@ export function create(options: create.Options): create.ReturnType {
           },
           { grantId: latest?.grantId, session: stored },
         ],
-        remote: !!actor && context().logouts.remote !== logouts,
+        remote:
+          !!actor &&
+          (context().logouts.remote !== logouts ||
+            context().logouts.ended !== endedLogouts),
         revoked: options.revoked,
         since,
         successor: (token) =>
@@ -7370,7 +7375,7 @@ export namespace machines {
       entries: readonly Rotation[] | undefined
       /** What the instance and the store hold once the sign-out holds the lock. */
       held: readonly Record[]
-      /** Whether another tab's logout started since the instance obtained its session. */
+      /** Whether another tab's logout started or ended since the instance obtained its session. */
       remote: boolean
       /** The refresh token that Tempo ID revoked already, such as at a disconnection. */
       revoked: string | undefined
