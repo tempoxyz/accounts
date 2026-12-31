@@ -910,7 +910,9 @@ export type Accounts<
      *   - `foreign_account`: The access key names a Tempo Account that is not the user's.
      *   - `invalid_origin`: The request came from an origin other than the redirect URI's.
      *   - `rejected`: Tempo ID refused the app or its request, or the user holds no Tempo Account
-     *     and the app's first realm creates none. A third-party client ID, such as an origin,
+     *     and the app's first realm creates none. With `passkey: 'skip'`, a call with an access key
+     *     and without a challenge authorizes such a user without the access key, in a second
+     *     request. A third-party client ID, such as an origin,
      *     rejects with status 400 before any authorization request, and `session.status` stays. Sign in with `dialog.signIn`
      *     or `redirect.signIn`, or from a `cli:` client ID with `device.signIn`.
      *   - `webauthn_required`: A passkey owns the Tempo Account, and the call has no `passkey`,
@@ -918,8 +920,6 @@ export type Accounts<
      *     error as `cause`. Pass `passkey: true`, or authorize through `redirect.signIn`. With
      *     `passkey: 'skip'`, a call with an access key and without a challenge authorizes such an
      *     account without the access key in the same request, and the session holds no access key.
-     *     It authorizes a user without a Tempo Account so too, in a second request, in place of
-     *     `rejected`.
      *     The renewal of an expired access key that only passkeys signed throws with `status` 0,
      *     with no request.
      *   - `webauthn_rejected`: The assertion of the passkey step did not verify, or was spent

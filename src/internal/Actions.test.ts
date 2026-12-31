@@ -1069,17 +1069,16 @@ describe('authorize', () => {
           return response.end(JSON.stringify({ user: { id: 'user_1' } }))
         }
         const json = JSON.parse(body) as Record<string, unknown>
-        const sent = ['chain_id', 'key_authorization', 'skip_passkey'].filter(
-          (name) => name in json,
-        )
-        requests.push(`${request.method} ${request.url} ${sent.join()}`)
+        const sent = json.key_authorization
+          ? 'key_authorization'
+          : `chain_id ${String(json.chain_id)}`
+        requests.push(`${request.method} ${request.url} ${sent}`)
         if (json.key_authorization) {
           response.statusCode = 400
           return response.end(
             JSON.stringify({
               error: 'invalid_request',
               error_description: 'No Tempo Account.',
-              field: 'key_authorization',
               reason: 'rejected',
             }),
           )
@@ -1108,8 +1107,14 @@ describe('authorize', () => {
         )
       })
     })
+    // The second response lists the accounts on the instance's chain, so no account read follows,
+    // also for an access key of another chain.
     const accounts = Accounts.create({
-      accessKey: { expiry: '1d', limits: [{ limit: '1', token: 'ousd' }] },
+      accessKey: {
+        chainId: 4217,
+        expiry: '1d',
+        limits: [{ limit: '1', token: 'ousd' }],
+      },
       chain: 42431,
       clientId: 'client_test',
       redirectUri: 'https://app.example.com/callback',
@@ -1129,8 +1134,8 @@ describe('authorize', () => {
         "email": "user@example.com",
         "requests": [
           "GET /v1/auth/session",
-          "POST /v1/authorize key_authorization,skip_passkey",
-          "POST /v1/authorize chain_id",
+          "POST /v1/authorize key_authorization",
+          "POST /v1/authorize chain_id 42431",
         ],
       }
     `)

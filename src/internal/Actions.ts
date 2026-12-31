@@ -157,7 +157,7 @@ export async function authorize<
           throw Headless.pendingStep(error)
         }),
     })
-  const { response, sentAt } = await (async () => {
+  const { fallback, response, sentAt } = await (async () => {
     const first = await post({
       ...json,
       // Without an access key, the chain names where the response lists the user's accounts. An
@@ -167,15 +167,17 @@ export async function authorize<
       // page sends no second request.
       ...(skipping ? { skip_passkey: true as const } : {}),
     })
-    if (!skipping || !(await unsignable(first.response))) return first
-    // The user holds no Tempo Account, such as after a dismissed prompt of the first passkey, so
+    if (!skipping || !(await rejected(first.response)))
+      return { ...first, fallback: false }
+    // The user can hold no Tempo Account, such as after a dismissed prompt of the first passkey, so
     // nothing signs the access key. Tempo ID refuses it despite `skip_passkey`, so only a second
-    // request authorizes the user.
+    // request authorizes the user. A refusal of the app refuses that request too.
     const { key_authorization: _, ...keyless } = json
-    return await post({
+    const second = await post({
       ...keyless,
-      ...(auth.account === false ? {} : { chain_id: chainId }),
+      ...(auth.account === false ? {} : { chain_id: auth.chainId }),
     })
+    return { ...second, fallback: true }
   })()
   // The browser holds a live session now, so the page's handoff states go.
   if (response.ok && typeof document !== 'undefined')
@@ -253,7 +255,7 @@ export async function authorize<
       if (!keyed && auth.account === false) return {}
       // A dropped access key leaves the account on the access key's chain, which the instance's
       // session holds only on the instance's chain.
-      if (skipping && !keyed && chainId !== auth.chainId) return {}
+      if (skipping && !fallback && !keyed && chainId !== auth.chainId) return {}
       if (!first) return keyed || !body.tempo ? {} : { account: undefined }
       try {
         return {
@@ -383,16 +385,16 @@ export declare namespace authorize {
 const refreshRetryDelay = 1000
 
 /**
- * Returns whether Tempo ID refused the access key of a user who holds no Tempo Account, whose first
- * passkey only a page creates. A `rejected` for the app's registration names no field.
+ * Returns whether Tempo ID refused the authorization with `rejected`, as it does an access key of a
+ * user who holds no Tempo Account.
  */
-async function unsignable(response: Response) {
+async function rejected(response: Response) {
   if (response.status !== 400) return false
   const refused = (await response
     .clone()
     .json()
-    .catch(() => ({}))) as Partial<Api.ErrorBody>
-  return refused.reason === 'rejected' && refused.field === 'key_authorization'
+    .catch(() => null)) as Partial<Api.ErrorBody> | null
+  return refused?.reason === 'rejected'
 }
 
 /**
