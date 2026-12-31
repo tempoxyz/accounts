@@ -3559,6 +3559,49 @@ describe('machines.session', () => {
       })
   })
 
+  describe('resaves', () => {
+    const saved = Session.from({
+      accessToken: 'access-token-0',
+      expiresAt: 1_000,
+      refreshToken: 'refresh-token-0',
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const refreshed = Session.from({
+      ...saved,
+      accessToken: 'access-token-1',
+      refreshToken: 'refresh-token-1',
+    })
+    const other = Session.from({
+      ...saved,
+      user: { email: 'other@example.com', id: 'user_2' },
+    })
+
+    test.each([
+      ['an earlier copy of the session', refreshed, saved, refreshed, true],
+      [
+        'no session, as after a sign-out',
+        refreshed,
+        undefined,
+        refreshed,
+        false,
+      ],
+      ["another user's session", refreshed, other, refreshed, false],
+      [
+        'a session since a save that landed',
+        refreshed,
+        saved,
+        undefined,
+        false,
+      ],
+      ['a session of a later change', refreshed, saved, other, false],
+      ['a session after a sign-out here', undefined, saved, undefined, false],
+    ])('for a store that holds %s', (_, session, stored, unsaved, expected) => {
+      const result = machines.resaves({ session, stored, unsaved })
+
+      expect(result).toBe(expected)
+    })
+  })
+
   describe('replaces', () => {
     const cases = [
       ['later tokens of the same user', false, renewed, expired, true],

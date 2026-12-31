@@ -16331,6 +16331,125 @@ describe('session.refresh', () => {
     `)
   })
 
+  test('saves the refreshed session at the next read of the session, after the store refuses its first save, such as the secure store of a locked device', async () => {
+    // Each refresh token rotates once. A rotated one is refused, as after its reuse interval.
+    const requests: string[] = []
+    let live = 0
+    // The device locks while Tempo ID answers, so its secure store refuses each write.
+    let locked = false
+    const server = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const body = new URLSearchParams(Buffer.concat(chunks).toString())
+        const token = body.get('refresh_token') ?? body.get('token')
+        requests.push(`${request.url} ${token}`)
+        const granted = token === `refresh-token-${live}`
+        if (granted) live += 1
+        locked = live === 1
+        response.writeHead(granted ? 200 : 400, {
+          'content-type': 'application/json',
+        })
+        response.end(
+          JSON.stringify(
+            granted
+              ? {
+                  access_token: `access-token-${live}`,
+                  expires_in: 3600,
+                  refresh_token: `refresh-token-${live}`,
+                  token_type: 'Bearer',
+                }
+              : { error: 'invalid_grant' },
+          ),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
+    // The secure store of the device, which outlives each launch of the app.
+    const values = new Map<string, string>()
+    const store = DeviceStore.create({
+      deleteItemAsync(key) {
+        values.delete(key)
+        return Promise.resolve()
+      },
+      getItemAsync: (key) => Promise.resolve(values.get(key) ?? null),
+      setItemAsync(key, value) {
+        if (locked)
+          return Promise.reject(new Error('User interaction is not allowed.'))
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    })
+    const launch = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        store,
+        url,
+      })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-0',
+          expiresAt: Date.now() - 1_000,
+          refreshToken: 'refresh-token-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = launch()
+    await accounts.session.get()
+
+    const refused = await accounts.session
+      .refresh()
+      .catch((error: Error) => error.message)
+    // The user unlocks the device, and the app reads the session, such as for a request.
+    locked = false
+    await accounts.session.accessToken()
+    const saved = async () =>
+      (
+        (await store.getItem(name)) as {
+          state: { session?: { refreshToken?: string } }
+        }
+      ).state.session?.refreshToken
+    await expect
+      .poll(saved, { timeout: 1_000 })
+      .toBe('refresh-token-1')
+      .catch(() => undefined)
+    const stored = await saved()
+    const relaunched = launch()
+    const refreshed = await relaunched.session
+      .refresh()
+      .finally(() => server.close())
+      .then(
+        (session) => session?.refreshToken,
+        (error: Accounts.RequestError) => error.code,
+      )
+
+    expect({
+      refreshed,
+      refused,
+      requests,
+      status: relaunched.session.status.get().status,
+      stored,
+    }).toMatchInlineSnapshot(`
+      {
+        "refreshed": "refresh-token-2",
+        "refused": "User interaction is not allowed.",
+        "requests": [
+          "/oauth2/token refresh-token-0",
+          "/oauth2/token refresh-token-1",
+        ],
+        "status": "signedIn",
+        "stored": "refresh-token-1",
+      }
+    `)
+  })
+
   test("sends the saved refresh token, and no recorded successor, when the store's lock rejects", async () => {
     // The program runs without Web Locks, as in React Native, so only the store's lock serializes the
     // refreshes. A lock that rejects can belong to a refresh that still saves the successor's session.
