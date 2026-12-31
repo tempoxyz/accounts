@@ -2415,6 +2415,7 @@ export function create<
     },
     guest: config.guest === true,
     loadChain: chain.load,
+    loadDpop: () => config.dpop?.load?.(),
     name,
     onEmptied: runSignOutListeners,
     onMoved: readMoved,

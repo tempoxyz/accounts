@@ -32,7 +32,8 @@ async function run(contents: string) {
                 ? [
                     // One keychain on the device. The bundle holds the module once, so every import shares it.
                     'const items = new Map()',
-                    'export async function getItemAsync(key) { return items.get(key) ?? null }',
+                    // The iOS keychain refuses each read while the device is locked.
+                    'export async function getItemAsync(key) { if (globalThis.locked) throw new Error("User interaction is not allowed."); return items.get(key) ?? null }',
                     'export async function setItemAsync(key, value) { items.set(key, value) }',
                     'export async function deleteItemAsync(key) { items.delete(key) }',
                   ].join('\n')
@@ -190,6 +191,87 @@ describe('expo', () => {
           "/oauth2/token bound",
           "/oauth2/token bound",
         ],
+      }
+    `)
+  }, 20_000)
+
+  test('sends a request with the stored DPoP key after a launch while the device is locked, such as in the background', async () => {
+    // The system launches the app while the secure store refuses each read. The user then unlocks
+    // the device, and opens the app in the same process.
+    const output = await run(
+      [
+        "import * as Accounts from './Accounts.ts'",
+        "import * as Dpop from './internal/Dpop.ts'",
+        "import * as Session from './Session.ts'",
+        "import { dpop } from './plugins/dpop.ts'",
+        "import { expo, secureStore } from './plugins/expo.ts'",
+        'const requests = []',
+        'const thumbprint = (init) => {',
+        "  const { jwk } = JSON.parse(Buffer.from(new Headers(init?.headers).get('dpop').split('.')[0], 'base64url').toString())",
+        '  return Dpop.thumbprint({ jwk })',
+        '}',
+        'const token = (jkt) => [{ alg: "ES256" }, { cnf: { jkt } }].map((part) => Buffer.from(JSON.stringify(part)).toString("base64url")).join(".") + ".signature"',
+        'const launch = async () => Accounts.create({',
+        '  chain: 1337,',
+        "  clientId: 'client_1',",
+        '  async fetch(input, init) {',
+        '    const jkt = thumbprint(init)',
+        "    requests.push(new URL(String(input)).pathname + (jkt === bound ? ' bound' : ' other'))",
+        "    return Response.json({ access_token: token(jkt), expires_in: 3600, refresh_token: 'refresh-token-1', token_type: 'DPoP' })",
+        '  },',
+        "  plugins: [expo({ redirectUri: 'com.example.app:/callback' }), await dpop({ store: secureStore() })],",
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        'const first = await launch()',
+        'const bound = Dpop.thumbprint(first.config.dpop)',
+        'await first.config.store.setItem(\'tempo-id:session:["http://127.0.0.1:9","client_1",1337]\', {',
+        "  state: { session: Session.from({ accessToken: token(bound), expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+        '  version: 0,',
+        '})',
+        'globalThis.locked = true',
+        'const second = await launch()',
+        'const settle = (promise) => promise.then((value) => value.status ?? value.user.id, (error) => error.message)',
+        'const locked = await settle(second.session.get())',
+        'globalThis.locked = false',
+        'const restored = await settle(second.session.get())',
+        "const fetched = await settle(second.session.fetch({ url: 'https://api.example/me' }))",
+        'const refreshed = await settle(second.session.refresh())',
+        'console.log(JSON.stringify({ fetched, locked, refreshed, requests, restored }))',
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
+        "fetched": 200,
+        "locked": "User interaction is not allowed.",
+        "refreshed": "user_1",
+        "requests": [
+          "/me bound",
+          "/oauth2/token bound",
+        ],
+        "restored": "user_1",
+      }
+    `)
+  }, 20_000)
+
+  test('replaces a DPoP key without valid JSON in the secure store, such as after a partial write, at the first proof', async () => {
+    const output = await run(
+      [
+        "import * as SecureStore from 'expo-secure-store'",
+        "import * as Dpop from './internal/Dpop.ts'",
+        "import { dpop } from './plugins/dpop.ts'",
+        "import { secureStore } from './plugins/expo.ts'",
+        "await SecureStore.setItemAsync('tempo-id_003adpop', '{')",
+        'const keyOf = async () => (await dpop({ store: secureStore() })).config().dpop',
+        'const first = await keyOf()',
+        "await Dpop.proof(first, { method: 'GET', url: 'https://api.example/me' })",
+        'console.log(JSON.stringify({ same: Dpop.thumbprint(await keyOf()) === Dpop.thumbprint(first) }))',
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
+        "same": true,
       }
     `)
   }, 20_000)

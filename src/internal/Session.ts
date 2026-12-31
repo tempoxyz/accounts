@@ -397,6 +397,7 @@ export function create(options: create.Options): create.ReturnType {
     chainId,
     enabled,
     loadChain,
+    loadDpop,
     name,
     onEmptied,
     onMoved,
@@ -912,6 +913,8 @@ export function create(options: create.Options): create.ReturnType {
       lapsing = Promise.all([reading, selecting])
         .then(([record, loaded]) => ({ loaded, record }))
         .catch(() => undefined)
+      // A store that refused the first read of the DPoP key can answer now. The key loads with the
+      // session that it bound, so no restored session meets another DPoP key.
       const [read, loaded] = await Promise.all([
         reading.then(
           (value) => ({ value }),
@@ -923,6 +926,7 @@ export function create(options: create.Options): create.ReturnType {
           },
         ),
         selecting,
+        loadDpop?.(),
       ])
       // A failed load of the account's module says nothing about the record, so it rejects as a
       // failed read of the store does. A record that the library cannot decode holds no session, as
@@ -4660,6 +4664,12 @@ export declare namespace create {
      * session selects the access key of the instance's chain. Absent, the chain is the configured one.
      */
     loadChain?: (() => Promise<void>) | undefined
+    /**
+     * Reads the DPoP key that its store refused at first, beside the first read of the session. The
+     * read of the session rejects with its error. Absent, or if it returns `undefined`, the DPoP
+     * key is read.
+     */
+    loadDpop?: (() => Promise<void> | undefined) | undefined
     /** The key of the saved session in `store`. */
     name: string
     /**

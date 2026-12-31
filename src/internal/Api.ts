@@ -587,6 +587,7 @@ export async function tokenHeaders(
   },
 ): Promise<Record<string, string>> {
   const { accessToken, method, nonce, url } = options
+  if (auth.dpop?.load) await auth.dpop.load()
   checkBound(auth, { accessToken })
   if (!auth.dpop || !bound(accessToken))
     return { authorization: `Bearer ${accessToken}` }

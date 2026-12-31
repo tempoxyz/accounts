@@ -171,6 +171,52 @@ describe('dpop', () => {
     }
   })
 
+  test('signs with the stored DPoP key once Store.file answers a read that it refused at first, and rejects before', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-dpop-'))
+    const file = Path.join(directory, 'store.json')
+    const request = { method: 'GET', url: 'https://api.example/me' }
+
+    try {
+      const stored = keyOf(await dpop({ store: Store.file(file) }))
+      Fs.chmodSync(file, 0o000)
+      const value = keyOf(await dpop({ store: Store.file(file) }))
+      const refused = await Dpop.proof(value, request).then(
+        () => undefined,
+        (error: NodeJS.ErrnoException) => error.code,
+      )
+      Fs.chmodSync(file, 0o600)
+      // Concurrent proofs share one read.
+      const proofs = await Promise.all([
+        Dpop.proof(value, request),
+        Dpop.proof(value, request),
+      ])
+      const headers = await Promise.all(
+        proofs.map(async (proof) => {
+          const verified = await jwtVerify(proof, EmbeddedJWK)
+          return verified.protectedHeader.jwk
+        }),
+      )
+      const next = keyOf(await dpop({ store: Store.file(file) }))
+
+      expect({
+        bound: headers.map((jwk) => jwk?.x === stored.jwk.x),
+        kept: Dpop.thumbprint(next) === Dpop.thumbprint(stored),
+        refused,
+      }).toMatchInlineSnapshot(`
+        {
+          "bound": [
+            true,
+            true,
+          ],
+          "kept": true,
+          "refused": "EACCES",
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
   test('takes no lock of Store.file at a later run, which reads the stored DPoP key once', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-dpop-'))
     const file = Path.join(directory, 'store.json')

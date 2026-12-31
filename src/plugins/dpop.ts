@@ -6,8 +6,12 @@
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as IndexedDb from '../internal/IndexedDb.js'
+import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
 import type { Store } from '../Store.js'
+
+/** Runs `fn` while no other context on the store creates its DPoP key. */
+type Lock = <value>(fn: () => Promise<value>) => Promise<value>
 
 /** The marker of a store read that rejected. */
 const failed = Symbol('failed')
@@ -43,10 +47,13 @@ const key = IndexedDb.dpopKey
  * instance's `dpop` there to a DPoP key that each run loads, such as with `Dpop.fromJwk`. In a browser, the factory keeps no private key in a form that a script can read.
  *
  * The factory never rejects for its store or its lock, so an app that awaits it at load still loads.
+ * Outside a browser, if a store that keeps the DPoP key rejects the read, such as the secure store of
+ * a locked device, the instance reads the DPoP key again with the session, or at the first token
+ * request. Until the store answers, that read or request rejects with the error of the store.
  * A page that refuses the lock, such as one without site storage, reads the store without it. If the
- * store rejects the read, such as a closed IndexedDB, the factory creates a DPoP key for the page,
- * and writes nothing over the stored one. If the store rejects the write, such as on a full quota,
- * the new DPoP key lasts for the page only.
+ * store of a page rejects the read, such as a closed IndexedDB, the factory creates a DPoP key for
+ * the page, and writes nothing over the stored one. If the store rejects the write, such as on a full
+ * quota, the new DPoP key lasts for the page only.
  *
  * A call that finds a stored DPoP key takes no lock, so a page's load never waits for another tab's.
  * Concurrent calls that find none read and write the entry under one lock, so a first load in each
@@ -96,9 +103,13 @@ export async function dpop(options: dpop.Options = {}) {
       return Dpop.from({ ...(await Dpop.create()), lifetime: 'process' })
     const load = async () => {
       // A refused read, such as of a closed IndexedDB, keeps the stored DPoP key, so the factory
-      // writes no new one over it.
+      // writes no new one over it. Outside a browser, the DPoP key of a store that keeps one loads
+      // once the store answers, since the session that it bound restores then too.
       const restored = await read(store)
-      if (restored === failed) return await Dpop.create()
+      if (restored === failed)
+        return keeps(store) && typeof indexedDB === 'undefined'
+          ? await unread(store, { lock })
+          : await Dpop.create()
       if (restored) return restored
 
       // Outside a browser, a store that keeps the DPoP key receives the JWK pair at once: JSON has
@@ -124,13 +135,13 @@ export async function dpop(options: dpop.Options = {}) {
     // the lock file of `Store.file`, so two first runs of a CLI keep one DPoP key. The `lock` of
     // `Store.durableObject` spans the instances in the object, which has no Web Locks. A shared
     // store keeps no DPoP key, so its lock only adds rounds. A refused lock reads the store without it.
-    const lock = (() => {
+    const lock = ((): Lock | undefined => {
       const name = `${key}:exclusive`
       // The store's `lock` runs with the store as its receiver, as its other members do. A `lock`
       // that throws before it returns a promise rejects here, so the `catch` below runs `load`.
       if (keeps(store) && store.lock)
-        return async (fn: typeof load) => await store.lock!(name, fn)
-      if (locks) return (fn: typeof load) => locks.request(name, fn)
+        return async (fn) => await store.lock!(name, fn)
+      if (locks) return async (fn) => await locks.request(name, fn)
       return undefined
     })()
     if (!lock) return await load()
@@ -192,9 +203,55 @@ async function read(
 ): Promise<Dpop.Dpop | typeof failed | undefined> {
   const stored = await store.getItem(key).catch(() => failed)
   if (stored === failed) return failed
+  return await parse(store, { stored })
+}
+
+/** Resolves with the DPoP key of the entry `stored` of `store`, or `undefined` if it holds none. */
+async function parse(
+  store: Store,
+  options: { stored: unknown },
+): Promise<Dpop.Dpop | undefined> {
+  const { stored } = options
   if (await valid(stored)) return Dpop.from(stored as Dpop.Dpop)
   if (!keeps(store)) return undefined
   return await imported(stored)
+}
+
+/**
+ * Creates the DPoP key of a store that keeps one and refused its read. Its `load` reads the store
+ * again, and replaces the DPoP key with the stored one, or with a new one that the store keeps. A
+ * session that the stored one bound thus refreshes once the store answers, and no token binds to a
+ * DPoP key that the next run cannot read. Overlapping calls of `load` share one read.
+ */
+async function unread(
+  store: Store,
+  options: { lock: Lock | undefined },
+): Promise<Dpop.Dpop> {
+  const { lock } = options
+  const load = async () => {
+    // An entry without valid JSON, such as after a partial write, fails at each read, so a new DPoP
+    // key replaces it.
+    const stored = await store.getItem(key).catch((error: unknown) => {
+      if (error instanceof StoreValue.InvalidValueError) return undefined
+      throw error
+    })
+    const { jwk, privateKey } =
+      (await parse(store, { stored })) ?? (await exported(store))
+    Object.assign(dpop, { jwk, load: undefined, privateKey })
+  }
+  let loading: Promise<void> | undefined
+  const dpop = Dpop.from({
+    ...(await Dpop.create()),
+    load() {
+      loading ??= (lock ? lock(load).catch(() => load()) : load()).finally(
+        () => {
+          loading = undefined
+        },
+      )
+      return loading
+    },
+  })
+  return dpop
 }
 
 /**

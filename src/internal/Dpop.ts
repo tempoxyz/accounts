@@ -56,6 +56,13 @@ export type Dpop = {
    * keeps the DPoP key.
    */
   lifetime?: 'process' | undefined
+  /**
+   * Reads the DPoP key again from a store that refused the first read, such as the secure store of a
+   * locked device, and replaces `jwk` and `privateKey` with it. The instance calls it before it
+   * reads the stored session, and {@link proof} before it signs. It rejects with the error of the
+   * store. Absent, the DPoP key is read.
+   */
+  load?: (() => Promise<void>) | undefined
   /** The private key, which signs each proof with ES256. */
   privateKey: CryptoKey
 }
@@ -251,7 +258,8 @@ export function thumbprint(dpop: Dpop): string {
  * `iat` lies 60 seconds before the signature, since Tempo ID refuses an `iat` more than 5 seconds
  * ahead of its clock. A device clock up to 65 seconds fast, or 240 seconds slow, thus signs proofs
  * that Tempo ID accepts. A proof for any other API holds the device's current time, so a verifier
- * with a short window accepts it.
+ * with a short window accepts it. If a store refused the first read of the DPoP key, the proof first
+ * reads it again, and rejects with the error of the store.
  *
  * @example
  * ```ts
@@ -269,6 +277,7 @@ export async function proof(
 ): Promise<string> {
   const { accessToken, issuer = false, method, nonce } = options
   const url = new URL(options.url)
+  if (dpop.load) await dpop.load()
 
   // The header names only the public members of the JWK, so a `jwk` that also holds the private
   // scalar `d`, such as an export of the private key, never leaves the device in a proof.

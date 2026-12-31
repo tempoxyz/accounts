@@ -237,6 +237,8 @@ Outside a browser, the wagmi connector's `reconnect` skips such a session, and i
 
 An Expo app passes <SourceLink name="secureStore" path="src/plugins/expo.ts">`secureStore`</SourceLink> of `accounts/expo`, the store of the <SourceLink name="expo" path="src/plugins/expo.ts">`expo`</SourceLink> preset, so the DPoP key stays in the device's secure store beside the session. Without it, <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> throws, since the next launch could not refresh the session. React Native has no `crypto.subtle`, so the app installs a WebCrypto polyfill before it calls `dpop`.
 
+If the system launches the app while the device is locked, the secure store refuses the read of the DPoP key. The DPoP key then loads with the session, once the device is unlocked.
+
 Metro does not support a top-level `await`, so an async function creates the instance. The app reads its promise with `use` of React 19, below a `Suspense` boundary.
 
 :::code-group
