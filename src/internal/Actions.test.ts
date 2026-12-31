@@ -11,6 +11,7 @@ import type { AddressInfo } from 'node:net'
 import { Base64 } from 'ox'
 import { describe, expect, onTestFinished, test, vi } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as Store from '../Store.js'
 import * as Actions from './Actions.js'
 import * as Dpop from './Dpop.js'
 
@@ -1052,6 +1053,86 @@ describe('authorize', () => {
           "account": null,
         },
       ]
+    `)
+  })
+
+  test("authorizes a user without a Tempo Account without the access key with `passkey: 'skip'`, as a page's restore does after the user dismissed the passkey of the sign-in", async () => {
+    // Tempo ID refuses an access key for a user whose passkey no browser created yet.
+    const requests: string[] = []
+    const url = await listen((request, response) => {
+      let body = ''
+      request.on('data', (chunk: Buffer) => (body += chunk))
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        if (request.url !== '/v1/authorize') {
+          requests.push(`${request.method} ${request.url}`)
+          return response.end(JSON.stringify({ user: { id: 'user_1' } }))
+        }
+        const json = JSON.parse(body) as Record<string, unknown>
+        const sent = ['chain_id', 'key_authorization', 'skip_passkey'].filter(
+          (name) => name in json,
+        )
+        requests.push(`${request.method} ${request.url} ${sent.join()}`)
+        if (json.key_authorization) {
+          response.statusCode = 400
+          return response.end(
+            JSON.stringify({
+              error: 'invalid_request',
+              error_description: 'No Tempo Account.',
+              field: 'key_authorization',
+              reason: 'rejected',
+            }),
+          )
+        }
+        const claims = Base64.fromString(
+          JSON.stringify({
+            aud: 'client_test',
+            email: 'user@example.com',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            iss: url,
+            sub: 'user_1',
+          }),
+          { pad: false, url: true },
+        )
+        response.end(
+          JSON.stringify({
+            tempo: [],
+            tokens: {
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: `e30.${claims}.signature`,
+              refresh_token: 'refresh-token',
+            },
+            type: 'tokens',
+          }),
+        )
+      })
+    })
+    const accounts = Accounts.create({
+      accessKey: { expiry: '1d', limits: [{ limit: '1', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'client_test',
+      redirectUri: 'https://app.example.com/callback',
+      store: Store.memory(),
+      url,
+    })
+
+    const session = await accounts.session.get({ reauthorize: true })
+
+    expect({
+      accessKey: session?.accessKey ?? null,
+      email: session?.user?.email,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessKey": null,
+        "email": "user@example.com",
+        "requests": [
+          "GET /v1/auth/session",
+          "POST /v1/authorize key_authorization,skip_passkey",
+          "POST /v1/authorize chain_id",
+        ],
+      }
     `)
   })
 

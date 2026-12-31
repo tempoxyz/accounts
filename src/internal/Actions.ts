@@ -146,9 +146,19 @@ export async function authorize<
   // issues the tokens during the request that returns them, so their lifetime counts from its start.
   // The states that the authorization sends, read at the same moment as its header.
   const sent = typeof document === 'undefined' ? [] : Login.states(Login.read())
-  const { response, sentAt } = await Headless.post(answered, {
-    getFn: options.getFn,
-    json: {
+  const post = (body: Headless.post.Options['json']) =>
+    Headless.post(answered, {
+      getFn: options.getFn,
+      json: body,
+      passkey: options.passkey === true,
+      // A pending prompt of the page continues, so its refusal of this one asks for no redirect.
+      signStep: (config, step) =>
+        Headless.sign(config, step).catch((error: unknown) => {
+          throw Headless.pendingStep(error)
+        }),
+    })
+  const { response, sentAt } = await (async () => {
+    const first = await post({
       ...json,
       // Without an access key, the chain names where the response lists the user's accounts. An
       // instance with `account: false` reads none, so the request asks for none.
@@ -156,14 +166,17 @@ export async function authorize<
       // Tempo ID drops an access key that only a passkey signs, and answers without it, so the
       // page sends no second request.
       ...(skipping ? { skip_passkey: true as const } : {}),
-    },
-    passkey: options.passkey === true,
-    // A pending prompt of the page continues, so its refusal of this one asks for no redirect.
-    signStep: (config, step) =>
-      Headless.sign(config, step).catch((error: unknown) => {
-        throw Headless.pendingStep(error)
-      }),
-  })
+    })
+    if (!skipping || !(await unsignable(first.response))) return first
+    // The user holds no Tempo Account, such as after a dismissed prompt of the first passkey, so
+    // nothing signs the access key. Tempo ID refuses it despite `skip_passkey`, so only a second
+    // request authorizes the user.
+    const { key_authorization: _, ...keyless } = json
+    return await post({
+      ...keyless,
+      ...(auth.account === false ? {} : { chain_id: chainId }),
+    })
+  })()
   // The browser holds a live session now, so the page's handoff states go.
   if (response.ok && typeof document !== 'undefined')
     Login.forget(response.url || auth.url, { sent })
@@ -332,8 +345,9 @@ export declare namespace authorize {
      * `getFn` or `navigator.credentials.get`. The ceremony prompts the user, so the call needs a click.
      * With `'skip'`, a call with an access key and without a challenge authorizes without the access
      * key where only a passkey can sign it, in place of `webauthn_required`, in the same request.
-     * The result then holds no access key. A call that names only the access key's type argument
-     * passes a boolean. Defaults to `false`.
+     * For a user without a Tempo Account, whose first passkey no page created yet, it does so in a
+     * second request, in place of `rejected`. The result then holds no access key. A call that names
+     * only the access key's type argument passes a boolean. Defaults to `false`.
      */
     passkey?: passkey | (passkey extends undefined ? boolean : never)
   }
@@ -367,6 +381,19 @@ export declare namespace authorize {
 
 /** Milliseconds before {@link refresh} sends a refused refresh again. */
 const refreshRetryDelay = 1000
+
+/**
+ * Returns whether Tempo ID refused the access key of a user who holds no Tempo Account, whose first
+ * passkey only a page creates. A `rejected` for the app's registration names no field.
+ */
+async function unsignable(response: Response) {
+  if (response.status !== 400) return false
+  const refused = (await response
+    .clone()
+    .json()
+    .catch(() => ({}))) as Partial<Api.ErrorBody>
+  return refused.reason === 'rejected' && refused.field === 'key_authorization'
+}
 
 /**
  * Exchanges a refresh token for new tokens. Refresh tokens rotate, so store the new one.

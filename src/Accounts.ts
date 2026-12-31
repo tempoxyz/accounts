@@ -918,6 +918,8 @@ export type Accounts<
      *     error as `cause`. Pass `passkey: true`, or authorize through `redirect.signIn`. With
      *     `passkey: 'skip'`, a call with an access key and without a challenge authorizes such an
      *     account without the access key in the same request, and the session holds no access key.
+     *     It authorizes a user without a Tempo Account so too, in a second request, in place of
+     *     `rejected`.
      *     The renewal of an expired access key that only passkeys signed throws with `status` 0,
      *     with no request.
      *   - `webauthn_rejected`: The assertion of the passkey step did not verify, or was spent
@@ -1609,8 +1611,9 @@ export type Accounts<
        * An object passes the parameters of `authorize`, and a function runs as the authorization.
        * The instance's own authorization runs no passkey prompt: it passes `passkey: 'skip'` unless
        * the object names `passkey`. A passkey-owned account then restores without an access key,
-       * and its passkey signs each later request. An instance with its own `accessKey` also restores
-       * an expired session without an access key. Only an expired access key that the sign-in alone
+       * and its passkey signs each later request. A user without a Tempo Account, such as after a
+       * dismissed passkey prompt of the sign-in, restores without one. An instance with its own
+       * `accessKey` also restores an expired session without an access key. Only an expired access key that the sign-in alone
        * named renews: the renewal needs the passkey, so the call sends no authorization, and the
        * status becomes `signedOut`.
        * If an authorization runs, it spans the restore, so `session.status` is `pending`

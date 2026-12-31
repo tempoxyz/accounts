@@ -94,7 +94,8 @@ export declare namespace authorize {
      * Whether a passkey that owns the account signs the access key on the page, so a call with
      * `true` runs from a click. With `'skip'`, a call with an access key and without a challenge
      * authorizes without the access key where only a passkey can sign it, in place of
-     * `webauthn_required`, in the same request. Defaults to `false`.
+     * `webauthn_required`, in the same request. For a user without a Tempo Account, it does so in a
+     * second request, in place of `rejected`. Defaults to `false`.
      */
     passkey?: boolean | 'skip' | undefined
   }

@@ -248,6 +248,11 @@ export declare namespace url {
     path?: string
     /** `1` for the wagmi page's config of the `wagmi` plugin, in place of the connector's. */
     plugin?: '1'
+    /**
+     * `1` for a page whose `useSession` authorizes the browser's Tempo ID session at a mount, also on a
+     * local store, and `0` for one that never does.
+     */
+    reauthorize?: '0' | '1'
     /** The registered resource that the tokens of the page's "Sign in" control are for. */
     resource?: string
     /** `0` for a Viem client that shows no screen for a refused transaction. */
@@ -256,5 +261,7 @@ export declare namespace url {
     scope?: string
     /** `1` for a config of the wagmi page's connector that also holds the second node's chain. */
     second?: '1'
+    /** `memory` for an instance that keeps its session in `Store.memory`. */
+    store?: 'memory'
   }
 }

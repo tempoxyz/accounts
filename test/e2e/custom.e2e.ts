@@ -195,6 +195,40 @@ test.describe('custom', () => {
     })
   })
 
+  test('restores a user without a Tempo Account at a page load on `Store.memory`, without an access key', async ({
+    capture,
+    code,
+    email,
+    errors,
+    page,
+  }) => {
+    await page.goto(Web.url({ reauthorize: '1', store: 'memory' }))
+
+    await test.step('signs in with the app’s own form, with no access key', async () => {
+      const session = await Playwright.signIn_custom(page, {
+        code,
+        email,
+        name: 'Sign in without an access key',
+      })
+
+      expect(session).toMatchObject({
+        state: 'fulfilled',
+        value: { account: null, email, key: null },
+      })
+      await capture('signed in')
+    })
+
+    await test.step('restores the session at the next page load, though the instance names an access key', async () => {
+      await page.reload()
+
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      // Tempo ID refuses the access key, since no account signs it, and the page authorizes without it.
+      expect(errors.splice(0)).toEqual([Web.consoleErrors[400]])
+      await capture('restored')
+    })
+  })
+
   test('refuses a wrong code, then signs in with the code of the inbox', async ({
     capture,
     code,
