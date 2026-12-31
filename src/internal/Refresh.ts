@@ -736,6 +736,30 @@ export declare namespace refresh {
 }
 
 /**
+ * Sends the refresh token of the loaded session again, and saves its tokens, if the store holds a
+ * send of it without an answer within the replay window, such as of a page that the user left during
+ * its refresh. Tempo ID can have rotated the token, and returns the same tokens only for 30 seconds
+ * after it. A later send counts as a reuse, which revokes every token of the session. Without such a
+ * send, sends no request. If another tab still refreshes the token, the call waits for the lock, and
+ * then sends none either. Rejects as {@link refresh} does.
+ */
+export async function resume(context: Plugin.Context): Promise<void> {
+  const refreshToken = context.session.get()?.refreshToken
+  if (!refreshToken) return
+
+  const entries = await context.session.rotations()
+  const from = Hash.sha256(Bytes.fromString(refreshToken), { as: 'Hex' })
+  const start = InternalSession.machines.replayStart({
+    entry: entries?.find((entry) => entry.from === from),
+    now: Date.now(),
+    shared: true,
+  })
+  if (start === undefined) return
+
+  await context.session.refresh({ refreshToken })
+}
+
+/**
  * The waits before each retry of an unanswered refresh, in milliseconds, all within the 30 seconds
  * in which a rotated token returns the same tokens. `undefined` ends the retries.
  */
