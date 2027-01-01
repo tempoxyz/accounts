@@ -90,16 +90,14 @@ function grants(target: BrowserContext | Page) {
 }
 
 /**
- * Rejects the authorization of the page that `reauthorize=late` opens, and waits for two paints, so
- * the page shows what the rejection rendered.
+ * Rejects the authorization of the page that `reauthorize=late` opens. Returns the session that a new
+ * reader shows, whose mount follows the rejected restore. A page that an error replaced mounts none.
  */
 async function rejectAuthorization(page: Page) {
-  await page.evaluate(async () => {
+  await page.evaluate(() => {
     window.dispatchEvent(new Event('test-app-web:reauthorize'))
-    await new Promise((resolve) =>
-      requestAnimationFrame(() => requestAnimationFrame(resolve)),
-    )
   })
+  return Playwright.run(page, { name: 'Mount a session reader' })
 }
 
 test.describe('session', () => {
@@ -141,12 +139,11 @@ test.describe('session', () => {
     })
 
     await test.step('keeps the page at the rejection', async () => {
-      await rejectAuthorization(page)
-
+      expect(await rejectAuthorization(page)).toMatchObject({
+        state: 'fulfilled',
+        value: { email },
+      })
       await expect(page.locator('#failure')).toHaveCount(0)
-      expect(
-        (await Playwright.run(page, { name: 'Session' })).value,
-      ).toMatchObject({ email })
       await capture('rejected')
     })
   })
@@ -165,10 +162,11 @@ test.describe('session', () => {
     })
 
     await test.step('keeps the page at the rejection', async () => {
-      await rejectAuthorization(page)
-
+      expect(await rejectAuthorization(page)).toEqual({
+        state: 'fulfilled',
+        value: null,
+      })
       await expect(page.locator('#failure')).toHaveCount(0)
-      expect((await Playwright.run(page, { name: 'Session' })).value).toBeNull()
       await capture('rejected')
     })
   })

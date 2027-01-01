@@ -87,8 +87,8 @@ export function react(options: react.Options = {}) {
 
       const custom = options.reauthorizeOnMount
       // An authorization that the app sets can fail after a sign-in or a sign-out completed, which
-      // the status already shows. The change then rejects with `SupersededError` in place of the
-      // app's error, as the instance's own authorization does.
+      // the status already shows, so the restore then drops the app's error. The change only reads
+      // the order, since its `fail` ends the session for a refusal with `signedIn`.
       const reauthorizeOnMount =
         typeof custom === 'function'
           ? async () => {
@@ -96,7 +96,8 @@ export function react(options: react.Options = {}) {
               try {
                 return await custom()
               } catch (error) {
-                return await change.fail(error)
+                if (change.overtaken()) return undefined
+                throw error
               }
             }
           : custom
@@ -194,8 +195,8 @@ export function react(options: react.Options = {}) {
          * that calls it renders the same status.
          *
          * A sign-out or a newer sign-in that overtakes the first render's restore throws nothing,
-         * since the status already shows it. So does a later failure of a function
-         * `reauthorizeOnMount`.
+         * since the status already shows it. If either completes while a function
+         * `reauthorizeOnMount` runs, a failure of that function throws nothing too.
          *
          * @throws {Accounts.RequestError} To the error boundary, when the restore fails, such as
          *   for a refused redirect callback, as the `redirect` plugin lists. Also when an
