@@ -61,8 +61,8 @@ catalogs:
       specifier: 58.0.8
       version: 58.0.8
     hono:
-      specifier: 4.13.16
-      version: 4.13.16
+      specifier: 4.13.28
+      version: 4.13.28
     ioredis:
       specifier: 6.0.0
       version: 6.0.0
@@ -151,7 +151,7 @@ overrides:
   example-authenticated-api>@types/react-dom: 19.3.0
   example-authenticated-api>@vitejs/plugin-react: 6.3.0
   example-authenticated-api>accounts: workspace:*
-  example-authenticated-api>hono: 4.13.16
+  example-authenticated-api>hono: 4.13.28
   example-authenticated-api>react: 19.3.0
   example-authenticated-api>react-dom: 19.3.0
   example-authenticated-api>typescript: 7.0.2
@@ -160,7 +160,7 @@ overrides:
   example-backend>@cloudflare/workers-types: 5.20261112.1
   example-backend>@types/node: 26.6.6
   example-backend>accounts: workspace:*
-  example-backend>hono: 4.13.16
+  example-backend>hono: 4.13.28
   example-backend>typescript: 7.0.2
   example-backend>viem: 2.58.8
   example-backend>wrangler: 4.161.0
@@ -173,7 +173,7 @@ overrides:
   example-mcp>@modelcontextprotocol/sdk: 1.32.2
   example-mcp>@types/node: 26.6.6
   example-mcp>accounts: workspace:*
-  example-mcp>hono: 4.13.16
+  example-mcp>hono: 4.13.28
   example-mcp>mppx: 0.19.0
   example-mcp>tsx: 4.23.15
   example-mcp>typescript: 7.0.2
@@ -198,7 +198,7 @@ overrides:
   example-mpp-charge>@types/react-dom: 19.3.0
   example-mpp-charge>@vitejs/plugin-react: 6.3.0
   example-mpp-charge>accounts: workspace:*
-  example-mpp-charge>hono: 4.13.16
+  example-mpp-charge>hono: 4.13.28
   example-mpp-charge>mppx: 0.19.0
   example-mpp-charge>react: 19.3.0
   example-mpp-charge>react-dom: 19.3.0
@@ -228,7 +228,7 @@ overrides:
   example-mpp-subscription>@types/react-dom: 19.3.0
   example-mpp-subscription>@vitejs/plugin-react: 6.3.0
   example-mpp-subscription>accounts: workspace:*
-  example-mpp-subscription>hono: 4.13.16
+  example-mpp-subscription>hono: 4.13.28
   example-mpp-subscription>mppx: 0.19.0
   example-mpp-subscription>react: 19.3.0
   example-mpp-subscription>react-dom: 19.3.0
@@ -244,7 +244,7 @@ overrides:
   example-siwe>@types/react-dom: 19.3.0
   example-siwe>@vitejs/plugin-react: 6.3.0
   example-siwe>accounts: workspace:*
-  example-siwe>hono: 4.13.16
+  example-siwe>hono: 4.13.28
   example-siwe>react: 19.3.0
   example-siwe>react-dom: 19.3.0
   example-siwe>typescript: 7.0.2
@@ -257,7 +257,7 @@ overrides:
   example-siwe-pay>@types/react-dom: 19.3.0
   example-siwe-pay>@vitejs/plugin-react: 6.3.0
   example-siwe-pay>accounts: workspace:*
-  example-siwe-pay>hono: 4.13.16
+  example-siwe-pay>hono: 4.13.28
   example-siwe-pay>react: 19.3.0
   example-siwe-pay>react-dom: 19.3.0
   example-siwe-pay>typescript: 7.0.2
@@ -270,7 +270,7 @@ overrides:
   example-sponsored-self-hosted>@types/react-dom: 19.3.0
   example-sponsored-self-hosted>@vitejs/plugin-react: 6.3.0
   example-sponsored-self-hosted>accounts: workspace:*
-  example-sponsored-self-hosted>hono: 4.13.16
+  example-sponsored-self-hosted>hono: 4.13.28
   example-sponsored-self-hosted>ox: 0.14.67
   example-sponsored-self-hosted>react: 19.3.0
   example-sponsored-self-hosted>react-dom: 19.3.0
@@ -285,7 +285,7 @@ overrides:
   example-sponsored-tempo-api>@types/react-dom: 19.3.0
   example-sponsored-tempo-api>@vitejs/plugin-react: 6.3.0
   example-sponsored-tempo-api>accounts: workspace:*
-  example-sponsored-tempo-api>hono: 4.13.16
+  example-sponsored-tempo-api>hono: 4.13.28
   example-sponsored-tempo-api>react: 19.3.0
   example-sponsored-tempo-api>react-dom: 19.3.0
   example-sponsored-tempo-api>typescript: 7.0.2
@@ -316,7 +316,7 @@ overrides:
   mermaid>dompurify: 3.5.1
   mermaid>katex: 0.18.10
   oxfmt>tinypool: 2.2.0
-  prool>tar: 8.1.5
+  prool>tar: 8.2.3
   remark-mdx-frontmatter>toml: 5.0.1
   '@cloudflare/vite-plugin>ws@>=8.0.0 <8.23.0': 8.23.0
   miniflare>ws@>=8.0.0 <8.23.0: 8.23.0
@@ -326,12 +326,12 @@ overrides:
   body-parser@>=2.0.0 <2.4.0: 2.4.0
   postal-mime@>=3.0.0 <4.0.8: 4.0.8
   esbuild@<0.25.0: 0.25.12
-  node-forge@<1.4.4: 1.4.4
+  node-forge@<1.5.0: 1.5.0
   terser@>=5.0.0 <5.51.3: 5.51.4
   uuid@<11.1.1: 11.1.1
-  glob@>=9.0.0 <14.0.6: 14.0.7
-  minimatch@>=5.0.0 <11.0.8: 11.0.10
-  hono@<4.13.16: 4.13.16
+  glob@>=9.0.0 <15.0.14: 15.0.18
+  minimatch@>=5.0.0 <11.0.25: 11.0.31
+  hono@<4.13.26: 4.13.28
   '@hono/node-server@<2.1.6': 2.1.6
 
 patchedDependencies:
@@ -389,7 +389,7 @@ importers:
         version: 5.20261103.0-beta(@types/node@26.6.6)
       mppx:
         specifier: 'catalog:'
-        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
+        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.28)(typescript@7.0.2)(viem@2.58.8)
       postgres:
         specifier: 'catalog:'
         version: 3.4.9
@@ -430,8 +430,8 @@ importers:
         specifier: workspace:*
         version: link:../..
       hono:
-        specifier: 4.13.16
-        version: 4.13.16
+        specifier: 4.13.28
+        version: 4.13.28
       react:
         specifier: 19.3.0
         version: 19.3.0
@@ -473,8 +473,8 @@ importers:
         specifier: workspace:*
         version: link:../..
       hono:
-        specifier: 4.13.16
-        version: 4.13.16
+        specifier: 4.13.28
+        version: 4.13.28
       viem:
         specifier: 2.58.8
         version: 2.58.8(mppx@0.19.0)(typescript@7.0.2)(zod@4.6.7)
@@ -520,11 +520,11 @@ importers:
         specifier: workspace:*
         version: link:../..
       hono:
-        specifier: 4.13.16
-        version: 4.13.16
+        specifier: 4.13.28
+        version: 4.13.28
       mppx:
         specifier: 0.19.0
-        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
+        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.28)(typescript@7.0.2)(viem@2.58.8)
       viem:
         specifier: 2.58.8
         version: 2.58.8(mppx@0.19.0)(typescript@7.0.2)(zod@4.6.7)
@@ -591,11 +591,11 @@ importers:
         specifier: workspace:*
         version: link:../..
       hono:
-        specifier: 4.13.16
-        version: 4.13.16
+        specifier: 4.13.28
+        version: 4.13.28
       mppx:
         specifier: 0.19.0
-        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
+        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.28)(typescript@7.0.2)(viem@2.58.8)
       react:
         specifier: 19.3.0
         version: 19.3.0
@@ -641,7 +641,7 @@ importers:
         version: link:../..
       mppx:
         specifier: 0.19.0
-        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
+        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.28)(typescript@7.0.2)(viem@2.58.8)
       react:
         specifier: 19.3.0
         version: 19.3.0
@@ -689,11 +689,11 @@ importers:
         specifier: workspace:*
         version: link:../..
       hono:
-        specifier: 4.13.16
-        version: 4.13.16
+        specifier: 4.13.28
+        version: 4.13.28
       mppx:
         specifier: 0.19.0
-        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
+        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.28)(typescript@7.0.2)(viem@2.58.8)
       react:
         specifier: 19.3.0
         version: 19.3.0
@@ -741,8 +741,8 @@ importers:
         specifier: workspace:*
         version: link:../..
       hono:
-        specifier: 4.13.16
-        version: 4.13.16
+        specifier: 4.13.28
+        version: 4.13.28
       react:
         specifier: 19.3.0
         version: 19.3.0
@@ -784,8 +784,8 @@ importers:
         specifier: workspace:*
         version: link:../..
       hono:
-        specifier: 4.13.16
-        version: 4.13.16
+        specifier: 4.13.28
+        version: 4.13.28
       react:
         specifier: 19.3.0
         version: 19.3.0
@@ -827,8 +827,8 @@ importers:
         specifier: workspace:*
         version: link:../..
       hono:
-        specifier: 4.13.16
-        version: 4.13.16
+        specifier: 4.13.28
+        version: 4.13.28
       ox:
         specifier: 0.14.67
         version: 0.14.67(typescript@7.0.2)(zod@4.6.7)
@@ -876,8 +876,8 @@ importers:
         specifier: workspace:*
         version: link:../..
       hono:
-        specifier: 4.13.16
-        version: 4.13.16
+        specifier: 4.13.28
+        version: 4.13.28
       react:
         specifier: 19.3.0
         version: 19.3.0
@@ -1000,7 +1000,7 @@ importers:
         version: 11.17.2
       mppx:
         specifier: 'catalog:'
-        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
+        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.28)(typescript@7.0.2)(viem@2.58.8)
       ox:
         specifier: 'catalog:'
         version: 0.14.67(typescript@7.0.2)(zod@4.6.7)
@@ -1061,7 +1061,7 @@ importers:
         version: link:../../..
       hono:
         specifier: 'catalog:'
-        version: 4.13.16
+        version: 4.13.28
       ox:
         specifier: 'catalog:'
         version: 0.14.67(typescript@7.0.2)(zod@4.6.7)
@@ -1110,7 +1110,7 @@ importers:
         version: link:../../..
       mppx:
         specifier: 'catalog:'
-        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
+        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.28)(typescript@7.0.2)(viem@2.58.8)
       viem:
         specifier: 'catalog:'
         version: 2.58.8(mppx@0.19.0)(typescript@7.0.2)(zod@4.6.7)
@@ -1138,10 +1138,10 @@ importers:
         version: link:../../..
       hono:
         specifier: 'catalog:'
-        version: 4.13.16
+        version: 4.13.28
       mppx:
         specifier: 'catalog:'
-        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
+        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.28)(typescript@7.0.2)(viem@2.58.8)
       viem:
         specifier: 'catalog:'
         version: 2.58.8(mppx@0.19.0)(typescript@7.0.2)(zod@4.6.7)
@@ -1163,10 +1163,10 @@ importers:
     dependencies:
       hono:
         specifier: 'catalog:'
-        version: 4.13.16
+        version: 4.13.28
       mppx:
         specifier: 'catalog:'
-        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
+        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.28)(typescript@7.0.2)(viem@2.58.8)
       viem:
         specifier: 'catalog:'
         version: 2.58.8(mppx@0.19.0)(typescript@7.0.2)(zod@4.6.7)
@@ -1194,7 +1194,7 @@ importers:
         version: link:../../..
       mppx:
         specifier: 'catalog:'
-        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
+        version: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.28)(typescript@7.0.2)(viem@2.58.8)
       ox:
         specifier: 'catalog:'
         version: 0.14.67(typescript@7.0.2)(zod@4.6.7)
@@ -2259,7 +2259,7 @@ packages:
     resolution: {integrity: sha512-p/KH9MnfNcsm3sR6x4lNgm5j+QN4Et8srKredl9DZfXiyZ1UQ3aQ2YVpFLbqktYN5JI+DB+VZFKM2PqE5hLKjQ==}
     engines: {node: '>=20'}
     peerDependencies:
-      hono: 4.13.16
+      hono: 4.13.28
 
   '@iconify-json/lucide@1.2.153':
     resolution: {integrity: sha512-fvb2SSbCxsj6CPUl2adKGWavwV90GvCd8zT/SnW0kd4Eg/Jc/ISQPbYuFjPFOiK7ohOgDWUMGeTIzxMDDMEoHQ==}
@@ -2450,8 +2450,8 @@ packages:
   '@ioredis/commands@2.0.0':
     resolution: {integrity: sha512-vrx0AE/T0h7cRZwfo1M39Cr+ZhZrkf0V8mQN75wucKCxCLD9l/VX6no3gFvrLqD1IlG/1LtzWovqEw3t0Vr9zg==}
 
-  '@isaacs/nonrecursive-glob-match@1.1.0':
-    resolution: {integrity: sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==}
+  '@isaacs/nonrecursive-glob-match@1.1.14':
+    resolution: {integrity: sha512-eqjzNmPw1AyLqUOgS+CPLPCYk05vmZ1yXZeUg+Mv0Fg2YTCtPWVT87/Mf9Ybmhdvp4MSpUQofsme45w6pj+p9Q==}
 
   '@isaacs/ttlcache@1.4.1':
     resolution: {integrity: sha512-RQgQ4uQ+pLbqXfOmieB91ejmLwvSgv9nLx6sT6sD83s7umBypgg+OIBOBbEUiJXrfpnp9j0mRhYYdzp9uqq3lA==}
@@ -5147,8 +5147,8 @@ packages:
     resolution: {integrity: sha512-apC2+fspHGI3mMKj+dGevkGo/tCqVB8jMb6i+OX+E29p0Iposz07fABkRIfVUPNd5A5VbuOz1bZbnmkKLYF+wQ==}
     engines: {node: '>= 5.10.0'}
 
-  brace-expansion@5.0.12:
-    resolution: {integrity: sha512-YovQ3rzhaLMIrDjNDMkNS01tea93qhEhG5xy8f6+R0l+dw3Ki+5sCoIoI942iuLZTHWogWktgwVDhU09iNEimQ==}
+  brace-expansion@5.1.6:
+    resolution: {integrity: sha512-5lEFQ+l0ycwynRkc7f9Cny32Pe2tmBvE2G7qtlXR+bFo270j9N0v5pUDuJQDzbzFPwVjEEijs70FMeAnv4bsSw==}
     engines: {node: 20 || >=22}
 
   braces@3.0.3:
@@ -6181,9 +6181,9 @@ packages:
   github-slugger@2.0.0:
     resolution: {integrity: sha512-IaOQ9puYtjrkq7Y0Ygl9KDZnrf/aiUJYUpVf89y8kyaxbRG7Y1SrX/jaumrv81vc61+kiMempujsM3Yw7w5qcw==}
 
-  glob@14.0.7:
-    resolution: {integrity: sha512-ob8P0VbyEjcLG2ycNYmzYhZj65kkcN5b7tt5moGhTq3rkXtuU8MB+i0GIzPtLnSHVF2DkK4M+nQRojDvsOGVJw==}
-    engines: {node: 18 || 20 || >=22}
+  glob@15.0.18:
+    resolution: {integrity: sha512-H51vLx+XGHSwcERb13Q1eH43CDH/I9JvoP1w08Bpzz93O1S/EhtEA/ru7xIxWVT+UBcn8WWLA6KN4VV47eGLxA==}
+    engines: {node: 20 || >=22}
 
   gopd@1.2.0:
     resolution: {integrity: sha512-ZUKRh6/kUFoAiTAtTYPZJ3hw9wNxx+BIBOijnlG9PnrJsCcSjs1wyyD6vJpaYtgnzDrKYRSqf3OO6Rfa93xsRg==}
@@ -6291,12 +6291,8 @@ packages:
     resolution: {integrity: sha512-nbfWpyRMcMrPMmDwJB+dhX/eiaPKtc2RB+0QZskqJ3WjRA/FDS0e9hZrx8EC/lbEv8gXy98FcDbNa/dspAaJMg==}
     engines: {node: '>=12.0.0'}
 
-  hono@4.13.16:
-    resolution: {integrity: sha512-AOLOEhvrV+iH92xXCnFr/5+3KjPKcI3xP63XJtX5spAnkznPdHijlIsUTpi7/9EhWqrTCekw5c5zh1K+YsVw7A==}
-    engines: {node: '>=16.9.0'}
-
-  hono@4.13.19:
-    resolution: {integrity: sha512-KmXvQAXwcAHV+muzbIwoJ23niEB5nMoDVr9WcRkU8mvjUECm/1+7v4Jgp7P7a+H6MLFrh+vXrGonGrGS+RQfkA==}
+  hono@4.13.28:
+    resolution: {integrity: sha512-LasKPaq2ZPkVTAOZj374th7lD1UXJx3Pl6dBmGzMi1KAoLd9JIiRABP8mlA3oKKF5JQmVD3EtBMUjVY6CtCwtw==}
     engines: {node: '>=16.9.0'}
 
   hookable@6.1.2:
@@ -6721,10 +6717,6 @@ packages:
   lru-cache@10.4.3:
     resolution: {integrity: sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ==}
 
-  lru-cache@11.5.3:
-    resolution: {integrity: sha512-U4N8FgzmWxc8k1VH8Kr6lQg18U7Fjvby6wXHVRX/ZZ7IwWbRMgrRbP0Wrb5q5NVinryp4SQampHKdvtecItxUg==}
-    engines: {node: 20 || >=22}
-
   lru-cache@5.1.1:
     resolution: {integrity: sha512-KpNARQA3Iwv+jTA0utUVVbrh+Jlrr1Fv0e56GGzAFOXN7dk/FviaDW8LHmK52DlcH4WP2n6gI8vN1aesBFgo9w==}
 
@@ -7116,8 +7108,8 @@ packages:
       kerberos:
         optional: true
 
-  minimatch@11.0.10:
-    resolution: {integrity: sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==}
+  minimatch@11.0.31:
+    resolution: {integrity: sha512-0VVQGntbs5RFfnaw6ANgBB/l2Vxwxah4TK+yhXnTkpSpnQiBksd+msHqiZj3qhn3iTwZpFWTXZPfnOQCMTtcfA==}
     engines: {node: 20 || >=22}
 
   minimizer-webpack-plugin@5.14.0:
@@ -7175,10 +7167,6 @@ packages:
       uglify-js:
         optional: true
 
-  minipass@7.1.3:
-    resolution: {integrity: sha512-tEBHqDnIoM/1rXME1zgka9g6Q2lcoCkxHLuc7ODJ5BxbP5d4c2Z5cGgtXAku59200Cx7diuHTOYfSBD8n6mm8A==}
-    engines: {node: '>=16 || 14 >=14.17'}
-
   minisearch@7.2.0:
     resolution: {integrity: sha512-dqT2XBYUOZOiC5t2HRnwADjhNS2cecp9u+TJRiJ1Qp/f5qjkeT5APcGPjHw+bz89Ms8Jp+cG4AlE+QZ/QnDglg==}
 
@@ -7214,7 +7202,7 @@ packages:
       '@x402/next': '>=2.22.0'
       elysia: '>=1.2.0'
       express: '>=5'
-      hono: 4.13.16
+      hono: 4.13.28
       next: '>=16.2.6'
       viem: '>=2.57.19'
     peerDependenciesMeta:
@@ -7291,8 +7279,8 @@ packages:
   no-case@3.0.4:
     resolution: {integrity: sha512-fgAN3jGAh+RoxUGZHTSOLJIqUc2wmoBwGR4tbpNAKmmovFoWq0OdRkb0VkldReO2a2iBT/OEulG9XSUc10r3zg==}
 
-  node-forge@1.4.4:
-    resolution: {integrity: sha512-T6VRRpF3+czIGcXW/LOeoD7Ej28d8CF1UMEAbJyJRUtYMvyXAgxUPW2kbUibumvV9LiUQAznJOFyeYclzSJMMg==}
+  node-forge@1.5.0:
+    resolution: {integrity: sha512-tgu4P1sZf7VLoFb6MYApMTG1R2wEItBN7GFtY180fgwO7ePGH7yIzRK97YsRiRJJZZTwEFOHnz+naCvz8DJgMQ==}
     engines: {node: '>= 6.13.0'}
 
   node-int64@0.4.0:
@@ -7508,9 +7496,9 @@ packages:
   path-parse@1.0.7:
     resolution: {integrity: sha512-LDJzPVEEEPR+y48z93A0Ed0yXb8pAByGWo/k5YYdYgpY2/2EsOsksJrq7lOHxryrVOn1ejG6oAp8ahvOIQD8sw==}
 
-  path-scurry@3.0.0:
-    resolution: {integrity: sha512-1pTbQqH1wIwMi/eleQ5leFTTCkzFsPcgXNjwOA8YGGW/W4/kHT3dssE7Z6NH+zuqNLOzOB0uaD61yl7cAcVhgg==}
-    engines: {node: 18 || 20 || >=22}
+  path-scurry@4.1.8:
+    resolution: {integrity: sha512-Mv6fY5Eyc8PaF4BzBYbAWaTzpcF8nEzFF9O6hRVuiPI7TdJg5HYVtqgkilP8HbGAHpfHzI5jtlaB8GDKFMAr3Q==}
+    engines: {node: 20 || >=22}
 
   path-to-regexp@6.3.0:
     resolution: {integrity: sha512-Yhpw4T9C6hPpgPeA28us07OJeqZ5EzQTkbfwuhsUg0c237RomFoETJgmp2sa3F/41gfLE6G5cqcYwznmeEeOlQ==}
@@ -8260,8 +8248,8 @@ packages:
   tar-stream@3.2.2:
     resolution: {integrity: sha512-+8NeqHRjQWH9nYlwo2gamAMImZCVzI4UoEgDpWorBt9OEfppiZn+uSkskzQKPWIZyji/C8fpWO7u69G0DX0tbg==}
 
-  tar@8.1.5:
-    resolution: {integrity: sha512-59kJNNa8gqGzB/R+qFijxZx6HY0ItDoEutkEG9BY00b4vbJ9F3QdP4jLg9LkP6sG0fPSBL9wVSCrEhFRHEbjaA==}
+  tar@8.2.3:
+    resolution: {integrity: sha512-we+Kl9CewW7UKfWyucbG0RaTM19pAroyV7nb1+/nW39rv04rj3Re08IAdsSACxGDbQLWbwTDuToWT0nWVJHBeQ==}
     engines: {node: '>=22'}
 
   teex@1.0.1:
@@ -9981,7 +9969,7 @@ snapshots:
       fetch-nodeshim: 0.4.10
       lan-network: 0.2.1
       multitars: 1.0.2
-      node-forge: 1.4.4
+      node-forge: 1.5.0
       npm-package-arg: 11.0.3
       ora: 3.4.0
       picomatch: 4.0.7
@@ -10060,7 +10048,7 @@ snapshots:
       fetch-nodeshim: 0.4.10
       lan-network: 0.2.1
       multitars: 1.0.2
-      node-forge: 1.4.4
+      node-forge: 1.5.0
       npm-package-arg: 11.0.3
       ora: 3.4.0
       picomatch: 4.0.7
@@ -10096,7 +10084,7 @@ snapshots:
 
   '@expo/code-signing-certificates@0.0.7':
     dependencies:
-      node-forge: 1.4.4
+      node-forge: 1.5.0
 
   '@expo/config-plugins@58.0.13(supports-color@10.2.2)(typescript@7.0.2)':
     dependencies:
@@ -10182,7 +10170,7 @@ snapshots:
       chalk: 4.1.2
       debug: 4.4.3(supports-color@10.2.2)
       ignore: 5.3.2
-      minimatch: 11.0.10
+      minimatch: 11.0.31
       resolve-from: 5.0.0
       semver: 7.8.6
     transitivePeerDependencies:
@@ -10480,13 +10468,9 @@ snapshots:
       '@tanstack/vue-virtual': 3.13.52(vue@3.5.45(typescript@7.0.2))
       vue: 3.5.45(typescript@7.0.2)
 
-  '@hono/node-server@2.1.6(hono@4.13.16)':
+  '@hono/node-server@2.1.6(hono@4.13.28)':
     dependencies:
-      hono: 4.13.16
-
-  '@hono/node-server@2.1.6(hono@4.13.19)':
-    dependencies:
-      hono: 4.13.19
+      hono: 4.13.28
 
   '@iconify-json/lucide@1.2.153':
     dependencies:
@@ -10628,7 +10612,7 @@ snapshots:
 
   '@ioredis/commands@2.0.0': {}
 
-  '@isaacs/nonrecursive-glob-match@1.1.0': {}
+  '@isaacs/nonrecursive-glob-match@1.1.14': {}
 
   '@isaacs/ttlcache@1.4.1': {}
 
@@ -10797,7 +10781,7 @@ snapshots:
 
   '@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7)':
     dependencies:
-      '@hono/node-server': 2.1.6(hono@4.13.16)
+      '@hono/node-server': 2.1.6(hono@4.13.28)
       ajv: 8.20.0
       ajv-formats: 3.0.1(ajv@8.20.0)
       content-type: 1.0.5
@@ -10807,7 +10791,7 @@ snapshots:
       eventsource-parser: 3.1.1
       express: 5.3.0(supports-color@10.2.2)
       express-rate-limit: 8.7.4(express@5.3.0(supports-color@10.2.2))(supports-color@10.2.2)
-      hono: 4.13.16
+      hono: 4.13.28
       jose: 6.2.17
       json-schema-typed: 8.0.2
       pkce-challenge: 5.0.1
@@ -12887,7 +12871,7 @@ snapshots:
 
   archiver-utils@5.0.2:
     dependencies:
-      glob: 14.0.7
+      glob: 15.0.18
       graceful-fs: 4.2.11
       is-stream: 2.0.1
       lazystream: 1.0.1
@@ -13112,7 +13096,7 @@ snapshots:
     dependencies:
       big-integer: 1.6.52
 
-  brace-expansion@5.0.12:
+  brace-expansion@5.1.6:
     dependencies:
       balanced-match: 4.0.4
 
@@ -14297,11 +14281,10 @@ snapshots:
 
   github-slugger@2.0.0: {}
 
-  glob@14.0.7:
+  glob@15.0.18:
     dependencies:
-      minimatch: 11.0.10
-      minipass: 7.1.3
-      path-scurry: 3.0.0
+      minimatch: 11.0.31
+      path-scurry: 4.1.8
 
   gopd@1.2.0: {}
 
@@ -14509,9 +14492,7 @@ snapshots:
 
   highlight.js@11.12.0: {}
 
-  hono@4.13.16: {}
-
-  hono@4.13.19: {}
+  hono@4.13.28: {}
 
   hookable@6.1.2: {}
 
@@ -14854,8 +14835,6 @@ snapshots:
       highlight.js: 11.11.2
 
   lru-cache@10.4.3: {}
-
-  lru-cache@11.5.3: {}
 
   lru-cache@5.1.1:
     dependencies:
@@ -15813,10 +15792,10 @@ snapshots:
       - bufferutil
       - utf-8-validate
 
-  minimatch@11.0.10:
+  minimatch@11.0.31:
     dependencies:
-      '@isaacs/nonrecursive-glob-match': 1.1.0
-      brace-expansion: 5.0.12
+      '@isaacs/nonrecursive-glob-match': 1.1.14
+      brace-expansion: 5.1.6
 
   minimizer-webpack-plugin@5.14.0(esbuild@0.28.2)(lightningcss@1.33.0)(postcss@8.5.32)(sharp@0.35.5(@types/node@26.6.6))(webpack@5.112.2(esbuild@0.28.2)(lightningcss@1.33.0)(postcss@8.5.32)(sharp@0.35.5(@types/node@26.6.6))):
     dependencies:
@@ -15829,8 +15808,6 @@ snapshots:
       lightningcss: 1.33.0
       postcss: 8.5.32
       sharp: 0.35.5(@types/node@26.6.6)
-
-  minipass@7.1.3: {}
 
   minisearch@7.2.0: {}
 
@@ -15849,7 +15826,7 @@ snapshots:
       pkg-types: 1.3.1
       ufo: 1.6.4
 
-  mppx@0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8):
+  mppx@0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.28)(typescript@7.0.2)(viem@2.58.8):
     dependencies:
       ox: 0.14.65(typescript@7.0.2)(zod@4.6.7)
       structured-headers: 2.1.0
@@ -15858,7 +15835,7 @@ snapshots:
     optionalDependencies:
       '@modelcontextprotocol/sdk': 1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7)
       express: 5.3.0(supports-color@10.2.2)
-      hono: 4.13.16
+      hono: 4.13.28
     transitivePeerDependencies:
       - typescript
 
@@ -15900,7 +15877,7 @@ snapshots:
       lower-case: 2.0.2
       tslib: 2.9.1
 
-  node-forge@1.4.4: {}
+  node-forge@1.5.0: {}
 
   node-int64@0.4.0: {}
 
@@ -16161,10 +16138,7 @@ snapshots:
 
   path-parse@1.0.7: {}
 
-  path-scurry@3.0.0:
-    dependencies:
-      lru-cache: 11.5.3
-      minipass: 7.1.3
+  path-scurry@4.1.8: {}
 
   path-to-regexp@6.3.0: {}
 
@@ -16269,7 +16243,7 @@ snapshots:
       execa: 9.6.1
       get-port: 7.2.0
       http-proxy: 1.18.1(debug@4.4.3(supports-color@10.2.2))
-      tar: 8.1.5
+      tar: 8.2.3
     optionalDependencies:
       testcontainers: 12.2.1(bare-buffer@3.7.1)(supports-color@10.2.2)
     transitivePeerDependencies:
@@ -16525,7 +16499,7 @@ snapshots:
 
   readdir-glob@1.1.3:
     dependencies:
-      minimatch: 11.0.10
+      minimatch: 11.0.31
 
   recma-build-jsx@1.0.0:
     dependencies:
@@ -17243,7 +17217,7 @@ snapshots:
       - bare-buffer
       - react-native-b4a
 
-  tar@8.1.5: {}
+  tar@8.2.3: {}
 
   teex@1.0.1:
     dependencies:
@@ -17591,7 +17565,7 @@ snapshots:
       ox: 0.14.67(typescript@7.0.2)(zod@4.6.7)
       ws: 8.23.0
     optionalDependencies:
-      mppx: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
+      mppx: 0.19.0(@modelcontextprotocol/sdk@1.32.2(@cfworker/json-schema@4.1.6)(supports-color@10.2.2)(zod@4.6.7))(express@5.3.0(supports-color@10.2.2))(hono@4.13.28)(typescript@7.0.2)(viem@2.58.8)
       typescript: 7.0.2
     transitivePeerDependencies:
       - bufferutil
@@ -17715,7 +17689,7 @@ snapshots:
     dependencies:
       '@base-ui/react': 1.8.0(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@codesandbox/sandpack-react': 2.20.0(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
-      '@hono/node-server': 2.1.6(hono@4.13.16)
+      '@hono/node-server': 2.1.6(hono@4.13.28)
       '@iconify-json/lucide': 1.2.153
       '@iconify-json/ri': 1.2.10
       '@iconify-json/simple-icons': 1.2.97
@@ -17753,7 +17727,7 @@ snapshots:
       extend: 3.0.2
       github-slugger: 2.0.0
       hast-util-to-jsx-runtime: 2.3.7(supports-color@10.2.2)
-      hono: 4.13.16
+      hono: 4.13.28
       image-size: 2.1.0
       lz-string: 1.5.0
       magic-string: 0.30.21
@@ -17889,11 +17863,11 @@ snapshots:
 
   waku@1.0.0-rc.5(@types/node@26.6.6)(babel-plugin-react-compiler@1.0.0)(esbuild@0.28.2)(jiti@2.7.0)(react-dom@19.3.0(react@19.3.0))(react-server-dom-webpack@19.3.1(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(webpack@5.112.2(esbuild@0.28.2)(lightningcss@1.33.0)(postcss@8.5.32)(sharp@0.35.5(@types/node@26.6.6))))(react@19.3.0)(terser@5.51.4)(tsx@4.23.15)(yaml@2.9.1):
     dependencies:
-      '@hono/node-server': 2.1.6(hono@4.13.19)
+      '@hono/node-server': 2.1.6(hono@4.13.28)
       '@vitejs/plugin-react': 6.3.0(babel-plugin-react-compiler@1.0.0)(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(tsx@4.23.15)(yaml@2.9.1))
       '@vitejs/plugin-rsc': 0.5.39(react-dom@19.3.0(react@19.3.0))(react-server-dom-webpack@19.3.1(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(webpack@5.112.2(esbuild@0.28.2)(lightningcss@1.33.0)(postcss@8.5.32)(sharp@0.35.5(@types/node@26.6.6))))(react@19.3.0)(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(tsx@4.23.15)(yaml@2.9.1))
       dotenv: 18.0.10
-      hono: 4.13.19
+      hono: 4.13.28
       magic-string: 1.4.5
       picocolors: 1.1.1
       react: 19.3.0
