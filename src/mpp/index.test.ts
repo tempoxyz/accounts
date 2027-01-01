@@ -6834,6 +6834,29 @@ describe('mpp', () => {
     },
   )
 
+  test.each([{ earlier: undefined }, { earlier: '0.5' }])(
+    'keeps the store lock of the registration at the refusal of a charge of the whole limit only after an earlier charge of its request that can still land: %j',
+    async ({ earlier }) => {
+      const memory = Store.memory()
+      let released = false
+      const outcome = await whole('pull', {
+        earlier,
+        store: Store.from({
+          ...memory,
+          lock: (key, fn, options) =>
+            memory.lock!(key, fn, options).finally(() => {
+              if (key.endsWith(':hold')) released = true
+            }),
+        }),
+      })
+      // The release of a lock settles within the turn that ends its hold.
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(outcome.split(':')[0]).toMatchInlineSnapshot(`"mpp.LimitError"`)
+      expect(released === (earlier === undefined)).toMatchInlineSnapshot(`true`)
+    },
+  )
+
   test('holds the amount, the limit that is left, and the token of mpp.LimitError', () => {
     const error = new LimitError({
       amount: '0.5',
@@ -11382,6 +11405,11 @@ async function whole(
   options: {
     /** The amount of the charge. Defaults to the whole limit. */
     amount?: string | undefined
+    /**
+     * The amount of an earlier charge of the same request. The endpoint answers its credential with
+     * the charge of `amount`.
+     */
+    earlier?: string | undefined
     /** Whether the endpoint pays the network fee. */
     feePayer?: boolean | undefined
     /**
@@ -11393,10 +11421,12 @@ async function whole(
     relayed?: boolean | undefined
     /** What the chain holds of the limit. Absent, it holds no access key. */
     remaining?: bigint | undefined
+    /** The instance's store. Absent, the instance holds none. */
+    store?: Store.Store | undefined
   },
 ) {
-  const { feePayer, next, relayed, remaining } = options
-  let amount = options.amount ?? '1'
+  const { earlier, feePayer, next, relayed, remaining } = options
+  let amount = earlier ?? options.amount ?? '1'
   const token = '0x20c0000000000000000000000000000000000000'
   const current = session({
     expiry: 86_400,
@@ -11490,8 +11520,11 @@ async function whole(
   )
   const payer = instance({
     fetch: (input, init) => {
-      if (new Request(input, init).headers.has('authorization'))
-        return Promise.resolve(new Response('paid'))
+      if (new Request(input, init).headers.has('authorization')) {
+        if (earlier === undefined || amount !== earlier)
+          return Promise.resolve(new Response('paid'))
+        amount = options.amount ?? '1'
+      }
       return Promise.resolve(
         new Response(null, {
           headers: { 'WWW-Authenticate': Challenge.serialize(challenge()) },
@@ -11499,6 +11532,7 @@ async function whole(
         }),
       )
     },
+    store: options.store,
     transport,
   }).mpp({ ...(kind === 'push' ? { mode: 'push' } : {}), session: current })
 
