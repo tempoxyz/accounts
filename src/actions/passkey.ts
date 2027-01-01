@@ -222,7 +222,8 @@ export declare namespace prepare {
     challenge?: string | undefined
     /**
      * The credential ID, or up to 16 IDs, that the browser offers. Each is unpadded base64url of 1
-     * to 1,023 bytes, or the call throws `invalid_field`. Defaults to every passkey.
+     * to 1,023 bytes, or the call throws `invalid_field`. An empty list offers every passkey, as
+     * `select` does. Defaults to every passkey.
      */
     credentialId?: readonly string[] | string | undefined
     /** The browser's mediation, such as `conditional` for autofill. Defaults to its own. */
@@ -1227,6 +1228,10 @@ async function requestOptions(
   const allow = (() => {
     if (select) return { type: 'all' } as const
     if (credentialId === undefined) return undefined
+    // The browser offers every passkey for an empty list. For `all`, and for no list, Tempo ID binds
+    // the access key to the account of the browser's session, so the sign-in needs no second prompt.
+    if (typeof credentialId !== 'string' && credentialId.length === 0)
+      return { type: 'all' } as const
     return { credentialId, type: 'credentials' } as const
   })()
   // The challenge's lifetime starts at Tempo ID before the response arrives, so the options' does too.
