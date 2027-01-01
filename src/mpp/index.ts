@@ -1122,7 +1122,7 @@ export function mpp(options: mpp.Options = {}) {
        * identity never resends a refused request, as for a streamed body. A function decides at each
        * send, as for a session manager, and needs `signing.check`, since no name holds it. The
        * identity sends only tokens of the user and the resource of `signing.initial`, the session that
-       * the request started with, which defaults to the instance's session.
+       * the request or the session manager started with, which defaults to the instance's session.
        */
       /**
        * Returns the prover of the instance's session for `options.identity`, or `undefined` without
@@ -1152,7 +1152,14 @@ export function mpp(options: mpp.Options = {}) {
             { signal },
           )
           if (ended()) throw new Accounts.SignedOutError()
-          return accessToken
+          // mppx proves each send of a request anew, such as the paid retry, and a sign-in during
+          // the request brings a token of another user, or one that names other APIs. The session can
+          // change again once the read selected its token, so the token itself names the resource.
+          return Session.same(context.session.get(), session) &&
+            Session.tempoId(session) &&
+            Api.sameAudience(session.accessToken, { other: accessToken })
+            ? accessToken
+            : undefined
         }
         // Only a DPoP token takes the `DPoP` scheme and a proof. A Bearer token, such as one that the
         // store saved before the app set its `dpop` key, goes as `Bearer`, as `session.fetch` sends
@@ -1190,11 +1197,11 @@ export function mpp(options: mpp.Options = {}) {
             // identity.
             const held = context.session.get()
             if (held && !Session.tempoId(held) && !ended()) return request
+            const charged =
+              attempt.challenge !== undefined || paid(request) || x402(request)
             const accessToken = await read(request.signal)
               .then((accessToken) => {
-                // mppx proves each send of a request anew, such as the paid retry, and a sign-in
-                // for another resource during the request brings a token that names other APIs.
-                if (!Payer.identifies(context.session.get(), session))
+                if (accessToken === undefined)
                   throw new Accounts.SignedOutError()
                 return accessToken
               })
@@ -1208,7 +1215,7 @@ export function mpp(options: mpp.Options = {}) {
                   request.body?.cancel(reason).catch(() => {})
                   throw reason
                 }
-                if (attempt.challenge || paid(request)) return undefined
+                if (charged) return undefined
                 throw error
               })
             if (accessToken === undefined) return request
@@ -1237,22 +1244,13 @@ export function mpp(options: mpp.Options = {}) {
                 result.headers.set(key, value)
             }
             requested.set(result, requestedAt)
-            const owner = context.session.get()
             // mppx sends no paid request again. The wrapper sends one with a payment credential again
             // only at a `use_dpop_nonce` refusal (RFC 9449 §9). It carries the same credential, which
             // pays once only. Without the resend, a transfer that the app already sent in `push` mode
             // buys nothing. If the session ended since, the caller gets the refusal. An x402 payment
             // goes out once. So does a payment of a JSON-RPC call, which can hold its credential in the
             // body. The wrapper sends none with its credential in a header again either.
-            const charged = attempt.challenge !== undefined || paid(request)
-            if (
-              copies() &&
-              (!charged || paid(request)) &&
-              !x402(request) &&
-              owner
-            ) {
-              const subject = Session.subject(owner)
-              const token = accessToken
+            if (copies() && (!charged || paid(request)) && !x402(request))
               resends.set(result, async () => {
                 const accessToken = await (charged
                   ? read(request.signal).catch((error: unknown) => {
@@ -1261,15 +1259,8 @@ export function mpp(options: mpp.Options = {}) {
                     })
                   : read())
                 if (accessToken === undefined) return undefined
-                const latest = context.session.get()
-                if (!latest || Session.subject(latest) !== subject)
-                  return undefined
-                // A sign-in for another resource brings a token that names other APIs.
-                if (!Api.sameAudience(token, { other: accessToken }))
-                  return undefined
                 return { accessToken, idToken: idToken() }
               })
-            }
             return result
           },
           // The endpoint refused a live access token, such as one that expired at the endpoint
@@ -1937,21 +1928,15 @@ export function mpp(options: mpp.Options = {}) {
               // A session in memory before the load, such as after a read of the session since the
               // manager's creation, returns without a store read, so the first request reads it.
               const loaded = !context.session.get()
-              const renewing = context.session.renewing()
+              // The session at the call, as `fetch` captures it, so a sign-in during the load adds no
+              // token of another user or resource to the requests of the manager.
+              const initial =
+                context.session.renewing() ?? context.session.get()
               await load()
-              // A call during a renewal sends no token of another user or resource that signed in
-              // since. The next call starts the manager with that session.
-              const current = context.session.get()
-              if (
-                scope &&
-                renewing &&
-                current &&
-                !Payer.identifies(current, renewing)
-              )
-                throw new Accounts.SignedOutError()
               // Only a call that waits on the load skips its store read. After the aborts of all
               // waiting calls, a later request reads the store.
               return guarded({
+                initial,
                 loaded: loaded && waiting(),
                 maxDeposit,
                 overrides,
@@ -2049,6 +2034,11 @@ export function mpp(options: mpp.Options = {}) {
        * request, top-up, or read of a stream of the manager is in progress.
        */
       function guarded(options: {
+        /**
+         * The session that the manager started with, whose user and resource its identity names.
+         * Defaults to the instance's session.
+         */
+        initial?: Session.Any | undefined
         /** The caller read the store just before, so the first request reads it no more. */
         loaded?: boolean | undefined
         // The payer's `maxDeposit`, of its overrides or the plugin. Absent without one.
@@ -2148,6 +2138,7 @@ export function mpp(options: mpp.Options = {}) {
             check: () => {
               if (closing.count === 0 || paying.count > 0) check()
             },
+            initial: options.initial,
             resend: () => streaming.count === 0,
           }).session(answered(parameters, { paying })),
           { paying },
