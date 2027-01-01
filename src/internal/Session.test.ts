@@ -640,6 +640,45 @@ describe('machines.session', () => {
       `)
     })
 
+    test('counts the sign-ins with Tempo ID apart from the guest and local sessions, here and from another context', () => {
+      const guest = Session.from({
+        address: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        kind: 'guest',
+        publicKey: '0x04',
+        revision: 1,
+      })
+      const local = Session.from({
+        address: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        kind: 'local',
+        revision: 1,
+      })
+      const counts = (['adopt', 'set'] as const).map((type) => {
+        const actor = createActor(machines.session).start()
+        return [guest, local, renewed, guest].map((session) => {
+          actor.send({ session, signIn: true, type })
+          const { signIns, tempoIdSignIns } = actor.getSnapshot().context
+          return `${signIns} ${tempoIdSignIns}`
+        })
+      })
+
+      expect(counts).toMatchInlineSnapshot(`
+        [
+          [
+            "1 0",
+            "2 0",
+            "3 1",
+            "4 1",
+          ],
+          [
+            "1 0",
+            "2 0",
+            "3 1",
+            "4 1",
+          ],
+        ]
+      `)
+    })
+
     test('counts the runs that emptied the session apart from joins, and the starts of runs and the messages that arrived during them apart from both', () => {
       const actor = createActor(machines.session).start()
       const counts = () => {
