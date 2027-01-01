@@ -1356,7 +1356,9 @@ export type Accounts<
      * With `challenge`, the call ignores `session`.
      *
      * If the signal already aborted, the call rejects with its reason before it reads the session
-     * or starts a transfer.
+     * or starts a transfer. With the `viem` plugin, a signal that aborts while the access key's
+     * transfer prepares also rejects with its reason, and the transfer does not send. An abort after
+     * the send changes nothing, since the node can take the transfer.
      *
      * @example
      * ```ts

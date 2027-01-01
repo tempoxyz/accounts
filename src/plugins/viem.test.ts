@@ -33,6 +33,7 @@ import {
   RpcRequestError,
   custom,
   decodeFunctionData,
+  defineChain,
   encodeErrorResult,
   encodeEventTopics,
   encodeFunctionResult,
@@ -7167,6 +7168,285 @@ describe('viem', () => {
           "eth_fillTransaction",
           "eth_sendRawTransactionSync",
           "feePayerSignature",
+        ],
+      }
+    `)
+  })
+
+  test('pay signs and sends no transfer once its signal aborts before the send, for each session and fee payer, and the next payment sends at once', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+
+    /** Pays with a signal that aborts `at` a step, then pays again. */
+    async function pay(options: {
+      amount?: string | undefined
+      at: 'eth_fillTransaction' | 'eth_sendRawTransactionSync' | 'signature'
+      instance?: boolean | undefined
+      sponsored: boolean
+    }) {
+      const { amount = '1', at, instance = false, sponsored } = options
+      const controller = new AbortController()
+      const cancel = () =>
+        controller.abort(new Error('The app cancelled the payment.'))
+      const sent: string[] = []
+      let signs = false
+      const session = Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          limits: [{ limit: 2_000_000n, token }],
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      const store = Store.memory()
+      if (instance)
+        await store.setItem(
+          'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",4217]',
+          { state: { session }, version: 0 },
+        )
+      const node = payTransport({
+        feeToken: sponsored
+          ? undefined
+          : '0x20c0000000000000000000000000000000000001',
+        sent,
+        sponsored,
+      })({ retryCount: 0 })
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'tempo-example-mobile',
+        plugins: [
+          viem({
+            chain: defineChain({
+              ...tempo,
+              serializers: {
+                ...tempo.serializers,
+                // Viem calls it with the signed transaction, just before the send.
+                transactionEnvelope: (parameters) => {
+                  signs = true
+                  if (at === 'signature') cancel()
+                  return tempo.serializers.transactionEnvelope(
+                    parameters as never,
+                  )
+                },
+              },
+            }),
+            transport: custom({
+              request(args) {
+                if (args.method === at) cancel()
+                return node.request(args)
+              },
+            }),
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      if (instance) await accounts.session.get()
+      const payment = {
+        amount,
+        ...(instance ? {} : { session }),
+        to: '0x0000000000000000000000000000000000000001',
+        token,
+      } as const
+      const outcome = (promise: Promise<{ transaction: string }>) =>
+        promise.then(
+          () => 'sent',
+          (error: unknown) => String(error),
+        )
+
+      const first = await outcome(
+        accounts.pay({ ...payment, signal: controller.signal }),
+      )
+      const methods = sent.splice(0)
+      const signed = signs
+      const started = performance.now()
+      const second = await outcome(accounts.pay(payment))
+      return {
+        first,
+        methods: methods.join(', '),
+        // A hold of the first payment's transaction would keep the second one waiting for a second.
+        second: performance.now() - started < 900 ? second : 'waited',
+        signed,
+      }
+    }
+
+    expect({
+      'fixed session': await pay({
+        at: 'eth_fillTransaction',
+        sponsored: false,
+      }),
+      'fixed session, fee payer': await pay({
+        at: 'eth_fillTransaction',
+        sponsored: true,
+      }),
+      'fixed session, fee payer, at the send': await pay({
+        at: 'eth_sendRawTransactionSync',
+        sponsored: true,
+      }),
+      'fixed session, fee payer, at the signature': await pay({
+        at: 'signature',
+        sponsored: true,
+      }),
+      'fixed session, fee payer, whole limit': await pay({
+        amount: '2',
+        at: 'eth_fillTransaction',
+        sponsored: true,
+      }),
+      'instance session': await pay({
+        at: 'eth_fillTransaction',
+        instance: true,
+        sponsored: false,
+      }),
+      'instance session, fee payer': await pay({
+        at: 'eth_fillTransaction',
+        instance: true,
+        sponsored: true,
+      }),
+      'instance session, fee payer, at the signature': await pay({
+        at: 'signature',
+        instance: true,
+        sponsored: true,
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "fixed session": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": false,
+        },
+        "fixed session, fee payer": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": false,
+        },
+        "fixed session, fee payer, at the send": {
+          "first": "sent",
+          "methods": "eth_fillTransaction, eth_sendRawTransactionSync, feePayerSignature",
+          "second": "sent",
+          "signed": true,
+        },
+        "fixed session, fee payer, at the signature": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": true,
+        },
+        "fixed session, fee payer, whole limit": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": false,
+        },
+        "instance session": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": false,
+        },
+        "instance session, fee payer": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": false,
+        },
+        "instance session, fee payer, at the signature": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": true,
+        },
+      }
+    `)
+  })
+
+  test('pay sends no transfer once its signal aborts during the fill that follows a retry of a spent limit', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const url = 'http://127.0.0.1:9'
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    /** Saves a session of a new access key with `limit`, as another process on the store does. */
+    const save = async (limit: bigint) => {
+      const accessKey = createAccessKey({
+        chainId: 4217,
+        limits: [{ limit, token }],
+        owner,
+      })
+      const session = Session.from({
+        accessKey,
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      await File.create(path).setItem(
+        `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 4217])}`,
+        { state: { session }, version: 0 },
+      )
+      return accessKey.keyAuthorization.keyId.toLowerCase()
+    }
+    const spent = await save(5_000_000n)
+    const controller = new AbortController()
+    const sent: string[] = []
+    const node = payTransport({ sent, sponsored: true })({ retryCount: 0 })
+    // The instances of one process hear each other through `connect`, and two processes do not.
+    const { connect: _, ...store } = File.create(path)
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          transport: custom(
+            {
+              request(args) {
+                if (args.method === 'eth_fillTransaction') {
+                  // The node refuses the first access key for its spent limit.
+                  if (JSON.stringify(args.params).toLowerCase().includes(spent))
+                    return Promise.reject(
+                      Object.assign(
+                        new Error('execution reverted: SpendingLimitExceeded'),
+                        { code: 3, data: '0x8a9e71ea' },
+                      ),
+                    )
+                  controller.abort(new Error('The app cancelled the payment.'))
+                }
+                return node.request(args)
+              },
+            },
+            { retryCount: 0 },
+          ),
+        }),
+      ],
+      store: Store.from(store),
+      url,
+    })
+    await accounts.session.get()
+    await save(50_000_000n)
+
+    const error = await accounts
+      .pay({
+        amount: '6',
+        signal: controller.signal,
+        to: '0x0000000000000000000000000000000000000001',
+        token,
+      })
+      .catch((error: unknown) => error)
+
+    // The retry reads the chain with `eth_call`, which sends no transfer.
+    expect({
+      error,
+      sent: sent.filter((method) => method !== 'eth_call'),
+    }).toMatchInlineSnapshot(`
+      {
+        "error": [Error: The app cancelled the payment.],
+        "sent": [
+          "eth_fillTransaction",
         ],
       }
     `)
