@@ -837,9 +837,9 @@ async function finish_revoke(auth: Config, options: finish.Options) {
 /**
  * Returns the authorization of a redeemed code, with the access key of `pending`, or the tokens and
  * the user for a `Pending.WithoutAccessKey`. Throws a `RequestError` when a redirect with an access
- * key receives no key authorization, or when the token response does not parse, such as one without
- * an ID token. An ID token whose `exp` has passed, or whose `aud` names another app than the
- * redirect's `clientId`, throws too. Each such failure has `signedIn`. A fault of the app's own
+ * key receives no key authorization, with the reason `expiry_passed` if the expiry of the app's own
+ * access key had passed when Tempo ID issued the tokens, or when the token response does not parse, such as one without an ID token. An ID token
+ * whose `exp` has passed, or whose `aud` names another app than the redirect's `clientId`, throws too. Each such failure has `signedIn`. A fault of the app's own
  * access key throws as it is, without `signedIn`: `AccessKey.SignerRequiredError` for a callback
  * without `accessKey`, and `AccessKey.KeyTypeError` for an authorization of a configurable account.
  */
@@ -891,14 +891,29 @@ function finish(
           user: Api.user(tokens, { clientId, issuer }),
         }
       }
-      if (!body.account || !body.key_authorization)
+      if (!body.account || !body.key_authorization) {
+        // Tempo ID returns no key authorization of an access key that expired before the redemption,
+        // such as after a slow return to the app, and names no reason. It decided at the `iat` of
+        // the access token, so a response that the app reads after the expiry names no expiry that
+        // passed before it. A token without `iat` counts from the app's clock.
+        const decided = Api.issuedAt(body.access_token) ?? Date.now() / 1000
+        if (lifetime && lifetime.expiry <= decided)
+          throw new RequestError({
+            code: 'invalid_grant',
+            field: 'accessKey.expiry',
+            message: `Expired access key: its expiry, ${new Date(lifetime.expiry * 1000).toUTCString()}, passed before the app redeemed the code. Start sign-in again, or request a later \`expiry\`.`,
+            reason: 'expiry_passed',
+            signedIn: true,
+            status: 400,
+          })
         throw new RequestError({
           code: 'invalid_grant',
           message:
-            'Missing key authorization in the token response. The code was already redeemed, or did not request an access key. Start sign-in again.',
+            'Missing key authorization in the token response. The code was already redeemed, the access key expired, or the code did not request one. Start sign-in again.',
           signedIn: true,
           status: 400,
         })
+      }
       // Another party holds an access key named by its address, so nothing here signs with it. The
       // pending state records it, so a callback without `accessKey` still finds it.
       if (

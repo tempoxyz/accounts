@@ -148,6 +148,80 @@ describe('backend', () => {
     `)
   })
 
+  test('exchanges a session grant without the default access key, which Tempo ID refuses on a backend, and still sends an access key of the instance', async () => {
+    const requests: string[] = []
+    const url = await listen((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        const accessKey = new URLSearchParams(body).has('key_authorization')
+        requests.push(`${accessKey ? 'with' : 'without'} an access key`)
+        response.setHeader('content-type', 'application/json')
+        // A passkey owns the account, and only a page runs its ceremony.
+        if (accessKey) {
+          response.statusCode = 400
+          response.end(
+            JSON.stringify({
+              error: 'interaction_required',
+              reason: 'webauthn_required',
+            }),
+          )
+          return
+        }
+        const claims = Base64.fromString(
+          JSON.stringify({
+            aud: 'client_acme',
+            email: 'user@example.org',
+            exp: Math.floor(Date.now() / 1000) + 60,
+            iss: url,
+            sub: 'user_1',
+          }),
+          { pad: false, url: true },
+        )
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token',
+            expires_in: 60,
+            id_token: `e30.${claims}.signature`,
+          }),
+        )
+      })
+    })
+    const exchange = (
+      options: Pick<Accounts.create.Options, 'accessKey'> = {},
+    ) =>
+      Accounts.create({
+        ...options,
+        clientId: 'client_acme',
+        clientSecret: 'secret',
+        plugins: [backend({ store: Store.memory() })],
+        url,
+      })
+        .backend.exchange({ grant: 'grant' })
+        .then(
+          ({ session }) => session.method,
+          (error: Accounts.RequestError) => error.reason,
+        )
+
+    const signedIn = await exchange()
+    const named = await exchange({
+      accessKey: { limits: [{ limit: '1', token: 'ousd' }] },
+    })
+
+    expect({ named, requests, signedIn }).toMatchInlineSnapshot(`
+      {
+        "named": "webauthn_required",
+        "requests": [
+          "without an access key",
+          "with an access key",
+        ],
+        "signedIn": "tempo-id",
+      }
+    `)
+  })
+
   test('sends organization with a session grant, and rejects tokens without its org_id with organization_membership_required, after the revocation of their refresh token', async () => {
     const organization = 'org_0123456789abcdefghijklmn'
     const requests: string[] = []

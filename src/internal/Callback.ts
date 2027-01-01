@@ -486,9 +486,12 @@ export declare namespace parameter {
 
 /**
  * Returns `value` as a `URL`, or `undefined` for a value that is not a valid absolute URL.
- * `Accounts.create` runs it, so it calls no `URL.canParse`, which Safari 16 lacks.
+ * `Accounts.create` runs it on the query's untrusted values, so it checks each with `URL.canParse`,
+ * which refuses one far faster than a thrown error. Safari 16 lacks it, so there the error decides.
  */
 function parsed(value: string) {
+  if (typeof URL.canParse === 'function')
+    return URL.canParse(value) ? new URL(value) : undefined
   try {
     return new URL(value)
   } catch {

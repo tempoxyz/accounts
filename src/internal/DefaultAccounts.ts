@@ -56,7 +56,8 @@ export type Accounts<
  * An app passes `funding()` or `mpp()` only to set its options.
  *
  * Without `accessKey`, each sign-in without a challenge requests an access key that may transfer up
- * to 5 OUSD, and expires a day after the sign-in. `accessKey: false` requests none.
+ * to 5 OUSD, and expires a day after the sign-in. A backend's sign-in without a page, such as with an
+ * emailed code, requests none. `accessKey: false` requests none.
  *
  * @throws {ClientIdRequiredError} Outside a browser without `clientId`, where no page's origin can
  *   serve as one.

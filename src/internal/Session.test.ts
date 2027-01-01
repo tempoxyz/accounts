@@ -7285,6 +7285,93 @@ describe('create', () => {
     `)
   })
 
+  test('revokes the refresh token of a restore that a sign-out overtook when a sign-in followed the sign-out', async () => {
+    const revoked: string[] = []
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: async (session, options) => {
+        if (!session?.refreshToken) return
+        revoked.push(session.refreshToken)
+        await options?.onRevoked?.()
+      },
+      store: Store.memory(),
+    })
+    const session = (id: string) =>
+      Session.from({
+        accessToken: `access-${id}`,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${id}`,
+        user: { email: 'user@example.org', id: 'user' },
+      })
+    await instance.change({ signIn: true }).commit(session('held'))
+
+    const restore = instance.change({ restore: true })
+    await instance.signOut()
+    await instance.change({ signIn: true }).commit(session('next'))
+    const result = await restore.commit(session('restored')).then(
+      () => 'committed',
+      (error: Error) => error.name,
+    )
+
+    expect(result).toMatchInlineSnapshot(`"Accounts.SupersededError"`)
+    expect(instance.get()?.refreshToken).toMatchInlineSnapshot(`"refresh-next"`)
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-held",
+        "refresh-restored",
+      ]
+    `)
+  })
+
+  test('revokes the refresh token of a restore that a sign-out overtook once, when the store refuses its mark and a caller discards the session', async () => {
+    const revoked: string[] = []
+    const memory = Store.memory()
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: async (session, options) => {
+        if (!session?.refreshToken) return
+        revoked.push(session.refreshToken)
+        await options?.onRevoked?.()
+      },
+      store: Store.from({
+        ...memory,
+        async setItem(key, value) {
+          if (key === 'tempo-id:session:revoked')
+            throw new Error('The store refused the write.')
+          await memory.setItem(key, value)
+        },
+      }),
+    })
+    const session = (id: string) =>
+      Session.from({
+        accessToken: `access-${id}`,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${id}`,
+        user: { email: 'user@example.org', id: 'user' },
+      })
+    await instance.change({ signIn: true }).commit(session('held'))
+
+    const restore = instance.change({ restore: true })
+    await instance.signOut()
+    await instance.change({ signIn: true }).commit(session('next'))
+    await restore.commit(session('restored')).catch(() => undefined)
+    instance.discard(session('restored'))
+    // The sign-out takes the lock after the discard's revocation.
+    await instance.signOut()
+
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-held",
+        "refresh-restored",
+        "refresh-next",
+      ]
+    `)
+  })
+
   // Each case signs in `users` in turn. A disconnection of `disconnected` then signs out, before a
   // revocation of a replaced session's refresh token runs.
   const disconnections: [
