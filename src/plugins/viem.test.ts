@@ -3562,6 +3562,67 @@ describe('viem', () => {
     `)
   })
 
+  test('releases the hold of a registration once a filled payment of the whole limit is refused before its signature, so the next payment fills at once', async () => {
+    const memory = Store.memory()
+    const log: string[] = []
+    const token = Tokens.ousd(4217).address
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({
+          store: Store.from({
+            ...memory,
+            lock: (key, fn, options) =>
+              memory.lock!(key, fn, options).finally(() => {
+                if (key.endsWith(':hold')) log.push('released')
+              }),
+          }),
+        }),
+        viem({ transport: payTransport({ sent: log, sponsored: false }) }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    // The instance holds no mark of the access key, as in a new isolate, so the fill carries the
+    // authorization.
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [{ limit: 1_000_000n, token }],
+        owner: Secp256k1.randomPrivateKey(),
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: 'ousd',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
+    // A hold that waits for a signature lasts 1 second.
+    await expect
+      .poll(() => log.includes('released'), { interval: 10, timeout: 500 })
+      .toBe(true)
+
+    expect({ error, log }).toMatchInlineSnapshot(`
+      {
+        "error": "Actions.account.PageRequiredError",
+        "log": [
+          "eth_fillTransaction",
+          "released",
+        ],
+      }
+    `)
+  })
+
   test('pay sends one fill for a registered access key that the chain holds revoked, and no fallback reads of the nonce, the fees, or the gas', async () => {
     const owner = Secp256k1.randomPrivateKey()
     const token = Tokens.ousd(4217).address

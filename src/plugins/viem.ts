@@ -771,6 +771,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
                 if (error) {
                   abandon(request)
+                  unhold(prepared)
                   throw error
                 }
                 // The fill holds the nonce of the transaction that took the claim, which its
@@ -1539,6 +1540,48 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /**
+       * Takes the hold that {@link handOff} kept for the transaction `transaction` of the
+       * registration `name`. Returns `undefined` for a transaction whose fill handed off none.
+       */
+      function takeHold(name: string, transaction: Nonced) {
+        const entry = filled.get(name)
+        if (
+          !entry ||
+          (entry.key !== nonceName(name, transaction) &&
+            entry.key !== unfilledName(name))
+        )
+          return undefined
+        filled.delete(name)
+        return entry.hold
+      }
+
+      /**
+       * Ends the hold of the fill of `prepared` once a refusal ended its preparation after the node
+       * filled it. No signature takes the hold, so the next fill, also one of another instance on
+       * the store, waits no longer. A request that carries no authorization changes nothing.
+       */
+      function unhold(prepared: Prepare.Request) {
+        const { account, chain, chainId = chain?.id } = prepared
+        const keyAuthorization = prepared.keyAuthorization as
+          | KeyAuthorization.KeyAuthorization
+          | undefined
+        if (
+          !keyAuthorization ||
+          typeof account?.address !== 'string' ||
+          chainId === undefined
+        )
+          return
+        const name = registrationName({
+          accessKey: keyAuthorization.address,
+          address: account.address as `0x${string}`,
+          chainId,
+        })
+        const hold = takeHold(name, prepared as Nonced)
+        if (hold !== undefined)
+          filling.get(name)?.send({ hold, type: 'fill.refused' })
+      }
+
+      /**
        * Ends the hold of the transaction of `registration` once it can no longer register the
        * access key. A transaction that outlived its hold ends no later one.
        */
@@ -1670,13 +1713,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 chainId: Number(keyAuthorization.chainId),
               })
               // The transaction takes the hold of its own fill, which its failure names.
-              const key = nonceName(name, transaction as Nonced)
-              const entry = filled.get(name)
-              const hold =
-                entry?.key === key || entry?.key === unfilledName(name)
-                  ? entry?.hold
-                  : undefined
-              if (hold !== undefined) filled.delete(name)
+              const hold = takeHold(name, transaction as Nonced)
               const actor = filling.get(name)
               // A transaction that is signed but never sent stays, so the oldest goes first.
               if (attaching.size >= registeredLimit)
