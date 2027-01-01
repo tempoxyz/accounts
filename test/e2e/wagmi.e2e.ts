@@ -746,6 +746,70 @@ test.describe('wagmi', () => {
       })
     })
 
+    test('connects a third-party app over a session without an access key, and refuses a connection without one with no dialog', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const origin = Apps.thirdParty.url
+
+      await test.step('refuses a connection without an access key before the dialog opens', async () => {
+        const requests: string[] = []
+        page.on('request', (request) => {
+          const url = new URL(request.url())
+          if (url.origin === TempoId.url && request.method() === 'POST')
+            requests.push(url.pathname)
+        })
+        await page.goto(Web.url({ origin, path: Apps.thirdParty.paths.wagmi }))
+        const refused = await Playwright.run(page, {
+          name: 'Connect without an access key',
+        })
+
+        expect(refused).toMatchObject({
+          state: 'rejected',
+          value: { name: 'wagmi.AccountUnavailableError' },
+        })
+        await Playwright.uncovered(page)
+        expect(requests).toEqual([])
+        await capture('refused')
+      })
+
+      await test.step('signs in without an access key on another page of the app', async () => {
+        await page.goto(
+          Web.url({
+            accessKey: false,
+            origin,
+            path: Apps.thirdParty.paths.dialog,
+          }),
+        )
+        await Playwright.start(page, { name: 'Sign in' })
+        await Playwright.signIn(await Playwright.dialog(page), { code, email })
+
+        expect(
+          (await Playwright.outcome(page, { name: 'Sign in' })).state,
+        ).toBe('fulfilled')
+        await capture('signed in without an access key')
+      })
+
+      await test.step('opens the dialog at `connect` over the session, and connects with an access key', async () => {
+        await page.goto(Web.url({ origin, path: Apps.thirdParty.paths.wagmi }))
+        await expect(status(page)).toHaveText('disconnected')
+        await Playwright.start(page, { name: 'Connect' })
+        await Playwright.approve(await Playwright.dialog(page), { held: true })
+
+        expect(await Playwright.outcome(page, { name: 'Connect' })).toEqual({
+          state: 'fulfilled',
+          value: {
+            accounts: [expect.stringMatching(/^0x[0-9a-fA-F]{40}$/)],
+            chainId: Chain.chain.id,
+          },
+        })
+        await expect(status(page)).toHaveText('connected')
+        await capture('connected')
+      })
+    })
+
     test('connects the session of another tab’s sign-in that closes the dialog of `connect`', async ({
       capture,
       code,
