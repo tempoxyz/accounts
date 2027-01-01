@@ -154,14 +154,18 @@ export function email(options: email.Options = {}) {
       }
 
       /**
-       * Starts the loads of the modules that a page's sign-in needs: its actions, and those of the
-       * passkey prompt that follows the code. `signIn` awaits each, and throws its failure.
+       * Starts the loads of the modules that a page's sign-in needs: its actions, those of the
+       * passkey prompt that follows the code, and the one that writes the session's account to the
+       * store. `signIn` awaits each, and throws its failure.
        */
       function preload() {
         for (const loading of [
           import('../actions/email.js'),
           import('../actions/passkey.js'),
           import('../internal/WebAuthn.js'),
+          ...(config.account === false
+            ? []
+            : [import('../internal/TempoAccount.js')]),
         ])
           loading.catch(() => undefined)
       }
@@ -504,7 +508,16 @@ export function email(options: email.Options = {}) {
             }
             // After a page load at the code step, the modules load beside each other.
             preload()
-            const EmailActions = await import('../actions/email.js')
+            // The save of the session's account needs its module. The module loads before the request
+            // spends the code, so a failed load leaves the code valid, and the save waits for none.
+            // A chain that Tempo ID refused as unlisted returns no account, so it needs no module. An
+            // access key can still create a new user's passkey account there, which returns it.
+            const [EmailActions] = await Promise.all([
+              import('../actions/email.js'),
+              account && (!skipped || accessKey)
+                ? import('../internal/TempoAccount.js')
+                : undefined,
+            ])
             const result = await EmailActions.signIn(config, request).catch(
               async (error: unknown) => {
                 // The rejection waits for the write, so a retry in another instance on the store

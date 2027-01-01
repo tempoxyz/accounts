@@ -2102,11 +2102,21 @@ describe('email', () => {
     `)
   })
 
-  describe('the module that registers the passkey of a new user', () => {
+  describe.each([
+    {
+      module: '/actions/passkey.ts',
+      name: 'the module that registers the passkey of a new user',
+    },
+    {
+      module: '/internal/TempoAccount.ts',
+      name: "the module that writes the session's account to the store",
+    },
+  ])('$name', ({ module }) => {
     // An instance from a bundle whose modules load as a page's chunks do, against a Tempo ID that
-    // answers each code with the creation of a new user's passkey. `remove` deletes the chunk that
-    // registers the passkey, as after a deploy, and `loaded` returns whether the instance loaded it.
-    async function bundled() {
+    // answers each code with the creation of a new user's passkey, or with `verified`. `remove`
+    // deletes the chunk of `module`, as after a deploy, and `loaded` returns whether the instance
+    // loaded it.
+    async function bundled(verified?: (url: string) => object) {
       const requests: string[] = []
       const server = Http.createServer((request, response) => {
         request.resume()
@@ -2114,6 +2124,10 @@ describe('email', () => {
           requests.push(request.url!)
           response.writeHead(200, { 'content-type': 'application/json' })
           if (request.url !== '/v1/auth/code/verify') return response.end('{}')
+          if (verified)
+            return response.end(
+              JSON.stringify(verified(`http://${request.headers.host}`)),
+            )
           response.end(
             JSON.stringify({
               next: {
@@ -2156,6 +2170,9 @@ describe('email', () => {
         ].join('\n'),
       )
       const build = await rolldown({
+        // Each dynamic import keeps a chunk of its own, as in the build of a larger app, whose
+        // chunks the bundler cannot merge.
+        experimental: { chunkOptimization: false },
         input,
         onLog: () => undefined,
         platform: 'node',
@@ -2164,8 +2181,7 @@ describe('email', () => {
       await build.close()
       const chunk = output.find(
         (chunk) =>
-          chunk.type === 'chunk' &&
-          chunk.facadeModuleId?.endsWith('/actions/passkey.ts'),
+          chunk.type === 'chunk' && chunk.facadeModuleId?.endsWith(module),
       )!
       const file = Path.join(directory, chunk.fileName)
       const mark = Symbol.for(directory)
@@ -2182,6 +2198,7 @@ describe('email', () => {
       }
 
       const prompts: string[] = []
+      const store = app.Store.memory()
       const accounts = app.Accounts.create({
         accessKey: { expiry: '1d', limits: [{ limit: '1', token: 'ousd' }] },
         chain: 42431,
@@ -2195,7 +2212,7 @@ describe('email', () => {
           }),
         ],
         redirectUri: 'https://example.com/',
-        store: app.Store.memory(),
+        store,
         url: `http://127.0.0.1:${port}`,
       })
       return {
@@ -2210,6 +2227,8 @@ describe('email', () => {
         prompts,
         remove: () => Fs.rmSync(file),
         requests,
+        store,
+        url: `http://127.0.0.1:${port}`,
       }
     }
 
@@ -2248,6 +2267,155 @@ describe('email', () => {
           {
             "error": "ERR_MODULE_NOT_FOUND",
             "prompts": [],
+            "requests": [
+              "/v1/auth/code",
+            ],
+          }
+        `)
+      } finally {
+        await close()
+      }
+    })
+
+    test('keeps the session of a user with a Tempo Account when it no longer loads after sendCode', async () => {
+      const address = '0x1234567890123456789012345678901234567890'
+      const { accounts, close, loaded, remove, requests } = await bundled(
+        (url) => {
+          const claims = {
+            aud: 'tempo-example-web',
+            email: 'user@example.com',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            iss: url,
+            sub: 'user_1',
+          }
+          return {
+            result: {
+              authorization: {
+                tokens: {
+                  access_token: 'access-token',
+                  expires_in: 3600,
+                  id_token: `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.c2ln`,
+                  refresh_token: 'refresh-token',
+                },
+                type: 'tokens',
+              },
+              type: 'authorization',
+            },
+            tempo: [
+              {
+                address,
+                config: {
+                  chainId: 42431,
+                  owners: [{ owner: address, type: 'webAuthn', weight: 1 }],
+                  salt: `0x${'00'.repeat(32)}`,
+                  threshold: 1,
+                  version: '0x1',
+                },
+                realm: { id: 'default', name: 'Default' },
+              },
+            ],
+            user: { id: claims.sub },
+          }
+        },
+      )
+
+      try {
+        await accounts.email.sendCode({ email: 'user@example.com' })
+        await expect.poll(loaded).toBe(true)
+        remove()
+        const session = await accounts.email.signIn({
+          accessKey: false,
+          code: '123456',
+          email: 'user@example.com',
+        })
+
+        expect({ account: session.account?.address, requests })
+          .toMatchInlineSnapshot(`
+          {
+            "account": "0x1234567890123456789012345678901234567890",
+            "requests": [
+              "/v1/auth/code",
+              "/v1/auth/code/verify",
+            ],
+          }
+        `)
+      } finally {
+        await close()
+      }
+    })
+
+    test('signs in without it on a chain that Tempo ID refused as unlisted before', async () => {
+      const { accounts, close, remove, requests, store, url } = await bundled(
+        (url) => {
+          const claims = {
+            aud: 'tempo-example-web',
+            email: 'user@example.com',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            iss: url,
+            sub: 'user_1',
+          }
+          return {
+            result: {
+              authorization: {
+                tokens: {
+                  access_token: 'access-token',
+                  expires_in: 3600,
+                  id_token: `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.c2ln`,
+                  refresh_token: 'refresh-token',
+                },
+                type: 'tokens',
+              },
+              type: 'authorization',
+            },
+            user: { id: claims.sub },
+          }
+        },
+      )
+
+      try {
+        remove()
+        // Another instance on the store saved Tempo ID's refusal of the chain.
+        await store.setItem(`tempo-id:unlisted:${url}`, {
+          42431: Date.now() + 60_000,
+        })
+        await accounts.email.sendCode({ email: 'user@example.com' })
+        const session = await accounts.email.signIn({
+          accessKey: false,
+          code: '123456',
+          email: 'user@example.com',
+        })
+
+        expect({ account: session.account, requests }).toMatchInlineSnapshot(`
+          {
+            "account": undefined,
+            "requests": [
+              "/v1/auth/code",
+              "/v1/auth/code/verify",
+            ],
+          }
+        `)
+      } finally {
+        await close()
+      }
+    })
+
+    test('rejects signIn with an access key before its request on a chain that Tempo ID refused as unlisted, since a new passkey account can return', async () => {
+      const { accounts, close, remove, requests, store, url } = await bundled()
+
+      try {
+        remove()
+        // Another instance on the store saved Tempo ID's refusal of the chain.
+        await store.setItem(`tempo-id:unlisted:${url}`, {
+          42431: Date.now() + 60_000,
+        })
+        await accounts.email.sendCode({ email: 'user@example.com' })
+        const error = await accounts.email
+          .signIn({ code: '123456', email: 'user@example.com' })
+          .catch((error: NodeJS.ErrnoException) => error.code)
+
+        expect({ error, requests }).toMatchInlineSnapshot(`
+          {
+            "error": "ERR_MODULE_NOT_FOUND",
             "requests": [
               "/v1/auth/code",
             ],
