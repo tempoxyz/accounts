@@ -89,6 +89,19 @@ function grants(target: BrowserContext | Page) {
   return types
 }
 
+/**
+ * Rejects the authorization of the page that `reauthorize=late` opens, and waits for two paints, so
+ * the page shows what the rejection rendered.
+ */
+async function rejectAuthorization(page: Page) {
+  await page.evaluate(async () => {
+    window.dispatchEvent(new Event('test-app-web:reauthorize'))
+    await new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve)),
+    )
+  })
+}
+
 test.describe('session', () => {
   test('reports the authorization rejection to the error boundary', async ({
     capture,
@@ -110,6 +123,53 @@ test.describe('session', () => {
         JSON.stringify({ message: String(String), name: null }),
       )
       await capture('rejected function')
+    })
+  })
+
+  test('shows the session of a sign-in that completes before the authorization of the app rejects', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(`${url}?reauthorize=late`)
+    await expect(page.locator('#status')).toHaveText('pending')
+
+    await test.step('signs in while the authorization runs', async () => {
+      await enter(page, { code, email })
+      await capture('signed in')
+    })
+
+    await test.step('keeps the page at the rejection', async () => {
+      await rejectAuthorization(page)
+
+      await expect(page.locator('#failure')).toHaveCount(0)
+      expect(
+        (await Playwright.run(page, { name: 'Session' })).value,
+      ).toMatchObject({ email })
+      await capture('rejected')
+    })
+  })
+
+  test('stays signed out after a sign-out that completes before the authorization of the app rejects', async ({
+    capture,
+    page,
+  }) => {
+    await page.goto(`${url}?reauthorize=late`)
+    await expect(page.locator('#status')).toHaveText('pending')
+
+    await test.step('signs out while the authorization runs', async () => {
+      await Playwright.run(page, { name: 'Sign out' })
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await capture('signed out')
+    })
+
+    await test.step('keeps the page at the rejection', async () => {
+      await rejectAuthorization(page)
+
+      await expect(page.locator('#failure')).toHaveCount(0)
+      expect((await Playwright.run(page, { name: 'Session' })).value).toBeNull()
+      await capture('rejected')
     })
   })
 
