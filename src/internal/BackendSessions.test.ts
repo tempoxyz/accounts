@@ -1216,6 +1216,41 @@ describe('BackendSessions.create', () => {
     `)
   })
 
+  test('keeps a redirect that starts under an ID while an end of the ID waits for an earlier one with a sid', async () => {
+    const config = Accounts.create({
+      clientId: 'https://app.example.com',
+      redirectUri: 'https://app.example.com/callback',
+      url: 'http://127.0.0.1:9',
+    }).config
+    const id = 'session_1'
+    const gate = Promise.withResolvers<void>()
+    const store = Store.memory()
+    const own = BackendSessions.create(config, { store })
+    // The other process reads the session late, as over a network.
+    const other = BackendSessions.create(config, {
+      store: Store.from({
+        ...store,
+        async getItem(name) {
+          if (name === 'tempo-id:session:' + id) await gate.promise
+          return store.getItem(name)
+        },
+      }),
+    })
+
+    const earlier = other.end({ id, sid: 'sid_1' })
+    const ending = other.end({ id })
+    const endedAt = Date.now()
+    await expect.poll(() => Date.now() > endedAt).toBe(true)
+    await own.start({ id, par: false })
+    const key = 'tempo-id:pending:' + id
+    const started = await store.getItem(key)
+    gate.resolve()
+    await Promise.all([earlier, ending])
+
+    expect(started).toBeDefined()
+    expect(await store.getItem(key)).toEqual(started)
+  })
+
   test('resolves a second end of an ID within a second on Workers KV, which refuses a second write of a key within a second, and records it', async () => {
     const miniflare = new Miniflare(
       convertV4MiniflareOptions({

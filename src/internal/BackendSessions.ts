@@ -1287,6 +1287,8 @@ export function create(
     },
     end_unlink(options) {
       const { id } = options
+      // A call can wait for an end in progress, and a redirect that starts in that wait follows the call.
+      const endedAt = Date.now()
       const run = (): Promise<end.ReturnType> => {
         // Concurrent calls share one revocation, since a second revocation of a refresh token revokes
         // every refresh token of the app for the user. Only a call of the same `sid` guard shares it,
@@ -1314,7 +1316,6 @@ export function create(
           return inProgress.catch(() => undefined).then(run)
         }
         if (options.revoke === false) unrevoked.add(id)
-        const endedAt = Date.now()
         const revoke = options.revoke !== false
         if (inProgress) {
           const last = endingSignIn.get(id)
