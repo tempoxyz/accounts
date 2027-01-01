@@ -4306,32 +4306,40 @@ function create(options: {
       // mppx prepares a charge without the request's signal, and a stalled node holds its RPC
       // requests through Viem's retries, so an abort ends the wait at once. The turn stays until the
       // charge settles, since in `push` mode its transaction can be on its way to the node.
-      const response = await Signal.abortable(paying, { signal }).catch(
-        async (error: unknown) => {
-          if (signal?.aborted)
-            void paying.then(
-              (late) => {
-                if (late.ok || !call.sent) call.end?.()
-                else if (call.credential) record(call.credential)
-                late.body?.cancel().catch(() => undefined)
-              },
-              () => undefined,
-            )
-          // Viem wraps the reason of an abort before a signature in its own error.
-          if (signal?.aborted && !call.sent) throw Signal.aborted(signal)
-          // Only a request that sent no credential rejects with the reason of its abort.
-          const unsent = { signal: call.sent ? undefined : signal }
-          throw (
-            elsewhere(call) ??
-            (await Signal.abortable(
-              spent(error, { charge: call.charge, mark: marks }),
-              unsent,
-            )) ??
-            (await insufficient(error, { charge: call.charge, ...unsent })) ??
-            refusal(error)
-          )
+      let stopped = false
+      const response = await Signal.abortable(paying, {
+        reason: (aborted) => {
+          stopped = true
+          return Signal.aborted(aborted)
         },
-      )
+        signal,
+      }).catch(async (error: unknown) => {
+        if (signal?.aborted)
+          void paying.then(
+            (late) => {
+              if (late.ok || !call.sent) call.end?.()
+              else if (call.credential) record(call.credential)
+              late.body?.cancel().catch(() => undefined)
+            },
+            () => undefined,
+          )
+        // Viem wraps the reason of an abort before a signature in its own error.
+        if (signal?.aborted && !call.sent) throw Signal.aborted(signal)
+        // The abort ended the wait, so its reason is no refusal of the charge, also where it holds
+        // the revert data of one.
+        if (stopped) throw error
+        // Only a request that sent no credential rejects with the reason of its abort.
+        const unsent = { signal: call.sent ? undefined : signal }
+        throw (
+          elsewhere(call) ??
+          (await Signal.abortable(
+            spent(error, { charge: call.charge, mark: marks }),
+            unsent,
+          )) ??
+          (await insufficient(error, { charge: call.charge, ...unsent })) ??
+          refusal(error)
+        )
+      })
       if (response.ok || !call.sent) {
         call.end?.()
         return response
@@ -4347,12 +4355,6 @@ function create(options: {
       const receipt = call.credential
         ? receiptOf(call.credential, { pushed: call.signed })
         : undefined
-      /** Settles with `read`, or cancels the failed response and rejects once the request aborts. */
-      const until = <value>(read: Promise<value>) =>
-        Signal.abortable(read, { signal }).catch((error: unknown) => {
-          void response.body?.cancel().catch(() => undefined)
-          throw error
-        })
       // Another instance on the store can register the access key while this charge carries its
       // key authorization, so the endpoint's broadcast fails. The first transaction never lands
       // then, so the charge sends once more, without the key authorization.
@@ -4362,6 +4364,15 @@ function create(options: {
         // sends again.
         call.credentials === 1 &&
         resendable(input, init)
+      /** Settles with `read`, or cancels the failed response and rejects once the request aborts. */
+      const until = <value>(read: Promise<value>) =>
+        Signal.abortable(read, { signal }).catch((error: unknown) => {
+          void response.body?.cancel().catch(() => undefined)
+          // A request that can send again recorded no registration yet, so the next charge waits
+          // for the read of it, and not for the turn.
+          if (resends && call.credential) record(call.credential)
+          throw error
+        })
       if (
         resends &&
         call.credential &&
@@ -4412,6 +4423,9 @@ function create(options: {
               callTool: async (
                 ...parameters: Parameters<typeof client.callTool>
               ) => {
+                // In `push` mode, mppx sends the paid call once the transaction's broadcast settles,
+                // which can follow the abort, so a client that ignores the signal runs no tool.
+                if (signal?.aborted) throw Signal.aborted(signal)
                 try {
                   const result = await client.callTool(...parameters)
                   answer = answerOfResult(result)
@@ -4510,6 +4524,12 @@ function create(options: {
                 error instanceof Error &&
                 answer !== undefined &&
                 error.cause === answer.cause
+              // An abort during the reads below skips the read of the receipt, so the chain tells
+              // whether the transaction registered the access key.
+              const stop = (reason: unknown): never => {
+                if (credential) record(credential)
+                throw reason
+              }
               throw (
                 // Once the access key signed a charge, a later charge's chain is not the failure. mppx
                 // signs a charge without a chain on the payer's chain.
@@ -4519,8 +4539,10 @@ function create(options: {
                 (await Signal.abortable(
                   spent(error, { charge: current, mark: false }),
                   { signal },
+                ).catch(stop)) ??
+                (await insufficient(error, { charge: current, signal }).catch(
+                  stop,
                 )) ??
-                (await insufficient(error, { charge: current, signal })) ??
                 // A server can charge the call again, and a refusal of that charge is not the failure
                 // of the charge before it.
                 (credential && error === answer?.cause

@@ -800,7 +800,9 @@ export function create<const options extends dialog.Options = {}>(
          *     `invalid_authorization_details` for an access key that breaks a
          *     [rule](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#rules). Its
          *     `message` is the `error_description`, or without one, a message that states the fault
-         *     and the fix. A refused `resource` has the `reason` `invalid_target`, and
+         *     and the fix. A rule that only Tempo ID checks sets the `reason` and the `field`:
+         *     `expiry_passed`, `unsupported_token`, `scope_without_limit`, `unsupported_call`, or
+         *     `invalid_recipients`. A refused `resource` has the `reason` `invalid_target`, and
          *     another refused field `invalid_field`, both with the `field`.
          *   - With `invalid_grant`, when the code was already redeemed, expired, or carried no key
          *     authorization. Only the first redemption, within 10 minutes of the approval, returns
