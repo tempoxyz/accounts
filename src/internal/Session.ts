@@ -1511,21 +1511,26 @@ export function create(options: create.Options): create.ReturnType {
     },
   }
 
+  /** The digests of the latest 32 refresh tokens that `revoked.write` marked in the instance. */
+  const revokedDigests: string[] = []
+
   /**
    * The refresh tokens that a context revoked, such as another tab, as SHA-256 digests. A second
    * revocation of a rotated token counts as a reuse, which can revoke the app's tokens on the user's
    * other devices. One of a token that no refresh rotated ends nothing more. Reads and writes run
    * under the lock, so a run of the lock reads the digests once, and writes them once. A failed read
-   * returns none. A failed write marks nothing.
+   * returns none. A failed write marks nothing in the store. The instance keeps the digests of each
+   * `write`, so a failed write or read never makes it revoke a token twice.
    */
   const revoked = {
-    /** Returns whether `digests` hold the refresh token of `session`. */
+    /** Returns whether `digests`, or the instance's own marks, hold the refresh token of `session`. */
     has(
       digests: readonly string[],
       session: Pick<Session.Any, 'refreshToken'> | undefined,
     ) {
       if (!session?.refreshToken) return false
-      return digests.includes(digest(session.refreshToken))
+      const entry = digest(session.refreshToken)
+      return digests.includes(entry) || revokedDigests.includes(entry)
     },
     /** Reads the digests, or none when the read fails. */
     async read(): Promise<readonly string[]> {
@@ -1548,6 +1553,12 @@ export function create(options: create.Options): create.ReturnType {
       tokens: readonly string[],
       options: { always?: boolean | undefined } = {},
     ): Promise<void> {
+      // Only a mark ahead of a revocation, through `mark`, can be removed again.
+      const added = tokens.map((token): string => digest(token))
+      revokedDigests.push(
+        ...added.filter((entry) => !revokedDigests.includes(entry)),
+      )
+      revokedDigests.splice(0, Math.max(0, revokedDigests.length - 32))
       await revoked.mark(digests, tokens, options)
     },
     /** Writes as `write` does, and returns whether no store misses the digests. */
