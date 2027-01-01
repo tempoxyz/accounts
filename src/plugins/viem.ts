@@ -627,13 +627,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       /**
        * Ends the claim of the protocol nonce that `request` took, and its entry in `sending`, once a
        * refusal ended its preparation. No signature and no send follows, so another instance of the
-       * origin waits no longer. The claim stays while another transaction of the instance holds it. A
-       * request without a claim changes nothing.
+       * origin waits no longer. The claim stays while another transaction of the instance holds it, and
+       * while an earlier preparation of a prepared request can still send, unless
+       * `options.prepared`. A request without a claim changes nothing.
        */
-      function abandon(request: Prepare.Request) {
+      function abandon(
+        request: Prepare.Request,
+        options: {
+          /** Whether it also ends the claim of an earlier preparation, which an abort ends too. */
+          prepared?: boolean | undefined
+        } = {},
+      ) {
         const { account, [claimOf]: claim } = request
-        if (!claim || claim.prepared || typeof account?.address !== 'string')
-          return
+        if (!claim || typeof account?.address !== 'string') return
+        if (claim.prepared && !options.prepared) return
         dropSend(account.address.toLowerCase(), claim.entry)
         claimants.delete(claim.holder)
         claims
@@ -649,9 +656,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * transactions keep their order. The claim is a Web Lock, so it adds no request. A wait for a
        * holder past {@link claimLimit}, such as a suspended tab, ends, and the fill starts without the
        * claim. Without Web Locks, such as on a Worker, no instance claims. Returns the claim, whose
-       * `holder` stands for the transaction.
+       * `holder` stands for the transaction. An abort of `signal` ends the wait and the claim, and
+       * rejects.
        */
-      async function claim(name: string): Promise<Omit<NonceClaim, 'entry'>> {
+      async function claim(
+        name: string,
+        signal: AbortSignal | undefined,
+      ): Promise<Omit<NonceClaim, 'entry'>> {
         const taken = { holder: Symbol('holder'), name }
         const locks = (
           globalThis.navigator as { locks?: LockManager } | undefined
@@ -674,9 +685,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         claims.set(name, actor)
         // The lock of the instance's last transaction ends just after its send, so the next
         // transaction waits for that end, and keeps the protocol nonce.
-        await waitFor(actor, (snapshot) => !snapshot.matches('releasing'))
-        actor.send({ holder: taken.holder, type: 'claim.start' })
-        await waitFor(actor, (snapshot) => !snapshot.matches('claiming'))
+        const wait = signal ? { signal } : {}
+        try {
+          await waitFor(
+            actor,
+            (snapshot) => !snapshot.matches('releasing'),
+            wait,
+          )
+          actor.send({ holder: taken.holder, type: 'claim.start' })
+          await waitFor(
+            actor,
+            (snapshot) => !snapshot.matches('claiming'),
+            wait,
+          )
+        } catch (error) {
+          if (!signal?.aborted) throw error
+        }
+        if (signal?.aborted) {
+          actor.send({ holder: taken.holder, type: 'fill.refused' })
+          throw paymentAbort(signal)
+        }
         return taken
       }
 
@@ -730,7 +758,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // An abort ends the preparation at its next phase, such as after a failed fill, where
               // Viem would fill again, or read the nonce, the fees, and the gas.
               if (signal?.aborted) {
-                abandon(request)
+                abandon(request, { prepared: true })
                 throw paymentAbort(signal)
               }
               // Viem refills without the authorization of a registered access key. A refusal of a
@@ -788,7 +816,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 }
                 // The signature follows, so an abort during the reads above signs nothing.
                 if (signal?.aborted) {
-                  abandon(request)
+                  abandon(request, { prepared: true })
                   throw paymentAbort(signal)
                 }
                 // The fill holds the nonce of the transaction that took the claim, which its
@@ -919,7 +947,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // once it holds the claim.
                 entry.claimed = true
                 entry.expiresAt = Date.now() + claimLimit + sendLimit
-                const taken = await claim(name)
+                const taken = await claim(name, signal).catch(
+                  (error: unknown) => {
+                    dropSend(sender, entry)
+                    throw error
+                  },
+                )
                 entry.expiresAt = Date.now() + sendLimit
                 return fn(
                   {
@@ -6576,6 +6609,11 @@ export namespace machines {
         entry: 'lock',
         on: {
           'claim.start': { actions: 'take' },
+          // An abort ends the wait of a transaction, and that of the last one stops the lock.
+          'fill.refused': [
+            { guard: 'last', target: 'free' },
+            { actions: 'drop' },
+          ],
           'lock.end': { target: 'free' },
           'lock.taken': { target: 'held' },
         },
@@ -6667,8 +6705,8 @@ export namespace machines {
           /** The refused transaction. */
           holder: symbol
           /**
-           * A refusal ended the preparation of a transaction that took the claim, or its preparation
-           * took another nonce key.
+           * A refusal or an abort ended the preparation of a transaction that took the claim or waits
+           * for it, or its preparation took another nonce key.
            */
           type: 'fill.refused'
         }

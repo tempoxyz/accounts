@@ -1033,6 +1033,146 @@ describe('viem', () => {
     `)
   })
 
+  test('pay ends its wait for the claim of the protocol nonce of another instance on the origin, or its own claim, once its signal aborts', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+
+    /** Pays with a signal that aborts `at` a step, then returns the claims that stay. */
+    async function pay(at: 'second preparation' | 'wait') {
+      const controller = new AbortController()
+      const cancel = () =>
+        controller.abort(new Error('The app cancelled the payment.'))
+      const sent: string[] = []
+      const store = Store.memory()
+      const owner = Secp256k1.randomPrivateKey()
+      const session = Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          // A transfer of the whole limit prepares once for the check of the fee payer, and once for
+          // the send.
+          limits: [{ limit: 1_000_000n, token }],
+          owner,
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      await store.setItem(
+        'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",4217]',
+        { state: { session }, version: 0 },
+      )
+      const [prepare, runs] = tempo.prepareTransactionRequest
+      let preparations = 0
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'tempo-example-mobile',
+        plugins: [
+          viem({
+            chain: defineChain({
+              ...tempo,
+              prepareTransactionRequest: [
+                (request, args) => {
+                  if (args.phase === 'beforeFillTransaction') {
+                    preparations += 1
+                    if (at === 'second preparation' && preparations === 2)
+                      cancel()
+                  }
+                  return prepare(request, args)
+                },
+                runs,
+              ],
+            }),
+            transport: payTransport({ sent, sponsored: true }),
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      await accounts.session.get()
+      const address = Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: owner }),
+      )
+      const name = `tempo-id:nonce:4217:${address.toLowerCase()}`
+      const { locks } = globalThis.navigator
+      /** Returns how many requests for the claim hold it, and how many wait. */
+      const claims = async () => {
+        const { held = [], pending = [] } = await locks.query()
+        const count = (list: readonly LockInfo[]) =>
+          list.filter((lock) => lock.name === name).length
+        return { held: count(held), pending: count(pending) }
+      }
+
+      // The claim of another tab.
+      const other = Promise.withResolvers<void>()
+      const claimed = Promise.withResolvers<void>()
+      if (at === 'wait') {
+        void locks.request(name, () => {
+          claimed.resolve()
+          return other.promise
+        })
+        await claimed.promise
+      }
+      let error: string | undefined
+      void accounts
+        .pay({
+          amount: '1',
+          signal: controller.signal,
+          to: '0x0000000000000000000000000000000000000001',
+          token,
+        })
+        .then(
+          () => {
+            error = 'sent'
+          },
+          (reason: unknown) => {
+            error = String(reason)
+          },
+        )
+      if (at === 'wait') {
+        await expect.poll(claims).toEqual({ held: 1, pending: 1 })
+        cancel()
+      }
+      await expect.poll(() => error).toBeDefined()
+      const methods = sent.splice(0)
+      // Node.js lists an aborted request as pending until the holder ends.
+      await expect.poll(claims).toMatchObject({ held: at === 'wait' ? 1 : 0 })
+      other.resolve()
+      await accounts.pay({
+        amount: '1',
+        to: '0x0000000000000000000000000000000000000001',
+        token,
+      })
+      return { error, methods, next: sent }
+    }
+
+    expect({
+      'second preparation': await pay('second preparation'),
+      wait: await pay('wait'),
+    }).toMatchInlineSnapshot(`
+      {
+        "second preparation": {
+          "error": "Error: The app cancelled the payment.",
+          "methods": [
+            "eth_fillTransaction",
+          ],
+          "next": [
+            "eth_fillTransaction",
+            "eth_sendRawTransactionSync",
+            "feePayerSignature",
+          ],
+        },
+        "wait": {
+          "error": "Error: The app cancelled the payment.",
+          "methods": [],
+          "next": [
+            "eth_fillTransaction",
+            "eth_sendRawTransactionSync",
+            "feePayerSignature",
+          ],
+        },
+      }
+    `)
+  })
+
   test('keeps the claim of the protocol nonce at the end of a transfer of its own nonce key or of an explicit nonce, so another instance on the origin still waits for it', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     onTestFinished(() =>
@@ -8978,6 +9118,33 @@ describe('machines.claim', () => {
         "signed": "sending",
         "unsigned": "releasing",
       }
+    `)
+  })
+
+  test('frees a claim once the last transaction that waits for another instance ends its wait', () => {
+    const [initial] = initialTransition(machines.claim)
+    const claiming = step(initial, { holder: first, type: 'claim.start' })
+    const both = step(claiming, { holder: second, type: 'claim.start' })
+
+    const one = step(both, { holder: first, type: 'fill.refused' })
+    const none = step(one, { holder: second, type: 'fill.refused' })
+
+    expect(
+      [one, none].map((snapshot) => [
+        snapshot.value,
+        snapshot.context.holders.length,
+      ]),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "claiming",
+          1,
+        ],
+        [
+          "free",
+          0,
+        ],
+      ]
     `)
   })
 
