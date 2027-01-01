@@ -82,7 +82,7 @@ describe('viem', () => {
     expect(keys).toMatchInlineSnapshot(`[]`)
   })
 
-  test.each(['sign-in', 'sign-out'] as const)(
+  test.each(['sign-in', 'sign-out', 'sign-out during a read'] as const)(
     "signs nothing in a page without `BroadcastChannel` after another tab's %s",
     async (change) => {
       // Each instance stands for a tab on the origin's store, which has no `connect`, as IndexedDB. A
@@ -116,14 +116,28 @@ describe('viem', () => {
             "    user: { email: id + '@example.com', id },",
             '  })',
             '}',
+            'const name = \'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]\'',
             'const memory = Store.memory()',
+            '// The gates of the next reads of the stored session. Each one waits for its release.',
+            'const gates = []',
+            'const gate = () => {',
+            '  const value = { release: Promise.withResolvers(), started: Promise.withResolvers() }',
+            '  gates.push(value)',
+            '  return value',
+            '}',
             'const store = Store.from({',
-            '  getItem: (key) => memory.getItem(key),',
+            '  async getItem(key) {',
+            '    const next = key === name ? gates.shift() : undefined',
+            '    next?.started.resolve()',
+            '    await next?.release.promise',
+            '    return memory.getItem(key)',
+            '  },',
             '  removeItem: (key) => memory.removeItem(key),',
             '  setItem: (key, value) => memory.setItem(key, value),',
             '})',
-            'const save = (session) => store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]\', { state: { session }, version: 0 })',
-            "await save(session('user_1'))",
+            'const save = (session) => store.setItem(name, { state: { session }, version: 0 })',
+            "const user = session('user_1')",
+            'await save(user)',
             'const create = async () => {',
             '  const accounts = Accounts.create({',
             '    chain: 42431,',
@@ -161,9 +175,26 @@ describe('viem', () => {
             '  return { error: name, status, user: held?.user.id ?? null }',
             '}',
             "const before = [await run('message'), await run('transaction'), sends]",
-            `if (${JSON.stringify(change)} === 'sign-out') await first.signOut()`,
-            "else await save(session('user_2'))",
-            "const after = [await run('message'), await run('transaction'), sends]",
+            '// Another signature of the tab adopts the later tokens of another tab during the read of `kind`,',
+            '// and the other tab signs out before that read completes.',
+            'const overlap = async (kind) => {',
+            "  await save({ ...user, accessToken: 'later', expiresAt: user.expiresAt + 1 })",
+            '  const reads = [gate(), gate()]',
+            '  const adopting = signs.message(tabs[kind])',
+            '  await reads[0].started.promise',
+            '  const pending = run(kind)',
+            '  await reads[1].started.promise',
+            '  reads[0].release.resolve()',
+            '  await adopting',
+            '  await memory.removeItem(name)',
+            '  reads[1].release.resolve()',
+            '  return await pending',
+            '}',
+            `const change = ${JSON.stringify(change)}`,
+            "if (change === 'sign-out') await first.signOut()",
+            "if (change === 'sign-in') await save(session('user_2'))",
+            "const signing = change === 'sign-out during a read' ? overlap : run",
+            "const after = [await signing('message'), await signing('transaction'), sends]",
             'process.stdout.write(JSON.stringify({ after, before }))',
             'process.exit(0)',
           ].join('\n'),
@@ -180,7 +211,7 @@ describe('viem', () => {
       if (result.status !== 0) throw new Error(result.stderr)
 
       const answer = JSON.parse(result.stdout) as unknown
-      if (change === 'sign-out')
+      if (change !== 'sign-in')
         expect(answer).toMatchInlineSnapshot(`
           {
             "after": [

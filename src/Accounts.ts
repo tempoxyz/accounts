@@ -2662,6 +2662,7 @@ export function create<
       adoption: () => adoption,
       authorize: session.authorize,
       change: session.change,
+      confirm: session.confirm,
       delegating: session.delegating,
       discard: session.discard,
       emptied: session.emptied,

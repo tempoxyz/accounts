@@ -2659,7 +2659,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             sign: (...args: args) => Promise<result>,
           ) =>
           async (...args: args) => {
-            await context.session.reload({ hooks: true }).catch(() => undefined)
+            await context.session.confirm({ hooks: true })
             const held = context.session.get()
             if (!held) throw new SignedOutError()
             const latest = Session.same(held, session)

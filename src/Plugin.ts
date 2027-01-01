@@ -259,6 +259,16 @@ export type Context = {
      */
     change: (options?: ChangeOptions) => Change
     /**
+     * Reads the stored session again before the caller signs with the session, and sets it as
+     * `reload` does. A change in the instance during the read, such as an overlapping reload's,
+     * discards what it read, so the call reads again, up to 5 times. It then rejects with
+     * `Session.ReloadDiscardedError`. A failed read keeps the instance's session.
+     */
+    confirm: (options?: {
+      /** Whether an adoption runs the plugins' `afterSignIn` hooks, as for `reload`. Defaults to `false`. */
+      hooks?: boolean | undefined
+    }) => Promise<void>
+    /**
      * Returns whether a callback inside an authorization is in progress, such as a plugin's
      * `restore` hook or a function `reauthorize`. A call in it that waits for the authorization
      * around it never settles. Absent, no callback is in progress.

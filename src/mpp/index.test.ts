@@ -2788,102 +2788,23 @@ describe('mpp', () => {
   test.each(['page', 'worker'] as const)(
     "signs no voucher that an open SSE stream of a session manager requests after another tab's sign-out, in a %s",
     async (kind) => {
-      // Each instance stands for a tab, or a worker, on the origin's store, which has no `connect`, as
-      // IndexedDB. The page runs in a browser without `BroadcastChannel`, so no message tells it of the
-      // sign-out.
-      const output = await Esbuild.build({
-        bundle: true,
-        format: 'esm',
-        logLevel: 'silent',
-        platform: 'node',
-        stdin: {
-          contents: [
-            "import { Challenge, Credential } from 'mppx'",
-            "import { Methods, Session as Tip1034 } from 'mppx/tempo'",
-            "import { Address, Secp256k1 } from 'ox'",
-            "import { http } from 'viem'",
-            "import * as Accounts from '../Accounts.ts'",
-            "import { viem } from '../plugins/viem.ts'",
-            "import * as Store from '../Store.ts'",
-            "import { mpp } from './index.ts'",
-            `const kind = ${JSON.stringify(kind)}`,
-            `const held = ${JSON.stringify(session({ expiry: 3600 }))}`,
-            "if (kind === 'page') {",
-            '  delete globalThis.BroadcastChannel',
-            "  globalThis.document = { cookie: '' }",
-            '} else globalThis.WorkerGlobalScope = class {}',
-            "globalThis.location = new URL('https://app.example.com/')",
-            'const { Channel, Protocol } = Tip1034.Precompile',
-            'const chainId = 42431',
-            'const escrow = Protocol.tip20ChannelEscrow',
-            "const descriptor = { authorizedSigner: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey: held.accessKey.privateKey })), expiringNonceHash: '0x' + '11'.repeat(32), operator: '0x0000000000000000000000000000000000000000', payee: '0x00000000000000000000000000000000000000aa', payer: held.accessKey.account, salt: '0x' + '22'.repeat(32), token: '0x20c0000000000000000000000000000000000000' }",
-            'const channelId = Channel.computeId({ ...descriptor, chainId, escrow })',
-            'const channelStore = Tip1034.Client.createChannelStore()',
-            "await channelStore.set({ chainId, channelId, cumulativeAmount: 0n, deposit: 10_000_000n, descriptor, escrow, opened: true, origin: 'https://mpp.test' })",
-            "const challenge = Challenge.fromMethod(Methods.session, { id: 'stream', realm: 'mpp.test', request: { amount: '1', chainId, currency: descriptor.token, decimals: 6, recipient: descriptor.payee, sessionProtocol: 'v2', unitType: 'chunk' } })",
-            '// The endpoint records the action of each credential, and streams what the program writes.',
-            'const actions = []',
-            'const body = Promise.withResolvers()',
-            'const fetch = async (input, init) => {',
-            '  const request = new Request(input, init)',
-            "  if (!request.headers.has('authorization'))",
-            "    return new Response(null, { headers: { 'WWW-Authenticate': Challenge.serialize(challenge) }, status: 402 })",
-            '  actions.push(Credential.fromRequest(request).payload.action)',
-            "  if (request.method === 'POST') return new Response(null)",
-            "  return new Response(new ReadableStream({ start: (controller) => body.resolve(controller) }), { headers: { 'Content-Type': 'text/event-stream' } })",
-            '}',
-            'const memory = Store.memory()',
-            'const store = Store.from({',
-            '  getItem: (key) => memory.getItem(key),',
-            '  removeItem: (key) => memory.removeItem(key),',
-            '  setItem: (key, value) => memory.setItem(key, value),',
-            '})',
-            'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]\', { state: { session: held }, version: 0 })',
-            'const create = async () => {',
-            '  const accounts = Accounts.create({',
-            '    chain: chainId,',
-            "    clientId: 'https://app.example.com',",
-            '    fetch: async () => new Response(null, { status: 200 }),',
-            "    plugins: [viem({ transport: http('http://127.0.0.1:9') }), mpp({ fetch })],",
-            '    store,',
-            "    url: 'http://127.0.0.1:9',",
-            '  })',
-            '  await accounts.session.get()',
-            '  return accounts',
-            '}',
-            'const first = await create()',
-            'const second = await create()',
-            "const stream = await second.mpp.session({ channelStore }).sse('https://mpp.test/stream')",
-            'const read = stream[Symbol.asyncIterator]().next().then(() => null, (error) => error.name)',
-            'const heard = new Promise((resolve) => {',
-            "  if (kind === 'page') return resolve()",
-            '  second.session.status.subscribe(() => {',
-            "    if (second.session.status.get().status === 'signedOut') resolve()",
-            '  })',
-            '})',
-            'await first.signOut()',
-            'await heard',
-            '// The endpoint requests a larger voucher, then ends the stream.',
-            'const controller = await body.promise',
-            "controller.enqueue(new TextEncoder().encode(Protocol.formatNeedVoucherEvent({ acceptedCumulative: '1000000', channelId, deposit: '10000000', requiredCumulative: '2000000' })))",
-            'controller.close()',
-            'const error = await read',
-            'process.stdout.write(JSON.stringify({ actions, error, status: second.session.status.get().status }))',
-            'process.exit(0)',
-          ].join('\n'),
-          loader: 'ts',
-          resolveDir: import.meta.dirname,
-        },
-        write: false,
-      })
-      const result = ChildProcess.spawnSync(
-        process.execPath,
-        ['--input-type=module'],
-        { encoding: 'utf8', input: output.outputFiles[0]!.text },
-      )
-      if (result.status !== 0) throw new Error(result.stderr)
+      const result = await tabs(kind, [
+        'const heard = new Promise((resolve) => {',
+        "  if (kind === 'page') return resolve()",
+        '  second.session.status.subscribe(() => {',
+        "    if (second.session.status.get().status === 'signedOut') resolve()",
+        '  })',
+        '})',
+        'const { controller, next } = await open()',
+        'await first.signOut()',
+        'await heard',
+        "needVoucher(controller, '2000000')",
+        'controller.close()',
+        'const error = await next',
+        'finish({ actions, error, status: second.session.status.get().status })',
+      ])
 
-      expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      expect(result).toMatchInlineSnapshot(`
         {
           "actions": [
             "voucher",
@@ -2894,6 +2815,137 @@ describe('mpp', () => {
       `)
     },
   )
+
+  test("runs the plugins' `afterSignIn` hooks for another tab's sign-in that a voucher of an SSE stream finds, in a page without `BroadcastChannel`", async () => {
+    const result = await tabs('page', [
+      'const { controller, next } = await open()',
+      "await save({ ...held, user: { email: 'other@example.com', id: 'user_2' } })",
+      "needVoucher(controller, '2000000')",
+      'controller.close()',
+      'const error = await next',
+      'finish({ actions, error, signIns, user: second.session.status.get().session.user.id })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "actions": [
+          "voucher",
+        ],
+        "error": "Accounts.SignedOutError",
+        "signIns": [
+          "user_2",
+        ],
+        "user": "user_2",
+      }
+    `)
+  })
+
+  test('reads the store once for a request of a session manager and once for each voucher of its SSE stream, in a page without `BroadcastChannel`', async () => {
+    const result = await tabs('page', [
+      'reads.length = 0',
+      'const { controller, next } = await open()',
+      'const request = reads.length',
+      "needVoucher(controller, '2000000')",
+      "needVoucher(controller, '3000000')",
+      "controller.enqueue(new TextEncoder().encode('data: chunk\\n\\n'))",
+      'const error = await next',
+      'finish({ actions, error, reads: { request, stream: reads.length - request } })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "actions": [
+          "voucher",
+          "voucher",
+          "voucher",
+        ],
+        "error": null,
+        "reads": {
+          "request": 1,
+          "stream": 2,
+        },
+      }
+    `)
+  })
+
+  test.each(['request', 'voucher'] as const)(
+    "signs nothing for a %s of a session manager when another read adopts another tab's later tokens before that tab's sign-out, in a page without `BroadcastChannel`",
+    async (kind) => {
+      const result = await tabs('page', [
+        `const stream = ${JSON.stringify(kind)} === 'voucher' ? await open() : undefined`,
+        "await save({ ...held, accessToken: 'later', expiresAt: held.expiresAt + 1 })",
+        'const adoption = gate()',
+        'const reading = gate()',
+        "const adopting = second.viem.signMessage({ message: 'hello' })",
+        'await adoption.started.promise',
+        "const pending = stream?.next ?? manager.fetch('https://mpp.test/paid').then(() => null, (error) => error.name)",
+        'if (stream) {',
+        "  needVoucher(stream.controller, '2000000')",
+        '  stream.controller.close()',
+        '}',
+        'await reading.started.promise',
+        'adoption.release.resolve()',
+        'await adopting',
+        'const token = second.session.status.get().session.accessToken',
+        'await memory.removeItem(name)',
+        'reading.release.resolve()',
+        'const error = await pending',
+        'finish({ actions, error, status: second.session.status.get().status, token })',
+      ])
+
+      if (kind === 'request')
+        expect(result).toMatchInlineSnapshot(`
+        {
+          "actions": [],
+          "error": "Accounts.SignedOutError",
+          "status": "signedOut",
+          "token": "later",
+        }
+      `)
+      else
+        expect(result).toMatchInlineSnapshot(`
+        {
+          "actions": [
+            "voucher",
+          ],
+          "error": "Accounts.SignedOutError",
+          "status": "signedOut",
+          "token": "later",
+        }
+      `)
+    },
+  )
+
+  test("rejects an SSE stream with its signal's reason, and settles the channel at `close`, while a store read stalls in a page without `BroadcastChannel`", async () => {
+    const result = await tabs('page', [
+      'const abort = new AbortController()',
+      'const { controller, next } = await open({ signal: abort.signal })',
+      '// No read of the voucher or of `close` completes.',
+      'const reading = [gate(), gate()][0].started.promise',
+      "needVoucher(controller, '2000000')",
+      'await reading',
+      '// The voucher of the stream still waits for its read while `close` signs.',
+      'await manager.close()',
+      'const closed = [...actions]',
+      "abort.abort(Object.assign(new Error('The user left.'), { name: 'LeftError' }))",
+      'const error = await next',
+      'finish({ actions, closed, error })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "actions": [
+          "voucher",
+          "close",
+        ],
+        "closed": [
+          "voucher",
+          "close",
+        ],
+        "error": "LeftError",
+      }
+    `)
+  })
 
   test('signs neither the final voucher of `close` nor a credential for the challenge that a request receives during `close` while the request is in progress, and signs the final voucher once no request is in progress, after a sign-out', async () => {
     const held = session({ expiry: 3600 })
@@ -4561,6 +4613,60 @@ describe('mpp', () => {
     expect(error).toMatchInlineSnapshot(
       `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
     )
+  })
+
+  test("signs no charge when another charge's read of the store adopts later tokens before another instance on the store signs out", async () => {
+    const memory = Store.memory()
+    const held = session({ expiry: 3600 })
+    // While `gated` holds, each read of the stored session waits for its release.
+    const reads: (() => void)[] = []
+    let gated = false
+    const store = Store.from({
+      ...memory,
+      async getItem(key) {
+        if (gated && key === name)
+          await new Promise<void>((resolve) => reads.push(resolve))
+        return memory.getItem(key)
+      },
+      local: false,
+    })
+    const save = (value: Session.Any) =>
+      memory.setItem(name, { state: { session: value }, version: 0 })
+    await save(held)
+    const endpoint = server()
+    const accounts = instance({ fetch: endpoint.fetch, store })
+    await accounts.session.get()
+    const charge = () =>
+      accounts.fetch('http://mpp.test/proof').catch((error: unknown) => error)
+
+    // The reads of both charges start before either one completes.
+    gated = true
+    const first = charge()
+    await expect.poll(() => reads.length).toBe(1)
+    const second = charge()
+    await expect.poll(() => reads.length).toBe(2)
+    gated = false
+    await save({
+      ...held,
+      accessToken: 'later',
+      expiresAt: held.expiresAt + 1,
+    })
+    reads[0]!()
+    await first
+    const credentials = endpoint.credentials.length
+    await memory.removeItem(name)
+    reads[1]!()
+    const error = await second
+
+    expect({
+      credentials: endpoint.credentials.slice(credentials),
+      error,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [],
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
   })
 
   test('refuses a charge of a fixed session with Accounts.SignedOutError, before the access key signs, once its access key expires during the request', async () => {
@@ -10670,6 +10776,130 @@ async function channel(accessKey: NonNullable<Session.Session['accessKey']>) {
     request,
   })
   return { challenge, channelId, channelStore, next }
+}
+
+/**
+ * Runs `steps` after the setup of two tabs, or a tab and a worker, of `kind` on the origin's store,
+ * which has no `connect`, as IndexedDB. Returns the value that the steps pass to `finish`. A page
+ * runs in a browser without `BroadcastChannel`, so no message tells it of another tab's change.
+ *
+ * `first` and `second` are the instances. `open` starts an SSE stream of `manager`, the session
+ * manager of `second`, and its first read. `needVoucher` requests a voucher on the stream. Each
+ * `gate` holds one later read of the stored session, in their order, until its release.
+ */
+async function tabs(kind: 'page' | 'worker', steps: readonly string[]) {
+  const output = await Esbuild.build({
+    bundle: true,
+    format: 'esm',
+    logLevel: 'silent',
+    platform: 'node',
+    stdin: {
+      contents: [
+        "import { Challenge, Credential } from 'mppx'",
+        "import { Methods, Session as Tip1034 } from 'mppx/tempo'",
+        "import { Address, Secp256k1 } from 'ox'",
+        "import { http } from 'viem'",
+        "import * as Accounts from '../Accounts.ts'",
+        "import * as Plugin from '../Plugin.ts'",
+        "import { viem } from '../plugins/viem.ts'",
+        "import * as Store from '../Store.ts'",
+        "import { mpp } from './index.ts'",
+        `const kind = ${JSON.stringify(kind)}`,
+        `const held = ${JSON.stringify(session({ expiry: 3600 }))}`,
+        "if (kind === 'page') {",
+        '  delete globalThis.BroadcastChannel',
+        "  globalThis.document = { cookie: '' }",
+        '} else globalThis.WorkerGlobalScope = class {}',
+        "globalThis.location = new URL('https://app.example.com/')",
+        'const { Channel, Protocol } = Tip1034.Precompile',
+        'const chainId = 42431',
+        'const escrow = Protocol.tip20ChannelEscrow',
+        "const descriptor = { authorizedSigner: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey: held.accessKey.privateKey })), expiringNonceHash: '0x' + '11'.repeat(32), operator: '0x0000000000000000000000000000000000000000', payee: '0x00000000000000000000000000000000000000aa', payer: held.accessKey.account, salt: '0x' + '22'.repeat(32), token: '0x20c0000000000000000000000000000000000000' }",
+        'const channelId = Channel.computeId({ ...descriptor, chainId, escrow })',
+        'const channelStore = Tip1034.Client.createChannelStore()',
+        "await channelStore.set({ chainId, channelId, cumulativeAmount: 0n, deposit: 10_000_000n, descriptor, escrow, opened: true, origin: 'https://mpp.test' })",
+        "const challenge = Challenge.fromMethod(Methods.session, { id: 'stream', realm: 'mpp.test', request: { amount: '1', chainId, currency: descriptor.token, decimals: 6, recipient: descriptor.payee, sessionProtocol: 'v2', unitType: 'chunk' } })",
+        '// The endpoint records the action of each credential, and streams what the program writes.',
+        'const actions = []',
+        'const body = Promise.withResolvers()',
+        'const fetch = async (input, init) => {',
+        '  const request = new Request(input, init)',
+        "  if (!request.headers.has('authorization'))",
+        "    return new Response(null, { headers: { 'WWW-Authenticate': Challenge.serialize(challenge) }, status: 402 })",
+        '  actions.push(Credential.fromRequest(request).payload.action)',
+        "  if (request.method === 'POST') return new Response(null)",
+        "  return new Response(new ReadableStream({ start: (controller) => body.resolve(controller) }), { headers: { 'Content-Type': 'text/event-stream' } })",
+        '}',
+        'const needVoucher = (controller, requiredCumulative) =>',
+        "  controller.enqueue(new TextEncoder().encode(Protocol.formatNeedVoucherEvent({ acceptedCumulative: '1000000', channelId, deposit: '10000000', requiredCumulative })))",
+        'const name = \'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]\'',
+        'const memory = Store.memory()',
+        'const reads = []',
+        'const gates = []',
+        'const gate = () => {',
+        '  const value = { release: Promise.withResolvers(), started: Promise.withResolvers() }',
+        '  gates.push(value)',
+        '  return value',
+        '}',
+        'const store = Store.from({',
+        '  async getItem(key) {',
+        '    if (key !== name) return memory.getItem(key)',
+        '    reads.push(key)',
+        '    const next = gates.shift()',
+        '    next?.started.resolve()',
+        '    await next?.release.promise',
+        '    return memory.getItem(key)',
+        '  },',
+        '  removeItem: (key) => memory.removeItem(key),',
+        '  setItem: (key, value) => memory.setItem(key, value),',
+        '})',
+        'const save = (session) => store.setItem(name, { state: { session }, version: 0 })',
+        'await save(held)',
+        '// The users whose sign-in ran the hooks of the plugins.',
+        'const signIns = []',
+        'const create = async () => {',
+        '  const accounts = Accounts.create({',
+        '    chain: chainId,',
+        "    clientId: 'https://app.example.com',",
+        '    fetch: async () => new Response(null, { status: 200 }),',
+        '    plugins: [',
+        "      viem({ transport: http('http://127.0.0.1:9') }),",
+        '      mpp({ fetch }),',
+        "      Plugin.from({ actions: () => ({}), hooks: { afterSignIn: (_, session) => void signIns.push(session.user.id) }, id: 'hooks' }),",
+        '    ],',
+        '    store,',
+        "    url: 'http://127.0.0.1:9',",
+        '  })',
+        '  await accounts.session.get()',
+        '  return accounts',
+        '}',
+        'const first = await create()',
+        'const second = await create()',
+        'const manager = second.mpp.session({ channelStore })',
+        'const open = async (init) => {',
+        "  const stream = await manager.sse('https://mpp.test/stream', init)",
+        '  const next = stream[Symbol.asyncIterator]().next().then(() => null, (error) => error.name)',
+        '  return { controller: await body.promise, next }',
+        '}',
+        'const finish = (value) => {',
+        '  process.stdout.write(JSON.stringify(value))',
+        '  process.exit(0)',
+        '}',
+        ...steps,
+      ].join('\n'),
+      loader: 'ts',
+      resolveDir: import.meta.dirname,
+    },
+    write: false,
+  })
+  const result = ChildProcess.spawnSync(
+    process.execPath,
+    ['--input-type=module'],
+    { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+  )
+  if (result.status !== 0)
+    throw new Error(result.stderr || `The program ended with ${result.signal}.`)
+  return JSON.parse(result.stdout) as unknown
 }
 
 /** Returns a transport of a node that answers only the fill of each charge's transaction. */

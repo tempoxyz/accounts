@@ -29,6 +29,15 @@ export class LockBypassedError extends Error {
   override readonly name = 'Session.LockBypassedError'
 }
 
+/** Thrown before a signature once a change in the instance discarded each read of the stored session. */
+export class ReloadDiscardedError extends Error {
+  override readonly name = 'Session.ReloadDiscardedError'
+
+  constructor() {
+    super('The session changed during each read of the store. Call again.')
+  }
+}
+
 /** How a change yields to others. A sign-out overtakes every change that started before it. */
 export type ChangeOptions = {
   /**
@@ -1163,6 +1172,8 @@ export function create(options: create.Options): create.ReturnType {
   async function reload(
     options: {
       hooks?: boolean | ((session: Session.Any) => boolean) | undefined
+      /** Runs when a change in this instance during the read discards what it read. */
+      onDiscarded?: (() => void) | undefined
       onStored?: ((session: Session.Any | undefined) => void) | undefined
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
       since?: number | undefined
@@ -1195,8 +1206,10 @@ export function create(options: create.Options): create.ReturnType {
     // A change in this instance during the read, such as a sign-in, is newer than what it read. A
     // sign-out in progress here reads the store again under the lock, and ends a session that
     // another context saved after it, such as another tab's refresh of the session that ends.
-    if (!machines.reloadable({ current: context(), version: started }))
+    if (!machines.reloadable({ current: context(), version: started })) {
+      if (context().version !== started) options.onDiscarded?.()
       return current
+    }
     reconciled = Math.max(reconciled, at)
     const adopt = (() => {
       // The store keeps a session that a refusal ended until the end takes the lock, so a reload
@@ -1275,6 +1288,25 @@ export function create(options: create.Options): create.ReturnType {
     )
       void (async () => onSignOut?.())().catch(() => undefined)
     return session
+  }
+
+  /**
+   * Reloads the session before a signature, and again while a change in this instance, such as an
+   * overlapping reload's, discards what the reload read. The store can change after the read of that
+   * change, such as at another tab's sign-out. A failed read keeps the session.
+   */
+  async function confirm(options: { hooks?: boolean | undefined } = {}) {
+    for (let reads = 0; reads < 5; reads += 1) {
+      const read = { discarded: false }
+      await reload({
+        hooks: options.hooks,
+        onDiscarded() {
+          read.discarded = true
+        },
+      }).catch(() => undefined)
+      if (!read.discarded) return
+    }
+    throw new ReloadDiscardedError()
   }
 
   /**
@@ -3804,6 +3836,7 @@ export function create(options: create.Options): create.ReturnType {
         },
       }
     },
+    confirm,
     async declined() {
       if (!actor) return false
       const snapshot = actor.getSnapshot()
@@ -4792,6 +4825,16 @@ export declare namespace create {
     ) => Promise<value>
     /** Begins a change to the session, or with `update`, a change of the current session's tokens. */
     change: (options?: ChangeOptions) => Change
+    /**
+     * Reads the stored session again before the caller signs with the session, and sets it as
+     * `reload` does. A change in the instance during the read, such as an overlapping reload's,
+     * discards what it read, so the call reads again, up to 5 times. It then rejects with
+     * `Session.ReloadDiscardedError`. A failed read keeps the instance's session.
+     */
+    confirm: (options?: {
+      /** Whether an adoption runs the plugins' `afterSignIn` hooks, as for `reload`. Defaults to `false`. */
+      hooks?: boolean | undefined
+    }) => Promise<void>
     /**
      * Resolves whether another instance on the store holds the Web Lock of its authorization, such
      * as another tab's restore. Resolves `false` without Web Locks, without a store, and while this
