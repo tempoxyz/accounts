@@ -971,8 +971,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        */
       function remember(name: string, limits?: Registration['limits']) {
         const held = limits ?? registrations.get(name)
-        // The oldest entry goes first, so a long-running backend holds a bounded map.
-        if (registrations.size >= registeredLimit)
+        // The oldest entry goes first, so a long-running backend holds a bounded map. An entry that
+        // the map holds already only changes, so no other entry goes.
+        if (!registrations.has(name) && registrations.size >= registeredLimit)
           registrations.delete(registrations.keys().next().value!)
         registrations.set(name, held)
       }
@@ -1009,9 +1010,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // that heard the registration from another instance posts it again only with new limits.
         // The transaction landed already, so a post that throws, such as a custom store's, never
         // rejects it.
+        // A message holds only the limits of this change, so it replaces no newer limit of another
+        // token that the receiver holds.
         if (!registrations.has(name) || registration.limits)
           try {
-            listen(name)?.({ expiresAt, ...(limits ? { limits } : {}) })
+            listen(name)?.({
+              expiresAt,
+              ...(registration.limits ? { limits: registration.limits } : {}),
+            })
           } catch {}
         remember(name, limits)
         trust(name)
@@ -4880,14 +4886,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const members = {}
       for (const key of Object.keys(sample)) {
         if (internal.has(key) || shadowed.has(key)) continue
-        const value = deferred(sample[key as keyof viem.Client], {
-          path: [key],
-          resolve: () => namespace,
-        })
+        // Each instance has hundreds of actions, and a server can create an instance for each
+        // request, so the first read of a member builds it.
+        let member: { value: unknown } | undefined
         Object.defineProperty(members, key, {
           enumerable: true,
-          // The read builds the default client, so a chain that it cannot build throws at the read.
-          get: () => (namespace[key as keyof viem.Client], value),
+          get: () => {
+            // The read builds the default client, so a chain that it cannot build throws at the read.
+            void namespace[key as keyof viem.Client]
+            member ??= {
+              value: deferred(sample[key as keyof viem.Client], {
+                path: [key],
+                resolve: () => namespace,
+              }),
+            }
+            return member.value
+          },
         })
       }
       return members as viem.Actions

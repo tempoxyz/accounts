@@ -12,6 +12,8 @@ import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import * as Consumers from 'node:stream/consumers'
+import * as V8 from 'node:v8'
+import * as Vm from 'node:vm'
 import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
@@ -654,6 +656,53 @@ describe('viem', () => {
         return mark?.limits.map((entry) => entry.limit)
       })
       .toEqual(['0x2', '0xf4240'])
+  })
+
+  test('posts only the limits that a change sets, so a live instance keeps its newer limits of other tokens', async () => {
+    const store = Store.memory()
+    const accounts = sharedInstance({
+      log: [],
+      name: 'a',
+      owner: Secp256k1.randomPrivateKey(),
+      store,
+    })
+    await accounts.dialog.signIn()
+    const accessKey = (await accounts.session.get())!.accessKey!
+    const key = {
+      accessKey: accessKey.keyAuthorization.keyId,
+      address: accessKey.account,
+      chainId: accessKey.chainId,
+    }
+    const name = `tempo-id:registered:${JSON.stringify([42431, key.address.toLowerCase(), key.accessKey.toLowerCase()])}`
+    const { registrations } = accounts.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+    registrations.change(key, {
+      limits: [{ limit: 1_000_000n, token: Tokens.pathusd(42431).address }],
+    })
+    await expect.poll(() => store.getItem(name)).toBeDefined()
+    const received: unknown[] = []
+    store.connect!(name, (message) => received.push(message))
+
+    registrations.change(key, {
+      limits: [{ limit: 2_000_000n, token: Tokens.alphausd(42431).address }],
+    })
+    await expect.poll(() => received.length).toBe(1)
+
+    expect(received[0]).toMatchInlineSnapshot(
+      { expiresAt: expect.any(Number) },
+      `
+      {
+        "expiresAt": Any<Number>,
+        "limits": [
+          {
+            "limit": "0x1e8480",
+            "token": "0x20c0000000000000000000000000000000000001",
+          },
+        ],
+      }
+    `,
+    )
   })
 
   test('keeps the authorization of the first transaction after a message without an expiry at the topic of its registration', async () => {
@@ -7704,6 +7753,51 @@ describe('viem on a Worker', () => {
 })
 
 describe('members', () => {
+  test('behavior: an instance that reads no action holds at most 150 kB more than one without the plugin, and a later read returns one action', () => {
+    // A script reads Node's collector after this flag.
+    V8.setFlagsFromString('--expose-gc')
+    const gc = Vm.runInNewContext('gc') as () => void
+    const create = (plugins: readonly Plugin.Plugin[]) =>
+      Accounts.create({
+        chain: 'testnet',
+        clientId: 'https://app.example',
+        plugins,
+        store: Store.memory(),
+      })
+    /** Returns the mean heap that an instance with the plugins of `plugins` holds, in bytes. */
+    const measure = (plugins: () => readonly Plugin.Plugin[]) => {
+      // The first instance holds what every later one shares, such as compiled code.
+      create(plugins())
+      gc()
+      const before = process.memoryUsage().heapUsed
+      const instances = Array.from({ length: 50 }, () => create(plugins()))
+      gc()
+      return (process.memoryUsage().heapUsed - before) / instances.length
+    }
+
+    const added = measure(() => [viem()]) - measure(() => [])
+    const accounts = Accounts.create({
+      chain: 'testnet',
+      clientId: 'https://app.example',
+      plugins: [viem()],
+      store: Store.memory(),
+    })
+
+    // A server can create an instance for each request, and most requests call no action.
+    expect(added).toBeLessThan(150_000)
+    expect({
+      kept: accounts.token === accounts.token,
+      keptAction: accounts.token.transferSync === accounts.token.transferSync,
+      listed: Object.keys(accounts).includes('token'),
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": true,
+        "keptAction": true,
+        "listed": true,
+      }
+    `)
+  })
+
   test("keeps each action's helpers, such as `token.transfer.estimateGas`", () => {
     const accounts = Accounts.create({
       chain: 4217,
