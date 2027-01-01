@@ -136,8 +136,8 @@ export function operations() {
     string,
     readonly { issuedAt?: number | undefined; sid: string }[]
   >()
-  // The last save in progress for each session ID. Each save of an ID waits for the one before it,
-  // and `end` and `get` wait for the last.
+  // The last save or cancellation in progress for each session ID. Each of an ID waits for the one
+  // before it, and `end` and `get` wait for the last.
   const saving = new Map<string, Promise<unknown>>()
   // One refresh for each session ID, which concurrent reads of that session await.
   const refreshes = new Map<string, Promise<Stored | undefined>>()
@@ -912,6 +912,33 @@ export function create(
   }
 
   const sessions: create.ReturnType = {
+    cancel(options) {
+      const { id } = options
+      const previous = saving.get(id)
+      const cancelled = (async () => {
+        await previous?.catch(() => undefined)
+        if (!store.update) {
+          // The read follows the deletion, so it finds the session of a save that overtook it.
+          await store.removeItem(signInKey(store, id))
+          return !(await store.getItem(sessionKey(id)))
+        }
+        // The throw ends the update without a write, which could change the session's expiry.
+        const saved = Symbol('saved')
+        try {
+          return await store.update(sessionKey(id), (value) => {
+            if (value && !signingIn(value)) throw saved
+            return { result: true, value: undefined }
+          })
+        } catch (error) {
+          if (error === saved) return false
+          throw error
+        }
+      })().finally(() => {
+        if (saving.get(id) === cancelled) saving.delete(id)
+      })
+      saving.set(id, cancelled)
+      return cancelled
+    },
     close(options) {
       const { sid } = options
       // A `link` of another process rewrites the index, so the close writes a key of its own, which
@@ -1550,6 +1577,12 @@ export declare namespace create {
 
   type ReturnType = {
     /**
+     * Ends the SIWE sign-in in progress under `id`, so its `save` stores no session, and keeps a
+     * session that a `save` stored before. Returns whether `id` then holds no session. If `store`
+     * has `update`, the check and the deletion form one step.
+     */
+    cancel: (options: cancel.Options) => Promise<boolean>
+    /**
      * Closes the index of the Tempo ID session `sid` at its logout token, and returns the session
      * IDs that `link` added to it, each with its expiry. The index keeps them until `unlink`
      * removes each that ended, so a retry of the token finds the rest, and a later `link` of the
@@ -1810,6 +1843,13 @@ function unavailable(
       'Store unavailable: the store failed before the sign-in was spent. Retry the callback.',
     status: 503,
   })
+}
+
+export declare namespace cancel {
+  type Options = {
+    /** The session ID of the sign-in. */
+    id: string
+  }
 }
 
 export declare namespace complete {

@@ -947,6 +947,7 @@ export function backend(options: backend.Options) {
       // The operations stay off the namespace's enumerable members, so the instance's type omits them.
       Object.defineProperty(namespace, BackendOperations.key, {
         value: {
+          cancel: sessions.cancel,
           complete: redeem,
           cookie,
           async fetch(request, options) {
@@ -1025,10 +1026,10 @@ export declare namespace backend {
   }
 
   /**
-   * The operations of the sessions that the `siwe` plugin calls, by session ID, and the reads of a
-   * request's session that the instance's `session` calls.
+   * The operations of the sessions that the `siwe` plugin and its routes call, by session ID, and the
+   * reads of a request's session that the instance's `session` calls.
    */
-  type Operations = Pick<Sessions, 'issue' | 'save' | 'take'> & {
+  type Operations = Pick<Sessions, 'cancel' | 'issue' | 'save' | 'take'> & {
     /**
      * Redeems the callback as `complete` does. `replace` runs after the redemption, beside the
      * index write of the new session's `sid`, so the `/auth/callback` route deletes the session
@@ -1203,6 +1204,14 @@ export declare namespace backend {
 
   /** The operations of the sessions, with the session ID that each takes. */
   type Sessions = {
+    /**
+     * Ends a SIWE sign-in in progress under the ID, so its `save` stores no session, and keeps a
+     * session that a `save` stored before. Returns whether the ID then holds no session. Absent,
+     * `POST /auth/siwe/challenge` ends no earlier sign-in.
+     */
+    cancel?:
+      | ((options: BackendSessions.cancel.Options) => Promise<boolean>)
+      | undefined
     /**
      * Redeems the callback of the session's redirect, and stores the session. With `secret`, a
      * sealed sign-in passes its opened state as `pending`, in place of the store's.
@@ -1495,6 +1504,7 @@ export declare namespace backend {
 /** Returns the sessions of a store in this process. */
 function local(sessions: BackendSessions.create.ReturnType): backend.Sessions {
   return {
+    cancel: sessions.cancel,
     close: sessions.close,
     complete: sessions.complete,
     end: sessions.end,

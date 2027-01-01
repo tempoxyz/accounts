@@ -961,6 +961,94 @@ describe('BackendSessions.create', () => {
     `)
   })
 
+  test('cancel ends a SIWE sign-in in progress, and keeps a session that a save stored or stores, also on a store without `update`', async () => {
+    const config = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    }).config
+    const now = Date.now()
+    const session = {
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 42431,
+      expiresAt: now + 3_600_000,
+      issuedAt: now,
+      message: 'message',
+      method: 'siwe',
+    } as const
+    /** Returns what each `cancel` and `save` on `store` resolved with, and the session that each ID then holds. */
+    async function run(store: Store.Store) {
+      const sessions = BackendSessions.create(config, { store })
+      const save = (id: string) =>
+        sessions.save({ id, session }).then(
+          () => 'saved',
+          (error: Error) => error.name,
+        )
+      const ids = ['cancelFirst', 'inProgress', 'saved', 'saveFirst']
+      await Promise.all(
+        ids.map(async (id) => {
+          await sessions.issue({
+            challenge: { expiresAt: now + 600_000, message: 'message' },
+            id,
+          })
+          await sessions.take({ id })
+        }),
+      )
+      await save('saved')
+
+      return {
+        absent: await sessions.cancel({ id: 'absent' }),
+        cancelFirst: await Promise.all([
+          sessions.cancel({ id: 'cancelFirst' }),
+          save('cancelFirst'),
+        ]),
+        inProgress: [
+          await sessions.cancel({ id: 'inProgress' }),
+          await save('inProgress'),
+        ],
+        saved: await sessions.cancel({ id: 'saved' }),
+        saveFirst: await Promise.all([
+          save('saveFirst'),
+          sessions.cancel({ id: 'saveFirst' }),
+        ]),
+        stored: await Promise.all(
+          ids.map(async (id) => (await sessions.get({ id }))?.method),
+        ),
+      }
+    }
+    const { update: _, ...memory } = Store.memory()
+
+    const [atomic, separate] = await Promise.all([
+      run(Store.memory()),
+      run(Store.from(memory)),
+    ])
+
+    expect(atomic).toMatchInlineSnapshot(`
+      {
+        "absent": true,
+        "cancelFirst": [
+          true,
+          "Accounts.PendingNotFoundError",
+        ],
+        "inProgress": [
+          true,
+          "Accounts.PendingNotFoundError",
+        ],
+        "saveFirst": [
+          "saved",
+          false,
+        ],
+        "saved": false,
+        "stored": [
+          undefined,
+          undefined,
+          "siwe",
+          "siwe",
+        ],
+      }
+    `)
+    expect(separate).toEqual(atomic)
+  })
+
   test('stores a Tempo ID session under an ID whose SIWE sign-in an end ended', async () => {
     const sessions = BackendSessions.create(
       Accounts.create({

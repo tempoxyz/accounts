@@ -35,7 +35,7 @@ const resetDelay = 1_000
  * of the two that its `config` does not name. The object signs each DPoP proof with the `dpop` of
  * its `config`, since no `CryptoKey` crosses RPC. Each call thus names the thumbprint of the
  * instance's DPoP key, and the object refuses a call that issues or uses tokens if `config` holds
- * another DPoP key, or none. `end`, `close`, `link`, and `unlink` sign no proof, so they pass.
+ * another DPoP key, or none. `cancel`, `end`, `close`, `link`, and `unlink` sign no proof, so they pass.
  * `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the index of
  * its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
  * `discard`. `end` without `sid` then calls `unlinkTag` on the object of the ended session's `sid`
@@ -46,7 +46,7 @@ const resetDelay = 1_000
  * key also holds the `lock` of the key, so the instances of several isolates attach the key
  * authorization of an access key one at a time. A hold ends when its `fn` settles, or when the
  * request of its isolate ends. An object of an
- * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, `unlinkTag`, and the
+ * earlier release lacks `cancel`, `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, `unlinkTag`, and the
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
  * error, so during a rollout such a sign-in reuses the browser's Tempo ID session, and a silent
  * sign-in of `handler.authenticate` may show Tempo ID's sign-in page. Deploy the object before a
@@ -56,7 +56,7 @@ const resetDelay = 1_000
  * of another organization, or none.
  *
  * A value that is no session ID, or whose object name exceeds 1024 bytes, such as the value of a
- * crafted cookie, names no session, since no object stores one under it. `get`, `headers`,
+ * crafted cookie, names no session, since no object stores one under it. `cancel`, `get`, `headers`,
  * `end`, and `take` then return without a call, and `complete` throws
  * `Accounts.PendingNotFoundError`, as for any other unknown ID. The plugin's `start` and `save`
  * refuse such an `id` before they call an object.
@@ -124,6 +124,12 @@ export function durableObject(
       new TextEncoder().encode(Rpc.name({ clientId: app.clientId, id }))
         .byteLength <= maxNameSize
     return {
+      async cancel(options) {
+        if (!named(options.id)) return true
+        return Rpc.unwrap(
+          await stub(options.id).cancel({ ...options, ...settings }),
+        )
+      },
       async complete(options) {
         if (!named(options.id)) throw new PendingNotFoundError()
         const { pending, ...rest } = options

@@ -328,6 +328,12 @@ export function sessions<env>(
       return this.#store.alarm()
     }
 
+    cancel(options: sessions.Call<BackendSessions.cancel.Options>) {
+      return Rpc.wrap(async () =>
+        (await this.#unchecked(options)).cancel(options),
+      )
+    }
+
     complete(
       options: sessions.Call<{
         id: string
@@ -641,6 +647,14 @@ export declare namespace sessions {
   type Instance = {
     /** Deletes the expired entries. */
     alarm: () => Promise<void>
+    /**
+     * Ends the SIWE sign-in in progress of the session ID, keeps a session that `save` stored, and
+     * returns whether the object then holds no session. An object of an earlier release lacks it, so
+     * the call throws.
+     */
+    cancel: (
+      options: Call<BackendSessions.cancel.Options>,
+    ) => Promise<Rpc.Result<boolean>>
     /** Redeems the callback of the session's redirect, and stores the session. */
     complete: (
       options: Call<{
