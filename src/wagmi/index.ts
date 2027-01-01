@@ -56,7 +56,7 @@ import * as DefaultDialog from '../internal/DefaultDialog.js'
 import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
 import * as Signer from '../internal/Signer.js'
-import type * as SignIn from '../internal/SignIn.js'
+import * as SignIn from '../internal/SignIn.js'
 import * as SiteStorage from '../internal/SiteStorage.js'
 import { pay, pluginOptions, settings } from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
@@ -170,6 +170,10 @@ export class StoreRequiredError extends Error {
  * with no sign-in. A `local` store with `connect`, such as `Store.memory`, tells the instance of
  * each change, so they read it no more. A session without an access key receives the Tempo Account
  * that Tempo ID selects for the app, as `accounts.account.get` returns it.
+ *
+ * A third-party app's session without an access key has no account, so `connect` signs in again over
+ * it. Without an access key, `signIn`, or `guest`, a third-party app's `connect` throws
+ * {@link AccountUnavailableError} before the sign-in, and sends no request.
  *
  * On a page of a first-party app, wagmi's `reconnect` renews a Tempo ID session whose access key
  * expired. It calls `accounts.authorize` with no sign-in, for the same account and limits. If
@@ -423,7 +427,8 @@ export declare namespace tempoId {
      *
      * @throws {AccountUnavailableError} When the session holds no access key, and Tempo ID returned
      *   no Tempo Account for the app. A third-party client ID, such as an origin, sends no read, so
-     *   it throws for every session without an access key.
+     *   a sign-in without an access key gives it no address. Without `signIn` or `guest`, the call
+     *   then throws before the sign-in. Over a held session without an access key, it signs in again.
      * @throws {Accounts.RequestError} When Tempo ID refuses the sign-in, or the read of the Tempo
      *   Account, as each sign-in plugin lists. If the access token is a DPoP token, and the
      *   instance holds no DPoP key or another DPoP key than the one that binds it, the read throws
@@ -1251,7 +1256,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     /**
      * Returns the address of the instance's session, and signs the user in first when the instance
-     * holds no session, the call names `accessKey`, or {@link foreign} names the session.
+     * holds no session, the call names `accessKey`, or {@link foreign} or {@link unaddressed} names
+     * the session.
      */
     async function connectInstance(
       parameters: tempoId.ConnectParameters<plugins>,
@@ -1269,8 +1275,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         // the store is read once.
         const current = await saved(options)
         const instance = getInstance()
-        // Over a session that {@link foreign} names, `connect` signs in again.
-        if (current && accessKey === undefined && !foreign(current))
+        // Over a session that {@link foreign} or {@link unaddressed} names, `connect` signs in
+        // again.
+        if (
+          current &&
+          accessKey === undefined &&
+          !foreign(current) &&
+          !unaddressed(current)
+        )
           return current
         // Without a session, the instance drops the sign-in's tokens, which stay live at Tempo ID.
         if (!instance.session.actor) throw new StoreRequiredError()
@@ -1283,6 +1295,16 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
               )
             : defaultSignIn
         if (!signIn && !fallback) throw new SignInRequiredError()
+        // The sign-in would give no address, so the user signs in only where it can connect. An
+        // app's own `signIn` can request an access key that the call does not name, and the sign-in
+        // of an instance with `guest` can start a guest session, which has an address.
+        if (
+          !signIn &&
+          !instance.config.guest &&
+          ClientId.thirdParty(instance.config.clientId) &&
+          !SignIn.accessKey(context!, accessKey)
+        )
+          throw new AccountUnavailableError()
         const started = instance.session.actor.getSnapshot()
         let superseded: Accounts.SupersededError | undefined
         try {
@@ -1933,6 +1955,17 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     function endSession() {
       disconnects.send({ type: 'session.end' })
       onDisconnect()
+    }
+
+    /**
+     * Returns whether `session` never has an address: a third-party app's session without an access
+     * key, whose account Tempo ID returns to first-party apps alone.
+     */
+    function unaddressed(session: Session.Any) {
+      return (
+        ClientId.thirdParty(getInstance().config.clientId) &&
+        addressOf(session) === undefined
+      )
     }
 
     /** Emits the end of the session to wagmi and to the providers' listeners. */

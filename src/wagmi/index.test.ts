@@ -1199,15 +1199,118 @@ describe('tempoId', () => {
 
     await reconnect(config)
     const { status } = getConnection(config)
-    const error = await config.connectors[0]!.connect().catch(
-      (error: Error) => error,
-    )
+    const error = await config.connectors[0]!.connect({
+      isReconnecting: true,
+    }).catch((error: Error) => error)
 
     expect(status).toMatchInlineSnapshot(`"disconnected"`)
     expect(error).toMatchInlineSnapshot(
       `[wagmi.AccountUnavailableError: The session holds no access key, and Tempo ID returned no Tempo Account for the app on the chain. Sign in with \`accessKey\`, or on a page of a realm that creates accounts.]`,
     )
   })
+
+  test('refuses a connection of a third-party client ID without an access key before it signs in, and sends no request', async () => {
+    const requests: string[] = []
+    const config = createConfig({
+      chains: [tempo],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          fetch: (input, init) => {
+            requests.push(new URL(String(input)).pathname)
+            return globalThis.fetch(input, init)
+          },
+          plugins: [device({ onCode() {} })],
+          store: Store.memory(),
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: { [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }) },
+    })
+
+    const error = await config.connectors[0]!.connect({
+      accessKey: false,
+    }).then(
+      () => undefined,
+      (error: Error) => error.name,
+    )
+
+    expect({ error, requests }).toMatchInlineSnapshot(`
+      {
+        "error": "wagmi.AccountUnavailableError",
+        "requests": [],
+      }
+    `)
+  })
+
+  test.each([
+    { accessKey: undefined, name: 'requests an access key' },
+    { accessKey: false as const, name: 'requests none' },
+  ])(
+    "signs in again at `connect` over a third-party client ID's session without an access key only when the sign-in $name",
+    async (options) => {
+      const store = Store.memory()
+      await store.setItem(
+        'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]',
+        {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const requests: string[] = []
+      const config = createConfig({
+        chains: [tempo],
+        connectors: [
+          tempoId({
+            accessKey: options.accessKey,
+            clientId: 'https://app.example.com',
+            fetch: (input, init) => {
+              requests.push(new URL(String(input)).pathname)
+              return globalThis.fetch(input, init)
+            },
+            plugins: [device({ onCode() {} })],
+            store,
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports: {
+          [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+        },
+      })
+
+      // The device sign-in starts with a code, whose request reaches the closed port.
+      const error = await connect(config, {
+        connector: config.connectors[0]!,
+      }).then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
+
+      if (options.accessKey === false)
+        expect({ error, requests }).toMatchInlineSnapshot(`
+          {
+            "error": "wagmi.AccountUnavailableError",
+            "requests": [],
+          }
+        `)
+      else
+        expect({ error, requests }).toMatchInlineSnapshot(`
+          {
+            "error": "Accounts.RequestError",
+            "requests": [
+              "/device/code",
+            ],
+          }
+        `)
+    },
+  )
 
   test("switches the chain of a third-party client ID's session without an access key, with no account read", async () => {
     const store = Store.memory()

@@ -1,10 +1,11 @@
 /**
  * The wagmi page of the web test app, at `/wagmi/`: a wagmi app whose wallet is Tempo ID. Each
  * control runs one hook of wagmi, and shows its outcome as the other pages do. "Connect" signs in
- * through the dialog, and "Connect with an access key" requests an access key of its own. The
- * "Send OUSD" form sends a transfer with the hook of `wagmi/tempo`, "Send 70 and 80 OUSD at once"
- * sends two transfers in one transaction, and "Disconnect" signs out.
- * "Sign out of the instance" signs out with the instance's own action, with no call to wagmi.
+ * through the dialog, "Connect with an access key" requests an access key of its own, and "Connect
+ * without an access key" requests none. The "Send OUSD" form sends a transfer with the hook of
+ * `wagmi/tempo`, "Send 70 and 80 OUSD at once" sends two transfers in one transaction, and
+ * "Disconnect" signs out. "Sign out of the instance" signs out with the instance's own action, with
+ * no call to wagmi.
  *
  * The config holds the `tempoId` connector, which creates its own instance. With `plugin=1` in the
  * page's query, the config is `accounts.wagmi` of the page's own instance, which the `wagmi` plugin
@@ -132,6 +133,11 @@ function Page(props: Page.Props) {
     'Connect with an access key': () =>
       connect.mutateAsync({
         accessKey: App.permissions({ limit: '50' }),
+        connector: connector as Connector<ReturnType<typeof tempoId>>,
+      }),
+    'Connect without an access key': () =>
+      connect.mutateAsync({
+        accessKey: false,
         connector: connector as Connector<ReturnType<typeof tempoId>>,
       }),
     Disconnect: () => disconnect.mutateAsync(),

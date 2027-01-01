@@ -256,7 +256,7 @@ Each use case sets an option of the <SourceLink name="wagmi" path="src/wagmi/ind
 
 ### Connect without an access key
 
-<SourceLink name="tempoId.accessKey" path="src/wagmi/index.ts">`accessKey`</SourceLink> of wagmi's `connect` overrides the instance's access key for one connection. `false` connects with no access key, and signs in again over a held session.
+<SourceLink name="tempoId.accessKey" path="src/wagmi/index.ts">`accessKey`</SourceLink> of wagmi's `connect` overrides the instance's access key for one connection. `false` connects with no access key, and signs in again over a held session. Without an access key, only a first-party app receives the address of the Tempo Account, so the instance names the client ID of its registration.
 
 :::code-group
 
@@ -281,6 +281,8 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
+  // The ID of the app's first-party registration.
+  clientId: 'example-app', // [!code hl]
   plugins: [wagmi()],
 })
 ```
