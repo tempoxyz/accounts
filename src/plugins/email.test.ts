@@ -912,6 +912,103 @@ describe('email', () => {
     }
   })
 
+  test('signIn sends no logout for a sign-in that another tab overtook with signOut with everywhere before the request that carries the code, so it ends no later sign-in of another app, and sends one after that request', async () => {
+    /**
+     * Starts `signIn` with `options` in one instance, signs out with `everywhere` in another
+     * instance on the same store, such as another tab, once the first one's request waits at
+     * Tempo ID, and then answers that request with a refusal. Returns the first instance's error
+     * and the requests of both.
+     */
+    async function run(options: { link?: string | undefined }) {
+      const answered = Promise.withResolvers<void>()
+      const reached = Promise.withResolvers<void>()
+      const requests: string[] = []
+      const url = 'https://id.example.com'
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify([url, 'tempo-example-web', 42431])}`,
+        {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const tab = (name: string) =>
+        Accounts.create({
+          chain: 42431,
+          clientId: 'tempo-example-web',
+          fetch: async (input) => {
+            const { pathname } = new URL(
+              input instanceof Request ? input.url : input,
+            )
+            requests.push(`${name} ${pathname}`)
+            if (
+              pathname !== '/v1/auth/code/verify' &&
+              pathname !== '/v1/auth/passkey/options'
+            )
+              return Response.json({})
+            reached.resolve()
+            await answered.promise
+            return Response.json({ error: 'invalid_request' }, { status: 400 })
+          },
+          plugins: [email()],
+          store,
+          url,
+        })
+      const accounts = tab('form')
+      const other = tab('other')
+      await Promise.all([accounts.session.get(), other.session.get()])
+
+      const signingIn = accounts.email
+        .signIn({
+          accessKey: false,
+          code: '123456',
+          email: 'user@example.com',
+          link: options.link,
+        })
+        .catch((error: Error) => error.name)
+      await reached.promise
+      await other.signOut({ everywhere: true })
+      await expect
+        .poll(() => accounts.session.status.get().status)
+        .toBe('signedOut')
+      answered.resolve()
+
+      return { error: await signingIn, requests }
+    }
+
+    expect({
+      code: await run({}),
+      link: await run({ link: 'link' }),
+    }).toMatchInlineSnapshot(`
+      {
+        "code": {
+          "error": "Accounts.SupersededError",
+          "requests": [
+            "form /v1/auth/code/verify",
+            "other /oauth2/revoke",
+            "other /v1/auth/logout",
+            "form /v1/auth/logout",
+          ],
+        },
+        "link": {
+          "error": "Accounts.SupersededError",
+          "requests": [
+            "form /v1/auth/passkey/options",
+            "other /oauth2/revoke",
+            "other /v1/auth/logout",
+          ],
+        },
+      }
+    `)
+  })
+
   test('signIn that starts while a signOut waits for an earlier one sends the code once the later one empties the session', async () => {
     let release = () => {}
     const revoke = new Promise<void>((resolve) => {
