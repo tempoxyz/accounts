@@ -3591,10 +3591,40 @@ describe('machines.session', () => {
 
     for (const [name, failed, stored, current, expected] of cases)
       test(`returns ${expected} for ${name}`, () => {
-        const result = machines.replaces({ current, failed, stored })
+        // The failed write left the store as it was.
+        const result = machines.replaces({
+          current,
+          failed,
+          held: stored,
+          stored,
+        })
 
         expect(result).toBe(expected)
       })
+
+    test.each([
+      ['no session since, as after a sign-out', expired, undefined, true],
+      ["another user's session since", expired, other, true],
+      [
+        "another user's session in an empty store since",
+        undefined,
+        other,
+        true,
+      ],
+      ['earlier tokens of the same user since', renewed, expired, false],
+    ] as const)(
+      'for a store that holds %s, after a failed write',
+      (_, held, stored, expected) => {
+        const result = machines.replaces({
+          current: renewed,
+          failed: true,
+          held,
+          stored,
+        })
+
+        expect(result).toBe(expected)
+      },
+    )
   })
 
   describe('revokesReplaced', () => {

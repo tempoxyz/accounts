@@ -774,9 +774,11 @@ export function create(options: create.Options): create.ReturnType {
         machines.replaces({
           current: failed ? context().renewing : undefined,
           failed,
+          held: writes.held(),
           stored,
         })
       ) {
+        writes.take(stored)
         actor!.send({
           grantId: record?.grantId,
           session: stored,
@@ -797,11 +799,13 @@ export function create(options: create.Options): create.ReturnType {
       !machines.replaces({
         current: context().renewing,
         failed: writes.failed(),
+        held: writes.held(),
         stored,
       })
     )
       return
     // The store already holds it, so the instance adopts it without a write.
+    writes.take(stored)
     actor!.send({
       grantId: record?.grantId,
       renewing: stored,
@@ -944,6 +948,8 @@ export function create(options: create.Options): create.ReturnType {
         ? selected(stored?.session, { chainId: chainId() })
         : stored?.session
       const expired = session !== undefined && Session.expired(session)
+      // A write since the start, such as a sign-in's, is newer than the read.
+      if (context().version === 0) writes.take(session)
       actor.send({
         expired,
         grantId: stored?.grantId,
@@ -1214,6 +1220,7 @@ export function create(options: create.Options): create.ReturnType {
       return machines.replaces({
         current,
         failed: writes.failed(),
+        held: writes.held(),
         stored,
       })
     })()
@@ -1222,6 +1229,7 @@ export function create(options: create.Options): create.ReturnType {
     // of the same user. The store holds the session already, so the instance writes nothing, which
     // would overwrite a later refresh in another tab with its rotated token.
     if (!adopt) return current
+    writes.take(stored)
     const since = obtained
     const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
@@ -1394,6 +1402,7 @@ export function create(options: create.Options): create.ReturnType {
       const since = obtained
       const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
       const local = machines.localGrant(actor.getSnapshot())
+      writes.take(read?.stored)
       // A logout that ended the Tempo ID session leaves no mark, as a sign-out with `everywhere` does.
       // One without an answer can leave the Tempo ID session, so it marks the instance as a sign-out
       // without `everywhere` does.
@@ -1435,10 +1444,12 @@ export function create(options: create.Options): create.ReturnType {
     const adopted = machines.replaces({
       current: held ?? (failed ? context().renewing : undefined),
       failed,
+      held: writes.held(),
       stored,
     })
     if (!adopted) return undefined
     if (stored && Session.expired(stored)) return undefined
+    writes.take(stored)
     // The hooks receive the session that the instance holds, with its own chain's access key.
     const session = machines.arranged({
       chainId: loaded ? chainId() : undefined,
@@ -3454,6 +3465,7 @@ export function create(options: create.Options): create.ReturnType {
               ])
               const current = context().session
               if (context().version === committed) {
+                writes?.take(read?.session)
                 const stored = machines.arranged({
                   chainId: loaded ? chainId() : undefined,
                   current,
@@ -5458,6 +5470,9 @@ function queue(store: Store, options: queue.Options = {}) {
   let displaced: { value: Saved | null | undefined } | undefined
   // Whether the last write failed, which leaves an earlier copy in the store.
   let failed = false
+  // The session that the store held at the latest write that landed, or the latest read that the
+  // instance took in. A failed write leaves it there.
+  let held: Session.Any | undefined
   // The session that the last write failed to save, which no store holds.
   let unsaved: Session.Any | undefined
 
@@ -5473,6 +5488,8 @@ function queue(store: Store, options: queue.Options = {}) {
         (kept) => {
           displaced = kept
           failed = false
+          // The instance takes in the value that the store kept, as it takes in a read.
+          if (!kept) held = session
           unsaved = undefined
           return !kept
         },
@@ -5552,6 +5569,11 @@ function queue(store: Store, options: queue.Options = {}) {
     /** Returns the value that the store kept in place of the last write, or `undefined` after a write. */
     displaced: () => displaced,
     failed: () => failed,
+    /**
+     * Returns the session that the store held before a failed write, or `undefined` for none. Once
+     * the store holds another one, another context changed it since.
+     */
+    held: () => held,
     /** Returns the session that the last write failed to save, or `undefined` after a saved write. */
     unsaved: () => unsaved,
     /**
@@ -5602,6 +5624,10 @@ function queue(store: Store, options: queue.Options = {}) {
         })
       }, session),
     storage,
+    /** Records `session`, which the store holds, as the one that the instance took in. */
+    take(session: Session.Any | undefined) {
+      held = session
+    },
   }
 }
 
@@ -8160,15 +8186,19 @@ export namespace machines {
   /**
    * Returns whether the stored session replaces the instance's, as {@link newer} decides. After a
    * failed write, the store can hold this instance's earlier copy, such as the session that a
-   * sign-out failed to empty, so only the same user's later tokens replace it.
+   * sign-out failed to empty, so only the same user's later tokens replace it. A store that lost
+   * that copy, or that holds another user's session in its place, changed in another context since,
+   * such as at a sign-out, so it replaces the instance's too.
    */
   export function replaces(
     options: machines.replaces.Options,
   ): machines.replaces.ReturnType {
-    const { current, failed, stored } = options
+    const { current, failed, held, stored } = options
     if (!failed) return machines.newer(stored, current)
-    if (!stored || !current) return false
-    if (Session.subject(stored) !== Session.subject(current)) return false
+    if (!current) return false
+    if (!stored) return held !== undefined
+    if (Session.subject(stored) !== Session.subject(current))
+      return !Session.same(held, stored)
     return later(stored, { other: current })
   }
 
@@ -8178,6 +8208,8 @@ export namespace machines {
       current: Session.Any | undefined
       /** Whether the last write to the store failed. */
       failed: boolean
+      /** The session that the store held before the failed write, or `undefined` for none. */
+      held: Session.Any | undefined
       /** The session that the store holds. */
       stored: Session.Any | undefined
     }
