@@ -5,6 +5,39 @@
 import { RequestError } from '../Accounts.js'
 
 /**
+ * The `field` and the reason of each refusal of an access key that the package leaves to Tempo ID, by
+ * its `error_description`. A callback returns it as `invalid_authorization_details` without a
+ * `reason`. The description names no index, so the field of a limit or a scope is its list.
+ */
+const accessKeyRefusals = [
+  {
+    field: 'key_authorization.expiry',
+    pattern: /^Invalid `expiry`: .+ has passed\. /,
+    reason: 'expiry_passed',
+  },
+  {
+    field: 'key_authorization.limits',
+    pattern: /^Unsupported token on chain /,
+    reason: 'unsupported_token',
+  },
+  {
+    field: 'key_authorization.scopes',
+    pattern: /^Invalid `recipients` for /,
+    reason: 'invalid_recipients',
+  },
+  {
+    field: 'key_authorization.scopes',
+    pattern: /^Scope on .+ has no limit\. /,
+    reason: 'scope_without_limit',
+  },
+  {
+    field: 'key_authorization.scopes',
+    pattern: /^Unsupported call on /,
+    reason: 'unsupported_call',
+  },
+] as const
+
+/**
  * The reason of each refusal for an organization that Tempo ID returns without a `reason`, to a
  * callback as `access_denied` and from the token endpoint as `invalid_grant`, by the start of its
  * `error_description`.
@@ -342,18 +375,25 @@ export function error(url: URL, options: error.Options) {
  * Returns the `field`, `meta`, and `reason` of a callback's refusal, or nothing for any other
  * `error` or description:
  *
- * | `error`                   | Description                       | `reason`                             |
- * | ------------------------- | --------------------------------- | ------------------------------------ |
- * | `access_denied`           | A refusal for an organization     | As {@link organizationRefusal} reads |
- * | `invalid_request`         | Names a refused request field     | `invalid_field`                      |
- * | `invalid_target`          | Any                               | `invalid_target`                     |
- * | `temporarily_unavailable` | A refused redemption of its page  | `rate_limited`                       |
+ * | `error`                         | Description                      | `reason`                             |
+ * | ------------------------------- | -------------------------------- | ------------------------------------ |
+ * | `access_denied`                 | A refusal for an organization    | As {@link organizationRefusal} reads |
+ * | `invalid_authorization_details` | A refusal of an access key       | As {@link accessKeyRefusals} lists   |
+ * | `invalid_request`               | Names a refused request field    | `invalid_field`                      |
+ * | `invalid_target`                | Any                              | `invalid_target`                     |
+ * | `temporarily_unavailable`       | A refused redemption of its page | `rate_limited`                       |
  */
 function refusal(
   code: string,
   description: string | undefined,
 ): Pick<RequestError.Options, 'field' | 'meta' | 'reason'> {
   if (code === 'access_denied') return organizationRefusal(description)
+  if (code === 'invalid_authorization_details') {
+    const refused = accessKeyRefusals.find(({ pattern }) =>
+      pattern.test(description ?? ''),
+    )
+    return refused ? { field: refused.field, reason: refused.reason } : {}
+  }
   if (code === 'invalid_request') {
     const field = fieldRefusal.exec(description ?? '')?.[1]
     // The backend's handler reads the `field` `state` as a callback of another sign-in.
@@ -445,6 +485,18 @@ export declare namespace parameter {
 }
 
 /**
+ * Returns `value` as a `URL`, or `undefined` for a value that is not a valid absolute URL.
+ * `Accounts.create` runs it, so it calls no `URL.canParse`, which Safari 16 lacks.
+ */
+function parsed(value: string) {
+  try {
+    return new URL(value)
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * Returns whether `url` is a page that Tempo ID returns to: one of `redirectUris`, also with one
  * trailing slash, or a page whose `iss` names the instance's issuer, such as the per-request redirect
  * URI of a popup.
@@ -452,18 +504,15 @@ export declare namespace parameter {
 export function returned(url: URL, options: returned.Options) {
   const { issuer, redirectUris } = options
   if (
-    url.searchParams
-      .getAll('iss')
-      .some((iss) => URL.canParse(iss) && new URL(iss).origin === issuer)
+    url.searchParams.getAll('iss').some((iss) => parsed(iss)?.origin === issuer)
   )
     return true
   // One trailing slash, which a host adds, counts, in constant time for any path.
   const trim = (path: string) => (path.endsWith('/') ? path.slice(0, -1) : path)
   const path = trim(url.pathname)
   return redirectUris.some((redirectUri) => {
-    if (redirectUri === undefined || !URL.canParse(redirectUri)) return false
-    const target = new URL(redirectUri)
-    return target.origin === url.origin && trim(target.pathname) === path
+    const target = redirectUri === undefined ? undefined : parsed(redirectUri)
+    return target?.origin === url.origin && trim(target.pathname) === path
   })
 }
 
@@ -493,7 +542,10 @@ export declare namespace samePage {
  * package. `false` for an app's own `state`, such as `?state=CA`.
  */
 export function stated(url: URL) {
-  return statePattern.test(url.searchParams.getAll('state').at(-1) ?? '')
+  // `Accounts.create` runs this on each page, so it reads no `Array.prototype.at`, which older
+  // browsers lack.
+  const states = url.searchParams.getAll('state')
+  return statePattern.test(states[states.length - 1] ?? '')
 }
 
 /** Where a redirect with the default store keeps its ticket in the tab's `sessionStorage`. */

@@ -670,6 +670,60 @@ describe('Callback.error', () => {
       ]
     `)
   })
+
+  test('returns the `reason` and the `field` of an access key that Tempo ID refuses, and none for another description', () => {
+    const descriptions = [
+      'Invalid `expiry`: Tue, 29 Dec 2026 17:06:07 GMT has passed. Use a future Unix time.',
+      'Unsupported token on chain 42431: 0x20c00000000000000000000000000000000000ff. Use a supported token, such as OUSD.',
+      'Unsupported call on the zero address: the chain registers no access key with this scope. Name the contract that the access key calls, or remove the scope.',
+      'Invalid `recipients` for 0x42966c68 on OUSD. Remove `recipients`, since only `transfer`, `transferWithMemo`, and `approve` on a TIP-20 token take them.',
+      'Scope on OUSD has no limit. Add a limit for it, or remove the scope.',
+      'The authorization details are invalid.',
+      undefined,
+    ]
+
+    const errors = descriptions.map((description) => {
+      const url = new URL('com.example.app:/callback')
+      url.searchParams.set('error', 'invalid_authorization_details')
+      if (description) url.searchParams.set('error_description', description)
+      url.searchParams.set('state', 's')
+      return Callback.error(url, { redirectUri: 'com.example.app:/callback' })
+    })
+
+    expect(errors.map((error) => [error?.reason, error?.field]))
+      .toMatchInlineSnapshot(`
+      [
+        [
+          "expiry_passed",
+          "key_authorization.expiry",
+        ],
+        [
+          "unsupported_token",
+          "key_authorization.limits",
+        ],
+        [
+          "unsupported_call",
+          "key_authorization.scopes",
+        ],
+        [
+          "invalid_recipients",
+          "key_authorization.scopes",
+        ],
+        [
+          "scope_without_limit",
+          "key_authorization.scopes",
+        ],
+        [
+          undefined,
+          undefined,
+        ],
+        [
+          undefined,
+          undefined,
+        ],
+      ]
+    `)
+  })
 })
 
 describe('Callback.received', () => {

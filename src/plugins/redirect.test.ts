@@ -1361,6 +1361,58 @@ describe('redirect', () => {
     `)
   })
 
+  test('signIn with open throws the reason of an access key that Tempo ID refuses before its page, such as for a token that the chain does not list', async () => {
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url, options) {
+            const callback = new URL(options.redirectUri)
+            callback.searchParams.set('error', 'invalid_authorization_details')
+            callback.searchParams.set(
+              'error_description',
+              'Unsupported token on chain 42431: 0x20c00000000000000000000000000000000000ff. Use a supported token, such as OUSD.',
+            )
+            callback.searchParams.set(
+              'state',
+              new URL(url).searchParams.get('state')!,
+            )
+            return Promise.resolve(callback.href)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.redirect
+      .signIn({
+        accessKey: {
+          expiry: '1d',
+          limits: [
+            { limit: 1n, token: '0x20c00000000000000000000000000000000000ff' },
+          ],
+        },
+      })
+      .catch((error: unknown) => error as Accounts.RequestError)
+
+    const { code, field, message, name, reason, status } =
+      error as Accounts.RequestError
+    expect({ code, field, message, name, reason, status })
+      .toMatchInlineSnapshot(`
+      {
+        "code": "invalid_authorization_details",
+        "field": "key_authorization.limits",
+        "message": "Unsupported token on chain 42431: 0x20c00000000000000000000000000000000000ff. Use a supported token, such as OUSD.",
+        "name": "Accounts.RequestError",
+        "reason": "unsupported_token",
+        "status": 0,
+      }
+    `)
+  })
+
   test("sends the sign-in's loginHint as login_hint, over the saved session's email", async () => {
     const hints: (string | null)[] = []
     const accounts = Accounts.create({
