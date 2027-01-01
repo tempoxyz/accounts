@@ -505,6 +505,270 @@ describe('viem', () => {
     `)
   })
 
+  test('attaches no authorization after a change of the access key, in the instance, in another live instance, and in a later one', async () => {
+    const log: string[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const store = Store.memory()
+    const a = sharedInstance({ log, name: 'a', owner, store })
+    const b = sharedInstance({ log, name: 'b', owner, store })
+    await a.dialog.signIn()
+    await b.session.get()
+    const accessKey = (await a.session.get())!.accessKey!
+    const { registrations } = a.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+    const key = {
+      accessKey: accessKey.keyAuthorization.keyId,
+      address: accessKey.account,
+      chainId: accessKey.chainId,
+    }
+    const token = Tokens.pathusd(42431).address
+
+    registrations.change(key, { limits: [{ limit: 50_000_000n, token }] })
+    // A change of the scopes alone keeps the limits of the earlier change.
+    registrations.change(key, {})
+    await a.viem.sendTransactionSync(transaction)
+    await b.viem.sendTransactionSync(transaction)
+    const c = sharedInstance({ log, name: 'c', owner, store })
+    await c.session.get()
+    await c.viem.sendTransactionSync(transaction)
+
+    const name = `tempo-id:registered:${JSON.stringify([42431, key.address.toLowerCase(), key.accessKey.toLowerCase()])}`
+    expect(log.filter((entry) => entry.includes(':fill:')))
+      .toMatchInlineSnapshot(`
+        [
+          "a:fill:none",
+          "b:fill:none",
+          "c:fill:none",
+        ]
+      `)
+    expect(await store.getItem(name)).toMatchInlineSnapshot(
+      { expiresAt: expect.any(Number) },
+      `
+      {
+        "expiresAt": Any<Number>,
+        "limits": [
+          {
+            "limit": "0x2faf080",
+            "token": "0x20c0000000000000000000000000000000000000",
+          },
+        ],
+      }
+    `,
+    )
+  })
+
+  test('keeps the limits of an earlier change that the store holds at a change of another token during the first read of the store', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const store = Store.memory()
+    const a = sharedInstance({ log: [], name: 'a', owner, store })
+    await a.dialog.signIn()
+    const accessKey = (await a.session.get())!.accessKey!
+    const key = {
+      accessKey: accessKey.keyAuthorization.keyId,
+      address: accessKey.account,
+      chainId: accessKey.chainId,
+    }
+    const name = `tempo-id:registered:${JSON.stringify([42431, key.address.toLowerCase(), key.accessKey.toLowerCase()])}`
+    const earlier = Tokens.pathusd(42431).address
+    const later = Tokens.alphausd(42431).address
+    await store.setItem(name, {
+      expiresAt: 0,
+      limits: [{ limit: '0x2faf080', token: earlier }],
+    })
+    const read = Promise.withResolvers<void>()
+    const b = sharedInstance({
+      log: [],
+      name: 'b',
+      owner,
+      store: Store.from({
+        ...store,
+        async getItem(key) {
+          if (key === name) await read.promise
+          return store.getItem(key)
+        },
+      }),
+    })
+    await b.session.get()
+    const { registrations } = b.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+
+    registrations.change(key, { limits: [{ limit: 1_000_000n, token: later }] })
+    read.resolve()
+
+    await expect
+      .poll(async () => {
+        const mark = (await store.getItem(name)) as {
+          limits: readonly { limit: string }[]
+        }
+        return mark.limits.map((entry) => entry.limit)
+      })
+      .toEqual(['0xf4240', '0x2faf080'])
+  })
+
+  test('keeps the stored limits of an earlier change when the read before a write fails, and joins them at the next write', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const store = Store.memory()
+    const a = sharedInstance({ log: [], name: 'a', owner, store })
+    await a.dialog.signIn()
+    const accessKey = (await a.session.get())!.accessKey!
+    const key = {
+      accessKey: accessKey.keyAuthorization.keyId,
+      address: accessKey.account,
+      chainId: accessKey.chainId,
+    }
+    const name = `tempo-id:registered:${JSON.stringify([42431, key.address.toLowerCase(), key.accessKey.toLowerCase()])}`
+    await store.setItem(name, {
+      expiresAt: 0,
+      limits: [{ limit: '0x2faf080', token: Tokens.pathusd(42431).address }],
+    })
+    // The reads of the mark fail until `recover`, such as while a remote store is unreachable.
+    let failing = true
+    let failed = 0
+    const b = sharedInstance({
+      log: [],
+      name: 'b',
+      owner,
+      store: Store.from({
+        ...store,
+        async getItem(key) {
+          if (key === name && failing) {
+            failed++
+            throw new Error('The store is unreachable.')
+          }
+          return store.getItem(key)
+        },
+      }),
+    })
+    await b.session.get()
+    const { registrations } = b.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+
+    registrations.change(key, {
+      limits: [{ limit: 1_000_000n, token: Tokens.alphausd(42431).address }],
+    })
+    await expect.poll(() => failed).toBe(2)
+    failing = false
+    registrations.change(key, {
+      limits: [
+        {
+          limit: 2_000_000n,
+          token: '0x20c0000000000000000000000000000000000002',
+        },
+      ],
+    })
+
+    await expect
+      .poll(async () => {
+        const mark = (await store.getItem(name)) as {
+          limits: readonly { limit: string }[]
+        }
+        return mark.limits.map((entry) => entry.limit)
+      })
+      .toEqual(['0x1e8480', '0x2faf080', '0xf4240'])
+  })
+
+  test('joins the limits of a message with the limits of an earlier change, and leaves out a malformed limit', async () => {
+    const store = Store.memory()
+    const accounts = sharedInstance({
+      log: [],
+      name: 'a',
+      owner: Secp256k1.randomPrivateKey(),
+      store,
+    })
+    await accounts.dialog.signIn()
+    const accessKey = (await accounts.session.get())!.accessKey!
+    const key = {
+      accessKey: accessKey.keyAuthorization.keyId,
+      address: accessKey.account,
+      chainId: accessKey.chainId,
+    }
+    const name = `tempo-id:registered:${JSON.stringify([42431, key.address.toLowerCase(), key.accessKey.toLowerCase()])}`
+    const { registrations } = accounts.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+    registrations.change(key, {
+      limits: [{ limit: 1_000_000n, token: Tokens.pathusd(42431).address }],
+    })
+    await expect.poll(() => store.getItem(name)).toBeDefined()
+    const received: unknown[] = []
+    const observer = store.connect!(name, (message) => received.push(message))
+    const post = store.connect!(name, () => {})
+
+    post({
+      expiresAt: 0,
+      limits: [
+        null,
+        { limit: '1', token: Tokens.pathusd(42431).address },
+        { limit: '0x1', token: 'ousd' },
+        { limit: '0x2', token: Tokens.alphausd(42431).address },
+      ],
+    })
+    await expect.poll(() => received.length).toBe(1)
+    await store.removeItem(name)
+    // The next mark writes the limits that the instance holds.
+    registrations.change(key, {})
+
+    expect(typeof observer).toMatchInlineSnapshot(`"function"`)
+    await expect
+      .poll(async () => {
+        const mark = (await store.getItem(name)) as
+          | { limits: readonly { limit: string }[] }
+          | undefined
+        return mark?.limits.map((entry) => entry.limit)
+      })
+      .toEqual(['0x2', '0xf4240'])
+  })
+
+  test('posts only the limits that a change sets, so a live instance keeps its newer limits of other tokens', async () => {
+    const store = Store.memory()
+    const accounts = sharedInstance({
+      log: [],
+      name: 'a',
+      owner: Secp256k1.randomPrivateKey(),
+      store,
+    })
+    await accounts.dialog.signIn()
+    const accessKey = (await accounts.session.get())!.accessKey!
+    const key = {
+      accessKey: accessKey.keyAuthorization.keyId,
+      address: accessKey.account,
+      chainId: accessKey.chainId,
+    }
+    const name = `tempo-id:registered:${JSON.stringify([42431, key.address.toLowerCase(), key.accessKey.toLowerCase()])}`
+    const { registrations } = accounts.viem[
+      ViemSettings.settings as never
+    ] as unknown as viem.Settings
+    registrations.change(key, {
+      limits: [{ limit: 1_000_000n, token: Tokens.pathusd(42431).address }],
+    })
+    await expect.poll(() => store.getItem(name)).toBeDefined()
+    const received: unknown[] = []
+    store.connect!(name, (message) => received.push(message))
+
+    registrations.change(key, {
+      limits: [{ limit: 2_000_000n, token: Tokens.alphausd(42431).address }],
+    })
+    await expect.poll(() => received.length).toBe(1)
+
+    expect(received[0]).toMatchInlineSnapshot(
+      { expiresAt: expect.any(Number) },
+      `
+      {
+        "expiresAt": Any<Number>,
+        "limits": [
+          {
+            "limit": "0x1e8480",
+            "token": "0x20c0000000000000000000000000000000000001",
+          },
+        ],
+      }
+    `,
+    )
+  })
+
   test('keeps the authorization of the first transaction after a message without an expiry at the topic of its registration', async () => {
     const log: string[] = []
     const store = Store.memory()
@@ -1304,6 +1568,318 @@ describe('viem', () => {
       }
     `)
   })
+
+  test('fills the next transaction once the asynchronous send that registers the access key lands, when the app reads its receipt with another client', async () => {
+    const hash = `0x${'11'.repeat(32)}`
+    const log: string[] = []
+    // The node returns no receipt for the first read, as before the block of the transaction.
+    let reads = 0
+    const respond = (args: { method: string; params?: unknown }) => {
+      const [first] = (args.params ?? []) as readonly unknown[]
+      if (args.method === 'eth_chainId') return '0x1079'
+      if (args.method === 'eth_sendRawTransaction') {
+        log.push('send')
+        return hash
+      }
+      if (args.method === 'eth_getTransactionReceipt') {
+        reads += 1
+        log.push(reads === 1 ? 'pending' : 'receipt')
+        return reads === 1 ? null : { status: '0x1', transactionHash: first }
+      }
+      const request = first as Record<string, unknown>
+      log.push(`fill:${request.keyAuthorization ? 'authorization' : 'none'}`)
+      return {
+        raw: '0x',
+        tx: {
+          ...request,
+          chainId: '0x1079',
+          gas: '0x186a0',
+          maxFeePerGas: '0x3b9aca00',
+          maxPriorityFeePerGas: '0x1',
+          nonce: request.nonce ?? '0x7',
+          nonceKey: request.nonceKey ?? '0x0',
+          type: '0x76',
+        },
+      }
+    }
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          transport: custom({
+            request: (args) => Promise.resolve().then(() => respond(args)),
+          }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const client = accounts.viem({
+      session: Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    await client.sendTransaction(transaction)
+    // Both wait for the first one, and share the reads of its receipt.
+    await Promise.all([
+      client.sendTransaction(transaction),
+      client.sendTransaction(transaction),
+    ])
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "fill:authorization",
+        "send",
+        "pending",
+        "receipt",
+        "fill:none",
+        "fill:none",
+        "send",
+        "send",
+      ]
+    `)
+  }, 15_000)
+
+  test('reads the receipt of the asynchronous send that registers the access key again after a read that throws synchronously', async () => {
+    const hash = `0x${'11'.repeat(32)}`
+    const log: string[] = []
+    let reads = 0
+    const respond = (args: { method: string; params?: unknown }) => {
+      const [first] = (args.params ?? []) as readonly unknown[]
+      if (args.method === 'eth_chainId') return '0x1079'
+      if (args.method === 'eth_sendRawTransaction') {
+        log.push('send')
+        return hash
+      }
+      const request = first as Record<string, unknown>
+      log.push(`fill:${request.keyAuthorization ? 'authorization' : 'none'}`)
+      return {
+        raw: '0x',
+        tx: {
+          ...request,
+          chainId: '0x1079',
+          gas: '0x186a0',
+          maxFeePerGas: '0x3b9aca00',
+          maxPriorityFeePerGas: '0x1',
+          nonce: request.nonce ?? '0x7',
+          nonceKey: request.nonceKey ?? '0x0',
+          type: '0x76',
+        },
+      }
+    }
+    // No helper of Viem wraps this request in a promise, so its first read of a receipt throws
+    // before it returns one.
+    const request = (args: { method: string; params?: unknown }) => {
+      if (args.method === 'eth_getTransactionReceipt') {
+        reads += 1
+        log.push(reads === 1 ? 'throw' : 'receipt')
+        if (reads === 1) throw new Error('The transport is not ready.')
+        const [first] = (args.params ?? []) as readonly unknown[]
+        return Promise.resolve({ status: '0x1', transactionHash: first })
+      }
+      return Promise.resolve().then(() => respond(args))
+    }
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          transport: () => ({
+            config: {
+              key: 'raw',
+              name: 'Raw',
+              request: request as never,
+              retryCount: 0,
+              type: 'raw',
+            },
+            request: request as never,
+            value: undefined,
+          }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const client = accounts.viem({
+      session: Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    await client.sendTransaction(transaction)
+    await client.sendTransaction(transaction)
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "fill:authorization",
+        "send",
+        "throw",
+        "receipt",
+        "fill:none",
+        "send",
+      ]
+    `)
+  }, 15_000)
+
+  test('reads the receipt of each asynchronous send that registers the access key again while the read of another one never settles', async () => {
+    const hashes = [`0x${'11'.repeat(32)}`, `0x${'22'.repeat(32)}`]
+    const log: string[] = []
+    let sends = 0
+    let reads = 0
+    // The read of the first send's receipt never settles. The second send lands at its second read.
+    const respond = (args: { method: string; params?: unknown }) => {
+      const [first] = (args.params ?? []) as readonly unknown[]
+      if (args.method === 'eth_chainId') return '0x1079'
+      if (args.method === 'eth_sendRawTransaction') {
+        log.push('send')
+        return hashes[sends++]
+      }
+      if (args.method === 'eth_getTransactionReceipt') {
+        if (first === hashes[0]) {
+          log.push('stall')
+          return new Promise(() => {})
+        }
+        reads += 1
+        log.push(reads === 1 ? 'pending' : 'receipt')
+        return reads === 1 ? null : { status: '0x1', transactionHash: first }
+      }
+      const request = first as Record<string, unknown>
+      log.push(`fill:${request.keyAuthorization ? 'authorization' : 'none'}`)
+      return {
+        raw: '0x',
+        tx: {
+          ...request,
+          chainId: '0x1079',
+          gas: '0x186a0',
+          maxFeePerGas: '0x3b9aca00',
+          maxPriorityFeePerGas: '0x1',
+          nonce: request.nonce ?? '0x7',
+          nonceKey: request.nonceKey ?? '0x0',
+          type: '0x76',
+        },
+      }
+    }
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          transport: custom({
+            request: (args) => Promise.resolve().then(() => respond(args)),
+          }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const client = accounts.viem({
+      session: Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    await client.sendTransaction(transaction)
+    // The second one waits until the hold of the first one expires, then sends the authorization.
+    await client.sendTransaction(transaction)
+    await client.sendTransaction(transaction)
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "fill:authorization",
+        "send",
+        "stall",
+        "fill:authorization",
+        "send",
+        "pending",
+        "receipt",
+        "fill:none",
+        "send",
+      ]
+    `)
+  }, 15_000)
+
+  test('ends the reads of the receipt of an asynchronous send once no fill waits for its registration', async () => {
+    const hashes = [`0x${'11'.repeat(32)}`, `0x${'22'.repeat(32)}`]
+    const log: string[] = []
+    // The node returns no receipt, as for a transaction that never reaches a block.
+    const respond = (args: { method: string; params?: unknown }) => {
+      const [first] = (args.params ?? []) as readonly unknown[]
+      if (args.method === 'eth_chainId') return '0x1079'
+      if (args.method === 'eth_sendRawTransaction') {
+        log.push('send')
+        return hashes[log.filter((entry) => entry === 'send').length - 1]
+      }
+      if (args.method === 'eth_getTransactionReceipt') {
+        log.push('pending')
+        return null
+      }
+      const request = first as Record<string, unknown>
+      log.push(`fill:${request.keyAuthorization ? 'authorization' : 'none'}`)
+      return {
+        raw: '0x',
+        tx: {
+          ...request,
+          chainId: '0x1079',
+          gas: '0x186a0',
+          maxFeePerGas: '0x3b9aca00',
+          maxPriorityFeePerGas: '0x1',
+          nonce: request.nonce ?? '0x7',
+          nonceKey: request.nonceKey ?? '0x0',
+          type: '0x76',
+        },
+      }
+    }
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          transport: custom({
+            request: (args) => Promise.resolve().then(() => respond(args)),
+          }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const client = accounts.viem({
+      session: Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    await client.sendTransaction(transaction)
+    // The second one waits until the hold of the first one expires, then holds the registration.
+    await client.sendTransaction(transaction)
+    const reads = log.filter((entry) => entry === 'pending').length
+    // Three polling intervals, in which no fill waits for the hold of the second one.
+    await new Promise((resolve) => setTimeout(resolve, 1_500))
+
+    expect(reads).toBeGreaterThan(0)
+    expect(log.filter((entry) => entry === 'pending').length).toBe(reads)
+  }, 15_000)
 
   test('sends the first transaction of an access key once the store ends the lock of its registration that a stopped process left', async () => {
     const { accounts, abandon } = await stalled()

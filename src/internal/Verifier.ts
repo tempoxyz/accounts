@@ -9,6 +9,7 @@
  */
 /* istanbul ignore file -- `sessionStorage` exists only in a browser. */
 import type { Config } from '../Accounts.js'
+import * as Callback from './Callback.js'
 import * as InstanceChain from './InstanceChain.js'
 import type * as Pending from './Pending.js'
 import * as Request from './Request.js'
@@ -71,7 +72,8 @@ export function save(
           state: pending.state,
         } satisfies Mark),
       )
-    else storage.setItem(storageKey, JSON.stringify(ticket(auth, pending)))
+    else
+      storage.setItem(Callback.ticketKey, JSON.stringify(ticket(auth, pending)))
   } catch {
     // A full or blocked storage leaves the callback to read the instance's store.
   }
@@ -111,14 +113,14 @@ export function take(auth: Config): Ticket | undefined {
   const storage = session(auth)
   if (!storage) return undefined
   try {
-    const value = storage.getItem(storageKey)
+    const value = storage.getItem(Callback.ticketKey)
     if (!value) return undefined
     const ticket = JSON.parse(value) as Ticket
     // A ticket of an earlier version names no Tempo ID deployment, so no instance redeems it.
-    if (ticket.issuer === undefined) storage.removeItem(storageKey)
+    if (ticket.issuer === undefined) storage.removeItem(Callback.ticketKey)
     // Another instance of the page, such as one of another app, keeps its own redirect's ticket.
     if (!owns(auth, ticket)) return undefined
-    storage.removeItem(storageKey)
+    storage.removeItem(Callback.ticketKey)
     return ticket
   } catch {
     return undefined
@@ -253,6 +255,3 @@ export function configuredOf(auth: Config): number {
 
 /** Where a redirect of an instance with a `store` of its own keeps its mark in `sessionStorage`. */
 const markKey = 'tempo-id:redirect:started'
-
-/** Where a redirect keeps its ticket in `sessionStorage`. */
-const storageKey = 'tempo-id:redirect'

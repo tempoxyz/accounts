@@ -243,6 +243,125 @@ test.describe('access keys', () => {
       })
     })
 
+    test('sends within the new limit after an update of an access key that sent nothing, with one fill and no payment page', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      await Web.enter_dialog(page, {
+        capture,
+        code,
+        email,
+        name: 'Sign in with a limit of 5',
+      })
+      // The methods of the requests that fill or send a transaction, in their order.
+      const calls: string[] = []
+      page.on('request', (request) => {
+        if (!request.url().startsWith(Chain.rpcUrl)) return
+        const body = request.postDataJSON() as { method?: string } | undefined
+        if (body?.method && /fill|send/i.test(body.method))
+          calls.push(body.method)
+      })
+
+      await test.step('approves a limit of 50 OUSD, which registers the access key', async () => {
+        const name = 'Update the access key to a limit of 50'
+        await Playwright.start(page, { name })
+        await Playwright.approve(await Playwright.dialog(page))
+        const update = await Playwright.outcome(page, { name })
+
+        expect(update.state).toBe('fulfilled')
+        await capture('updated')
+      })
+
+      await test.step('sends 20 OUSD with one fill', async () => {
+        const transfer = await Playwright.send(page, {
+          amount: '20',
+          to: recipient,
+        })
+
+        expect(transfer.state).toBe('fulfilled')
+        expect(calls.splice(0)).toEqual([
+          'eth_fillTransaction',
+          'eth_sendRawTransactionSync',
+        ])
+        await capture('sent')
+      })
+
+      // The signed limit of 5 leaves no fee for the payment, and the new limit does.
+      await test.step('pays 5 OUSD with the access key, also after a reload', async () => {
+        const name = 'Pay 5 OUSD'
+        await Playwright.start(page, { name })
+        const first = await Playwright.outcome(page, { name })
+        expect(first.state).toBe('fulfilled')
+
+        await page.reload()
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await Playwright.start(page, { name })
+        const second = await Playwright.outcome(page, { name })
+
+        expect(second.state).toBe('fulfilled')
+        expect(calls).toEqual([
+          'eth_fillTransaction',
+          'eth_sendRawTransactionSync',
+          'eth_fillTransaction',
+          'eth_sendRawTransactionSync',
+        ])
+        await capture('paid')
+      })
+    })
+
+    test('keeps the new limit of an update after a transfer of another tab that opened before it', async ({
+      capture,
+      code,
+      context,
+      email,
+      page,
+    }) => {
+      const name = 'Update the access key to a limit of 50'
+      await Web.enter_dialog(page, {
+        capture,
+        code,
+        email,
+        name: 'Sign in with a limit of 5',
+      })
+      const other = await context.newPage()
+      await other.goto(page.url())
+      await expect(other.locator('#status')).toHaveText('signedIn')
+
+      await test.step('approves a limit of 50 OUSD in the first tab', async () => {
+        await page.bringToFront()
+        await Playwright.start(page, { name })
+        await Playwright.approve(await Playwright.dialog(page))
+        const update = await Playwright.outcome(page, { name })
+
+        expect(update.state).toBe('fulfilled')
+        await capture('updated')
+      })
+
+      await test.step('sends 1 OUSD in the other tab, which marks the access key too', async () => {
+        const transfer = await Playwright.send(other, {
+          amount: '1',
+          to: privateKeyToAddress(generatePrivateKey()),
+        })
+
+        expect(transfer.state).toBe('fulfilled')
+        await capture('sent in the other tab', other)
+      })
+
+      await test.step('pays 5 OUSD with the access key after a reload', async () => {
+        await page.bringToFront()
+        await page.reload()
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await Playwright.start(page, { name: 'Pay 5 OUSD' })
+        const payment = await Playwright.outcome(page, { name: 'Pay 5 OUSD' })
+
+        expect(payment.state).toBe('fulfilled')
+        await capture('paid')
+      })
+    })
+
     test('updates the access key in a popup', async ({
       capture,
       code,

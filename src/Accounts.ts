@@ -1680,6 +1680,10 @@ export type Accounts<
        * If the session's access keys expire during the refresh, the session empties for renewal,
        * the new refresh token is revoked, and the call returns `undefined`.
        *
+       * If the user leaves a page during a refresh, the browser drops the answer. A page that loads
+       * within 20 seconds sends the refresh token again in the background. Tempo ID then returns the
+       * same tokens, so the user stays signed in.
+       *
        * @throws {RequestError} When the token endpoint refuses the request:
        *   - `invalid_grant`: The refresh token was revoked, expired, or used more than 30 seconds
        *     earlier. Sign in again. This code carries a `reason` only for a refusal of the session's
@@ -2738,6 +2742,18 @@ export function create<
       unmark: session.unmark,
       unread: session.unread,
     },
+  }
+
+  // The browser drops the answer of a refresh when the user leaves its page. The next page thus
+  // sends the refresh token again, while Tempo ID still returns the same tokens. It runs beside the
+  // page's first load of the session. A failure surfaces at the next call that refreshes.
+  if (enabled && typeof document !== 'undefined') {
+    const unsubscribe = session.status.subscribe((status) => {
+      if (status.status === 'pending') return
+      unsubscribe()
+      if (status.status === 'signedIn')
+        void Refresh.resume(context).catch(() => undefined)
+    })
   }
 
   // The result of a refresh after a refusal: the session, and whether Tempo ID issued tokens to a

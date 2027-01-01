@@ -307,6 +307,9 @@ export async function refresh(
       now: Date.now(),
       shared,
     })
+    // A resume only sends again a token whose send the store records within its replay window. The
+    // window can pass during the wait for the lock, and a successor can replace the token there.
+    if (options.resume && earlier === undefined) return context.session.get()
     /**
      * Returns when the replay window of the sent token started, or `undefined` before any send. The
      * window of another refresh's sends also bounds this refresh's first send, which resends the token.
@@ -452,6 +455,11 @@ export async function refresh(
     // an unanswered attempt, Tempo ID can still be rotating the token, and refuses it until the
     // rotation returns, so that refusal is retried too.
     let rotating = false
+    // Whether the store holds a live send of the token without an answer, such as of a page that the
+    // user left. Tempo ID can still rotate the token for that send, so a refusal without a `reason`
+    // is retried, as after this call's own unanswered attempt, until the window passes. Then the
+    // refusal ends the refresh. Outside a browser, a refusal keeps its own resend.
+    const interrupted = spansContexts && earlier !== undefined
     // Whether a refusal of the sent token was sent again already. Another process can rotate the
     // token then, so its rotation stays unknown, as after an unanswered attempt.
     let refused = false
@@ -497,7 +505,9 @@ export async function refresh(
         if (result.error === late)
           throw (
             lastUnanswered ??
-            (earlier === undefined ? (refusalError ?? lastError) : undefined) ??
+            (earlier === undefined || interrupted
+              ? (refusalError ?? lastError)
+              : undefined) ??
             new RequestError({
               code: 'temporarily_unavailable',
               message:
@@ -524,9 +534,16 @@ export async function refresh(
           !unanswered(result.error) &&
           result.error instanceof RequestError &&
           result.error.code === 'invalid_grant'
+        // A refusal with a `reason`, such as of the session's organization, races no rotation.
+        const denied =
+          result.error instanceof RequestError &&
+          result.error.reason !== undefined
         const retry =
           unanswered(result.error) ||
-          (refusal && (rotating || (!refused && !(await finalRefusal()))))
+          (refusal &&
+            (rotating ||
+              (interrupted && !denied) ||
+              (!refused && !(await finalRefusal()))))
         // After Tempo ID refused the token, the refresh ends with that refusal, whatever answered
         // the attempts after it, so the session never keeps the token.
         if (!retry || delay === undefined) throw refusalError ?? result.error
@@ -732,7 +749,39 @@ export declare namespace refresh {
      * sends no request and returns the session. Absent, the call sends the session's refresh token.
      */
     refreshToken?: string | undefined
+    /**
+     * Whether the call only sends again a refresh token whose send the store records without an
+     * answer. If the store holds no such send within its replay window at the lock, the call sends no
+     * request and returns the session. Defaults to `false`.
+     */
+    resume?: boolean | undefined
   }
+}
+
+/**
+ * Completes the refresh of a page that the user left. If the store holds a recent send of the
+ * session's refresh token without an answer, the call sends the token again, and saves the tokens.
+ *
+ * Tempo ID returns the tokens of a rotation for only 30 seconds. A later send counts as a reuse, which
+ * revokes every token of the session.
+ *
+ * Without such a send, the call sends no request. If another tab still refreshes the token, the call
+ * waits for the lock, and sends none either. Rejects as {@link refresh} does.
+ */
+export async function resume(context: Plugin.Context): Promise<void> {
+  const refreshToken = context.session.get()?.refreshToken
+  if (!refreshToken) return
+
+  const entries = await context.session.rotations()
+  const from = Hash.sha256(Bytes.fromString(refreshToken), { as: 'Hex' })
+  const start = InternalSession.machines.replayStart({
+    entry: entries?.find((entry) => entry.from === from),
+    now: Date.now(),
+    shared: true,
+  })
+  if (start === undefined) return
+
+  await refresh(context, { refreshToken, resume: true })
 }
 
 /**

@@ -16,8 +16,10 @@ import type { PageSession } from '../internal/handlers/Backend.js'
 import * as Popup from '../internal/Popup.js'
 import * as Request from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as ViemSettings from '../internal/ViemSettings.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
+import type { viem } from './viem.js'
 import {
   type ActorRefFrom,
   createActor,
@@ -937,6 +939,9 @@ export function create<const options extends dialog.Options = {}>(
          * them, and throws the errors of `revokeAccessKey`. Without either option, it throws
          * `Accounts.RequestError` with `invalid_field` before the dialog opens.
          *
+         * With the `viem` plugin, `accounts.pay` then sends each payment that the new limits hold,
+         * and the next transaction attaches no key authorization.
+         *
          * @example
          * ```ts
          * button.onclick = async () => {
@@ -1000,10 +1005,13 @@ export function create<const options extends dialog.Options = {}>(
               undefined,
               reserved ? { noun: 'change', popup: reserved.popup } : undefined,
             )
+            // The app can change its array while the approval is open, so the request and the
+            // `viem` plugin read one copy.
+            const changed = parameters.limits?.map((entry) => ({ ...entry }))
             const next = PopupWindow.attach(
               {
                 ...updated,
-                limits: parameters.limits,
+                limits: changed,
                 mode,
                 redirectUri,
                 scopes: parameters.scopes,
@@ -1012,7 +1020,21 @@ export function create<const options extends dialog.Options = {}>(
               reserved,
             )
             handed = true
-            return await AccountActions.updateAccessKey(config, next)
+            const result = await AccountActions.updateAccessKey(config, next)
+            // The chain now holds the access key with other permissions than the session's key
+            // authorization, which the `viem` plugin reads.
+            const instance = instances.get(context.config) as
+              | { viem?: { [ViemSettings.settings]?: viem.Settings } }
+              | undefined
+            instance?.viem?.[ViemSettings.settings]?.registrations.change(
+              {
+                accessKey: updated.accessKey,
+                address: updated.account,
+                chainId: updated.chainId,
+              },
+              { limits: changed },
+            )
+            return result
           } finally {
             if (!handed) reserved?.popup.close()
           }

@@ -19,6 +19,7 @@ import {
   keccak256,
   type LocalAccount,
   maxUint256,
+  numberToHex,
   parseUnits,
   RpcRequestError,
   type Transport,
@@ -281,9 +282,10 @@ export declare namespace RetryClosedError {
  * The access key attaches its key authorization to transactions until the chain registers the
  * access key. While a transaction of the instance attaches it, the fill of another that attaches it
  * waits until the first transaction's receipt or failure, for up to 5 seconds. So does the fill of
- * another instance on a `store` with `lock`, or of another tab where Web Locks exist. A fill that no
- * signature follows within 1 second, such as a preview, holds no later fill. Once the first lands,
- * the second fills without the key authorization. After the wait, a transaction with an expiring
+ * another instance on a `store` with `lock`, or of another tab where Web Locks exist. After an
+ * asynchronous send, such as `sendTransaction`, the waiting fill of the same instance reads that
+ * receipt itself. A fill that no signature follows within 1 second, such as a preview, holds no
+ * later fill. Once the first lands, the second fills without the key authorization. After the wait, a transaction with an expiring
  * nonce, such as an MPP charge, reads the mark of the access key in the store. For any other, the
  * node refuses the fill as registered, and Viem fills it again. A receipt of a transaction that attaches
  * it, or a fill that the node refuses for a registered access key, marks the access key in the
@@ -478,10 +480,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             verifier = undefined
             throw error
           }))
-      // The access keys that the chain registered, by chain, account, and access key. Each session
-      // and each restore builds a new account, whose own manager attaches the authorization again,
-      // which the node refuses. The store keeps the set across page loads.
-      const registrations = new Set<string>()
+      // The access keys that the chain registered, by chain, account, and access key, each with the
+      // limits that a change of the access key set. Each session and each restore builds a new
+      // account, whose own manager attaches the authorization again, which the node refuses. The
+      // store keeps the entries across page loads.
+      const registrations = new Map<string, Registration['limits']>()
       // The registrations that a transaction of this instance made, or that another instance marked
       // while a fill of this one waited for the store's lock. A fill that waited for its hold trusts
       // them without the node. An older mark of the store can be stale, such as after a reset of a
@@ -546,6 +549,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The registration of each asynchronous send that carries an authorization, by its hash, until
       // a read of its receipt shows whether the chain applied it.
       const landing = new Map<string, Registration>()
+      // The registrations whose waiting fills read the receipt of such a send, so they share one read.
+      const confirming = new Set<string>()
+      // The count of fills of each registration that wait for its hold, so the reads of the receipts
+      // end once none waits.
+      const waiters = new Map<string, number>()
+      // The hashes whose receipt read of {@link confirm} is in flight, so no hash has two at once.
+      const reading = new Set<string>()
       // The hold of the latest fill of each registration that carries its authorization, with the
       // name of its transaction by nonce and calls, which the transaction's signature takes. A
       // later fill replaces the entry, so a slow signature of an earlier fill names no hold.
@@ -965,12 +975,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         return pending ? { ...request, keyAuthorization: pending } : undefined
       }
 
-      /** Adds `name` to the instance's registrations. */
-      function remember(name: string) {
-        // The oldest entry goes first, so a long-running backend holds a bounded set.
-        if (registrations.size >= registeredLimit)
-          registrations.delete(registrations.values().next().value!)
-        registrations.add(name)
+      /**
+       * Adds `name` to the instance's registrations. Without `limits`, an entry keeps the limits that
+       * an earlier change set.
+       */
+      function remember(name: string, limits?: Registration['limits']) {
+        const held = limits ?? registrations.get(name)
+        // The oldest entry goes first, so a long-running backend holds a bounded map. An entry that
+        // the map holds already only changes, so no other entry goes.
+        if (!registrations.has(name) && registrations.size >= registeredLimit)
+          registrations.delete(registrations.keys().next().value!)
+        registrations.set(name, held)
       }
 
       /** Adds `name` to the registrations that a waiting fill trusts without the node. */
@@ -986,6 +1001,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        */
       function mark(registration: Registration) {
         const { expiresAt, name } = registration
+        // A change names only the limits that it sets, so the limits of an earlier change stay.
+        const limits = joinLimits([
+          registration.limits,
+          registrations.get(name),
+        ])
         // The chain holds the access key, so no later fill carries its authorization.
         filling.get(name)?.send({ type: 'registered' })
         filling.delete(name)
@@ -997,20 +1017,46 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // the mark that `follow` deleted back for good.
         if (departed.has(name)) return
         // A live instance on the store reads the mark only at its start, so it hears it here. One
-        // that heard the registration from another instance posts it no more.
+        // that heard the registration from another instance posts it again only with new limits.
         // The transaction landed already, so a post that throws, such as a custom store's, never
         // rejects it.
-        if (!registrations.has(name))
+        // A message holds only the limits of this change, so it replaces no newer limit of another
+        // token that the receiver holds.
+        if (!registrations.has(name) || registration.limits)
           try {
-            listen(name)?.({ expiresAt })
+            listen(name)?.({
+              expiresAt,
+              ...(registration.limits ? { limits: registration.limits } : {}),
+            })
           } catch {}
-        remember(name)
+        remember(name, limits)
         trust(name)
         // The write only saves a request of a later instance, and a remote store such as Redis
         // takes a round trip, so nothing awaits it, and a failed write changes nothing else.
-        write(name, async () =>
-          store()?.setItem(name, { expiresAt }, expiresAt ? { expiresAt } : {}),
-        )
+        write(name, async () => {
+          const held = store()
+          // Another tab can have saved limits that this instance never read, since the default store
+          // of a page sends no messages. Only a page changes limits, so no other write reads first.
+          // A failed read rejects, so the write keeps the record whose limits it could not read, and
+          // the instance keeps its mark for a later write.
+          const saved =
+            page || registration.limits
+              ? await (async () => held?.getItem(name))()
+              : undefined
+          const joined = joinLimits([
+            registration.limits,
+            (saved as Partial<Registration> | undefined)?.limits,
+            limits,
+          ])
+          // A mark that `forget` dropped since stays dropped.
+          if (joined && registrations.has(name))
+            remember(name, joinLimits([registrations.get(name), joined]))
+          await held?.setItem(
+            name,
+            { expiresAt, ...(joined ? { limits: joined } : {}) },
+            expiresAt ? { expiresAt } : {},
+          )
+        })
       }
 
       /**
@@ -1026,12 +1072,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (current) return current
         const post = store()?.connect?.(name, (message) => {
           // The store delivers any value that a peer posts, and a throw here would reach no caller.
-          const { expiresAt } = (message ?? {}) as { expiresAt?: unknown }
+          const { expiresAt, limits } = (message ?? {}) as {
+            expiresAt?: unknown
+            limits?: unknown
+          }
           if (typeof expiresAt !== 'number') return
           // An access key that left the session since keeps no mark.
           if (departed.has(name)) return
           if (expiresAt && expiresAt <= Date.now()) return
-          remember(name)
+          remember(name, joinLimits([limits, registrations.get(name)]))
         })
         if (!post) return undefined
         // The oldest entry goes first, so a long-running backend holds a bounded map.
@@ -1121,9 +1170,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 return
               }
               // The default IndexedDB store keeps entries past their `expiresAt`, so a read prunes them.
-              const { expiresAt } = held as Partial<Registration>
+              const { expiresAt, limits } = held as Partial<Registration>
               if (expiresAt && expiresAt <= Date.now()) return forget(name)
-              remember(name)
+              // A change during the read set newer limits than the store held.
+              remember(name, joinLimits([registrations.get(name), limits]))
             },
             () => undefined,
           )
@@ -1262,6 +1312,68 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       context.session.status.subscribe(follow)
 
       /**
+       * Records the receipt `receipt` of the transaction `hash`, if an asynchronous send of it carried
+       * an authorization. Changes nothing without a receipt.
+       */
+      function land(hash: string, receipt: unknown) {
+        const registration = receipt
+          ? landing.get(hash.toLowerCase())
+          : undefined
+        if (!registration) return
+        landing.delete(hash.toLowerCase())
+        if (included(receipt)) mark(registration)
+        else fail(registration)
+      }
+
+      /**
+       * Reads the receipts of the asynchronous sends that carry the registration `name` every
+       * `options.interval` milliseconds, while the hold lasts and a fill waits for it. The app can read
+       * that receipt with another client, such as wagmi's own, so only this read shows the instance
+       * that the transaction landed. The fills that wait for one registration share the reads. A
+       * failed read changes nothing, and a read that does not settle holds back no read of another hash.
+       */
+      async function confirm(
+        name: string,
+        options: {
+          interval: number
+          read: (hash: string) => Promise<unknown>
+        },
+      ) {
+        const { interval, read } = options
+        const actor = filling.get(name)
+        if (!actor || confirming.has(name)) return
+        confirming.add(name)
+        try {
+          while (
+            !machines.free(actor.getSnapshot()) &&
+            (waiters.get(name) ?? 0) > 0
+          ) {
+            // Send responses arrive in any order, so the latest one can be of an expired hold. Each
+            // hash is a transaction of its own, so the reads of all of them repeat no call. A read
+            // still in flight, such as one that never settles, holds back only its own hash.
+            for (const [hash, registration] of landing) {
+              if (registration.name !== name || reading.has(hash)) continue
+              reading.add(hash)
+              // The loop awaits no read. A transport can throw synchronously, which must not end
+              // the reads.
+              void Promise.resolve()
+                .then(() => read(hash))
+                .then(
+                  (receipt) => land(hash, receipt),
+                  () => undefined,
+                )
+                .finally(() => reading.delete(hash))
+            }
+            await waitFor(actor, machines.free, { timeout: interval }).catch(
+              () => undefined,
+            )
+          }
+        } finally {
+          confirming.delete(name)
+        }
+      }
+
+      /**
        * Waits until no other transaction carries the authorization of the registration `name`, and
        * holds it for the fill that starts. Returns the hold's count, and the function that reports
        * the fill's result to its own hold, or `undefined` once a transaction of this instance
@@ -1272,6 +1384,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       async function hold(
         name: string,
         options: {
+          /** Starts the reads of {@link confirm} for the transaction that holds the registration. */
+          confirm: () => void
           /**
            * Whether the fill names an expiring nonce, so it can start beside the next fill. A fill of
            * the protocol nonce, or of another nonce key, takes the next nonce of a sequence that the
@@ -1335,9 +1449,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             taken = context.holds
             break
           }
-          await waitFor(actor, machines.free, wait).catch(() => {
-            if (signal?.aborted) throw Signal.aborted(signal)
-          })
+          waiters.set(name, (waiters.get(name) ?? 0) + 1)
+          options.confirm()
+          await waitFor(actor, machines.free, wait)
+            .catch(() => {
+              if (signal?.aborted) throw Signal.aborted(signal)
+            })
+            .finally(() => {
+              const count = (waiters.get(name) ?? 1) - 1
+              if (count > 0) waiters.set(name, count)
+              else waiters.delete(name)
+            })
         }
         if (signal?.aborted) throw Signal.aborted(signal)
         // The transaction that held the registration registered the access key, so the fill
@@ -1736,6 +1858,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // that one lands, Viem fills it again without the authorization.
               const { nonceKey } = (signed ?? {}) as { nonceKey?: unknown }
               const holding = {
+                // The fill waits for the hold, not for the reads, and `confirm` catches each failed
+                // read, so its promise needs no await.
+                confirm: () =>
+                  void confirm(carried!, {
+                    interval: parameters.pollingInterval ?? 500,
+                    read: (hash) =>
+                      instance.request({
+                        method: 'eth_getTransactionReceipt',
+                        params: [hash],
+                      }),
+                  }),
                 independent:
                   !!carried &&
                   typeof nonceKey === 'string' &&
@@ -1877,17 +2010,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   landing.delete(landing.keys().next().value!)
                 landing.set(result.toLowerCase(), registration)
               }
-              const landed =
+              if (
                 args.method === 'eth_getTransactionReceipt' &&
-                typeof signed === 'string' &&
-                result
-                  ? landing.get(signed.toLowerCase())
-                  : undefined
-              if (landed) {
-                landing.delete((signed as string).toLowerCase())
-                if (included(result)) mark(landed)
-                else fail(landed)
-              }
+                typeof signed === 'string'
+              )
+                land(signed, result)
               return result
             },
           } as ReturnType<Transport>
@@ -1926,6 +2053,23 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         chain: chainOf,
         chains,
         registrations: {
+          change(key, options) {
+            const name = registrationName(key)
+            const session = context.session.get()
+            const accessKey = [
+              session?.accessKey,
+              ...(session?.accessKeys ?? []),
+            ].find((entry) => entry && markName(entry) === name)
+            if (!accessKey) return
+            mark({
+              expiresAt: AccessKey_internal.expiry(accessKey) ?? 0,
+              limits: options.limits?.map((entry) => ({
+                limit: numberToHex(entry.limit),
+                token: entry.token,
+              })),
+              name,
+            })
+          },
           hydrate,
           landed(
             signed: string,
@@ -4730,8 +4874,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           : kinds(resolve(payment.chainId).retry ?? true, payerRetry)
         const session = payment.session ?? context.session.get()
         const relayed = !!relayOf(payment.chainId)
+        const accessKey = accessKeyOn(session, { chainId: payment.chainId })
         const options = {
           ...payment,
+          changed: accessKey && registrations.get(markName(accessKey)),
           // Outside a page, no payment page takes the payment, so the access key sends any amount
           // below the whole limit, and the chain decides. An amount of the whole limit leaves no
           // fee, so the chain would revert its transfer and charge the fee.
@@ -5264,6 +5410,16 @@ export declare namespace viem {
   /** The access keys that the chain registered, as {@link Settings} shares them. */
   type Registrations = {
     /**
+     * Records that the account's owner changed the access key of `key` on the chain. The chain then
+     * holds the access key, so its next transaction attaches no key authorization, and
+     * `accounts.pay` reads `options.limits` in place of the signed limits of the same tokens.
+     * Ignores an access key that the session does not hold.
+     */
+    change: (
+      key: KeyAuthorizationManager.Key,
+      options: Registrations.change.Options,
+    ) => void
+    /**
      * Starts the store reads of the registrations of the access keys of `session`. The next fill of
      * each access key waits for its read.
      */
@@ -5309,6 +5465,15 @@ export declare namespace viem {
   }
 
   namespace Registrations {
+    namespace change {
+      type Options = {
+        /** The limits that the change set, in base units. Absent for a change of the scopes alone. */
+        limits?:
+          | readonly { limit: bigint; token: Address.Address }[]
+          | undefined
+      }
+    }
+
     namespace turn {
       type Options = {
         /**
@@ -5661,6 +5826,13 @@ type Registration = {
   expiresAt: number
   /** The hold of the transaction's fill, as `machines.hold` counted it. Absent without a hold. */
   hold?: number | undefined
+  /**
+   * The limits that a change of the access key set, in base units, in place of the signed limits of
+   * the same tokens. Absent without a change.
+   */
+  limits?:
+    | readonly { limit: `0x${string}`; token: Address.Address }[]
+    | undefined
   /** The key of the registration in the store. */
   name: string
 }
@@ -5775,6 +5947,31 @@ function lapsedCause(error: unknown) {
     )
       return cause
   return error
+}
+
+/**
+ * Returns the limits of `lists`, where the first limit of each token wins, or `undefined` if no list
+ * holds one. A list from the store or a message can hold any value, so a malformed limit is left out.
+ */
+function joinLimits(lists: readonly unknown[]): Registration['limits'] {
+  const joined = lists
+    .flatMap((limits) => (Array.isArray(limits) ? (limits as unknown[]) : []))
+    .filter((entry): entry is NonNullable<Registration['limits']>[number] => {
+      const { limit, token } = (entry ?? {}) as Record<string, unknown>
+      return (
+        typeof limit === 'string' &&
+        /^0x[0-9a-f]+$/i.test(limit) &&
+        typeof token === 'string' &&
+        Address.validate(token, { strict: false })
+      )
+    })
+    .filter(
+      (entry, index, entries) =>
+        entries.findIndex((other) =>
+          Address.isEqual(other.token, entry.token),
+        ) === index,
+    )
+  return joined.length > 0 ? joined : undefined
 }
 
 /** Returns the store key of the registration of the session's access key `accessKey`. */

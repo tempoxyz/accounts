@@ -266,6 +266,33 @@ describe('payable', () => {
     ).toMatchInlineSnapshot(`5000000n`)
   })
 
+  test('reads the limit that a change of the access key set in place of the signed one', () => {
+    const limits = [{ limit: 5_000_000n, token: pathUsd }] as const
+    const session = {
+      accessKey: key({ chainId: 4217, limits, material: true }),
+    }
+    const pays = (amount: string, limit: `0x${string}`) =>
+      !!Token.payable(session, {
+        ...payment,
+        amount,
+        changed: [{ limit, token: pathUsd }],
+      })
+
+    expect({
+      'above a lowered limit': pays('4', '0x1e8480'),
+      'above a raised limit': pays('51', '0x2faf080'),
+      'within a lowered limit': pays('1', '0x1e8480'),
+      'within a raised limit': pays('20', '0x2faf080'),
+    }).toMatchInlineSnapshot(`
+      {
+        "above a lowered limit": false,
+        "above a raised limit": false,
+        "within a lowered limit": true,
+        "within a raised limit": true,
+      }
+    `)
+  })
+
   test('returns undefined for an amount above the whole limit of its token', () => {
     const limits = [{ limit: 4_999_999n, token: pathUsd }] as const
     const session = {

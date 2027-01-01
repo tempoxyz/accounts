@@ -2,9 +2,9 @@
 
 The end-to-end suite runs the package in Chromium, in small apps that use it as an app does. Each app signs a user in at a local Tempo ID, and acts on a local Tempo node. A second node serves a second chain, which an app switches to. The suite covers what a browser alone shows: the dialog's frame, a popup window, a redirect, the storage and the renewal of a session, a transaction that the access key signs, the cookie of a session that an app's backend holds, and a transaction whose fees a relay route pays. Tempo ID's own suite, in `tempoxyz/id`, covers Tempo ID's pages and API.
 
-Without `code` or `state`, the redirect page loads no redirect actions for the app’s `error` and `guest` parameters.
+The redirect page loads no redirect actions for the app’s own `error`, `guest`, and `state` parameters, such as `?state=CA`. Each `state` of the package holds 22 characters.
 
-With `code` or `state`, the page requests the redirect actions beside the first reads of the store. The redirect spec checks the order over a store with latency.
+At a return from Tempo ID, the page requests the redirect actions beside the first reads of the store. The redirect spec checks the order over a store with latency.
 
 The redirect spec checks that cleanup removes an unsolicited code without adding absent query parameters from the registered redirect URI.
 
