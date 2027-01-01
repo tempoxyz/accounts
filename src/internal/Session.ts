@@ -5239,6 +5239,24 @@ function accessKeyIds(session: Session.Any) {
     .join()
 }
 
+/**
+ * Returns whether `session` is a saved copy of `other`: one subject's session with the same refresh
+ * token. An absent refresh token names no session, so two sessions without one compare by access
+ * token, or by revision where Tempo ID issued no tokens.
+ */
+function copies(
+  session: Session.Any,
+  options: { other: Session.Any | undefined },
+) {
+  const { other } = options
+  if (!other || !Session.same(session, other)) return false
+  if (session.refreshToken || other.refreshToken)
+    return session.refreshToken === other.refreshToken
+  return (
+    session.accessToken === other.accessToken && order(session) === order(other)
+  )
+}
+
 /** Returns the session as the store keeps it. */
 async function toSaved(
   session: Session.Any | undefined,
@@ -6779,8 +6797,9 @@ export namespace machines {
    *   sign-in whose save the store refused.
    * - `empty`: whether the store holds the ended session's tokens, its own or later ones, and empties
    *   again, so no later load restores them.
-   * - `kept`: whether the store holds another context's later sign-in of another user. That sign-in
-   *   holds the browser's Tempo ID session, so the sign-out sends no logout, which would end it.
+   * - `kept`: whether the store holds another context's later sign-in of another user with Tempo ID.
+   *   That sign-in holds the browser's Tempo ID session, so the sign-out sends no logout, which would
+   *   end it.
    */
   export function ending(
     options: machines.ending.Options,
@@ -6811,33 +6830,27 @@ export namespace machines {
 
     // A change in this instance after the sign-out, such as a sign-in, holds a session that the
     // sign-out never ends.
-    const own = stored.refreshToken === current?.refreshToken
+    const own = copies(stored, { other: current })
     // A refresh and a chain switch keep the session's access keys, so a stored copy with other access
-    // keys is a later sign-in, such as another tab's, which stays. Any other stored copy, such as this
-    // instance's earlier one, is not the session's latest.
+    // keys is a later sign-in, such as another tab's, which stays. So is one where either session
+    // holds no refresh token, since a refresh needs one and returns the next. Any other stored copy,
+    // such as this instance's earlier one, is not the session's latest.
     const later =
       held &&
       !own &&
-      Session.subject(stored) === Session.subject(ended) &&
+      Session.same(stored, ended) &&
       accessKeyIds(stored) === accessKeyIds(ended) &&
+      !!ended.refreshToken &&
+      !!stored.refreshToken &&
       stored.refreshToken !== ended.refreshToken &&
       (order(stored) >= order(ended) ||
-        (!!ended.refreshToken &&
-          !!stored.refreshToken &&
-          successor?.(ended.refreshToken) === stored.refreshToken))
+        successor?.(ended.refreshToken) === stored.refreshToken)
     // A stored copy of the ended session's own tokens, such as one that another context saved again.
-    const stale =
-      held &&
-      !own &&
-      stored.refreshToken === ended.refreshToken &&
-      Session.subject(stored) === Session.subject(ended)
-    // A stored session of the same user can be another tab's restore of the session that ends, which
-    // the logout ends.
-    const kept =
-      !own &&
-      !later &&
-      !stale &&
-      Session.subject(stored) !== Session.subject(ended)
+    const stale = held && !own && copies(stored, { other: ended })
+    // A stored guest or local session holds no Tempo ID session, so the logout still goes out. A stored
+    // session of the same user can be another tab's restore of the session that ends, which the
+    // logout ends.
+    const kept = !own && Session.tempoId(stored) && !Session.same(stored, ended)
 
     return {
       empty: later || stale,
