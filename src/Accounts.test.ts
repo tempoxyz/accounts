@@ -19460,6 +19460,77 @@ describe('signOut', () => {
     )
   })
 
+  test('sends the revocation of an earlier launch again at the next sign-out, when the unanswered entry of the secure store held no valid JSON', async () => {
+    // The secure store of the device, which outlives each launch of the app.
+    const values = new Map<string, string>()
+    const revocations: (string | null)[] = []
+    const launch = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          if (new URL(String(input)).pathname === '/oauth2/revoke')
+            revocations.push(
+              new URLSearchParams(String(init?.body)).get('token'),
+            )
+          return globalThis.fetch(input, init)
+        },
+        store: DeviceStore.create({
+          deleteItemAsync(key) {
+            values.delete(key)
+            return Promise.resolve()
+          },
+          getItemAsync: (key) => Promise.resolve(values.get(key) ?? null),
+          setItemAsync(key, value) {
+            values.set(key, value)
+            return Promise.resolve()
+          },
+        }),
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = launch()
+    const store = accounts.config.store!
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // A partial write left the entry without valid JSON.
+    await store.setItem(`${name}:unanswered`, ['earlier-token'])
+    for (const [key, value] of values)
+      if (key.endsWith('unanswered')) values.set(key, value.slice(0, -1))
+
+    // Nothing listens at the URL, so each revocation receives no answer.
+    await accounts.signOut().catch(() => undefined)
+    const unanswered = await store
+      .getItem(`${name}:unanswered`)
+      .catch((error: unknown) => error)
+    const error = await launch()
+      .signOut()
+      .catch((error: unknown) => error)
+
+    expect(unanswered).toMatchInlineSnapshot(`
+      [
+        "refresh-token",
+      ]
+    `)
+    expect(revocations).toMatchInlineSnapshot(`
+      [
+        "refresh-token",
+        "refresh-token",
+      ]
+    `)
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.]`,
+    )
+  })
+
   test('retains no token of a session that the store still holds, when the store refuses the erase and the unanswered entry', async () => {
     const memory = Store.memory()
     // The store refuses each write, such as at a full quota, so it keeps the session.
