@@ -19,6 +19,7 @@ import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { AbortController as NativeAbortController } from 'abort-controller'
+import { Redis as IORedis } from 'ioredis'
 import {
   AbiError,
   AbiFunction,
@@ -29,6 +30,7 @@ import {
   Secp256k1,
 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
+import { GenericContainer, Wait } from 'testcontainers'
 import {
   type BaseError,
   RpcRequestError,
@@ -66,6 +68,7 @@ import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as File from '../stores/File.js'
+import * as Redis from '../stores/Redis.js'
 import { dialog } from '../test/dialog.js'
 import { backend } from './backend.js'
 import { device } from './device.js'
@@ -1235,6 +1238,177 @@ describe('viem', () => {
       }
     `)
   }, 60_000)
+
+  test('leaves no lock of the registration in `Store.redis` when the process exits at the result of the first transaction of an access key, such as a CLI', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    onTestFinished(async () => void (await container.stop()))
+    const address = {
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    }
+    const client = new IORedis(address)
+    onTestFinished(() => client.disconnect())
+    const store = Redis.create({
+      sendCommand: (args) => client.call(...(args as [string, ...string[]])),
+    })
+    // The node reverts each fill, refuses each send, or lands each transaction.
+    let outcome: 'fill reverts' | 'lands' | 'send fails' = 'lands'
+    const node = Http.createServer((request, response) => {
+      void (async () => {
+        const { id, method, params } = (await Consumers.json(request)) as {
+          id: number
+          method: string
+          params: readonly [object]
+        }
+        const body = (() => {
+          if (method === 'eth_chainId') return { result: '0xa5bf' }
+          if (method === 'eth_fillTransaction') {
+            if (outcome === 'fill reverts')
+              return { error: { code: 3, message: 'execution reverted' } }
+            return {
+              result: {
+                raw: '0x',
+                tx: {
+                  ...params[0],
+                  chainId: '0xa5bf',
+                  gas: '0x186a0',
+                  maxFeePerGas: '0x3b9aca00',
+                  maxPriorityFeePerGas: '0x1',
+                  nonce: '0x0',
+                  type: '0x76',
+                },
+              },
+            }
+          }
+          if (outcome === 'send fails')
+            return { error: { code: -32000, message: 'nonce too low' } }
+          return {
+            result: {
+              blockHash: `0x${'22'.repeat(32)}`,
+              blockNumber: '0x1',
+              contractAddress: null,
+              cumulativeGasUsed: '0x5208',
+              effectiveGasPrice: '0x1',
+              from: `0x${'33'.repeat(20)}`,
+              gasUsed: '0x5208',
+              logs: [],
+              logsBloom: `0x${'00'.repeat(256)}`,
+              status: '0x1',
+              to: transaction.calls[0].to,
+              transactionHash: `0x${'11'.repeat(32)}`,
+              transactionIndex: '0x0',
+              type: '0x76',
+            },
+          }
+        })()
+        response
+          .writeHead(200, { 'content-type': 'application/json' })
+          .end(JSON.stringify({ id, jsonrpc: '2.0', ...body }))
+      })()
+    })
+    await new Promise<void>((resolve) => node.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => node.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(node.address() as AddressInfo).port}`
+    const output = await Esbuild.build({
+      // `ioredis` loads Node's built-ins with `require`.
+      banner: {
+        js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
+      },
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import { Redis as IORedis } from 'ioredis'",
+          "import { http } from 'viem'",
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Redis from '../stores/Redis.ts'",
+          "import { viem } from './viem.ts'",
+          // The client writes its commands in a later turn of the event loop, as the `redis` client does.
+          `const client = new IORedis({ ...${JSON.stringify(address)}, enableAutoPipelining: true })`,
+          'const accounts = Accounts.create({',
+          '  chain: 42431,',
+          "  clientId: 'cli:acme-example',",
+          `  plugins: [viem({ transport: http(${JSON.stringify(url)}, { retryCount: 0 }) })],`,
+          '  store: Redis.create({ sendCommand: (args) => client.call(...args) }),',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'await accounts.session.get()',
+          `await accounts.viem.sendTransactionSync(${JSON.stringify(transaction)}).catch(() => undefined)`,
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const left: Record<string, { locks: number; marks: number }> = {}
+    for (const value of ['lands', 'fill reverts', 'send fails'] as const) {
+      outcome = value
+      await client.flushall()
+      await store.setItem(
+        'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",42431]',
+        {
+          state: {
+            session: Session.from({
+              accessKey: createAccessKey({
+                chainId: 42431,
+                owner: Secp256k1.randomPrivateKey(),
+              }),
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 3_600_000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      await new Promise<void>((resolve, reject) => {
+        const child = ChildProcess.spawn(process.execPath, [
+          '--input-type=module',
+          '-',
+        ])
+        let stderr = ''
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString()
+        })
+        child.on('close', (code) =>
+          code === 0 ? resolve() : reject(new Error(stderr)),
+        )
+        child.stdin.end(output.outputFiles[0]!.text)
+      })
+      const names = (await client.keys('*')).filter((name) =>
+        name.startsWith('tempo-id:registered:'),
+      )
+      const locks = names.filter((name) => name.endsWith(':lock')).length
+      left[value] = { locks, marks: names.length - locks }
+    }
+
+    // Another process waits for a lock that is left until its lease of 27 seconds ends.
+    expect(left).toMatchInlineSnapshot(`
+      {
+        "fill reverts": {
+          "locks": 0,
+          "marks": 0,
+        },
+        "lands": {
+          "locks": 0,
+          "marks": 1,
+        },
+        "send fails": {
+          "locks": 0,
+          "marks": 0,
+        },
+      }
+    `)
+  }, 120_000)
 
   test('keeps the claim of the protocol nonce at the end of a transfer of its own nonce key or of an explicit nonce, so another instance on the origin still waits for it', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
