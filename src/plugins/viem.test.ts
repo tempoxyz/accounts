@@ -1265,6 +1265,88 @@ describe('viem', () => {
     `)
   }, 15_000)
 
+  test('reads the receipt of each asynchronous send that registers the access key again while the read of another one never settles', async () => {
+    const hashes = [`0x${'11'.repeat(32)}`, `0x${'22'.repeat(32)}`]
+    const log: string[] = []
+    let sends = 0
+    let reads = 0
+    // The read of the first send's receipt never settles. The second send lands at its second read.
+    const respond = (args: { method: string; params?: unknown }) => {
+      const [first] = (args.params ?? []) as readonly unknown[]
+      if (args.method === 'eth_chainId') return '0x1079'
+      if (args.method === 'eth_sendRawTransaction') {
+        log.push('send')
+        return hashes[sends++]
+      }
+      if (args.method === 'eth_getTransactionReceipt') {
+        if (first === hashes[0]) {
+          log.push('stall')
+          return new Promise(() => {})
+        }
+        reads += 1
+        log.push(reads === 1 ? 'pending' : 'receipt')
+        return reads === 1 ? null : { status: '0x1', transactionHash: first }
+      }
+      const request = first as Record<string, unknown>
+      log.push(`fill:${request.keyAuthorization ? 'authorization' : 'none'}`)
+      return {
+        raw: '0x',
+        tx: {
+          ...request,
+          chainId: '0x1079',
+          gas: '0x186a0',
+          maxFeePerGas: '0x3b9aca00',
+          maxPriorityFeePerGas: '0x1',
+          nonce: request.nonce ?? '0x7',
+          nonceKey: request.nonceKey ?? '0x0',
+          type: '0x76',
+        },
+      }
+    }
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          transport: custom({
+            request: (args) => Promise.resolve().then(() => respond(args)),
+          }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const client = accounts.viem({
+      session: Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    await client.sendTransaction(transaction)
+    // The second one waits until the hold of the first one expires, then sends the authorization.
+    await client.sendTransaction(transaction)
+    await client.sendTransaction(transaction)
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "fill:authorization",
+        "send",
+        "stall",
+        "fill:authorization",
+        "send",
+        "pending",
+        "receipt",
+        "fill:none",
+        "send",
+      ]
+    `)
+  }, 15_000)
+
   test('ends the reads of the receipt of an asynchronous send once no fill waits for its registration', async () => {
     const hashes = [`0x${'11'.repeat(32)}`, `0x${'22'.repeat(32)}`]
     const log: string[] = []

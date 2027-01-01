@@ -550,6 +550,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The count of fills of each registration that wait for its hold, so the reads of the receipts
       // end once none waits.
       const waiters = new Map<string, number>()
+      // The hashes whose receipt read of {@link confirm} is in flight, so no hash has two at once.
+      const reading = new Set<string>()
       // The hold of the latest fill of each registration that carries its authorization, with the
       // name of its transaction by nonce and calls, which the transaction's signature takes. A
       // later fill replaces the entry, so a slow signature of an earlier fill names no hold.
@@ -1284,7 +1286,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `options.interval` milliseconds, while the hold lasts and a fill waits for it. The app can read
        * that receipt with another client, such as wagmi's own, so only this read shows the instance
        * that the transaction landed. The fills that wait for one registration share the reads. A
-       * failed read changes nothing, and a read that does not settle ends no later read after the hold.
+       * failed read changes nothing, and a read that does not settle holds back no read of another hash.
        */
       async function confirm(
         name: string,
@@ -1303,27 +1305,21 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             (waiters.get(name) ?? 0) > 0
           ) {
             // Send responses arrive in any order, so the latest one can be of an expired hold. Each
-            // hash is a transaction of its own, so the reads of all of them repeat no call.
-            const hashes = [...landing]
-              .filter(([, registration]) => registration.name === name)
-              .map(([hash]) => hash)
-            if (hashes.length)
-              await Promise.race([
-                Promise.all(
-                  hashes.map((hash) =>
-                    // A transport can throw synchronously, which must not end the reads.
-                    Promise.resolve()
-                      .then(() => read(hash))
-                      .then(
-                        (receipt) => land(hash, receipt),
-                        () => undefined,
-                      ),
-                  ),
-                ),
-                waitFor(actor, machines.free, { timeout: turnLimit }).catch(
+            // hash is a transaction of its own, so the reads of all of them repeat no call. A read
+            // still in flight, such as one that never settles, holds back only its own hash.
+            for (const [hash, registration] of landing) {
+              if (registration.name !== name || reading.has(hash)) continue
+              reading.add(hash)
+              // The loop awaits no read. A transport can throw synchronously, which must not end
+              // the reads.
+              void Promise.resolve()
+                .then(() => read(hash))
+                .then(
+                  (receipt) => land(hash, receipt),
                   () => undefined,
-                ),
-              ])
+                )
+                .finally(() => reading.delete(hash))
+            }
             await waitFor(actor, machines.free, { timeout: interval }).catch(
               () => undefined,
             )

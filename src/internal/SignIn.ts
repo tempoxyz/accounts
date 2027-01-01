@@ -47,9 +47,9 @@ export type External = Permissions & {
  * Returns the access key of a sign-in, or `undefined` for a sign-in without an access key, such as
  * one without a Tempo Account. An access key without `expiry` expires `AccessKey.defaultExpiry`
  * after the sign-in. The default access key of an instance without `accessKey` applies only to a
- * sign-in without a challenge, on a store that can keep it. Throws a `TypeError` for an access key
- * beside `account: false`, and on a page whose instance's `store` has `json`, for an access key
- * that the sign-in generates, before any request.
+ * sign-in without a challenge, on a store that can keep it, and to no sign-in of a backend. Throws a
+ * `TypeError` for an access key beside `account: false`, and on a page whose instance's `store` has
+ * `json`, for an access key that the sign-in generates, before any request.
  */
 export function accessKey(
   context: Plugin.Context,
@@ -68,6 +68,9 @@ export function accessKey(
       if (options.account === false) return undefined
       const configured = context.accessKey()
       if (configured) return configured
+      // Only a passkey on a page signs an access key, so Tempo ID refuses each one of a backend, and
+      // the refusal can spend the code. An access key that the app names still reaches Tempo ID.
+      if (options.backend) return undefined
       // With the default access key, the challenge's signature would sign the key authorization,
       // which no EIP-191 verifier accepts. A page's store with `json` cannot keep its key.
       if (options.challenge) return undefined
@@ -99,6 +102,11 @@ export declare namespace accessKey {
   type Options = {
     /** The sign-in's own `account`. `false` requests no access key. */
     account?: boolean | undefined
+    /**
+     * Whether a backend signs the user in with the app's client authentication, and no page of the
+     * user takes part. The default access key then applies to no sign-in. Defaults to `false`.
+     */
+    backend?: boolean | undefined
     /** Whether the sign-in carries a challenge. Defaults to `false`. */
     challenge?: boolean | undefined
   }
