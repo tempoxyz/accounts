@@ -1050,8 +1050,8 @@ export type Accounts<
        *   after it fails without an end of the session, with the refresh's error, as
        *   `session.refresh` throws it.
        * @throws {RequestError} With `server_error` and status 0, when the disconnection receives
-       *   no response, such as offline. `cause` holds the platform's error. The session stays.
-       *   Disconnect again.
+       *   no response and body within 25 seconds, such as offline. `cause` holds the platform's error
+       *   of a request without a response. The session stays. Disconnect again.
        *
        * @example
        * ```ts
