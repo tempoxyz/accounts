@@ -16083,81 +16083,6 @@ describe('session.refresh', () => {
     `)
   }, 20_000)
 
-  test("refreshes and signs out a user while another user's refresh on another `Store.memory` of the process waits for its answer", async () => {
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
-    const answer = Promise.withResolvers<void>()
-    const requests: string[] = []
-    const create = async (user: string) => {
-      const store = Store.memory()
-      await store.setItem(name, {
-        state: {
-          session: Session.from({
-            accessToken: `access-token-${user}`,
-            expiresAt: Date.now() + 60 * 60 * 1000,
-            refreshToken: `refresh-token-${user}`,
-            user: { email: `${user}@example.com`, id: user },
-          }),
-        },
-        version: 0,
-      })
-      return Accounts.create({
-        chain: 42431,
-        clientId: 'https://app.example.com',
-        fetch: async (input) => {
-          const path = new URL(String(input)).pathname
-          requests.push(`${user} ${path}`)
-          // Tempo ID answers the first user's refresh last.
-          if (user === 'first') await answer.promise
-          if (path === '/oauth2/revoke') return new Response()
-          return Response.json({
-            access_token: `access-token-${user}-1`,
-            expires_in: 3600,
-            refresh_token: `refresh-token-${user}-1`,
-            token_type: 'Bearer',
-          })
-        },
-        store,
-        url: 'http://127.0.0.1:9',
-      })
-    }
-    const [first, second] = await Promise.all([
-      create('first'),
-      create('second'),
-    ])
-
-    const waiting = first.session.refresh()
-    await expect.poll(() => requests.length).toBe(1)
-    const bound = AbortSignal.timeout(2_000)
-    const settled = await Promise.race([
-      (async () => {
-        const session = await second.session.refresh()
-        await second.signOut()
-        return session?.refreshToken
-      })(),
-      new Promise((resolve) =>
-        bound.addEventListener('abort', () =>
-          resolve("waited for the other user's refresh"),
-        ),
-      ),
-    ])
-    const sent = [...requests]
-    answer.resolve()
-    const session = await waiting
-
-    expect(settled).toMatchInlineSnapshot(`"refresh-token-second-1"`)
-    expect(sent).toMatchInlineSnapshot(`
-      [
-        "first /oauth2/token",
-        "second /oauth2/token",
-        "second /oauth2/revoke",
-      ]
-    `)
-    expect(session?.refreshToken).toMatchInlineSnapshot(
-      `"refresh-token-first-1"`,
-    )
-  })
-
   test('revokes the refresh token at a sign-out that overtakes a refresh in an offline browser', async () => {
     const requests: string[] = []
     const server = Http.createServer((request, response) => {
@@ -23740,6 +23665,55 @@ describe('Plugin.Context.session.refresh', () => {
 })
 
 describe('Plugin.Context.session.exclusive', () => {
+  test('runs in Node while a run of an instance on another `Store.memory` holds its lock, and after one on the same store', async () => {
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'client_test',
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({ run: context.session.exclusive }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const order: string[] = []
+    const shared = Store.memory()
+    const release = Promise.withResolvers<void>()
+
+    const holding = create(shared).test.run(async () => {
+      order.push('first started')
+      await release.promise
+      order.push('first ended')
+    })
+    const same = create(shared).test.run(() => {
+      order.push('same store')
+      return Promise.resolve()
+    })
+    const other = create(Store.memory()).test.run(() => {
+      order.push('other store')
+      return Promise.resolve()
+    })
+    // The bound ends the wait where the other store's run needs the lock of the first.
+    const bound = new Promise<void>((resolve) =>
+      AbortSignal.timeout(2_000).addEventListener('abort', () => resolve()),
+    )
+    await Promise.race([other, bound])
+    release.resolve()
+    await Promise.all([holding, other, same])
+
+    expect(order).toMatchInlineSnapshot(`
+      [
+        "first started",
+        "other store",
+        "first ended",
+        "same store",
+      ]
+    `)
+  })
+
   test('orders a Web Lock holder with a caller that has only the memory store lock', async () => {
     const store = Store.memory()
     const order: string[] = []
