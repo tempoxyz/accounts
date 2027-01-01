@@ -374,6 +374,11 @@ export type Change = {
     }): Promise<PrepareResult | undefined>
   }
   /**
+   * Returns whether a restore of this instance, such as `authorize`, set the instance's session
+   * since the change started, with no sign-in or sign-out since. Has no side effect.
+   */
+  restored: () => boolean
+  /**
    * Removes the start of the replay window from the pending rotation that `prepare` recorded, after
    * a refresh whose attempts rotated nothing, since Tempo ID refused each with a client error. A
    * later refresh of the token then starts its own window. Rejects when the write fails.
@@ -2895,6 +2900,7 @@ export function create(options: create.Options): create.ReturnType {
           overtaken: () => false,
           refused: () => false,
           release() {},
+          restored: () => false,
           prepare: () => Promise.resolve(undefined),
           async unsent() {},
           withdraw: () => Promise.resolve(),
@@ -3559,6 +3565,7 @@ export function create(options: create.Options): create.ReturnType {
         },
         overtaken,
         refused: () => machines.refused({ current: context(), started }),
+        restored: () => machines.resumed({ current: context(), started }),
         prepare: (() => {
           function prepare(options: {
             atomic?: boolean | undefined
@@ -7667,6 +7674,33 @@ export namespace machines {
       /** The session whose refresh token the end revokes. */
       session: Session.Any
     }
+  }
+
+  /**
+   * Returns whether a restore of this instance set its session since a change started, with no
+   * sign-in or sign-out since. The session is then the one of the browser's Tempo ID session, which
+   * the restore read and did not change. A session that the instance adopted from the store, such as
+   * another tab's sign-in, never counts.
+   */
+  export function resumed(
+    options: machines.resumed.Options,
+  ): machines.resumed.ReturnType {
+    const { current, started } = options
+    if (!current.session || current.grant.source !== 'local') return false
+    if (current.grant.version <= started.version) return false
+    if (current.signIns !== started.signIns) return false
+    return current.signOuts === started.signOuts
+  }
+
+  export declare namespace resumed {
+    type Options = {
+      /** The instance's context now. */
+      current: session.Context
+      /** The instance's context when the change started. */
+      started: session.Context
+    }
+
+    type ReturnType = boolean
   }
 
   /**

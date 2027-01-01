@@ -1915,6 +1915,55 @@ describe('machines.session', () => {
       })
   })
 
+  describe('resumed', () => {
+    const session = Session.from({
+      accessToken: 'access-token',
+      expiresAt: 1,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const local = { id: 'grant_1', source: 'local', version: 1 } as const
+    const adopted = { ...local, source: 'adopted' } as const
+    const cases = [
+      ['after a restore', { grant: local, session, version: 1 }, true],
+      [
+        'after a restore and a refresh of it',
+        { grant: local, session, version: 2 },
+        true,
+      ],
+      [
+        "after another tab's sign-in",
+        { grant: adopted, session, version: 1 },
+        false,
+      ],
+      [
+        'after a sign-in',
+        { grant: local, session, signIns: 1, version: 1 },
+        false,
+      ],
+      [
+        'after a restore that a sign-out followed',
+        { grant: local, session, signOuts: 1, version: 1 },
+        false,
+      ],
+      [
+        'after a restore whose session emptied',
+        { grant: local, version: 2 },
+        false,
+      ],
+      ['after no change', {}, false],
+    ] as const
+
+    for (const [name, current, expected] of cases)
+      test(`returns ${expected} ${name}`, () => {
+        const result = machines.resumed({
+          current: context(current),
+          started: context(),
+        })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   describe('interrupts', () => {
     const cases = [
       ['a sign-in or a sign-out on a shared store', {}, true],

@@ -8,7 +8,7 @@ import * as Fs from 'node:fs'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { Address, P256, PublicKey, Secp256k1 } from 'ox'
+import { Address, Base64, P256, PublicKey, Secp256k1 } from 'ox'
 import { Authentication, Registration } from 'ox/webauthn'
 import { Account } from 'viem/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
@@ -1522,6 +1522,132 @@ describe('passkey', () => {
           "/v1/auth/passkey/options",
         ],
         "user": "user_1",
+      }
+    `)
+  })
+
+  /**
+   * Returns the name of the error of a prepared `signIn` whose user closes the prompt, and the
+   * requests of the page to Tempo ID. The page prepares the sign-in before `restores` sets the
+   * session of a user whom Tempo ID's session already signed in.
+   */
+  async function restoring(
+    restores: (options: {
+      accounts: ReturnType<typeof create>
+      /** Another instance on the store, such as another tab's. */
+      other: ReturnType<typeof create>
+    }) => Promise<unknown>,
+  ) {
+    const requests: string[] = []
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        account: false,
+        clientId: 'example-app',
+        fetch: (input, init) => {
+          const { pathname } = new URL(String(input))
+          if (pathname !== '/oauth2/revoke')
+            requests.push(`${init?.method ?? 'GET'} ${pathname}`)
+          if (pathname === '/v1/auth/session')
+            return Promise.resolve(Response.json({ user: { id: 'user_1' } }))
+          if (pathname === '/v1/auth/passkey/options')
+            return Promise.resolve(
+              Response.json({
+                options: Authentication.serializeOptions(
+                  Authentication.getOptions({
+                    challenge: '0x01',
+                    rpId: 'example.com',
+                  }),
+                ),
+              }),
+            )
+          if (pathname === '/v1/authorize')
+            return Promise.resolve(
+              Response.json({
+                tokens: {
+                  access_token: 'access-token',
+                  expires_in: 3600,
+                  id_token: `e30.${Base64.fromString(
+                    JSON.stringify({
+                      aud: 'example-app',
+                      email: 'user@example.com',
+                      exp: Math.floor(Date.now() / 1000) + 600,
+                      iss: 'https://id.invalid',
+                      sub: 'user_1',
+                    }),
+                    { pad: false, url: true },
+                  )}.sig`,
+                },
+                type: 'tokens',
+              }),
+            )
+          return Promise.resolve(new Response(null, { status: 200 }))
+        },
+        plugins: [
+          passkey({
+            getFn: () =>
+              Promise.reject(
+                Object.assign(new Error('The user closed the prompt.'), {
+                  name: 'NotAllowedError',
+                }),
+              ),
+          }),
+        ],
+        redirectUri: 'https://app.example.com/',
+        store,
+        url: 'https://id.invalid',
+      })
+    const accounts = create()
+
+    const prepared = accounts.passkey.prepare({
+      accessKey: false,
+      available: true,
+    })
+    await expect
+      .poll(() => requests.includes('POST /v1/auth/passkey/options'))
+      .toBe(true)
+    await restores({ accounts, other: create() })
+    const { status } = accounts.session.status.get()
+    const error = await prepared.signIn().catch((error: Error) => error.name)
+    return { error, requests, status }
+  }
+
+  test("prepare keeps its options at signIn once `session.get` restores the browser's Tempo ID session after the request, so a returning user's click sends none", async () => {
+    expect(
+      await restoring(({ accounts }) =>
+        accounts.session.get({ reauthorize: true }),
+      ),
+    ).toMatchInlineSnapshot(`
+      {
+        "error": "AbortError",
+        "requests": [
+          "POST /v1/auth/passkey/options",
+          "GET /v1/auth/session",
+          "POST /v1/authorize",
+        ],
+        "status": "signedIn",
+      }
+    `)
+  })
+
+  test('prepare requests new options at signIn once another instance on the store signs a user in after the request, such as another tab', async () => {
+    expect(
+      await restoring(async ({ accounts, other }) => {
+        await other.authorize()
+        await expect
+          .poll(() => accounts.session.status.get().status)
+          .toBe('signedIn')
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "error": "AbortError",
+        "requests": [
+          "POST /v1/auth/passkey/options",
+          "GET /v1/auth/session",
+          "POST /v1/authorize",
+          "POST /v1/auth/passkey/options",
+        ],
+        "status": "signedIn",
       }
     `)
   })
