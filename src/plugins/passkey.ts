@@ -1379,7 +1379,10 @@ export declare namespace passkey {
        * A sign-in on the app's page needs the `tempo-id:sign` scope.
        */
       challenge?: string | undefined
-      /** The credential ID, or up to 16 IDs, that the browser offers. Defaults to every passkey. */
+      /**
+       * The credential ID, or up to 16 IDs, that the browser offers. An empty list offers every
+       * passkey, as `select` does. Defaults to every passkey.
+       */
       credentialId?: readonly string[] | string | undefined
       /**
        * The browser's mediation, such as `conditional` for autofill. Defaults to its own. An autofill

@@ -1325,6 +1325,65 @@ describe('passkey', () => {
     expect(listeners.size).toBe(0)
   })
 
+  test('signIn and prepare request every passkey for an empty `credentialId` list, as for `select`, and keep an empty or `null` ID as it is', async () => {
+    const allows: unknown[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input)
+        if (url.pathname === '/v1/auth/passkey/options')
+          allows.push(
+            (JSON.parse(String(init?.body)) as { allow?: unknown }).allow ??
+              null,
+          )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    // Nothing answers, so each call rejects after its options request.
+    await accounts.passkey.signIn({ credentialId: [] }).catch(() => undefined)
+    await accounts.passkey
+      .prepare({ available: false, credentialId: [] })
+      .signIn()
+      .catch(() => undefined)
+    await accounts.passkey
+      .signIn({ credentialId: ['AAAA'] })
+      .catch(() => undefined)
+    await accounts.passkey.signIn({ credentialId: '' }).catch(() => undefined)
+    await accounts.passkey
+      .signIn({ credentialId: null as never })
+      .catch(() => undefined)
+
+    expect(allows).toMatchInlineSnapshot(`
+      [
+        {
+          "type": "all",
+        },
+        {
+          "type": "all",
+        },
+        {
+          "credentialId": [
+            "AAAA",
+          ],
+          "type": "credentials",
+        },
+        {
+          "credentialId": "",
+          "type": "credentials",
+        },
+        {
+          "credentialId": null,
+          "type": "credentials",
+        },
+      ]
+    `)
+  })
+
   test('prepare requests options that offer every passkey at the signIn of a handle that a signOut without everywhere followed', async () => {
     const allows: unknown[] = []
     const accounts = Accounts.create({
