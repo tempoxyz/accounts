@@ -787,7 +787,9 @@ export function create<const options extends dialog.Options = {}>(
          *     [`empty_scopes`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#empty_scopes)
          *     for an empty `accessKey.limits` or `accessKey.scopes`.
          *   - With `server_error` and status 0, in a browser without a connection, before the
-         *     dialog or the popup opens.
+         *     dialog or the popup opens. An instance without a sign-in plugin loads the dialog's
+         *     code on demand, and a failed load throws the same error, with the failure as its
+         *     `cause`. A popup that opened for the sign-in closes.
          *   - With `server_error` and status 0, when the instance pushes its requests, with `par`,
          *     and `POST /oauth2/par` receives no response and body within 25 seconds, such as
          *     offline.

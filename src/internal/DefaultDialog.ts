@@ -74,9 +74,9 @@ export type Dialog = ReturnType<typeof dialog<{}>>
  * or with an expired one, and once the session ends. It then preloads the dialog's frame as
  * `dialog()` does. A page that restores a
  * live session, or renews an expired one through an authorization in progress, loads no code of
- * the dialog before the session ends or an action runs. A sign-in whose load of the module fails in
- * a browser without a connection throws as the loaded sign-in does offline. A revocation or a change
- * of an access key throws the same way.
+ * the dialog before the session ends or an action runs. A sign-in whose load of the module fails
+ * throws `Accounts.RequestError` with `server_error` and status 0, and the next call loads it again.
+ * A revocation or a change of an access key throws the same way.
  */
 export function plugin(): Dialog {
   const browser = typeof document !== 'undefined'

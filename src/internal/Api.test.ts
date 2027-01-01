@@ -2270,3 +2270,44 @@ describe('refresh', () => {
     `)
   })
 })
+
+describe('unloaded', () => {
+  test('throws `server_error` with status 0 for code that fails to load while the runtime reports no offline state', () => {
+    const cause = new TypeError('Failed to fetch dynamically imported module')
+
+    const errors = [undefined, 'revocation'].map((noun) => {
+      try {
+        return Api.unloaded(cause, { noun })
+      } catch (error) {
+        return error as RequestError
+      }
+    })
+
+    expect(
+      errors.map((error) => ({
+        cause: error.cause === cause,
+        code: (error as Partial<RequestError>).code,
+        message: error.message,
+        name: error.name,
+        status: (error as Partial<RequestError>).status,
+      })),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "cause": true,
+          "code": "server_error",
+          "message": "The code of the sign-in did not load. Check the connection, then load the app again.",
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+        {
+          "cause": true,
+          "code": "server_error",
+          "message": "The code of the revocation did not load. Check the connection, then load the app again.",
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+      ]
+    `)
+  })
+})
