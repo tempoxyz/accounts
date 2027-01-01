@@ -2110,8 +2110,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               chainId: Number(keyAuthorization.chainId),
             })
             const entry = filled.get(name)
-            if (!entry || entry.key !== nonceName(name, transaction as Nonced))
-              return
+            if (!entry) return
+            // Viem signs the transaction of a failed fill too, whose entry names no transaction.
+            const key = nonceName(name, transaction as Nonced)
+            if (entry.key !== key && entry.key !== unfilledName(name)) return
             filled.delete(name)
             // A hold that the fill took over from an earlier charge lasts, since that charge can land.
             entry.settle('fill.refused')

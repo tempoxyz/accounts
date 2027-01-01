@@ -200,12 +200,16 @@ export class LimitError extends Error {
 
   constructor(options: LimitError.Options) {
     const payment = options.intent === 'session' ? 'deposit' : 'charge'
+    const message = (() => {
+      const { amount, fee, limit, token } = options
+      if (limit === undefined)
+        return `The ${payment} is in token ${token}, of which the access key holds no limit that a ${payment} spends. Sign in with an access key whose limits name the token.`
+      if (fee)
+        return `The ${payment} of ${amount} and its network fee exceed the access key's limit of ${limit} left for token ${token}. Sign in with an access key whose limit covers both.`
+      return `The ${payment} of ${amount} exceeds the access key's limit of ${limit} left for token ${token}. Sign in with an access key whose limit covers the ${payment}.`
+    })()
     super(
-      options.limit === undefined
-        ? `The ${payment} is in token ${options.token}, of which the access key holds no limit that a ${payment} spends. Sign in with an access key whose limits name the token.`
-        : options.fee
-          ? `The ${payment} of ${options.amount} and its network fee exceed the access key's limit of ${options.limit} left for token ${options.token}. Sign in with an access key whose limit covers both.`
-          : `The ${payment} of ${options.amount} exceeds the access key's limit of ${options.limit} left for token ${options.token}. Sign in with an access key whose limit covers the ${payment}.`,
+      message,
       options.cause === undefined ? undefined : { cause: options.cause },
     )
     this.amount = options.amount
@@ -3602,12 +3606,10 @@ function create(options: {
       Retry.sponsored(transaction, { account: keyed.address, relayed: false })
     )
       return
+    // Without a named fee token, only an access key with no other limit surely pays the fee from this one.
     const { feeToken } = transaction as { feeToken?: unknown }
-    if (
-      typeof feeToken === 'string' &&
-      Address.validate(feeToken) &&
-      !Address.isEqual(feeToken, charge.token)
-    )
+    const named = typeof feeToken === 'string' && Address.validate(feeToken)
+    if (named ? !Address.isEqual(feeToken, charge.token) : limits!.length > 1)
       return
 
     await assertLimit({
