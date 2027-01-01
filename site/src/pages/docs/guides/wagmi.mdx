@@ -65,6 +65,8 @@ export const accounts = Accounts.create({
 
 Pass <SourceLink name="wagmi.wagmi" path="src/wagmi/index.ts">`accounts.wagmi`</SourceLink> to wagmi's provider, which restores the connection of a saved [session](/docs/guides/user-session) at mount. While wagmi reconnects, hide the sign-in button.
 
+If the access key of the saved session expired, wagmi disconnects at mount, since only the user's passkey signs a new one. The next `connect` signs in again.
+
 :::code-group
 
 ```tsx [main.tsx]

@@ -19,6 +19,8 @@ import {
   signMessage,
   signTypedData,
 } from '@wagmi/core'
+import * as Esbuild from 'esbuild'
+import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import type * as Net from 'node:net'
@@ -3828,6 +3830,91 @@ describe('tempoId', () => {
       }
     `)
   }, 10_000)
+
+  test("disconnects at a page's `reconnect` with no authorization request for an expired access key that only a passkey signed, and requests the renewal of one that another owner signed, or beside a handoff state", async () => {
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import { createConfig, getConnection, http, reconnect } from '@wagmi/core'",
+          "import { Address, Secp256k1 } from 'ox'",
+          "import { KeyAuthorization, SignatureEnvelope } from 'ox/tempo'",
+          "import { tempo } from 'viem/tempo/chains'",
+          "import * as Session from '../Session.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { tempoId } from './index.ts'",
+          "const url = 'https://id.tempo.xyz'",
+          // The signature of a passkey, whose authenticator data holds the relying party's hash, the
+          // flags, and the counter.
+          "const passkey = SignatureEnvelope.from({ metadata: { authenticatorData: '0x' + '00'.repeat(32) + '0500000000', clientDataJSON: '{\"type\":\"webauthn.get\"}' }, publicKey: { prefix: 4, x: 1n, y: 1n }, signature: { r: 1n, s: 1n }, type: 'webAuthn' })",
+          // Reconnects wagmi on a page whose store holds a session with an expired access key.
+          'async function load(options) {',
+          "  globalThis.document = { cookie: options.cookie ?? '' }",
+          '  const owner = Secp256k1.randomPrivateKey()',
+          '  const privateKey = Secp256k1.randomPrivateKey()',
+          "  const authorization = KeyAuthorization.from({ address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })), chainId: BigInt(tempo.id), expiry: 1, type: 'secp256k1' })",
+          '  const signature = options.signature ?? Secp256k1.sign({ payload: KeyAuthorization.getSignPayload(authorization), privateKey: owner })',
+          '  const accessKey = { account: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey: owner })), chainId: tempo.id, keyAuthorization: KeyAuthorization.toRpc(KeyAuthorization.from(authorization, { signature })), lifetime: 3600, privateKey }',
+          '  const store = Store.memory()',
+          "  await store.setItem('tempo-id:session:' + JSON.stringify([url, 'tempo-wallet', tempo.id]), { state: { session: Session.from({ accessKey, accessToken: 'access-token', expiresAt: Date.now() + 3600000, user: { email: 'user@example.com', id: 'user_1' } }) }, version: 0 })",
+          '  const requests = []',
+          '  const fetch = async (input) => {',
+          '    requests.push(new URL(String(input)).pathname)',
+          "    return Response.json({ error: 'interaction_required', error_description: 'Sign in again.', reason: 'webauthn_required' }, { status: 403 })",
+          '  }',
+          "  const connector = tempoId({ ...(options.accessKey ? { accessKey: options.accessKey } : {}), clientId: 'tempo-wallet', fetch, redirectUri: 'https://app.example/', store, url })",
+          '  const config = createConfig({ chains: [tempo], connectors: [connector], transports: { [tempo.id]: http() } })',
+          '  await reconnect(config)',
+          '  return { requests, status: getConnection(config).status }',
+          '}',
+          "const accessKey = () => ({ expiry: '1d', limits: [{ limit: '10', token: 'ousd' }] })",
+          'const another = await load({})',
+          "const handoff = await load({ cookie: '__Host-tempo-id-login.0=' + 'a'.repeat(43), signature: passkey })",
+          'const named = await load({ signature: passkey })',
+          'const option = await load({ accessKey, signature: passkey })',
+          'console.log(JSON.stringify({ another, handoff, named, option }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "another": {
+          "requests": [
+            "/v1/authorize",
+          ],
+          "status": "disconnected",
+        },
+        "handoff": {
+          "requests": [
+            "/v1/authorize",
+          ],
+          "status": "disconnected",
+        },
+        "named": {
+          "requests": [],
+          "status": "disconnected",
+        },
+        "option": {
+          "requests": [],
+          "status": "disconnected",
+        },
+      }
+    `)
+  }, 20_000)
 
   test('disconnects once when a renewal fails after a read emptied the expired session', async () => {
     const { connector, events, instance } = await expiring({

@@ -55,6 +55,8 @@ import * as Clock from '../internal/Clock.js'
 import * as DefaultDialog from '../internal/DefaultDialog.js'
 import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
+import * as Login from '../internal/Login.js'
+import * as Renewal from '../internal/Renewal.js'
 import * as Signer from '../internal/Signer.js'
 import type * as SignIn from '../internal/SignIn.js'
 import * as SiteStorage from '../internal/SiteStorage.js'
@@ -177,7 +179,9 @@ export class StoreRequiredError extends Error {
  *
  * If the renewal fails, such as without a Tempo ID session in the browser or without a response
  * within 25 seconds, wagmi stays disconnected. A local session, a guest session, or a session
- * without an access key never renews. A page without a stored session sends no request.
+ * without an access key never renews. Nor does a session whose account only passkeys own, since
+ * `reconnect` shows no prompt: wagmi disconnects with no authorization request, and the next
+ * `connect` signs in again. A page without a stored session sends no request.
  *
  * wagmi's actions use the instance's Viem client, so they sign as the `viem` plugin does. The
  * access key signs transactions, messages, and typed data. The account's owner signs messages and
@@ -2138,7 +2142,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
      * Returns the expired access key that {@link renew} requests again: the access key of a Tempo ID
      * session that the instance holds as renewing. A local or guest session keeps its own sign-in,
      * and a session without an access key gains none. An access key without a signer or a lifetime
-     * cannot be requested again.
+     * cannot be requested again. Nor can one of an account that only passkeys own, since the renewal
+     * shows no prompt, unless the page holds the state of a sign-in on Tempo ID's page.
      */
     function renewable() {
       const renewing = context!.session.renewing()
@@ -2146,7 +2151,15 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       const { accessKey } = renewing
       if (!accessKey?.lifetime || !AccessKeyMeta.held(accessKey))
         return undefined
-      return accessKey
+      const { clientId, url } = getInstance().config
+      const refused = Renewal.refused({
+        accessKey,
+        handoff: Object.keys(Login.header(url)).length > 0,
+        passkey: 'skip',
+        session: renewing,
+        thirdParty: ClientId.thirdParty(clientId),
+      })
+      return refused ? undefined : accessKey
     }
 
     /**
