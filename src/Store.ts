@@ -78,7 +78,9 @@ export type Store = {
   /**
    * Whether only the user who runs the program reads the store, as with the `0600` file of
    * `Store.file`. Outside a browser, the `dpop` plugin then keeps its private key there as a JWK.
-   * A shared store, such as a database, keeps no private key. Defaults to `false`.
+   * The `viem` plugin holds the `lock` of such a store from the fill of a transaction until its send
+   * settles, so the transactions of several runs of a program land one after another. A shared
+   * store, such as a database, keeps no private key. Defaults to `false`.
    */
   private?: boolean | undefined
   /** Deletes the value at `key`. */
