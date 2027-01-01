@@ -3041,7 +3041,6 @@ describe('fetch with siwe', () => {
     `)
   })
 
-<<<<<<< b83fe6d8ff1120e6fd932abd4130c3e264961d89
   test('POST /siwe/challenge and POST /logout end only the newest 10 SIWE sign-ins of a request in the store, and delete the cookies of the others', async () => {
     /** Returns the sign-ins that a request with 50 of them ends in the store, and the count of deleted cookies. */
     async function run(path: string) {
@@ -3122,8 +3121,6 @@ describe('fetch with siwe', () => {
     `)
   })
 
-=======
->>>>>>> 841bc5a06273cc10f9e8e5ec36c8e279a609f84a
   test('POST /siwe/challenge above the limit keeps the session that a verification stored, and its cookie, so POST /logout ends it, also on a store without `update`', async () => {
     /** Returns the session of the first sign-in after the challenge above the limit, and after a sign-out. */
     async function run(store: Store.Store) {
