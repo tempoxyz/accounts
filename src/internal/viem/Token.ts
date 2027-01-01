@@ -126,7 +126,12 @@ export function payable(
   const parameters = { amount: resolved.limit, token: resolved.token }
   // An access key without limits spends any amount. One with limits spends only the tokens that
   // they name.
-  const { limits } = KeyAuthorization.fromRpc(key.keyAuthorization)
+  const limits = KeyAuthorization.fromRpc(key.keyAuthorization).limits?.map(
+    (entry) =>
+      options.changed?.find((limit) =>
+        Address.isEqual(limit.token, entry.token),
+      ) ?? entry,
+  )
   // A fee token other than the payment's spends another limit, which the chain checks.
   const fees = (() => {
     if (relayed) return 0n
@@ -144,6 +149,11 @@ export function payable(
 
 export declare namespace payable {
   type Options = Pick<Payment, 'account' | 'amount' | 'chainId' | 'token'> & {
+    /**
+     * The limits that a change of the access key set, in base units, in place of the signed limits
+     * of the same tokens. Absent without a change.
+     */
+    changed?: readonly { limit: Hex; token: Address.Address }[] | undefined
     /**
      * The fee that the limit of the fee token holds beside the amount: `estimate`, the 0.1 that a
      * fee can take, or `any`, a fee above 0. With `any`, an amount of the whole limit does not
