@@ -1313,7 +1313,7 @@ test.describe('custom', () => {
         await capture('sent')
       })
 
-      await test.step('rejects an upgrade of the account, since the chain holds no configurable accounts', async () => {
+      await test.step('rejects an upgrade of the account, since the account is configurable already', async () => {
         const upgraded = await Playwright.run(page, {
           name: 'Upgrade the account',
         })
@@ -1323,11 +1323,11 @@ test.describe('custom', () => {
           value: {
             code: 'invalid_request',
             name: 'Accounts.RequestError',
-            reason: 'configurable_accounts_disabled',
-            status: 400,
+            reason: 'owner_exists',
+            status: 409,
           },
         })
-        expect(errors.splice(0)).toEqual([Web.consoleErrors[400]])
+        expect(errors.splice(0)).toEqual([Web.consoleErrors[409]])
         expect(await Playwright.run(page, { name: 'Account' })).toEqual({
           state: 'fulfilled',
           value: { address: account, owner: 'webAuthn' },

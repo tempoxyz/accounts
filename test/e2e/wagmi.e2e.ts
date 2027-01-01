@@ -7,6 +7,7 @@
  * @module
  */
 import type { Page } from '@playwright/test'
+import { Address } from 'ox'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -828,6 +829,7 @@ test.describe('wagmi', () => {
     })
 
     test('switches to a second chain of the config, and sends OUSD there with a new access key', async ({
+      authenticator,
       capture,
       code,
       email,
@@ -835,35 +837,44 @@ test.describe('wagmi', () => {
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
       const second = Chain.second.chain.id
-      const account = await connect(page, {
+      const connected = await connect(page, {
         capture,
         code,
         email,
         second: true,
       })
 
-      await test.step('switches wagmi and the connector’s instance to the second chain', async () => {
-        await expect(page.locator('#chain')).toHaveText(String(Chain.chain.id))
-        const switched = await Playwright.run(page, {
-          name: 'Switch to the second chain',
-        })
-        const session = await Playwright.run(page, { name: 'Session' })
+      const account =
+        await test.step('switches wagmi and the connector’s instance to the second chain', async () => {
+          await expect(page.locator('#chain')).toHaveText(
+            String(Chain.chain.id),
+          )
+          const switched = await Playwright.run(page, {
+            name: 'Switch to the second chain',
+          })
+          const session = await Playwright.run(page, { name: 'Session' })
 
-        expect(switched).toEqual({
-          state: 'fulfilled',
-          value: { chainId: second },
+          expect(switched).toEqual({
+            state: 'fulfilled',
+            value: { chainId: second },
+          })
+          await expect(page.locator('#chain')).toHaveText(String(second))
+          await expect(status(page)).toHaveText('connected')
+          // The passkey registered on the first chain, so its account there has a derived address. On
+          // the second chain, the account has the passkey's own address.
+          const [passkey] = await authenticator.credentials()
+          const account = Address.checksum(passkey!.address)
+          expect(account).not.toBe(connected)
+          await expect(page.locator('#account')).toHaveText(account)
+          // The session holds no access key on the second chain before its first transaction there.
+          expect(session).toMatchObject({
+            state: 'fulfilled',
+            value: { email, key: null },
+          })
+          await Chain.fund({ address: account, chainId: second })
+          await capture('switched')
+          return account
         })
-        await expect(page.locator('#chain')).toHaveText(String(second))
-        await expect(status(page)).toHaveText('connected')
-        await expect(page.locator('#account')).toHaveText(account)
-        // The session holds no access key on the second chain before its first transaction there.
-        expect(session).toMatchObject({
-          state: 'fulfilled',
-          value: { email, key: null },
-        })
-        await Chain.fund({ address: account, chainId: second })
-        await capture('switched')
-      })
 
       await test.step('sends OUSD on the second chain with the access key that the user approves', async () => {
         await Playwright.submit(page, { amount: '1.5', to: recipient })

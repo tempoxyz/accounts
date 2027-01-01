@@ -280,6 +280,7 @@ test.describe('connections', () => {
             ],
             app: {
               clientId: Apps.backend.clientIdPage,
+              host: null,
               logo: null,
               name: 'Backend test app pages',
             },

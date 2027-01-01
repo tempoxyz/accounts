@@ -8,7 +8,8 @@
  * that registered the access key, and one
  * in each mode whose transaction waits for its fill at a sign-out, which reject too, the screen for
  * a charge above the limit that remains, a session that pays each request with a voucher of one
- * channel, and a subscription that the merchant charges after one approval. Each case reads the
+ * channel, and a subscription that rejects after the approval of a configurable
+ * account. Each case reads the
  * payment in the transaction that the receipt names.
  * @module
  */
@@ -1064,7 +1065,7 @@ test.describe('mpp', () => {
   })
 
   test.describe('subscription', () => {
-    test('subscribes with one approval of the merchant’s access key, and the merchant charges the next period', async ({
+    test('rejects a subscription that a configurable account approves, and the merchant charges nothing', async ({
       capture,
       code,
       email,
@@ -1105,82 +1106,40 @@ test.describe('mpp', () => {
         await capture('subscription')
       })
 
-      const subscribed =
-        await test.step('approves, which pays the first period', async () => {
-          await Playwright.approve(await Playwright.dialog(page))
-          const subscribed = await Playwright.outcome(page, {
-            name: 'Subscribe',
-            timeout,
-          })
-
-          expect(subscribed).toMatchObject({
-            state: 'fulfilled',
-            value: {
-              body: content.subscription,
-              receipt: {
-                status: 'success',
-                subscriptionId: expect.any(String),
-              },
-              status: 200,
-            },
-          })
-          // The page's own access key stays, beside the merchant's.
-          const session = await Playwright.run(page, { name: 'Session' })
-          expect(session.value.key.id).toBe(key.id)
-          // The approval asks for no refresh token, since the page keeps only the key authorization.
-          expect(
-            await page.evaluate(
-              (start) =>
-                (window as { posted?: boolean[] }).posted?.slice(start),
-              signedIn,
-            ),
-          ).toEqual([false])
-          expect(
-            await Chain.transfers({ hash: subscribed.value.receipt.reference }),
-          ).toContainEqual({
-            amount: amounts.subscription,
-            from: key.account,
-            to: payee,
-          })
-          await capture('subscribed')
-          return subscribed.value.receipt
+      await test.step('approves, and rejects before the merchant receives the access key', async () => {
+        const before = await balance(key.account)
+        // Whether each request of the subscription after the approval carries a credential.
+        const credentials: boolean[] = []
+        await page.route(`${Apps.mpp.url}/subscription`, async (route) => {
+          const headers = await route.request().allHeaders()
+          credentials.push('authorization' in headers)
+          await route.continue()
+        })
+        await Playwright.approve(await Playwright.dialog(page))
+        const subscribed = await Playwright.outcome(page, {
+          name: 'Subscribe',
+          timeout,
         })
 
-      await test.step('charges the next period from the merchant, with no approval', async () => {
-        let renewed: { reference: `0x${string}` } | null = null
-        // A period lasts five seconds on the node, and a period that has not ended charges nothing.
-        await expect
-          .poll(
-            async () => {
-              const response = await fetch(
-                `${Apps.mpp.url}${Apps.mpp.paths.renew}`,
-                {
-                  body: JSON.stringify({
-                    subscriptionId: subscribed.subscriptionId,
-                  }),
-                  headers: { 'content-type': 'application/json' },
-                  method: 'POST',
-                },
-              )
-              const body = (await response.json()) as {
-                receipt: typeof renewed
-              }
-              return (renewed = body.receipt)
-            },
-            { timeout },
-          )
-          .not.toBeNull()
-
-        expect(renewed!.reference).not.toBe(subscribed.reference)
+        // Tempo ID creates only configurable accounts, whose signature mppx does not verify.
+        expect(subscribed).toMatchObject({
+          state: 'rejected',
+          value: { name: 'mpp.ConfigurableAccountError' },
+        })
+        expect(credentials).not.toContain(true)
+        expect(await balance(key.account)).toBe(before)
+        // The page's own access key stays.
+        const session = await Playwright.run(page, { name: 'Session' })
+        expect(session.value.key.id).toBe(key.id)
+        // The approval asks for no refresh token, since the page keeps only the key authorization.
         expect(
-          await Chain.transfers({ hash: renewed!.reference }),
-        ).toContainEqual({
-          amount: amounts.subscription,
-          from: key.account,
-          to: payee,
-        })
+          await page.evaluate(
+            (start) => (window as { posted?: boolean[] }).posted?.slice(start),
+            signedIn,
+          ),
+        ).toEqual([false])
         await Playwright.uncovered(page)
-        await capture('renewed')
+        await capture('rejected')
       })
 
       challenged(errors)

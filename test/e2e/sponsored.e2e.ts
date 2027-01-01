@@ -429,6 +429,7 @@ test.describe('sponsored', () => {
 
   test.describe('access token', () => {
     test('names the user to the backend, which refuses a forged token', async ({
+      authenticator,
       capture,
       code,
       email,
@@ -455,11 +456,17 @@ test.describe('sponsored', () => {
             status: 200,
           },
         })
+        // The token lists each address of the account: the passkey's own, and the one on this chain.
+        const [passkey] = await authenticator.credentials()
         expect(
-          bearer.value.body.accounts.map((value: string) =>
-            value.toLowerCase(),
-          ),
-        ).toEqual([account.toLowerCase()])
+          bearer.value.body.accounts
+            .map((value: string) => value.toLowerCase())
+            .sort(),
+        ).toEqual(
+          [account, passkey!.address]
+            .map((value) => value.toLowerCase())
+            .sort(),
+        )
         // The page of a backend session reads its storage the same way, and finds no token.
         expect(await Playwright.run(page, { name: 'Storage' })).toEqual({
           state: 'fulfilled',
