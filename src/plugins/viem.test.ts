@@ -268,7 +268,8 @@ describe('viem', () => {
             ],
           }
         `)
-      else if (change === 'sign-in') expect(answer).toMatchInlineSnapshot(`
+      else if (change === 'sign-in')
+        expect(answer).toMatchInlineSnapshot(`
         {
           "after": [
             {
@@ -308,7 +309,8 @@ describe('viem', () => {
           ],
         }
       `)
-      else expect(answer).toMatchInlineSnapshot(`
+      else
+        expect(answer).toMatchInlineSnapshot(`
         {
           "after": [
             {
@@ -350,6 +352,203 @@ describe('viem', () => {
       `)
     },
   )
+
+  test("sends a retried transfer in a page without `BroadcastChannel` with the access key that the retry checked after another tab's sign-in with another one, and nothing after its sign-out", async () => {
+    // The instance stands for a tab on the origin's store, which has no `connect`, as IndexedDB. The
+    // saves of the script stand for another tab.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: `
+          import { Address, Secp256k1 } from 'ox'
+          import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
+          import { custom } from 'viem'
+          import { Actions } from 'viem/tempo'
+          import * as Tokens from 'viem/tokens'
+          import * as Accounts from '../Accounts.ts'
+          import * as Session from '../Session.ts'
+          import * as Store from '../Store.ts'
+          import { viem } from './viem.ts'
+
+          delete globalThis.BroadcastChannel
+          globalThis.document = { cookie: '' }
+          globalThis.location = new URL('https://app.example.com/')
+
+          const chainId = 42431
+          const token = Tokens.ousd(chainId).address
+          const owner = Secp256k1.randomPrivateKey()
+          const account = Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey: owner }))
+          const sessionOf = (limit, expiresIn) => {
+            const privateKey = Secp256k1.randomPrivateKey()
+            const authorization = KeyAuthorization.from({
+              address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
+              chainId: BigInt(chainId),
+              expiry: Math.floor(Date.now() / 1000) + 3600,
+              limits: [{ limit, token }],
+              type: 'secp256k1',
+            })
+            const signature = Secp256k1.sign({
+              payload: KeyAuthorization.getSignPayload(authorization),
+              privateKey: owner,
+            })
+            return Session.from({
+              accessKey: {
+                account,
+                chainId,
+                keyAuthorization: KeyAuthorization.toRpc(
+                  KeyAuthorization.from(authorization, { signature }),
+                ),
+                privateKey,
+              },
+              accessToken: 'access-token',
+              expiresAt: Date.now() + expiresIn,
+              user: { email: 'user@example.com', id: 'user_1' },
+            })
+          }
+          const keyOf = (session) => session.accessKey.keyAuthorization.keyId.toLowerCase()
+
+          const run = async (change) => {
+            const memory = Store.memory()
+            const store = Store.from({
+              getItem: (key) => memory.getItem(key),
+              removeItem: (key) => memory.removeItem(key),
+              setItem: (key, value) => memory.setItem(key, value),
+            })
+            const name = 'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+            const save = (session) =>
+              memory.setItem(name, { state: { session }, version: 0 })
+            const first = sessionOf(5_000_000n, 3_600_000)
+            const second = sessionOf(50_000_000n, 3_601_000)
+            const third = sessionOf(50_000_000n, 3_602_000)
+            const label = (key) =>
+              ['first', 'second', 'third'][
+                [first, second, third].findIndex((session) => keyOf(session) === key.toLowerCase())
+              ]
+            const sent = []
+            await save(first)
+            const accounts = Accounts.create({
+              chain: chainId,
+              clientId: 'https://app.example.com',
+              fetch: async () => new Response(null, { status: 404 }),
+              plugins: [
+                viem({
+                  transport: custom(
+                    {
+                      async request({ method, params }) {
+                        if (method === 'eth_chainId') return '0xa5bf'
+                        if (method === 'eth_fillTransaction') {
+                          // The limit of the first access key is below the transfer.
+                          if (JSON.stringify(params).toLowerCase().includes(keyOf(first)))
+                            throw Object.assign(
+                              new Error('execution reverted: SpendingLimitExceeded'),
+                              { code: 3, data: '0x8a9e71ea' },
+                            )
+                          // The other tab changes the session while the retry fills.
+                          await save(change === 'signIn' ? third : undefined)
+                          return {
+                            raw: '0x',
+                            tx: {
+                              ...params[0],
+                              chainId: '0xa5bf',
+                              gas: '0x186a0',
+                              maxFeePerGas: '0x3b9aca00',
+                              maxPriorityFeePerGas: '0x1',
+                              nonce: '0x7',
+                              nonceKey: '0x0',
+                              type: '0x76',
+                            },
+                          }
+                        }
+                        if (method === 'eth_sendRawTransactionSync') {
+                          const transaction = TxEnvelopeTempo.deserialize(params[0])
+                          const { inner } = transaction.signature
+                          sent.push(
+                            label(
+                              Secp256k1.recoverAddress({
+                                payload: TxEnvelopeTempo.getSignPayload(transaction, { from: account }),
+                                signature: inner.signature,
+                              }),
+                            ),
+                          )
+                          return {
+                            blockHash: '0x' + '22'.repeat(32),
+                            blockNumber: '0x1',
+                            contractAddress: null,
+                            cumulativeGasUsed: '0x5208',
+                            effectiveGasPrice: '0x1',
+                            from: account,
+                            gasUsed: '0x5208',
+                            logs: [],
+                            logsBloom: '0x' + '00'.repeat(256),
+                            status: '0x1',
+                            to: token,
+                            transactionHash: '0x' + '11'.repeat(32),
+                            transactionIndex: '0x0',
+                            type: '0x76',
+                          }
+                        }
+                        throw new Error('The node answers no other request.')
+                      },
+                    },
+                    { retryCount: 0 },
+                  ),
+                }),
+              ],
+              store,
+              url: 'http://127.0.0.1:9',
+            })
+            await accounts.session.get()
+            await save(second)
+            const error = await accounts.viem
+              .sendTransactionSync({
+                calls: [
+                  Actions.token.transfer.call({
+                    amount: 6_000_000n,
+                    to: '0x00000000000000000000000000000000000000b0',
+                    token,
+                  }),
+                ],
+              })
+              .then(() => null, (error) => (error.cause ?? error).name)
+            const held = accounts.session.status.get().session
+            return { error, held: held ? label(keyOf(held)) : null, sent }
+          }
+          const results = { signIn: await run('signIn'), signOut: await run('signOut') }
+          process.stdout.write(JSON.stringify(results))
+          process.exit(0)
+        `,
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 60_000 },
+    )
+    if (result.status !== 0) throw new Error(result.stderr)
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "signIn": {
+          "error": null,
+          "held": "third",
+          "sent": [
+            "second",
+          ],
+        },
+        "signOut": {
+          "error": "Accounts.SignedOutError",
+          "held": null,
+          "sent": [],
+        },
+      }
+    `)
+  })
 
   test('rejects a transaction with AccountChangedError when the session changes to another account during its fill', async () => {
     const store = Store.memory()

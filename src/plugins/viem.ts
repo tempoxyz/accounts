@@ -441,6 +441,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       >()
       // The account of `current` for each page's client whose retry renews an expired access key.
       const renewing_accounts = new WeakMap<LocalAccount, LocalAccount>()
+      // The account that each account of `reread` signs with after its read, so `pin` reads the stored
+      // session under a rule of its own.
+      const unread_accounts = new WeakMap<LocalAccount, LocalAccount>()
       // The accounts that `bind` returned, which sign the transactions whose preparation read them,
       // and the session that each was bound in.
       const bounds = new WeakMap<object, Session.Any>()
@@ -2411,8 +2414,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (!byChain.has(session))
           byChain.set(
             session,
-            track(
-              reread(
+            reread(
+              track(
                 expiring(
                   Signer.fromSession(config, session, {
                     accessToken: () => accessToken(session),
@@ -2425,8 +2428,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     session,
                   },
                 ),
-                { chainId, session },
               ),
+              { chainId, session },
             ),
           )
         return byChain.get(session)
@@ -2528,7 +2531,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         chainId: number,
         options: { renews: boolean },
       ): LocalAccount | undefined {
-        const base = accountOf(session, chainId)
+        const held = accountOf(session, chainId)
+        const unread = held && unread_accounts.get(held)
+        const base = unread
+          ? reread(unread, { chainId, pinned: true, session })
+          : held
         if (!base) return undefined
         const account = options.renews
           ? (() => {
@@ -2643,14 +2650,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * of a guest session's key pair, in a browser where `Api.unheard` holds. Another tab's
        * sign-out reaches the instance only through that read, which also empties its session. The
        * signature then rejects with `Accounts.SignedOutError`, or with {@link AccountChangedError}
-       * after another user's sign-in, or after one of the same user with another access key. A failed
-       * read keeps the instance's session. An owner's passkey asks the user at each signature, and needs the click that asked for it, so it reads nothing.
+       * after another user's sign-in, or after one of the same user with another access key, which
+       * `options.pinned` allows. A failed read keeps the instance's session. An owner's passkey asks
+       * the user at each signature, and needs the click that asked for it, so it reads nothing.
        */
       function reread(
         account: LocalAccount | undefined,
-        options: { chainId: number; session: Session.Any },
+        options: {
+          chainId: number
+          /** Whether the account signs on after another access key replaced its own. Defaults to `false`. */
+          pinned?: boolean | undefined
+          session: Session.Any
+        },
       ) {
-        const { chainId, session } = options
+        const { chainId, pinned = false, session } = options
         if (!account || !Api.unheard()) return account
         if (account.source !== 'accessKey' && !Session.guest(session))
           return account
@@ -2668,8 +2681,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             if (
               !latest ||
               !Address.isEqual(latest.address, account.address) ||
-              (latest as Partial<Account.AccessKeyAccount>).accessKeyAddress !==
-                (account as Partial<Account.AccessKeyAccount>).accessKeyAddress
+              (!pinned &&
+                (latest as Partial<Account.AccessKeyAccount>)
+                  .accessKeyAddress !==
+                  (account as Partial<Account.AccessKeyAccount>)
+                    .accessKeyAddress)
             )
               throw new AccountChangedError()
             return await sign(...args)
@@ -2677,7 +2693,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // Viem's own signatures of a voucher and a key authorization call no other method here.
         const { signKeyAuthorization, signVoucher } =
           account as Partial<Account.RootAccount>
-        return {
+        const verifying = {
           ...account,
           ...(signKeyAuthorization
             ? { signKeyAuthorization: verified(signKeyAuthorization) }
@@ -2688,6 +2704,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           signTransaction: verified(account.signTransaction),
           signTypedData: verified(account.signTypedData),
         } as LocalAccount
+        unread_accounts.set(verifying, account)
+        return verifying
       }
 
       /**
