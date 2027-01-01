@@ -606,8 +606,8 @@ test.describe('mpp', () => {
       capture,
       page,
     }) => {
-      // The charge spends the whole limit, and the network fee in the same token exceeds it, so the
-      // transaction that the server broadcasts lands and reverts.
+      // The charge leaves one base unit of the limit, which the network fee in the same token exceeds,
+      // so the transaction that the server broadcasts lands and reverts.
       const owner = generatePrivateKey()
       await Chain.fund({ address: privateKeyToAddress(owner) })
       const payer = backendPayer({
@@ -615,11 +615,13 @@ test.describe('mpp', () => {
         session: backendSession({ limit: parseUnits('1', 6), owner }),
       })
 
-      await test.step('rejects a charge of the whole limit with LimitError', async () => {
-        const outcome = await payer.fetch('https://merchant.test/1').then(
-          (response) => String(response.status),
-          (error: Error) => error.name,
-        )
+      await test.step('rejects a charge that leaves less than its fee with LimitError', async () => {
+        const outcome = await payer
+          .fetch('https://merchant.test/0.999999')
+          .then(
+            (response) => String(response.status),
+            (error: Error) => error.name,
+          )
         await show(page, [outcome])
 
         expect(outcome).toBe('mpp.LimitError')
@@ -729,8 +731,9 @@ test.describe('mpp', () => {
       capture,
       page,
     }) => {
-      // The charge spends the whole limit, and the network fee in the same token exceeds it, so its
-      // transaction lands and reverts. The chain still applies its key authorization.
+      // The charge leaves one base unit of the limit, which the network fee in the same token exceeds,
+      // so its transaction lands and reverts. The chain still applies its key authorization. The payer
+      // refuses a charge of the whole limit before it signs.
       const owner = generatePrivateKey()
       await Chain.fund({ address: privateKeyToAddress(owner) })
       const session = backendSession({ limit: parseUnits('1', 6), owner })
@@ -771,11 +774,13 @@ test.describe('mpp', () => {
         store: Store.memory(),
       }).mpp({ session })
 
-      await test.step('rejects a charge of the whole limit with LimitError, and the chain holds the access key', async () => {
-        const outcome = await payer.fetch('https://merchant.test/1').then(
-          (response) => String(response.status),
-          (error: Error) => error.name,
-        )
+      await test.step('rejects a charge that leaves less than its fee with LimitError, and the chain holds the access key', async () => {
+        const outcome = await payer
+          .fetch('https://merchant.test/0.999999')
+          .then(
+            (response) => String(response.status),
+            (error: Error) => error.name,
+          )
         await show(page, [outcome])
 
         expect(outcome).toBe('mpp.LimitError')

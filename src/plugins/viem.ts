@@ -559,7 +559,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The hold of the latest fill of each registration that carries its authorization, with the
       // name of its transaction by nonce and calls, which the transaction's signature takes. A
       // later fill replaces the entry, so a slow signature of an earlier fill names no hold.
-      const filled = new Map<string, { hold: number; key: string }>()
+      const filled = new Map<string, Hold & { key: string }>()
       // The transactions in flight of each access key's account, by account, as the expiry of each:
       // from the start of its preparation until its send settles. A send that never follows, such as
       // of a prepared request that the app never sends, leaves its entry until it expires.
@@ -1533,13 +1533,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * A registration has one hold at a time, so the entries of its earlier fills go, and no
        * signature takes a superseded hold. A fill whose hold expired hands off nothing.
        */
-      function handOff(name: string, key: string, hold: number) {
+      function handOff(name: string, key: string, held: Hold) {
+        const { hold } = held
         // A fill that outlived its hold hands off nothing, so it removes no later fill's entry.
         if (filling.get(name)?.getSnapshot().context.holds !== hold) return
         filled.delete(name)
         if (filled.size >= registeredLimit)
           filled.delete(filled.keys().next().value!)
-        filled.set(name, { hold, key })
+        filled.set(name, { ...held, key })
       }
 
       /**
@@ -1931,7 +1932,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     !refusedWith(error, { name: 'KeyAlreadyExists' }) &&
                     !refusedWith(error, { name: 'KeyAlreadyRevoked' })
                   ) {
-                    handOff(carried!, unfilledName(carried!), held.hold)
+                    handOff(carried!, unfilledName(carried!), held)
                     held.settle('fill.done')
                   }
                   // A refused fill sends no transaction.
@@ -1993,7 +1994,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     (result as { tx?: Nonced } | undefined)?.tx ?? {},
                 })
                 if (key !== undefined) {
-                  handOff(carried!, key, held.hold)
+                  handOff(carried!, key, held)
                 }
                 held.settle('fill.done')
               }
@@ -2098,6 +2099,25 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             reads_mark.set(name, waiting)
           },
           payments,
+          refused(address, transaction) {
+            const { keyAuthorization } = transaction as {
+              keyAuthorization?: KeyAuthorization.KeyAuthorization | undefined
+            }
+            if (!keyAuthorization) return
+            const name = registrationName({
+              accessKey: keyAuthorization.address,
+              address,
+              chainId: Number(keyAuthorization.chainId),
+            })
+            const entry = filled.get(name)
+            if (!entry) return
+            // Viem signs the transaction of a failed fill too, whose entry names no transaction.
+            const key = nonceName(name, transaction as Nonced)
+            if (entry.key !== key && entry.key !== unfilledName(name)) return
+            filled.delete(name)
+            // A hold that the fill took over from an earlier charge lasts, since that charge can land.
+            entry.settle('fill.refused')
+          },
           track: (account: Account.AccessKeyAccount) =>
             track(account) as Account.AccessKeyAccount,
           turn,
@@ -5439,6 +5459,13 @@ export declare namespace viem {
     /** The payment of each signer and RPC fill, shared only by charges of the same request. */
     payments: WeakMap<object, object>
     /**
+     * Ends the hold of the filled `transaction` of the account `address`, which the payment refused
+     * before its signature, so the next fill of the access key waits for no signature. A hold that the
+     * fill took over from an earlier charge of its payment lasts, since that charge can still land.
+     * Ignores a transaction that attached no key authorization.
+     */
+    refused: (address: Address.Address, transaction: unknown) => void
+    /**
      * Returns `account`, whose key authorization stays unattached once the chain registered its
      * access key.
      */
@@ -5789,6 +5816,14 @@ type Nonced = {
   nonceKey?: unknown
   /** The target of a transaction of one call, as Viem signs it. */
   to?: unknown
+}
+
+/** The hold of one fill, as the `viem` plugin's `hold` returns it. */
+type Hold = {
+  /** The hold, as `machines.hold` counted it. */
+  hold: number
+  /** Reports the fill's result to its own hold. */
+  settle: (type: 'fill.done' | 'fill.refused') => void
 }
 
 /**
