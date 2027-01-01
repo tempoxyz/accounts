@@ -261,7 +261,9 @@ export function backend(options: backend.Options) {
          * Revokes the session's refresh token at Tempo ID's `POST /oauth2/revoke`, then deletes the
          * session. A refresh or a `complete` in progress finishes first, so `end` revokes the token
          * that it stored. `end` also ends the sign-in in progress under `id`, so a callback that
-         * arrives later, or that another process redeems, stores no session. A SIWE session holds no
+         * arrives later, or that another process redeems, stores no session. With a `store` that has
+         * `lock`, such as `Store.postgres` or `Store.redis`, calls of several processes for one
+         * session send one revocation. A SIWE session holds no
          * refresh token, so `end` deletes it without a request. With a `store` that has `lock` or
          * `update`, or with `Sessions.durableObject`, `end`
          * also removes the session ID from the index of its `sid`, so a session without an expiry
@@ -777,6 +779,8 @@ export function backend(options: backend.Options) {
           // so the start writes nothing to the store. An access key's private key stays in the store.
           if (secret && !accessKey)
             return (async () => {
+              // The start precedes the request, so an `end` during it ends the sign-in too.
+              const createdAt = Date.now()
               const { pending, url } = await authorizeUrl(config, {
                 display: parameters.display,
                 funding: parameters.funding,
@@ -794,7 +798,7 @@ export function backend(options: backend.Options) {
               // The value binds the app and the session ID, so another app with the same secret, or
               // another session, opens nothing.
               const sealed = await Seal.seal(
-                { createdAt: Date.now(), lifetime, pending },
+                { createdAt, lifetime, pending },
                 { context: `${config.clientId} ${id}`, secret },
               )
               return {
@@ -1113,7 +1117,7 @@ export declare namespace backend {
          * Where the sessions and the redirects in progress live, unserialized, such as
          * `Store.postgres` or `Store.redis`. Keep it on the server, since each value holds an
          * access key's private key and a refresh token. Each key starts with `tempo-id:session:`,
-         * `tempo-id:pending:`, `tempo-id:ended:` for 20 minutes after the end of a session ID,
+         * `tempo-id:pending:`, `tempo-id:ended:` for 30 minutes after the end of a session ID,
          * `tempo-id:sid:` for the index of a `sid`, `tempo-id:logout:` for the logout of a `sid`,
          * or, with the `siwe` plugin, `tempo-id:challenge:` or `tempo-id:approval:`. A session ID holds only `A-Z`,
          * `a-z`, `0-9`, `-`, and `_`, so no session's key names the session of an instance that

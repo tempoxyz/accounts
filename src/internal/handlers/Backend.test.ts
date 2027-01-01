@@ -6,6 +6,7 @@
 import { PGlite } from '@electric-sql/pglite'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Consumers from 'node:stream/consumers'
 import { Base64 } from 'ox'
 import { custom } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
@@ -2131,12 +2132,12 @@ describe('fetch', () => {
     const other = create(
       Store.from({
         ...memory,
-        async setItem(key, value, options) {
+        async update(key, fn) {
           if (key.startsWith('tempo-id:ended:')) {
             recording.resolve()
             await gate.promise
           }
-          await memory.setItem(key, value, options)
+          return memory.update!(key, fn)
         },
       }),
     )
@@ -2176,11 +2177,239 @@ describe('fetch', () => {
     expect({
       callback: callback.status,
       logout: logout.status,
+      requests: tempoId.requests,
       session: await own.backend.get({ id }),
     }).toMatchInlineSnapshot(`
       {
         "callback": 200,
         "logout": 204,
+        "requests": [
+          "/oauth2/token",
+          "/oauth2/revoke",
+        ],
+        "session": undefined,
+      }
+    `)
+  })
+
+  test('sends one revocation for a callback and an end of another process, whichever finds the session first', async () => {
+    async function run(first: 'callback' | 'end') {
+      const memory = Store.memory()
+      const revoking = Promise.withResolvers<void>()
+      const stored = Promise.withResolvers<void>()
+      const token = Promise.withResolvers<void>()
+      const { callback, id, other, own, requests } = await redirecting({
+        // The end waits for its turn until the callback revokes.
+        other: Store.from({
+          ...memory,
+          async lock(key, fn, options) {
+            if (first === 'callback') await revoking.promise
+            return memory.lock!(key, fn, options)
+          },
+        }),
+        // The callback reads the record of the end once the end revokes.
+        own: Store.from({
+          ...memory,
+          async getItem(key) {
+            if (first === 'end' && key.startsWith('tempo-id:ended:'))
+              await revoking.promise
+            return memory.getItem(key)
+          },
+          async setItem(key, value, options) {
+            await memory.setItem(key, value, options)
+            if (key.startsWith('tempo-id:session:')) stored.resolve()
+          },
+        }),
+        revoke() {
+          revoking.resolve()
+          return 200
+        },
+        token: () => token.promise,
+      })
+
+      const redeeming = callback()
+      await expect.poll(() => requests).toContain('/oauth2/token')
+      if (first === 'end') {
+        token.resolve()
+        await stored.promise
+      }
+      const ending = other.backend.end({ id })
+      if (first === 'callback') {
+        await expect
+          .poll(() => memory.getItem(`tempo-id:ended:${id}`))
+          .toBeDefined()
+        token.resolve()
+      }
+      await ending
+      const { status } = await redeeming
+      const session = await own.backend.get({ id })
+      return { callback: status, requests, session }
+    }
+
+    expect({
+      callback: await run('callback'),
+      end: await run('end'),
+    }).toMatchInlineSnapshot(`
+      {
+        "callback": {
+          "callback": 400,
+          "requests": [
+            "/oauth2/token",
+            "/oauth2/revoke",
+          ],
+          "session": undefined,
+        },
+        "end": {
+          "callback": 400,
+          "requests": [
+            "/oauth2/token",
+            "/oauth2/revoke",
+          ],
+          "session": undefined,
+        },
+      }
+    `)
+  })
+
+  test('sends no revocation for a callback that an end with `revoke: false` ends, also of another process', async () => {
+    async function run(process: 'other' | 'own') {
+      const store = Store.memory()
+      const token = Promise.withResolvers<void>()
+      const { callback, id, other, own, requests } = await redirecting({
+        other: store,
+        own: store,
+        token: () => token.promise,
+      })
+
+      const redeeming = callback()
+      await expect.poll(() => requests).toContain('/oauth2/token')
+      const ending = (process === 'own' ? own : other).backend.end({
+        id,
+        revoke: false,
+      })
+      // An end of the callback's own process waits for the callback.
+      if (process === 'other') await ending
+      token.resolve()
+      const { status } = await redeeming
+      await ending
+      const session = await own.backend.get({ id })
+      return { callback: status, requests, session }
+    }
+
+    expect({
+      other: await run('other'),
+      own: await run('own'),
+    }).toMatchInlineSnapshot(`
+      {
+        "other": {
+          "callback": 400,
+          "requests": [
+            "/oauth2/token",
+          ],
+          "session": undefined,
+        },
+        "own": {
+          "callback": 400,
+          "requests": [
+            "/oauth2/token",
+          ],
+          "session": undefined,
+        },
+      }
+    `)
+  })
+
+  test('ends a redirect whose start still pushes its authorization request, also a sealed one', async () => {
+    async function run(options: { secret?: string | undefined }) {
+      const gate = Promise.withResolvers<void>()
+      const { requests, states, url } = await issuer({
+        par: () => gate.promise,
+      })
+      const accounts = Accounts.create({
+        accessKey: false,
+        clientId: origin,
+        plugins: [backend({ ...options, store: Store.memory() })],
+        redirectUri: `${origin}/callback`,
+        url,
+      })
+      const id = 'session_1'
+
+      const starting = accounts.backend.start({ id, par: true })
+      await expect.poll(() => requests).toContain('/oauth2/par')
+      await accounts.backend.end({ id })
+      gate.resolve()
+      const { sealed } = await starting
+      const completed = await accounts.backend
+        .complete({
+          id,
+          sealed,
+          url: `${origin}/callback?code=code&state=${states[0]}`,
+        })
+        .then(
+          () => 'signed in',
+          (error: Error) => error.name,
+        )
+      return { completed, session: await accounts.backend.get({ id }) }
+    }
+
+    expect({
+      sealed: await run({ secret: 'a-secret-of-at-least-32-characters!' }),
+      stored: await run({}),
+    }).toMatchInlineSnapshot(`
+      {
+        "sealed": {
+          "completed": "Accounts.PendingNotFoundError",
+          "session": undefined,
+        },
+        "stored": {
+          "completed": "Accounts.PendingNotFoundError",
+          "session": undefined,
+        },
+      }
+    `)
+  })
+
+  test('POST /logout answers 503, and keeps the session for a later end, when the revocation for a callback in progress fails', async () => {
+    const store = Store.memory()
+    const token = Promise.withResolvers<void>()
+    const statuses = [503, 200]
+    const { callback, cookie, id, own, requests } = await redirecting({
+      other: store,
+      own: store,
+      revoke: () => statuses.shift()!,
+      token: () => token.promise,
+    })
+
+    const redeeming = callback()
+    await expect.poll(() => requests).toContain('/oauth2/token')
+    const ending = own.handler.fetch(
+      new Request(`${origin}/accounts/auth/logout`, {
+        headers: { cookie, origin },
+        method: 'POST',
+      }),
+    )
+    token.resolve()
+    const redeemed = await redeeming
+    const logout = await ending
+    const kept = (await own.backend.get({ id }))?.method
+    await own.backend.end({ id })
+
+    expect({
+      callback: redeemed.status,
+      kept,
+      logout: logout.status,
+      requests,
+      session: await own.backend.get({ id }),
+    }).toMatchInlineSnapshot(`
+      {
+        "callback": 400,
+        "kept": "tempo-id",
+        "logout": 503,
+        "requests": [
+          "/oauth2/token",
+          "/oauth2/revoke",
+          "/oauth2/revoke",
+        ],
         "session": undefined,
       }
     `)
@@ -2191,10 +2420,10 @@ describe('fetch', () => {
     // The store refuses the record of each end.
     const store = Store.from({
       ...memory,
-      setItem(key, value, options) {
+      update(key, fn) {
         if (key.startsWith('tempo-id:ended:'))
           return Promise.reject(new Error('Refused write.'))
-        return memory.setItem(key, value, options)
+        return memory.update!(key, fn)
       },
     })
     const accounts = instance({ store })
@@ -5527,18 +5756,84 @@ function instance(
 }
 
 /**
+ * Starts a sign-in of the dialog in the process `own`, beside the process `other`, each on its store.
+ * Returns both, the session ID, the cookies, the paths of the requests to Tempo ID, and a function
+ * that sends the callback to `own`.
+ */
+async function redirecting(
+  options: NonNullable<Parameters<typeof issuer>[0]> & {
+    other: Store.Store
+    own: Store.Store
+  },
+) {
+  const { requests, url } = await issuer(options)
+  const [other, own] = [options.other, options.own].map((store) =>
+    Accounts.create({
+      accessKey: false,
+      clientId: origin,
+      handler: { basePath: '/accounts' },
+      plugins: [backend({ store })],
+      url,
+    }),
+  )
+  const login = await own!.handler.fetch(
+    new Request(`${origin}/accounts/auth/login`, {
+      headers: { origin },
+      method: 'POST',
+    }),
+  )
+  const started = (await login.json()) as { url: string }
+  const state = new URL(started.url).searchParams.get('state')
+  const cookie = cookies(login)
+  return {
+    callback: () =>
+      own!.handler.fetch(
+        new Request(`${origin}/accounts/auth/callback`, {
+          body: JSON.stringify({
+            url: `${origin}/accounts/auth/callback?code=code&state=${state}`,
+          }),
+          headers: { cookie, origin },
+          method: 'POST',
+        }),
+      ),
+    cookie,
+    id: cookie.match(/__Host-tempo-id\.pending=([^;]+)/)![1]!,
+    other: other!,
+    own: own!,
+    requests,
+  }
+}
+
+/**
  * Starts a local Tempo ID until the test ends, which redeems each code once `options.token` resolves,
- * and accepts each revocation. Returns its URL, and the path of each request that it received.
+ * answers each pushed request once `options.par` resolves, and answers each revocation with the status
+ * of `options.revoke`, or 200. Returns its URL, the path of each request that it received, and the
+ * `state` of each pushed request.
  */
 async function issuer(
-  options: { token?: (() => Promise<void>) | undefined } = {},
+  options: {
+    par?: (() => Promise<void>) | undefined
+    revoke?: (() => number) | undefined
+    token?: (() => Promise<void>) | undefined
+  } = {},
 ) {
   const requests: string[] = []
+  const states: (string | null)[] = []
   const server = Http.createServer((request, response) => {
     requests.push(request.url!)
+    if (request.url === '/oauth2/par') {
+      void Promise.all([Consumers.text(request), options.par?.()]).then(
+        ([body]) => {
+          states.push(new URLSearchParams(body).get('state'))
+          response.writeHead(201, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ expires_in: 60, request_uri: 'urn:1' }))
+        },
+      )
+      return
+    }
     request.resume()
     if (request.url === '/oauth2/revoke') {
-      response.end('{}')
+      response.writeHead(options.revoke?.() ?? 200).end('{}')
       return
     }
     const claims = Base64.fromString(
@@ -5568,7 +5863,7 @@ async function issuer(
     () => new Promise<void>((resolve) => server.close(() => resolve())),
   )
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-  return { requests, url }
+  return { requests, states, url }
 }
 
 /** Returns an instance whose routes sit under `/console/auth`, with the cookies of `cookie`. */

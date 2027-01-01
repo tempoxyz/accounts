@@ -546,9 +546,15 @@ export function sessions<env>(
         issuedAt,
         ...(revoke === undefined ? {} : { revoke }),
       })
-      return ended?.tag === undefined
-        ? undefined
-        : { sid: ended.sid, tag: ended.tag }
+      if (ended?.tag === undefined) {
+        if (ended?.failure) throw ended.failure.error
+        return undefined
+      }
+      return {
+        ...(ended.failure ? { failed: true } : {}),
+        sid: ended.sid,
+        tag: ended.tag,
+      }
     }
 
     /**
@@ -839,6 +845,11 @@ export declare namespace sessions {
      */
     type ReturnType =
       | {
+          /**
+           * Whether the storage failed to end the sign-in in progress, so the Worker throws once it
+           * removed the entry. Absent without a failure.
+           */
+          failed?: true | undefined
           /** The Tempo ID session that the session named. */
           sid: string
           /** The tag that the Worker gave the session's entry at its save. */

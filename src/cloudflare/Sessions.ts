@@ -190,6 +190,10 @@ export function durableObject(
               })
               .then(Rpc.unwrap)
               .catch(() => undefined)
+          if (ended?.failed)
+            throw new Error(
+              'Failed end: the storage of the Durable Object kept a sign-in in progress. End the session again.',
+            )
         }
       },
       async get(options) {
