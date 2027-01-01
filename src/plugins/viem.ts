@@ -137,17 +137,20 @@ export class OwnerRequiredError extends Error {
   }
 }
 
-/** Marks only the abort of a payment retry, never a transport failure with the same reason. */
+/**
+ * Marks only an abort that ended a payment before its send, never a transport failure with the same
+ * reason.
+ */
 class PaymentAbortError extends Error {
   override readonly name = 'Plugins.viem.PaymentAbortError'
   /**
-   * The reason of the signal, which can be any value. It is no `cause`, since Viem reads the data of
-   * each cause, which fails for `null`.
+   * The reason of the signal, which can be any value. It is no `cause`, since Viem reads the code and
+   * the data of each cause, which fails for `null`, and takes code 4 for a send that the node accepted.
    */
   readonly reason: unknown
 
   constructor(options: { reason: unknown }) {
-    super('The payment retry stopped.')
+    super('The payment stopped before its send.')
     this.reason = options.reason
   }
 }
@@ -462,7 +465,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The refusals of `refuse` for the instance's session, whose call's rejection starts the read
       // of the session.
       const lapses = new WeakSet<Error>()
-      // Each refusal of `refuse`, which no node answered. A refused fill ends the preparation.
+      // Each refusal of `refuse`, and each abort of a payment before its send. No node answered them,
+      // and a fill that rejects with one ends the preparation.
       const refusals = new WeakSet<Error>()
       // The verifier of the app's access tokens, loaded and built at the first verification that
       // names one, so a page's bundle holds no token verifier. Its options are those of the
@@ -625,13 +629,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       /**
        * Ends the claim of the protocol nonce that `request` took, and its entry in `sending`, once a
        * refusal ended its preparation. No signature and no send follows, so another instance of the
-       * origin waits no longer. The claim stays while another transaction of the instance holds it. A
-       * request without a claim changes nothing.
+       * origin waits no longer. The claim stays while another transaction of the instance holds it, and
+       * while an earlier preparation of a prepared request can still send, unless
+       * `options.prepared`. A request without a claim changes nothing.
        */
-      function abandon(request: Prepare.Request) {
+      function abandon(
+        request: Prepare.Request,
+        options: {
+          /** Whether it also ends the claim of an earlier preparation, which an abort ends too. */
+          prepared?: boolean | undefined
+        } = {},
+      ) {
         const { account, [claimOf]: claim } = request
-        if (!claim || claim.prepared || typeof account?.address !== 'string')
-          return
+        if (!claim || typeof account?.address !== 'string') return
+        if (claim.prepared && !options.prepared) return
         dropSend(account.address.toLowerCase(), claim.entry)
         claimants.delete(claim.holder)
         claims
@@ -648,9 +659,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * holder past {@link claimLimit}, such as a suspended tab, ends, and the fill starts without the
        * claim. On a `Store.file`, the claim takes the file's lock too, so two processes, such as two
        * runs of a CLI, wait for each other. Without either lock, such as on a Worker, no instance
-       * claims. Returns the claim, whose `holder` stands for the transaction.
+       * claims. Returns the claim, whose `holder` stands for the transaction. An abort of
+       * `signal` ends the wait and the claim, and rejects.
        */
-      async function claim(name: string): Promise<Omit<NonceClaim, 'entry'>> {
+      async function claim(
+        name: string,
+        signal: AbortSignal | undefined,
+      ): Promise<Omit<NonceClaim, 'entry'>> {
         const taken = { holder: Symbol('holder'), name }
         const lock = claimLock(store())
         if (!lock) return taken
@@ -671,9 +686,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         claims.set(name, actor)
         // The lock of the instance's last transaction ends just after its send, so the next
         // transaction waits for that end, and keeps the protocol nonce.
-        await waitFor(actor, (snapshot) => !snapshot.matches('releasing'))
-        actor.send({ holder: taken.holder, type: 'claim.start' })
-        await waitFor(actor, (snapshot) => !snapshot.matches('claiming'))
+        const wait = signal ? { signal } : {}
+        try {
+          await waitFor(
+            actor,
+            (snapshot) => !snapshot.matches('releasing'),
+            wait,
+          )
+          actor.send({ holder: taken.holder, type: 'claim.start' })
+          await waitFor(
+            actor,
+            (snapshot) => !snapshot.matches('claiming'),
+            wait,
+          )
+        } catch (error) {
+          if (!signal?.aborted) throw error
+        }
+        if (signal?.aborted) {
+          actor.send({ holder: taken.holder, type: 'fill.refused' })
+          throw paymentAbort(signal)
+        }
         return taken
       }
 
@@ -703,6 +735,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           /** Returns the error that the signature of `account` would reject with. */
           refusal: () => Error
           shared: boolean
+          /** Ends a preparation before the signature, so the transaction does not send. */
+          signal: AbortSignal | undefined
         },
       ): Chain {
         const {
@@ -710,6 +744,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           bind,
           refusal,
           shared,
+          signal,
         } = options_coordinate
         const prepare = (chain as TempoChain).prepareTransactionRequest
         if (!Array.isArray(prepare)) return chain
@@ -721,6 +756,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const hook = {
           prepareTransactionRequest: [
             async (request: Prepare.Request, args: Prepare.Args) => {
+              // An abort ends the preparation at its next phase, such as after a failed fill, where
+              // Viem would fill again, or read the nonce, the fees, and the gas.
+              if (signal?.aborted) {
+                abandon(request, { prepared: true })
+                throw paymentAbort(signal)
+              }
               // Viem refills without the authorization of a registered access key. A refusal of a
               // fill whose mark kept the authorization off, such as after a reset of a local chain,
               // drops the mark, so the fill runs again with the authorization, once.
@@ -773,6 +814,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 if (error) {
                   abandon(request)
                   throw error
+                }
+                // The signature follows, so an abort during the reads above signs nothing.
+                if (signal?.aborted) {
+                  abandon(request, { prepared: true })
+                  throw paymentAbort(signal)
                 }
                 // The fill holds the nonce of the transaction that took the claim, which its
                 // signature names.
@@ -905,7 +951,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // once it holds the claim.
                 entry.claimed = true
                 entry.expiresAt = Date.now() + claimLimit + sendLimit
-                const taken = await claim(name)
+                const taken = await claim(name, signal).catch(
+                  (error: unknown) => {
+                    dropSend(sender, entry)
+                    throw error
+                  },
+                )
                 entry.expiresAt = Date.now() + sendLimit
                 return fn(
                   {
@@ -1400,7 +1451,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         },
       ) {
         const { independent, payment, signal } = options
-        if (signal?.aborted) throw Signal.aborted(signal)
+        if (signal?.aborted) throw paymentAbort(signal)
         // Two instances on one store, such as two runs of a CLI on `Store.file`, replicas on
         // `Store.redis`, or the instances of a server's requests on one `Store.memory`, hold no
         // actor in common. The node accepts both fills that carry the authorization before either
@@ -1446,7 +1497,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               () => true,
               () => false,
             )
-            if (signal?.aborted) throw Signal.aborted(signal)
+            if (signal?.aborted) throw paymentAbort(signal)
             if (ended || !actor.getSnapshot().matches('sending')) continue
             taken = context.holds
             break
@@ -1455,7 +1506,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           options.confirm()
           await waitFor(actor, machines.free, wait)
             .catch(() => {
-              if (signal?.aborted) throw Signal.aborted(signal)
+              if (signal?.aborted) throw paymentAbort(signal)
             })
             .finally(() => {
               const count = (waiters.get(name) ?? 1) - 1
@@ -1463,7 +1514,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               else waiters.delete(name)
             })
         }
-        if (signal?.aborted) throw Signal.aborted(signal)
+        if (signal?.aborted) throw paymentAbort(signal)
         // The transaction that held the registration registered the access key, so the fill
         // carries no authorization, and takes no hold.
         if (registeredHere.has(name)) return undefined
@@ -1502,9 +1553,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           !snapshot.matches('locking') || snapshot.context.holds !== holds
         while (!ready(actor.getSnapshot()))
           await waitFor(actor, ready, wait).catch(() => {
-            if (signal?.aborted) throw Signal.aborted(signal)
+            if (signal?.aborted) throw paymentAbort(signal)
           })
-        if (signal?.aborted) throw Signal.aborted(signal)
+        if (signal?.aborted) throw paymentAbort(signal)
         // A long wait means that another instance held the lock, whose transaction can have
         // registered the access key since this instance read no mark. The mark then saves the fill
         // that the node would refuse. A free lock takes about as long as that read, so a slow store
@@ -1516,7 +1567,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         ) {
           readMark(name)
           await reads_mark.get(name)
-          if (signal?.aborted) throw Signal.aborted(signal)
+          if (signal?.aborted) throw paymentAbort(signal)
           if (registrations.has(name)) {
             trust(name)
             actor.send({ hold: holds, type: 'fill.refused' })
@@ -1782,13 +1833,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
 
       /**
        * Returns `value`, the transport of the client of `chainId`, whose landed transactions that
-       * attach a key authorization mark their access key as registered.
+       * attach a key authorization mark their access key as registered. Once `options.signal` aborts,
+       * it sends no signed transaction.
        */
       function watch(
         value: Transport,
-        chainId: number,
-        signal?: AbortSignal,
+        options: viem.Registrations.watch.Options,
       ): Transport {
+        const { chainId, signal } = options
         return (parameters) => {
           const instance = value(parameters)
           return {
@@ -1807,6 +1859,23 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   ? senders_signed.get(signed)
                   : undefined
               if (sender) senders_signed.delete(signed as string)
+              /** Ends the transaction's entry in `sending`, and its claim of the protocol nonce. */
+              const end = () => {
+                if (!sender) return
+                if (sender.claim) dropSend(sender.address, sender.claim.entry)
+                else endSend(sender.address)
+                if (sender.claim)
+                  claims
+                    .get(sender.claim.name)
+                    ?.send({ holder: sender.claim.holder, type: 'send.end' })
+              }
+              // An abort between the signature and the send still sends nothing, so the transaction
+              // ends here. After the request starts, the node can take it, so its answer decides.
+              if (sends.has(args.method) && signal?.aborted) {
+                end()
+                if (registration) fail(registration)
+                throw paymentAbort(signal)
+              }
               // The mark that kept the authorization off this fill, estimate, or send.
               const omitted = (() => {
                 if (sends.has(args.method) && typeof signed === 'string') {
@@ -1902,7 +1971,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   url: '',
                 })
               }
-              if (carried && signal?.aborted) throw Signal.aborted(signal)
+              if (carried && signal?.aborted) throw paymentAbort(signal)
               const signer =
                 sends.has(args.method) && typeof signed === 'string'
                   ? signers.get(signed)
@@ -1911,15 +1980,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 .request(args, options)
                 // The node holds a sent transaction once the send settles, so a later fill reads the
                 // next nonce.
-                .finally(() => {
-                  if (!sender) return
-                  if (sender.claim) dropSend(sender.address, sender.claim.entry)
-                  else endSend(sender.address)
-                  if (sender.claim)
-                    claims
-                      .get(sender.claim.name)
-                      ?.send({ holder: sender.claim.holder, type: 'send.end' })
-                })
+                .finally(end)
                 .catch((error: unknown) => {
                   // Viem sends the transaction of a failed fill, unless the node reverted it, or
                   // refused its authorization as registered or revoked. Its signature then takes the
@@ -1986,7 +2047,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   signers.set(hash.toLowerCase(), signer)
               }
               if (held) {
-                if (signal?.aborted) throw Signal.aborted(signal)
+                if (signal?.aborted) throw paymentAbort(signal)
                 const key = machines.fillName(carried!, {
                   request: signed as Nonced,
                   transaction:
@@ -4184,7 +4245,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       /** Returns a new client with `overrides`. */
       function create(
         overrides: viem.Overrides = {},
-        options: { payer?: Transport; reason?: typeof Signal.aborted } = {},
+        options: {
+          payer?: Transport
+          /** Returns the rejection when the signal of the retry ends its wait for a fix. */
+          reason?: typeof Signal.aborted
+          /** Ends each transaction of the client that did not send yet. */
+          signal?: AbortSignal | undefined
+        } = {},
       ): viem.Client {
         const {
           chainId = config.chainId,
@@ -4193,6 +4260,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           transport,
           ...clientOptions
         } = overrides
+        const { signal } = options
         // A connection lists every access key that the API holds in `accessKeys`, its `accessKey`
         // too, while a session lists there its access keys of other chains. So only the `accessKey`
         // of a connection signs.
@@ -4223,7 +4291,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             transport ??
               options.payer ??
               own.transport(chainId, { token: !session }),
-            chainId,
+            { chainId, signal },
           )
           // The clock shows an expired access key, so its transaction never reaches the node, which
           // would refuse it. Outside a page, no retry renews it, so its transaction is refused. On a
@@ -4315,6 +4383,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // Another process on the store, such as another replica on `Store.postgres`, signs
               // with the same access key, and no memory shows its transactions to this instance.
               shared: Boolean(session) || (!page && !!resolve(chainId).shared),
+              signal,
             }),
             transport: reads,
           },
@@ -4566,8 +4635,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         ? { accessKey: false, limit: false }
         : { balance: false }
 
+      /**
+       * Returns the rejection of a transaction that an abort of `signal` ended before its send. Viem
+       * reads no answer of the node in it, as it can in the signal's reason, which can be any value.
+       */
       function paymentAbort(signal: AbortSignal) {
-        return new PaymentAbortError({ reason: Signal.aborted(signal) })
+        const error = new PaymentAbortError({ reason: Signal.aborted(signal) })
+        // A fill that rejects with it ends the preparation, so Viem reads no nonce or fees after it.
+        refusals.add(error)
+        return error
       }
 
       /**
@@ -4624,22 +4700,40 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // send. So each payment sends through a client of its own, and the transaction of a
         // concurrent payment stops no retry. A transfer that sends again after a retry retries no
         // more, so a refusal holds no grant of its own.
+        // Whether the node received the signed transfer. A fill starts the transfer again, which the
+        // client does only after the node refused the send.
+        let sent = false
         const client = (() => {
-          if (session) return create({ chainId, session })
-          const payer: Transport = (parameters) => {
+          const shared: Transport = (parameters) => {
             const cached = payers.get(chainId)
             if (cached) return cached
             const instance = own.transport(chainId)(parameters)
             payers.set(chainId, instance)
             return instance
           }
-          if (again) return create({ chainId, retry: false }, { payer })
+          const payer: Transport = (parameters) => {
+            const instance = (
+              session ? own.transport(chainId, { token: false }) : shared
+            )(parameters)
+            return {
+              ...instance,
+              request(args, options) {
+                if (args.method === 'eth_fillTransaction') sent = false
+                else if (sends.has(args.method)) sent = true
+                return instance.request(args, options)
+              },
+            } as ReturnType<Transport>
+          }
+          // The abort of the payment ends its transaction until the send, whichever session signs.
+          const abort = { payer, reason: paymentAbort, signal }
+          if (session) return create({ chainId, session }, abort)
+          if (again) return create({ chainId, retry: false }, abort)
           return create(
             {
               chainId,
               retry: signal ? { ...payerRetry, signal } : payerRetry,
             },
-            { payer, reason: paymentAbort },
+            abort,
           )
         })()
 
@@ -4707,6 +4801,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           })
           return { transaction: receipt.transactionHash }
         } catch (error) {
+          // Before the send, an abort ends the payment, so its reason replaces each other failure, such
+          // as the node's refusal of the fill.
+          if (signal?.aborted && !sent) throw Signal.aborted(signal)
           // The session after the failure, whose access key sent the transfer, such as one that the
           // client's own retry granted. A session of another user or account since the start sent
           // nothing, so the started session's access key names the limit, and no retry follows.
@@ -4717,7 +4814,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // The retry's own error ends the payment, such as a close of the deposit page, a refusal or a
           // failure of its device grant, or the reason of an abort. Viem's error holds it among its
           // causes, and its own cause can be the node's refusal, which would otherwise show the
-          // payment page. An abort that ended no retry stays out of the causes, so a transfer that the
+          // payment page. An abort after the send stays out of the causes, so a transfer that the
           // node may have taken rejects with its own error.
           const ended = (() => {
             const seen = new Set<unknown>()
@@ -5457,12 +5554,11 @@ export declare namespace viem {
     /**
      * Returns `transport` of the chain of `chainId`, whose landed transactions record their
      * registrations, and whose refused fills drop stale ones. Aborting `signal` releases an
-     * unsigned fill's hold.
+     * unsigned fill's hold, and refuses the send of a signed transaction.
      */
     watch: (
       transport: Transport,
-      chainId: number,
-      signal?: AbortSignal,
+      options: Registrations.watch.Options,
     ) => Transport
   }
 
@@ -5487,6 +5583,18 @@ export declare namespace viem {
           | Pick<KeyAuthorizationManager.KeyAuthorizationManager, 'get'>
           | undefined
         /** Ends the wait for an earlier payment. Its abort rejects with the signal's reason. */
+        signal?: AbortSignal | undefined
+      }
+    }
+
+    namespace watch {
+      type Options = {
+        /** The chain of the transport. */
+        chainId: number
+        /**
+         * Ends each fill and each transaction that did not send yet. They reject with an error of the
+         * instance, which Viem takes for no answer of the node. Absent, nothing ends them.
+         */
         signal?: AbortSignal | undefined
       }
     }
@@ -6550,6 +6658,11 @@ export namespace machines {
         entry: 'lock',
         on: {
           'claim.start': { actions: 'take' },
+          // An abort ends the wait of a transaction, and that of the last one stops the lock.
+          'fill.refused': [
+            { guard: 'last', target: 'free' },
+            { actions: 'drop' },
+          ],
           'lock.end': { target: 'free' },
           'lock.taken': { target: 'held' },
         },
@@ -6641,8 +6754,8 @@ export namespace machines {
           /** The refused transaction. */
           holder: symbol
           /**
-           * A refusal ended the preparation of a transaction that took the claim, or its preparation
-           * took another nonce key.
+           * A refusal or an abort ended the preparation of a transaction that took the claim or waits
+           * for it, or its preparation took another nonce key.
            */
           type: 'fill.refused'
         }

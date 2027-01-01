@@ -34,6 +34,7 @@ import {
   RpcRequestError,
   custom,
   decodeFunctionData,
+  defineChain,
   encodeErrorResult,
   encodeEventTopics,
   encodeFunctionResult,
@@ -1029,6 +1030,146 @@ describe('viem', () => {
           "b:protocol",
           "b:protocol",
         ],
+      }
+    `)
+  })
+
+  test('pay ends its wait for the claim of the protocol nonce of another instance on the origin, or its own claim, once its signal aborts', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+
+    /** Pays with a signal that aborts `at` a step, then returns the claims that stay. */
+    async function pay(at: 'second preparation' | 'wait') {
+      const controller = new AbortController()
+      const cancel = () =>
+        controller.abort(new Error('The app cancelled the payment.'))
+      const sent: string[] = []
+      const store = Store.memory()
+      const owner = Secp256k1.randomPrivateKey()
+      const session = Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          // A transfer of the whole limit prepares once for the check of the fee payer, and once for
+          // the send.
+          limits: [{ limit: 1_000_000n, token }],
+          owner,
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      await store.setItem(
+        'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",4217]',
+        { state: { session }, version: 0 },
+      )
+      const [prepare, runs] = tempo.prepareTransactionRequest
+      let preparations = 0
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'tempo-example-mobile',
+        plugins: [
+          viem({
+            chain: defineChain({
+              ...tempo,
+              prepareTransactionRequest: [
+                (request, args) => {
+                  if (args.phase === 'beforeFillTransaction') {
+                    preparations += 1
+                    if (at === 'second preparation' && preparations === 2)
+                      cancel()
+                  }
+                  return prepare(request, args)
+                },
+                runs,
+              ],
+            }),
+            transport: payTransport({ sent, sponsored: true }),
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      await accounts.session.get()
+      const address = Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: owner }),
+      )
+      const name = `tempo-id:nonce:4217:${address.toLowerCase()}`
+      const { locks } = globalThis.navigator
+      /** Returns how many requests for the claim hold it, and how many wait. */
+      const claims = async () => {
+        const { held = [], pending = [] } = await locks.query()
+        const count = (list: readonly LockInfo[]) =>
+          list.filter((lock) => lock.name === name).length
+        return { held: count(held), pending: count(pending) }
+      }
+
+      // The claim of another tab.
+      const other = Promise.withResolvers<void>()
+      const claimed = Promise.withResolvers<void>()
+      if (at === 'wait') {
+        void locks.request(name, () => {
+          claimed.resolve()
+          return other.promise
+        })
+        await claimed.promise
+      }
+      let error: string | undefined
+      void accounts
+        .pay({
+          amount: '1',
+          signal: controller.signal,
+          to: '0x0000000000000000000000000000000000000001',
+          token,
+        })
+        .then(
+          () => {
+            error = 'sent'
+          },
+          (reason: unknown) => {
+            error = String(reason)
+          },
+        )
+      if (at === 'wait') {
+        await expect.poll(claims).toEqual({ held: 1, pending: 1 })
+        cancel()
+      }
+      await expect.poll(() => error).toBeDefined()
+      const methods = sent.splice(0)
+      // Node.js lists an aborted request as pending until the holder ends.
+      await expect.poll(claims).toMatchObject({ held: at === 'wait' ? 1 : 0 })
+      other.resolve()
+      await accounts.pay({
+        amount: '1',
+        to: '0x0000000000000000000000000000000000000001',
+        token,
+      })
+      return { error, methods, next: sent }
+    }
+
+    expect({
+      'second preparation': await pay('second preparation'),
+      wait: await pay('wait'),
+    }).toMatchInlineSnapshot(`
+      {
+        "second preparation": {
+          "error": "Error: The app cancelled the payment.",
+          "methods": [
+            "eth_fillTransaction",
+          ],
+          "next": [
+            "eth_fillTransaction",
+            "eth_sendRawTransactionSync",
+            "feePayerSignature",
+          ],
+        },
+        "wait": {
+          "error": "Error: The app cancelled the payment.",
+          "methods": [],
+          "next": [
+            "eth_fillTransaction",
+            "eth_sendRawTransactionSync",
+            "feePayerSignature",
+          ],
+        },
       }
     `)
   })
@@ -3462,11 +3603,14 @@ describe('viem', () => {
     `)
   })
 
-  test('pay preserves the transaction error when a transport failure resembles a concurrent abort', async () => {
+  test('pay preserves the transaction error when a transport failure of the send resembles a concurrent abort', async () => {
     const native = new NativeAbortController()
     const text = new AbortController()
     const errors: unknown[] = []
     for (const controller of [native, text]) {
+      const node = payTransport({ sent: [], sponsored: true })({
+        retryCount: 0,
+      })
       const accounts = Accounts.create({
         chain: 4217,
         clientId: 'https://app.example.com',
@@ -3475,8 +3619,8 @@ describe('viem', () => {
             transport: custom(
               {
                 request(args) {
-                  if (args.method === 'eth_chainId')
-                    return Promise.resolve('0x1079')
+                  if (args.method !== 'eth_sendRawTransactionSync')
+                    return node.request(args)
                   if (controller === native) {
                     native.abort()
                     return Promise.reject(
@@ -7430,6 +7574,601 @@ describe('viem', () => {
     `)
   })
 
+  test('pay signs and sends no transfer once its signal aborts before the send, for each session and fee payer, and the next payment sends at once', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+
+    /** Pays with a signal that aborts `at` a step, then pays again. */
+    async function pay(options: {
+      amount?: string | undefined
+      at: 'eth_fillTransaction' | 'eth_sendRawTransactionSync' | 'signature'
+      instance?: boolean | undefined
+      sponsored: boolean
+    }) {
+      const { amount = '1', at, instance = false, sponsored } = options
+      const controller = new AbortController()
+      const cancel = () =>
+        controller.abort(new Error('The app cancelled the payment.'))
+      const sent: string[] = []
+      let signs = false
+      const session = Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          limits: [{ limit: 2_000_000n, token }],
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      const store = Store.memory()
+      if (instance)
+        await store.setItem(
+          'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",4217]',
+          { state: { session }, version: 0 },
+        )
+      const node = payTransport({
+        feeToken: sponsored
+          ? undefined
+          : '0x20c0000000000000000000000000000000000001',
+        sent,
+        sponsored,
+      })({ retryCount: 0 })
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'tempo-example-mobile',
+        plugins: [
+          viem({
+            chain: defineChain({
+              ...tempo,
+              serializers: {
+                ...tempo.serializers,
+                // Viem calls it with the signed transaction, just before the send.
+                transactionEnvelope: (parameters) => {
+                  signs = true
+                  if (at === 'signature') cancel()
+                  return tempo.serializers.transactionEnvelope(
+                    parameters as never,
+                  )
+                },
+              },
+            }),
+            transport: custom({
+              request(args) {
+                if (args.method === at) cancel()
+                return node.request(args)
+              },
+            }),
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      if (instance) await accounts.session.get()
+      const payment = {
+        amount,
+        ...(instance ? {} : { session }),
+        to: '0x0000000000000000000000000000000000000001',
+        token,
+      } as const
+      const outcome = (promise: Promise<{ transaction: string }>) =>
+        promise.then(
+          () => 'sent',
+          (error: unknown) => String(error),
+        )
+
+      const first = await outcome(
+        accounts.pay({ ...payment, signal: controller.signal }),
+      )
+      const methods = sent.splice(0)
+      const signed = signs
+      const started = performance.now()
+      const second = await outcome(accounts.pay(payment))
+      return {
+        first,
+        methods: methods.join(', '),
+        // A hold of the first payment's transaction would keep the second one waiting for a second.
+        second: performance.now() - started < 900 ? second : 'waited',
+        signed,
+      }
+    }
+
+    expect({
+      'fixed session': await pay({
+        at: 'eth_fillTransaction',
+        sponsored: false,
+      }),
+      'fixed session, fee payer': await pay({
+        at: 'eth_fillTransaction',
+        sponsored: true,
+      }),
+      'fixed session, fee payer, at the send': await pay({
+        at: 'eth_sendRawTransactionSync',
+        sponsored: true,
+      }),
+      'fixed session, fee payer, at the signature': await pay({
+        at: 'signature',
+        sponsored: true,
+      }),
+      'fixed session, fee payer, whole limit': await pay({
+        amount: '2',
+        at: 'eth_fillTransaction',
+        sponsored: true,
+      }),
+      'instance session': await pay({
+        at: 'eth_fillTransaction',
+        instance: true,
+        sponsored: false,
+      }),
+      'instance session, fee payer': await pay({
+        at: 'eth_fillTransaction',
+        instance: true,
+        sponsored: true,
+      }),
+      'instance session, fee payer, at the signature': await pay({
+        at: 'signature',
+        instance: true,
+        sponsored: true,
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "fixed session": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": false,
+        },
+        "fixed session, fee payer": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": false,
+        },
+        "fixed session, fee payer, at the send": {
+          "first": "sent",
+          "methods": "eth_fillTransaction, eth_sendRawTransactionSync, feePayerSignature",
+          "second": "sent",
+          "signed": true,
+        },
+        "fixed session, fee payer, at the signature": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": true,
+        },
+        "fixed session, fee payer, whole limit": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": false,
+        },
+        "instance session": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": false,
+        },
+        "instance session, fee payer": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": false,
+        },
+        "instance session, fee payer, at the signature": {
+          "first": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "second": "sent",
+          "signed": true,
+        },
+      }
+    `)
+  })
+
+  test.each([
+    { fill: 'answers', refused: 'eth_fillTransaction' },
+    { fill: 'refuses', refused: 'eth_fillTransaction' },
+    { fill: 'refuses', refused: 'eth_sendRawTransactionSync' },
+  ] as const)(
+    'pay sends no transfer, and rejects with the reason of its signal, once it aborts during the fill that follows a retry of a spent limit: %j',
+    async (options) => {
+      const token = '0x20c0000000000000000000000000000000000000'
+      const url = 'http://127.0.0.1:9'
+      const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+      onTestFinished(() =>
+        Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+      )
+      const path = Path.join(directory, 'store.json')
+      const owner = Secp256k1.randomPrivateKey()
+      /** Saves a session of a new access key with `limit`, as another process on the store does. */
+      const save = async (limit: bigint) => {
+        const accessKey = createAccessKey({
+          chainId: 4217,
+          limits: [{ limit, token }],
+          owner,
+        })
+        const session = Session.from({
+          accessKey,
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        })
+        await File.create(path).setItem(
+          `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 4217])}`,
+          { state: { session }, version: 0 },
+        )
+        return accessKey.keyAuthorization.keyId.toLowerCase().slice(2)
+      }
+      const spent = await save(5_000_000n)
+      const controller = new AbortController()
+      const sent: string[] = []
+      const node = payTransport({ sent, sponsored: true })({ retryCount: 0 })
+      // The instances of one process hear each other through `connect`, and two processes do not.
+      const { connect: _, ...store } = File.create(path)
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: () => {} }),
+          viem({
+            transport: custom(
+              {
+                request(args) {
+                  // The node refuses the first access key for its spent limit.
+                  const first = JSON.stringify(args.params)
+                    .toLowerCase()
+                    .includes(spent)
+                  const filled = !first && args.method === 'eth_fillTransaction'
+                  if (filled)
+                    controller.abort(
+                      new Error('The app cancelled the payment.'),
+                    )
+                  if (
+                    (first && args.method === options.refused) ||
+                    (filled && options.fill === 'refuses')
+                  )
+                    return Promise.reject(
+                      Object.assign(
+                        new Error('execution reverted: SpendingLimitExceeded'),
+                        { code: 3, data: '0x8a9e71ea' },
+                      ),
+                    )
+                  return node.request(args)
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store: Store.from(store),
+        url,
+      })
+      await accounts.session.get()
+      await save(50_000_000n)
+
+      const error = await accounts
+        .pay({
+          amount: '6',
+          signal: controller.signal,
+          to: '0x0000000000000000000000000000000000000001',
+          token,
+        })
+        .catch((error: unknown) => error)
+
+      expect({
+        aborted: controller.signal.aborted,
+        error,
+        sent: sent.includes('eth_sendRawTransactionSync'),
+      }).toMatchInlineSnapshot(`
+      {
+        "aborted": true,
+        "error": [Error: The app cancelled the payment.],
+        "sent": false,
+      }
+    `)
+    },
+  )
+
+  test('pay rejects with the reason of its signal once a fill fails after the abort, and with the error of a send that fails after it', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const failures = {
+      connection: () => new Error('The connection closed.'),
+      limit: () =>
+        Object.assign(new Error('execution reverted: SpendingLimitExceeded'), {
+          code: 3,
+          data: '0x8a9e71ea',
+        }),
+      revoked: () =>
+        Object.assign(
+          new Error(
+            'keychain precompile error: Account keychain error: KeyAlreadyRevoked(KeyAlreadyRevoked)',
+          ),
+          { code: -32003 },
+        ),
+    }
+
+    /** Pays with a signal that aborts as the node fails `method`. Returns the rejection. */
+    async function pay(
+      failure: keyof typeof failures,
+      options: {
+        instance?: boolean | undefined
+        method: 'eth_fillTransaction' | 'eth_sendRawTransactionSync'
+      },
+    ) {
+      const { instance = false, method } = options
+      const controller = new AbortController()
+      const session = Session.from({
+        accessKey: createAccessKey({
+          chainId: 4217,
+          limits: [{ limit: 100_000_000n, token }],
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      const store = Store.memory()
+      if (instance)
+        await store.setItem(
+          'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",4217]',
+          { state: { session }, version: 0 },
+        )
+      const node = payTransport({ sent: [], sponsored: true })({
+        retryCount: 0,
+      })
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'tempo-example-mobile',
+        plugins: [
+          viem({
+            transport: custom(
+              {
+                request(args) {
+                  if (args.method !== method) return node.request(args)
+                  controller.abort(new Error('The app cancelled the payment.'))
+                  return Promise.reject(failures[failure]())
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      if (instance) await accounts.session.get()
+
+      return await accounts
+        .pay({
+          amount: '1',
+          ...(instance ? {} : { session }),
+          signal: controller.signal,
+          to: '0x0000000000000000000000000000000000000001',
+          token,
+        })
+        .then(
+          () => 'sent',
+          (error: Error) => `${error.name}: ${error.message.split('\n')[0]}`,
+        )
+    }
+
+    const fill = { method: 'eth_fillTransaction' } as const
+    const send = { method: 'eth_sendRawTransactionSync' } as const
+    expect({
+      'fill, connection': await pay('connection', fill),
+      'fill, limit': await pay('limit', fill),
+      'fill, revoked': await pay('revoked', fill),
+      'fill, revoked, instance session': await pay('revoked', {
+        ...fill,
+        instance: true,
+      }),
+      'send, connection': await pay('connection', send),
+      'send, revoked': await pay('revoked', send),
+    }).toMatchInlineSnapshot(`
+      {
+        "fill, connection": "Error: The app cancelled the payment.",
+        "fill, limit": "Error: The app cancelled the payment.",
+        "fill, revoked": "Error: The app cancelled the payment.",
+        "fill, revoked, instance session": "Error: The app cancelled the payment.",
+        "send, connection": "ContractFunctionExecutionError: An unknown RPC error occurred.",
+        "send, revoked": "Accounts.AccessKeyRequiredError: The call needs an access key, but the client's account holds no live access key on the chain. Sign in with an access key on the chain.",
+      }
+    `)
+  })
+
+  test('pay sends the node no request after a failed fill once its signal aborts, and the next payment sends at once', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+    const connection = () => new Error('The connection closed.')
+    const missing = () =>
+      Object.assign(
+        new Error('Account keychain error: KeyNotFound(KeyNotFound)'),
+        { code: -32003 },
+      )
+
+    /**
+     * Registers the access key with a payment, then pays with fills that fail with `failures`, and a
+     * signal that aborts during the last one. Then pays again.
+     */
+    async function pay(failures: readonly (() => Error)[]) {
+      const controller = new AbortController()
+      const methods: string[] = []
+      let failing: readonly (() => Error)[] = []
+      const node = payTransport({ sent: methods, sponsored: true })({
+        retryCount: 0,
+      })
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'tempo-example-mobile',
+        plugins: [
+          viem({
+            transport: custom(
+              {
+                request(args) {
+                  const [failure, ...rest] = failing
+                  if (args.method !== 'eth_fillTransaction' || !failure)
+                    return node.request(args)
+                  methods.push(args.method)
+                  failing = rest
+                  if (rest.length === 0)
+                    controller.abort(
+                      new Error('The app cancelled the payment.'),
+                    )
+                  return Promise.reject(failure())
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+      })
+      const payment = {
+        amount: '1',
+        session: Session.from({
+          accessKey: createAccessKey({
+            chainId: 4217,
+            limits: [{ limit: 100_000_000n, token }],
+            owner: Secp256k1.randomPrivateKey(),
+          }),
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+        to: '0x0000000000000000000000000000000000000001',
+        token,
+      } as const
+      await accounts.pay(payment)
+      methods.splice(0)
+      failing = failures
+
+      const error = await accounts
+        .pay({ ...payment, signal: controller.signal })
+        .then(
+          () => 'sent',
+          (error: unknown) => String(error),
+        )
+      const requests = methods.splice(0)
+      const started = performance.now()
+      await accounts.pay(payment)
+      return {
+        error,
+        methods: requests.join(', '),
+        // A hold of the aborted payment's fill would keep the next one waiting for a second.
+        next: performance.now() - started < 900 ? 'sent' : 'waited',
+      }
+    }
+
+    expect({
+      connection: await pay([connection]),
+      'missing access key': await pay([missing]),
+      'missing access key, then connection': await pay([missing, connection]),
+    }).toMatchInlineSnapshot(`
+      {
+        "connection": {
+          "error": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "next": "sent",
+        },
+        "missing access key": {
+          "error": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+          "next": "sent",
+        },
+        "missing access key, then connection": {
+          "error": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction, eth_fillTransaction",
+          "next": "sent",
+        },
+      }
+    `)
+  })
+
+  test('pay rejects with the reason of its signal once it aborts before or during the check of a whole limit that also pays the fee', async () => {
+    const token = '0x20c0000000000000000000000000000000000000'
+
+    /** Pays the whole limit with a signal that aborts at the request `method`, if any. */
+    async function pay(method?: 'eth_call' | 'eth_fillTransaction') {
+      const controller = new AbortController()
+      const methods: string[] = []
+      // The fill names no fee token, so the check reads the one of the account.
+      const node = payTransport({
+        preferred: token,
+        sent: methods,
+        sponsored: false,
+      })({ retryCount: 0 })
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'tempo-example-mobile',
+        plugins: [
+          viem({
+            transport: custom(
+              {
+                request(args) {
+                  if (args.method === method)
+                    controller.abort(
+                      new Error('The app cancelled the payment.'),
+                    )
+                  return node.request(args)
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+      })
+      const error = await accounts
+        .pay({
+          amount: '1',
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 4217,
+              limits: [
+                { limit: 1_000_000n, token },
+                {
+                  limit: 1_000_000n,
+                  token: '0x20c0000000000000000000000000000000000001',
+                },
+              ],
+              owner: Secp256k1.randomPrivateKey(),
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+          signal: controller.signal,
+          to: '0x0000000000000000000000000000000000000001',
+          token,
+        })
+        .then(
+          () => 'sent',
+          (error: Error) => `${error.name}: ${error.message.split(':')[0]}`,
+        )
+      return { error, methods: [...new Set(methods)].join(', ') }
+    }
+
+    expect({
+      'at the fill': await pay('eth_fillTransaction'),
+      'at the read of the fee token': await pay('eth_call'),
+      'no abort': await pay(),
+    }).toMatchInlineSnapshot(`
+      {
+        "at the fill": {
+          "error": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction",
+        },
+        "at the read of the fee token": {
+          "error": "Error: The app cancelled the payment.",
+          "methods": "eth_fillTransaction, eth_call",
+        },
+        "no abort": {
+          "error": "Actions.account.PageRequiredError: No browser window",
+          "methods": "eth_fillTransaction, eth_call",
+        },
+      }
+    `)
+  })
+
   test("sends a payment of a fixed session's whole limit through a `transport` whose fill a fee payer signs", async () => {
     const owner = Secp256k1.randomPrivateKey()
     const sent: string[] = []
@@ -8637,6 +9376,33 @@ describe('machines.claim', () => {
         "signed": "sending",
         "unsigned": "releasing",
       }
+    `)
+  })
+
+  test('frees a claim once the last transaction that waits for another instance ends its wait', () => {
+    const [initial] = initialTransition(machines.claim)
+    const claiming = step(initial, { holder: first, type: 'claim.start' })
+    const both = step(claiming, { holder: second, type: 'claim.start' })
+
+    const one = step(both, { holder: first, type: 'fill.refused' })
+    const none = step(one, { holder: second, type: 'fill.refused' })
+
+    expect(
+      [one, none].map((snapshot) => [
+        snapshot.value,
+        snapshot.context.holders.length,
+      ]),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "claiming",
+          1,
+        ],
+        [
+          "free",
+          0,
+        ],
+      ]
     `)
   })
 

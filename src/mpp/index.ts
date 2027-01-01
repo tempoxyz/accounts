@@ -846,11 +846,10 @@ export function mpp(options: mpp.Options = {}) {
           transport: retry.transport(
             deposits.transport(
               reverting(
-                registrations.watch(
-                  transport(chainId, { token }),
+                registrations.watch(transport(chainId, { token }), {
                   chainId,
                   signal,
-                ),
+                }),
                 { reverts },
               ),
             ),
