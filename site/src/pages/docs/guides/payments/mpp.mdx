@@ -351,6 +351,8 @@ For a DPoP token, each request carries a new proof of the instance's <SourceLink
 
 The ID token carries the user's email address when the sign-in requests the email scope. The payer sends it only until it expires, after 10 hours, unless a refresh returns a new one. A payer of a fixed <SourceLink name="mpp.session" path="src/mpp/index.ts">`session`</SourceLink> sends no identity.
 
+Each request, with its paid retry, sends tokens only for the resource that it started with. After a sign-in for another resource, the next call of `accounts.fetch` sends the new tokens.
+
 ### Attribute each payment
 
 <SourceLink name="mpp.clientId" path="src/mpp/index.ts">`clientId`</SourceLink> names the app. Each charge's transfer memo then carries its fingerprint, so an endpoint attributes the payment to the app.
