@@ -995,7 +995,8 @@ export function create(options: create.Options): create.ReturnType {
    * own, such as `Store.redis`, spans other processes too, so the run also holds that lock. `fn`
    * receives whether it holds the store's own lock, and the lock's check. A run without `counted` saves no
    * session, so another tab's sign-out applies at once beside it. A run with `local` holds only the Web
-   * Lock, where Web Locks exist.
+   * Lock, where Web Locks exist. Outside a browser, a local store with a `lock` has a Web Lock of its
+   * own, so the sessions of two such stores never wait for each other.
    */
   function exclusive<value>(
     fn: (hold: Hold) => Promise<value>,
@@ -1129,16 +1130,25 @@ export function create(options: create.Options): create.ReturnType {
       )
     // Without a `lock` of the store's own, the lock in memory orders only this process's runs.
     if (!locks) return finish(lock(key, unheld))
+    // Node's Web Locks span the process, so the name there holds the scope of a local store, whose
+    // `lock` orders every instance that can hold its tokens. A browser's tabs share a Tempo ID
+    // session across their local stores, so their name holds none.
+    const browser =
+      typeof document !== 'undefined' || 'WorkerGlobalScope' in globalThis
+    const exclusiveKey =
+      store?.local && store.lock && !browser
+        ? `${name}:exclusive:${lockScope(store.lock)}`
+        : `${name}:exclusive`
     // A local store's lock orders callers across a change in the page's access to Web Locks.
     if (!store?.lock || (options.local && !store.local))
-      return finish(locks.request(`${name}:exclusive`, unheld))
+      return finish(locks.request(exclusiveKey, unheld))
     // Web Locks span one browser or one Node process only, so a shared store's own lock, such as
     // `Store.redis`'s, also serializes the runs of other processes, which then rotate its refresh
     // token once. The Web Lock orders the runs within the process first, so they wait in order.
     // If the store's lock rejects before the run, such as a Redis that refuses writes, the run
     // holds the Web Lock alone, so a sign-out still revokes its tokens. An error of `fn` rejects.
     return finish(
-      locks.request(`${name}:exclusive`, async () => {
+      locks.request(exclusiveKey, async () => {
         let started = false
         const run = (check?: () => Promise<void>) => {
           started = true
@@ -5077,6 +5087,16 @@ const bypassWindow = 60_000
  * `bypassWindow`, so a mark whose writer's clock is behind stays readable to the check of a hold.
  */
 const markLife = 86_400_000
+
+/** The scope of each local store's Web Lock in Node, by the `lock` that its instances share. */
+const lockScopes = new WeakMap<NonNullable<Store['lock']>, string>()
+
+/** Returns the scope of `lock`, which the instances on its store share. */
+function lockScope(lock: NonNullable<Store['lock']>) {
+  const scope = lockScopes.get(lock) ?? crypto.randomUUID()
+  lockScopes.set(lock, scope)
+  return scope
+}
 
 /** The number of rotations that the store keeps. */
 const rotationLimit = 8

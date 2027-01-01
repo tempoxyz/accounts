@@ -23665,6 +23665,111 @@ describe('Plugin.Context.session.refresh', () => {
 })
 
 describe('Plugin.Context.session.exclusive', () => {
+  test('runs in Node while a run of an instance on another `Store.memory` holds its lock, and after one on the same store', async () => {
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'client_test',
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({ run: context.session.exclusive }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const order: string[] = []
+    const shared = Store.memory()
+    const release = Promise.withResolvers<void>()
+
+    const holding = create(shared).test.run(async () => {
+      order.push('first started')
+      await release.promise
+      order.push('first ended')
+    })
+    const same = create(shared).test.run(() => {
+      order.push('same store')
+      return Promise.resolve()
+    })
+    const other = create(Store.memory()).test.run(() => {
+      order.push('other store')
+      return Promise.resolve()
+    })
+    // The bound ends the wait where the other store's run needs the lock of the first.
+    const bound = new Promise<void>((resolve) =>
+      AbortSignal.timeout(2_000).addEventListener('abort', () => resolve()),
+    )
+    await Promise.race([other, bound])
+    release.resolve()
+    await Promise.all([holding, other, same])
+
+    expect(order).toMatchInlineSnapshot(`
+      [
+        "first started",
+        "other store",
+        "first ended",
+        "same store",
+      ]
+    `)
+  })
+
+  test('waits in Node for the run of another instance on a `local` store whose `lock` refuses a second holder', async () => {
+    const memory = Store.memory()
+    const held = { current: false }
+    const store = Store.from({
+      ...memory,
+      async lock(_key, fn) {
+        if (held.current) throw new Error('The lock is held.')
+        held.current = true
+        try {
+          return await fn()
+        } finally {
+          held.current = false
+        }
+      },
+    })
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'client_test',
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({ run: context.session.exclusive }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const order: string[] = []
+    const release = Promise.withResolvers<void>()
+
+    const holding = create().test.run(async () => {
+      order.push('first started')
+      await release.promise
+      order.push('first ended')
+    })
+    const waiting = create().test.run(() => {
+      order.push('second')
+      return Promise.resolve()
+    })
+    const bound = new Promise<void>((resolve) =>
+      AbortSignal.timeout(200).addEventListener('abort', () => resolve()),
+    )
+    await Promise.race([waiting, bound])
+    release.resolve()
+    await Promise.all([holding, waiting])
+
+    expect(order).toMatchInlineSnapshot(`
+      [
+        "first started",
+        "first ended",
+        "second",
+      ]
+    `)
+  })
+
   test('orders a Web Lock holder with a caller that has only the memory store lock', async () => {
     const store = Store.memory()
     const order: string[] = []
