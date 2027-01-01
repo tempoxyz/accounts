@@ -414,6 +414,13 @@ export async function clientAuthentication(
 }
 
 /**
+ * Milliseconds that a read of the Tempo Account waits for its response and body, so a stalled read
+ * settles, and wagmi's `connect` and `reconnect` leave their pending states. The next call reads the
+ * account again. The deadline is as long as {@link exchangeTimeout}, so a slow answer still arrives.
+ */
+export const accountTimeout = 25_000
+
+/**
  * Milliseconds that each `POST /v1/authorize`, and each request of a passkey sign-in or
  * registration, waits for its response and body. A stalled authorization thus settles, and a page
  * that renews its session leaves `pending` or `reauthorizing`. The request can issue tokens, so the
