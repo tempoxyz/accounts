@@ -1164,7 +1164,7 @@ describe('passkey', () => {
     expect(listeners.size).toBe(0)
   })
 
-  test('signIn and prepare request every passkey for an empty `credentialId` list, as for `select`, and keep an empty ID as it is', async () => {
+  test('signIn and prepare request every passkey for an empty `credentialId` list, as for `select`, and keep an empty or `null` ID as it is', async () => {
     const allows: unknown[] = []
     const accounts = Accounts.create({
       chain: 42431,
@@ -1193,6 +1193,9 @@ describe('passkey', () => {
       .signIn({ credentialId: ['AAAA'] })
       .catch(() => undefined)
     await accounts.passkey.signIn({ credentialId: '' }).catch(() => undefined)
+    await accounts.passkey
+      .signIn({ credentialId: null as never })
+      .catch(() => undefined)
 
     expect(allows).toMatchInlineSnapshot(`
       [
@@ -1210,6 +1213,10 @@ describe('passkey', () => {
         },
         {
           "credentialId": "",
+          "type": "credentials",
+        },
+        {
+          "credentialId": null,
           "type": "credentials",
         },
       ]

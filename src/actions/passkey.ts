@@ -1230,7 +1230,7 @@ async function requestOptions(
     if (credentialId === undefined) return undefined
     // The browser offers every passkey for an empty list. For `all`, and for no list, Tempo ID binds
     // the access key to the account of the browser's session, so the sign-in needs no second prompt.
-    if (typeof credentialId !== 'string' && credentialId.length === 0)
+    if (Array.isArray(credentialId) && credentialId.length === 0)
       return { type: 'all' } as const
     return { credentialId, type: 'credentials' } as const
   })()
