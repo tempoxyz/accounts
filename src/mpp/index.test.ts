@@ -2528,6 +2528,123 @@ describe('mpp', () => {
     `)
   })
 
+  test("refuses a charge with Accounts.SignedOutError, before the access key signs, after another process's sign-out or another user's sign-in that follows a refresh whose save the store refused", async () => {
+    async function run(change: 'none' | 'sign-in' | 'sign-out') {
+      const tokens = Http.createServer((request, response) => {
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          request.url === '/oauth2/token'
+            ? JSON.stringify({
+                access_token: 'access-token-2',
+                expires_in: 3600,
+                refresh_token: 'refresh-token-2',
+                token_type: 'Bearer',
+              })
+            : '{}',
+        )
+      })
+      await new Promise<void>((resolve) =>
+        tokens.listen(0, '127.0.0.1', resolve),
+      )
+      onTestFinished(
+        () => new Promise<void>((resolve) => tokens.close(() => resolve())),
+      )
+      const url = `http://127.0.0.1:${(tokens.address() as Net.AddressInfo).port}`
+      const key = `tempo-id:session:["${url}","https://app.example.com",42431]`
+      // Processes share the entries, as they share `Store.redis`, and send each other no message.
+      const memory = Store.memory()
+      const save = (value: Session.Session) =>
+        memory.setItem(key, { state: { session: value }, version: 0 })
+      await save({
+        ...session({ expiry: 3600 }),
+        refreshToken: 'refresh-token-1',
+      })
+      const endpoint = server()
+      const create = (setItem: Store.Store['setItem']) =>
+        Accounts.create({
+          chain: 42431,
+          clientId: 'https://app.example.com',
+          plugins: [
+            viem({ transport: http('http://127.0.0.1:9') }),
+            mpp({ fetch: endpoint.fetch }),
+          ],
+          store: Store.from({
+            getItem: memory.getItem,
+            removeItem: memory.removeItem,
+            setItem,
+          }),
+          url,
+        })
+      let full = false
+      const first = create(async (name, value, options) => {
+        if (full && name === key) throw new Error('The store is full.')
+        await memory.setItem(name, value, options)
+      })
+      const second = create(memory.setItem)
+      await Promise.all([first.session.get(), second.session.get()])
+      full = true
+      const refresh = await first.session
+        .refresh()
+        .catch((error: unknown) => error)
+      full = false
+
+      if (change === 'sign-in')
+        await save({
+          ...session({ expiry: 3600 }),
+          user: { email: 'other@example.com', id: 'user_2' },
+        })
+      if (change === 'sign-out') await second.signOut()
+      const charge = await first.fetch('http://mpp.test/proof').then(
+        (response) => response.status,
+        (error: unknown) => error,
+      )
+
+      return {
+        charge,
+        // The endpoint refuses each proof, so mppx sends more than one.
+        credentials: endpoint.credentials.slice(0, 2),
+        refresh,
+        user: first.session.status.get().session?.user.id,
+      }
+    }
+
+    const [none, signIn, signOut] = await Promise.all([
+      run('none'),
+      run('sign-in'),
+      run('sign-out'),
+    ])
+
+    expect({ none, signIn, signOut }).toMatchInlineSnapshot(`
+      {
+        "none": {
+          "charge": 402,
+          "credentials": [
+            false,
+            true,
+          ],
+          "refresh": [Error: The store is full.],
+          "user": "user_1",
+        },
+        "signIn": {
+          "charge": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+          "credentials": [
+            false,
+          ],
+          "refresh": [Error: The store is full.],
+          "user": "user_2",
+        },
+        "signOut": {
+          "charge": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+          "credentials": [
+            false,
+          ],
+          "refresh": [Error: The store is full.],
+          "user": undefined,
+        },
+      }
+    `)
+  })
+
   test('refuses the first request of a session manager created before the restore with Accounts.SignedOutError once another instance on the store signs out', async () => {
     const store = Store.memory()
     await store.setItem(name, {
