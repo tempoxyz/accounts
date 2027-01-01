@@ -16450,6 +16450,161 @@ describe('session.refresh', () => {
     `)
   })
 
+  test('saves the refreshed session once writable, after a read of the session during a save that the store refuses again', async () => {
+    const url = 'http://127.0.0.1:9'
+    const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
+    const values = new Map<string, string>()
+    // While set, each write waits for the gate, and fails once it opens.
+    let gate: { promise: Promise<void>; reject: () => void } | undefined
+    let locked = false
+    let writes = 0
+    const store = DeviceStore.create({
+      deleteItemAsync(key) {
+        values.delete(key)
+        return Promise.resolve()
+      },
+      getItemAsync: (key) => Promise.resolve(values.get(key) ?? null),
+      setItemAsync(key, value) {
+        writes += 1
+        if (gate) return gate.promise
+        if (locked)
+          return Promise.reject(new Error('User interaction is not allowed.'))
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch() {
+        locked = true
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      },
+      store,
+      url,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-0',
+          expiresAt: Date.now() - 1_000,
+          refreshToken: 'refresh-token-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+    await accounts.session.refresh().catch(() => undefined)
+    const saved = async () =>
+      (
+        (await store.getItem(name)) as {
+          state: { session?: { refreshToken?: string } }
+        }
+      ).state.session?.refreshToken
+
+    let reject = () => {}
+    const promise = new Promise<void>((_, fail) => {
+      reject = () => fail(new Error('User interaction is not allowed.'))
+    })
+    gate = { promise, reject }
+    const before = writes
+    await accounts.session.accessToken()
+    await expect.poll(() => writes).toBeGreaterThan(before)
+    // The second read runs while the first save waits for the store, which refuses it.
+    await accounts.session.accessToken()
+    gate = undefined
+    locked = false
+    reject()
+    const stored = await expect
+      .poll(saved, { timeout: 1_000 })
+      .toBe('refresh-token-1')
+      .then(saved, saved)
+
+    expect(stored).toMatchInlineSnapshot(`"refresh-token-1"`)
+  })
+
+  test('saves no refreshed session whose refresh token another context revoked, after the store refuses its first save', async () => {
+    const url = 'http://127.0.0.1:9'
+    const name = `tempo-id:session:["${url}","https://app.example.com",1337]`
+    const values = new Map<string, string>()
+    let locked = false
+    let reads = 0
+    const store = DeviceStore.create({
+      deleteItemAsync(key) {
+        values.delete(key)
+        return Promise.resolve()
+      },
+      getItemAsync(key) {
+        if (key.includes('revoked')) reads += 1
+        return Promise.resolve(values.get(key) ?? null)
+      },
+      setItemAsync(key, value) {
+        if (locked)
+          return Promise.reject(new Error('User interaction is not allowed.'))
+        values.set(key, value)
+        return Promise.resolve()
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch() {
+        locked = true
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      },
+      store,
+      url,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-0',
+          expiresAt: Date.now() - 1_000,
+          refreshToken: 'refresh-token-0',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+    await accounts.session.refresh().catch(() => undefined)
+    locked = false
+    // Another context's sign-out revoked the new refresh token, and failed to empty the record.
+    await store.setItem(`${name}:revoked`, [
+      Hash.sha256(Bytes.fromString('refresh-token-1'), { as: 'Hex' }),
+    ])
+    const before = reads
+
+    await accounts.session.accessToken()
+    await expect.poll(() => reads).toBeGreaterThan(before)
+    // A read during the first save starts the next one, which reads the digests after it ends.
+    await accounts.session.accessToken()
+    await expect.poll(() => reads).toBeGreaterThan(before + 1)
+
+    expect(
+      (
+        (await store.getItem(name)) as {
+          state: { session?: { refreshToken?: string } }
+        }
+      ).state.session?.refreshToken,
+    ).toMatchInlineSnapshot(`"refresh-token-0"`)
+  })
+
   test("sends the saved refresh token, and no recorded successor, when the store's lock rejects", async () => {
     // The program runs without Web Locks, as in React Native, so only the store's lock serializes the
     // refreshes. A lock that rejects can belong to a refresh that still saves the successor's session.

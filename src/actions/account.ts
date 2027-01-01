@@ -454,6 +454,8 @@ export declare namespace disconnectApp {
  *   app, such as an origin. The call sends no request.
  * @throws {Accounts.RequestError} With `server_error` and the HTTP response status, when the
  *   response holds no list of accounts, such as a page of a proxy at `url`. Check `url`.
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the read receives no
+ *   response and body within 25 seconds, such as offline. Read the account again.
  *
  * @example
  * ```ts
@@ -481,6 +483,7 @@ export async function get(
   const offline = Api.answered(auth, {
     message:
       'The account read received no response. Check the connection, and read the account again.',
+    timeout: Api.accountTimeout,
   })
   const url = new URL(
     `/v1/account?${new URLSearchParams({
