@@ -100,10 +100,12 @@ export function plugin(): Mpp {
             const signal = SessionManager.signalOf(input, init)
             return (await call({ signal })).fetch(input, init)
           },
-          mcp: (client) => ({
+          mcp: (client, options_mcp) => ({
             callTool: async (params, resultSchema, options) => {
               const payer = await call({ signal: options?.signal })
-              return payer.mcp(client).callTool(params, resultSchema, options)
+              return payer
+                .mcp(client, options_mcp)
+                .callTool(params, resultSchema, options)
             },
           }),
           session: (parameters) => {

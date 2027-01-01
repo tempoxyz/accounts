@@ -1357,6 +1357,8 @@ export function mpp(options: mpp.Options = {}) {
           signal?: AbortSignal | undefined
         } = {},
       ) {
+        const realms =
+          overrides.trustedTempoProofRealms ?? options.trustedTempoProofRealms
         const settings = {
           autoSwap: overrides.autoSwap ?? options.autoSwap,
           clientId: overrides.clientId ?? options.clientId,
@@ -1370,6 +1372,8 @@ export function mpp(options: mpp.Options = {}) {
           orderChallenges: overrides.orderChallenges ?? options.orderChallenges,
           payments: registrations.payments,
           resolveAccount: overrides.resolveAccount ?? options.resolveAccount,
+          // The cached payer outlives the call, so a later change of the app's object changes no payer.
+          trustedTempoProofRealms: realms && { ...realms },
         }
         // A named Tempo Account without a session, such as a backend session's, holds no access
         // key, so only the dialog's approval of a subscription pays for it.
@@ -1728,6 +1732,7 @@ export function mpp(options: mpp.Options = {}) {
           marks,
           paged,
           signing.resend !== false,
+          settings.trustedTempoProofRealms ?? null,
           // The identity of a payer sends the tokens of one user and resource.
           scope && initial
             ? [
@@ -1800,8 +1805,8 @@ export function mpp(options: mpp.Options = {}) {
         return {
           ...payer,
           fetch: (input, init) => payer.fetch(input, init).catch(record),
-          mcp: (client) => {
-            const inner = payer.mcp(client)
+          mcp: (client, options_mcp) => {
+            const inner = payer.mcp(client, options_mcp)
             return {
               callTool: (params, resultSchema, options) =>
                 inner.callTool(params, resultSchema, options).catch(record),
@@ -1904,12 +1909,12 @@ export function mpp(options: mpp.Options = {}) {
           },
           // Each call resolves the payer, as `fetch` does, so a call after a load, a renewal, or a
           // sign-out pays with the session that holds then.
-          mcp: (client) => ({
+          mcp: (client, options_mcp) => ({
             async callTool(params, resultSchema, options) {
               if (!overrides.session && !overrides.account)
                 await load({ signal: options?.signal })
               return payer(overrides, { signal: options?.signal })
-                .mcp(client)
+                .mcp(client, options_mcp)
                 .callTool(params, resultSchema, options)
                 .catch((error: unknown) => {
                   throw accessKeyRequired(error)
@@ -2406,6 +2411,26 @@ export declare namespace mpp {
      * pays nothing.
      */
     retry?: viem.RetryOptions | undefined
+    /**
+     * The realm that each origin may name in a challenge beside its hostname, by the origin, such as
+     * `{ 'https://api.example.com': 'Example API' }`. A proof and a session authenticate the account
+     * at the challenge's realm. So the payer refuses them for the realm of another server, which could
+     * relay its challenge. Name only an origin whose own challenges hold the realm. A charge that moves
+     * an amount needs no entry. An MCP tool has no origin, so {@link Mcp.Options} names its realms.
+     * Defaults to the hostname of each origin alone.
+     *
+     * @example
+     * ```ts
+     * const accounts = Accounts.create({
+     *   plugins: [
+     *     mpp({
+     *       trustedTempoProofRealms: { 'https://api.example.com': 'Example API' },
+     *     }),
+     *   ],
+     * })
+     * ```
+     */
+    trustedTempoProofRealms?: Readonly<Record<string, string>> | undefined
   }
 
   /** The tokens that a payment swaps from, as mppx's `autoSwap` takes them. */
@@ -2429,6 +2454,18 @@ export declare namespace mpp {
   namespace Mcp {
     /** An MCP SDK client, or any value with its `callTool`. */
     type Client = Parameters<typeof McpClient.wrap>[0]
+
+    /** The options of `Payer.mcp`. */
+    type Options = {
+      /**
+       * The realms whose proofs the access key signs for the server's tools, such as
+       * `['mcp.example.com']`. A charge of zero asks for a proof, which authenticates the account at
+       * its realm. An MCP server has no origin that owns a realm, and could relay the challenge of
+       * another server. So name only the server's own realm. Defaults to none, which refuses each
+       * proof before the access key signs. A charge that moves an amount needs no entry.
+       */
+      trustedTempoProofRealms?: readonly string[] | undefined
+    }
   }
 
   /** The order of a 402 response's charge and subscription offers, as mppx's `orderChallenges` takes it. */
@@ -2646,7 +2683,9 @@ export declare namespace mpp {
      *   again. Pass a string, a `Blob`, or a `Request`, whose stream the payer copies in memory. An
      *   endpoint that asks for no payment receives a stream as `fetch` sends it.
      * @throws {Error} For a payment on a chain that is not a Tempo chain, when the `viem` plugin's
-     *   options name no `chain` of that ID.
+     *   options name no `chain` of that ID. For a proof of a realm that is neither the endpoint's
+     *   hostname nor the one that `trustedTempoProofRealms` names for its origin, before the access key
+     *   signs.
      */
     fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
     /**
@@ -2658,7 +2697,9 @@ export declare namespace mpp {
      *
      * Each call loads and checks the session as `fetch` does, and refuses a charge above
      * `maxAmount` or the access key's limit before the access key signs. A server can charge a call
-     * again after its payment, and one call pays at most three charges. The client's transport
+     * again after its payment, and one call pays at most three charges. A charge of zero asks for a
+     * proof of the account, which the access key signs only for a realm of
+     * `options.trustedTempoProofRealms`. The client's transport
      * sends the access token, such as through `accounts.session.fetch`. A refused charge signs in
      * for no new access key, and shows no deposit page, so `retry` does not apply.
      *
@@ -2678,6 +2719,8 @@ export declare namespace mpp {
      * @throws {MaxAmountPrecisionError} For a `maxAmount` of more than 6 decimals.
      * @throws {MaxAmountRequiredError} For a charge of a guest session without `maxAmount`.
      * @throws {SubscriptionOnlyError} For a payer of a named `account`.
+     * @throws {Error} For a proof of a realm that `options.trustedTempoProofRealms` does not name,
+     *   before the access key signs.
      *
      * @example
      * ```ts
@@ -2696,7 +2739,7 @@ export declare namespace mpp {
      *   .callTool({ arguments: {}, name: 'fortune' })
      * ```
      */
-    mcp: (client: Mcp.Client) => Mcp
+    mcp: (client: Mcp.Client, options?: Mcp.Options) => Mcp
     /**
      * Returns a session manager of mppx. Its first request opens a channel on the TIP-1034 channel
      * reserve, each request pays with a voucher of the access key, and `close()` closes the
@@ -3366,6 +3409,8 @@ function create(options: {
   subscribe:
     | ((parameters: mpp.Subscription) => Promise<mpp.Subscription.ReturnType>)
     | undefined
+  /** The realm of each origin whose proofs and sessions the payer signs, beside its hostname. */
+  trustedTempoProofRealms: mpp.Settings['trustedTempoProofRealms']
   /**
    * Waits until no other charge carries the key authorization of the access key, and returns the
    * end of the charge's turn, as `viem.Registrations['turn']` describes.
@@ -3404,6 +3449,7 @@ function create(options: {
     resolveAccount,
     reverts,
     subscribe,
+    trustedTempoProofRealms,
     turn,
     verify,
   } = options
@@ -3775,6 +3821,9 @@ function create(options: {
         return offers
       },
     }),
+    ...(trustedTempoProofRealms !== undefined
+      ? { trustedTempoProofRealms }
+      : {}),
   })
   // Each concurrent charge of an access key that the chain does not hold would attach its key
   // authorization, and the chain registers it only once, so the node keeps the other transactions.
@@ -4439,7 +4488,8 @@ function create(options: {
       }
       return response
     },
-    mcp(client) {
+    mcp(client, options_mcp = {}) {
+      const { trustedTempoProofRealms } = options_mcp
       if (!account) throw new SubscriptionOnlyError()
       // No charge makes a malformed `maxAmount` valid, so the payer refuses it before any call.
       if (maxAmount !== undefined) assertMaxAmount(maxAmount)
@@ -4505,6 +4555,9 @@ function create(options: {
                       (await orderChallenges(candidates)) as typeof candidates,
                   }
                 : {}),
+              ...(trustedTempoProofRealms !== undefined
+                ? { trustedTempoProofRealms }
+                : {}),
             },
           )
           const send = () =>
@@ -4543,6 +4596,9 @@ function create(options: {
               throw error
             },
           )
+          // A refused proof asks for the payment again, as a 402 response does for `fetch`.
+          const refusedProof = async () =>
+            answer?.offers ? await unproven(credential, { signal }) : undefined
           // An abort ends the wait at once, also while a stalled node holds the charge's RPC requests,
           // as for `fetch`.
           const result = await Signal.abortable(paying, { signal }).catch(
@@ -4586,13 +4642,14 @@ function create(options: {
                 // A server can charge the call again, and a refusal of that charge is not the failure
                 // of the charge before it.
                 (credential && error === answer?.cause
-                  ? await Signal.abortable(
+                  ? ((await refusedProof()) ??
+                    (await Signal.abortable(
                       reverted(
                         receiptOf(credential, { pushed: true }),
                         current,
                       ),
                       { signal },
-                    )
+                    )))
                   : undefined) ??
                 refusal(error)
               )
@@ -4603,6 +4660,8 @@ function create(options: {
             record(credential)
             return result
           }
+          const revoked = await refusedProof()
+          if (revoked) throw revoked
           // The MCP SDK's server answers a failed broadcast as a result. A concurrent charge can
           // spend the limit after this charge's fill, so its transaction reverts, as for `fetch`.
           const limited = result.isError
@@ -4726,6 +4785,9 @@ function create(options: {
       const inherited = identity ? mppx.fetch : fetch_observed
       const manager = tempo.session.manager({
         ...(autoSwap !== undefined ? { autoSwap } : {}),
+        ...(trustedTempoProofRealms !== undefined
+          ? { trustedTempoProofRealms }
+          : {}),
         ...parameters,
         // Without a `fetch` of the call, the manager inherits the identity provers of the payer's
         // mppx fetch, whose requests `fetch_observed` sends too.
@@ -4806,14 +4868,19 @@ function answerOfError(cause: unknown): Answer {
   }
 }
 
-/** Returns the answer of an MCP tool that resolved, whose offers are in the result's `_meta`. */
+/**
+ * Returns the answer of an MCP tool that resolved, whose offers are in the result's `_meta`. mppx
+ * returns a result without a valid offer as it is, so its answer holds none.
+ */
 function answerOfResult(cause: {
   _meta?: Record<string, unknown> | undefined
 }): Answer {
-  const required = cause._meta?.[PaymentMcp.paymentRequiredMetaKey] as
-    | { challenges?: readonly Challenge.Challenge[] | undefined }
-    | undefined
-  return { cause, offers: required?.challenges }
+  const required = {
+    code: PaymentMcp.paymentRequiredCode,
+    data: cause._meta?.[PaymentMcp.paymentRequiredMetaKey],
+    message: '',
+  }
+  return { cause, offers: answerOfError(required).offers }
 }
 
 /** The receipt read of a charge's transaction, which settles once. */

@@ -4,6 +4,8 @@
  * @module
  */
 import { Redis as IORedis } from 'ioredis'
+import { Challenge } from 'mppx'
+import { Methods } from 'mppx/tempo'
 import { Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { GenericContainer, Wait } from 'testcontainers'
@@ -92,6 +94,58 @@ describe('DefaultMpp', () => {
         "session": "user_2",
         "tools": [],
       }
+    `)
+  })
+
+  test("signs the proof of an MCP tool for a realm of the caller's `trustedTempoProofRealms`", async () => {
+    const accounts = DefaultAccounts.create({
+      chain: 42431,
+      clientId: 'example',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'proof',
+      realm: 'mcp.test',
+      request: {
+        amount: '0',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    const client = {
+      callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+        if (params._meta?.['org.paymentauth/credential'])
+          return Promise.resolve({
+            content: [{ text: 'proven', type: 'text' as const }],
+          })
+        return Promise.reject(
+          Object.assign(new Error('Payment Required'), {
+            code: -32042,
+            data: { challenges: [challenge] },
+          }),
+        )
+      },
+    }
+
+    const result = await accounts
+      .mpp({ session: await signedIn('user_1') })
+      .mcp(client, { trustedTempoProofRealms: ['mcp.test'] })
+      .callTool({ arguments: {}, name: 'whoami' })
+      .then(
+        (result) => result.content,
+        (error: Error) => error.message,
+      )
+
+    expect(result).toMatchInlineSnapshot(`
+      [
+        {
+          "text": "proven",
+          "type": "text",
+        },
+      ]
     `)
   })
 
