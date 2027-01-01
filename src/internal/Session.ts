@@ -1473,8 +1473,8 @@ export function create(options: create.Options): create.ReturnType {
    * sign-out revokes them. Outside a page, the entry also holds the token of a revocation in
    * progress, since the process can end before the answer. Reads and writes run under the lock. A
    * read returns `undefined` when it fails, so the sign-out never replaces an entry that it could
-   * not read. A failed write keeps nothing, so the instance retains the tokens that no store holds
-   * then.
+   * not read. An entry without valid JSON reads as empty. A failed write keeps nothing, so the
+   * instance retains the tokens that no store holds then.
    */
   const unanswered = {
     async read(options?: {
@@ -1483,6 +1483,10 @@ export function create(options: create.Options): create.ReturnType {
       const result = await (async () => ({
         value: await store?.getItem(`${name}:unanswered`),
       }))().catch((error) => {
+        // An entry without valid JSON, such as after a partial write, fails at each read, and only
+        // the next write replaces it.
+        if (error instanceof StoreValue.InvalidValueError)
+          return { value: undefined }
         options?.onError?.(error)
         return undefined
       })
