@@ -5,6 +5,39 @@
 import { RequestError } from '../Accounts.js'
 
 /**
+ * The `field` and the reason of each refusal of an access key that the package leaves to Tempo ID, by
+ * its `error_description`. A callback returns it as `invalid_authorization_details` without a
+ * `reason`. The description names no index, so the field of a limit or a scope is its list.
+ */
+const accessKeyRefusals = [
+  {
+    field: 'key_authorization.expiry',
+    pattern: /^Invalid `expiry`: .+ has passed\. /,
+    reason: 'expiry_passed',
+  },
+  {
+    field: 'key_authorization.limits',
+    pattern: /^Unsupported token on chain /,
+    reason: 'unsupported_token',
+  },
+  {
+    field: 'key_authorization.scopes',
+    pattern: /^Invalid `recipients` for /,
+    reason: 'invalid_recipients',
+  },
+  {
+    field: 'key_authorization.scopes',
+    pattern: /^Scope on .+ has no limit\. /,
+    reason: 'scope_without_limit',
+  },
+  {
+    field: 'key_authorization.scopes',
+    pattern: /^Unsupported call on /,
+    reason: 'unsupported_call',
+  },
+] as const
+
+/**
  * The reason of each refusal for an organization that Tempo ID returns without a `reason`, to a
  * callback as `access_denied` and from the token endpoint as `invalid_grant`, by the start of its
  * `error_description`.
@@ -339,18 +372,25 @@ export function error(url: URL, options: error.Options) {
  * Returns the `field`, `meta`, and `reason` of a callback's refusal, or nothing for any other
  * `error` or description:
  *
- * | `error`                   | Description                       | `reason`                             |
- * | ------------------------- | --------------------------------- | ------------------------------------ |
- * | `access_denied`           | A refusal for an organization     | As {@link organizationRefusal} reads |
- * | `invalid_request`         | Names a refused request field     | `invalid_field`                      |
- * | `invalid_target`          | Any                               | `invalid_target`                     |
- * | `temporarily_unavailable` | A refused redemption of its page  | `rate_limited`                       |
+ * | `error`                         | Description                      | `reason`                             |
+ * | ------------------------------- | -------------------------------- | ------------------------------------ |
+ * | `access_denied`                 | A refusal for an organization    | As {@link organizationRefusal} reads |
+ * | `invalid_authorization_details` | A refusal of an access key       | As {@link accessKeyRefusals} lists   |
+ * | `invalid_request`               | Names a refused request field    | `invalid_field`                      |
+ * | `invalid_target`                | Any                              | `invalid_target`                     |
+ * | `temporarily_unavailable`       | A refused redemption of its page | `rate_limited`                       |
  */
 function refusal(
   code: string,
   description: string | undefined,
 ): Pick<RequestError.Options, 'field' | 'meta' | 'reason'> {
   if (code === 'access_denied') return organizationRefusal(description)
+  if (code === 'invalid_authorization_details') {
+    const refused = accessKeyRefusals.find(({ pattern }) =>
+      pattern.test(description ?? ''),
+    )
+    return refused ? { field: refused.field, reason: refused.reason } : {}
+  }
   if (code === 'invalid_request') {
     const field = fieldRefusal.exec(description ?? '')?.[1]
     // The backend's handler reads the `field` `state` as a callback of another sign-in.

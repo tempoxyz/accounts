@@ -557,16 +557,18 @@ declare namespace locked {
 
 /**
  * Returns the ID of this process, and the machine on which the ID names it. Containers and other
- * machines can share the folder, and each counts its own process IDs. So on Linux the machine holds
- * the hostname, the boot, and the PID namespace. Returns `undefined` where the runtime names no
- * process, or where Linux hides the boot or the namespace. The lock then ends only by its age.
+ * machines can share the folder, and each counts its own process IDs, also machines with the same
+ * hostname. So the machine holds the hostname and the boot: on Linux the boot ID and the PID
+ * namespace, elsewhere the second of the boot. Returns `undefined` where the runtime names no
+ * process, where Linux hides the boot or the namespace, and in Deno, which would prompt for the
+ * permissions of these reads and of the check of the process. The lock then ends only by its age.
  */
 async function owner(): Promise<owner.ReturnType> {
   const { Fs, Os } = node()
   const process = Reflect.get(globalThis, 'process') as
     | Partial<Pick<NodeJS.Process, 'pid' | 'platform'>>
     | undefined
-  if (!process?.pid) return undefined
+  if (!process?.pid || 'Deno' in globalThis) return undefined
   try {
     const parts =
       process.platform === 'linux'
@@ -574,7 +576,8 @@ async function owner(): Promise<owner.ReturnType> {
             Fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8'),
             Fs.readlink('/proc/self/ns/pid'),
           ])
-        : []
+        : // Two processes that read it in different seconds can differ by one, and then wait for the age.
+          [String(Math.round(Date.now() / 1000 - Os.uptime()))]
     const machine = [Os.hostname(), ...parts].map((part) => part.trim())
     return { machine: machine.join(' '), pid: process.pid }
   } catch {
