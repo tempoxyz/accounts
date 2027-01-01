@@ -59,8 +59,10 @@ export type Store = {
    * so concurrent sign-ins of one `sid` keep each session. Every instance on the store refreshes
    * its session through it, so two instances send one refresh: without Web Locks, such as in React
    * Native, and for a store that is not `local`, such as `Store.redis` that processes share, whose
-   * Web Locks span one process only. The `viem` plugin holds it while a transaction carries an
-   * access key's key authorization, so one process registers the access key at a time. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` and the `store` of `Sessions.durableObject` of `accounts/cloudflare`, and the store of `accounts/expo` set it. Absent, each instance
+   * Web Locks span one process only. Outside a browser, the instances on a `local` store wait for its
+   * `lock` alone, so the users of two such stores in one process never wait for each other. The
+   * `viem` plugin holds it while a transaction carries an access key's key authorization, so one
+   * process registers the access key at a time. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` and the `store` of `Sessions.durableObject` of `accounts/cloudflare`, and the store of `accounts/expo` set it. Absent, each instance
    * orders only its own writes and refreshes. A lock that a stale holder can lose, such as the lock
    * file of `Store.file` or the lease of `Store.postgres`, passes `fn` a `check`, which throws once
    * another process took the lock over, so the holder writes nothing after it. The lock then runs

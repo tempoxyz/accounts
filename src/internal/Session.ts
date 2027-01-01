@@ -995,7 +995,8 @@ export function create(options: create.Options): create.ReturnType {
    * own, such as `Store.redis`, spans other processes too, so the run also holds that lock. `fn`
    * receives whether it holds the store's own lock, and the lock's check. A run without `counted` saves no
    * session, so another tab's sign-out applies at once beside it. A run with `local` holds only the Web
-   * Lock, where Web Locks exist.
+   * Lock, where Web Locks exist. Outside a browser, a local store with a `lock` runs under that
+   * lock alone, so the sessions of two such stores never wait for each other.
    */
   function exclusive<value>(
     fn: (hold: Hold) => Promise<value>,
@@ -1129,6 +1130,25 @@ export function create(options: create.Options): create.ReturnType {
       )
     // Without a `lock` of the store's own, the lock in memory orders only this process's runs.
     if (!locks) return finish(lock(key, unheld))
+    // Node's Web Locks span the process, and the name of the lock holds no store. The lock of a local
+    // store orders every instance that can hold its tokens, so the run waits for no other store. It
+    // joins that lock at the call, so the runs of two instances keep the order of their calls. A
+    // browser's tabs share a Tempo ID session across their local stores, so a run there needs the Web
+    // Lock too.
+    const browser =
+      typeof document !== 'undefined' || 'WorkerGlobalScope' in globalThis
+    if (fallback && store?.local && !browser) {
+      let started = false
+      return finish(
+        lock(key, (check) => {
+          started = true
+          return held(check)
+        }).catch((error: unknown) => {
+          if (started) throw error
+          return fallback(key, bypass)
+        }),
+      )
+    }
     // A local store's lock orders callers across a change in the page's access to Web Locks.
     if (!store?.lock || (options.local && !store.local))
       return finish(locks.request(`${name}:exclusive`, unheld))
