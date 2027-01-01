@@ -693,7 +693,9 @@ export function passkey(options: passkey.Options = {}) {
          * ceremony. Their `select` defaults as `passkey.signIn` defaults it, so after a `signOut`
          * without `everywhere` they offer every passkey. The load of the stored session after the
          * options request changes no user, and neither does a read that empties an expired one. A
-         * form can thus prepare the handle at its mount, beside `session.get`. If `switchChain`
+         * restore from the browser's Tempo ID session, such as `session.get` with `reauthorize`,
+         * keeps the options too, since their request read the same Tempo ID session. A form can
+         * thus prepare the handle at its mount, beside `session.get`. If `switchChain`
          * selects another chain after the options request, the handle's next `signIn` also
          * requests options on that chain. Prepare a new handle after a `signOut` or `switchChain`
          * to keep that request out of the gesture. A `signIn` during the passkey prompt of the
@@ -776,7 +778,7 @@ export function passkey(options: passkey.Options = {}) {
             })
             // The change commits nothing. It reports a sign-out since the request, here or in
             // another tab, also one between a sign-in and now, whose user before and after is none.
-            const { overtaken } = context.session.change()
+            const { overtaken, restored } = context.session.change()
             // The read of the mark runs beside the realms read and the chain's, and only the options
             // request awaits it.
             const selecting = select(parameters)
@@ -813,6 +815,9 @@ export function passkey(options: passkey.Options = {}) {
                 if (next !== undefined && (chainId ?? chain) !== next)
                   return true
                 if (fixed) return false
+                // A restore reads the browser's Tempo ID session, as the options request did, so a
+                // visitor whom it signs in keeps the options.
+                if (requested === undefined && restored()) return false
                 return subject() !== requested || overtaken()
               },
             }
