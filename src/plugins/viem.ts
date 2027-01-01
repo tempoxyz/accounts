@@ -285,7 +285,9 @@ export declare namespace RetryClosedError {
  * another instance on a `store` with `lock`, or of another tab where Web Locks exist. After an
  * asynchronous send, such as `sendTransaction`, the waiting fill of the same instance reads that
  * receipt itself. A fill that no signature follows within 1 second, such as a preview, holds no
- * later fill. Once the first lands, the second fills without the key authorization. After the wait, a transaction with an expiring
+ * later fill. On a `store` with `lock` that other processes share, such as `Store.redis`, a
+ * synchronous send that attaches it settles once the store released the lock, for at most 1 second,
+ * so a process that exits at its result delays no other. Once the first lands, the second fills without the key authorization. After the wait, a transaction with an expiring
  * nonce, such as an MPP charge, reads the mark of the access key in the store. For any other, the
  * node refuses the fill as registered, and Viem fills it again. A receipt of a transaction that attaches
  * it, or a fill that the node refuses for a registered access key, marks the access key in the
@@ -546,6 +548,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // it. Of two transactions that carry one authorization at once, the node keeps one, so the
       // next fill waits, and then fills without it.
       const filling = new Map<string, machines.hold.Actor>()
+      // The latest lock that a hold took in a store of other processes, by registration, until the
+      // store released it.
+      const locked_remote = new Map<string, Promise<void>>()
       // The registration of each asynchronous send that carries an authorization, by its hash, until
       // a read of its receipt shows whether the chain applied it.
       const landing = new Map<string, Registration>()
@@ -1033,8 +1038,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           } catch {}
         remember(name, limits)
         trust(name)
-        // The write only saves a request of a later instance, and a remote store such as Redis
-        // takes a round trip, so nothing awaits it, and a failed write changes nothing else.
+        // The write only saves a request of a later instance, and a failed write changes nothing
+        // else. Only {@link released} awaits it, beside the release of the registration's lock.
         write(name, async () => {
           const held = store()
           // Another tab can have saved limits that this instance never read, since the default store
@@ -1416,7 +1421,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           createActor(
             locks
               ? machines.hold.provide({
-                  actors: { lock: machines.locked(locks, `${name}:hold`) },
+                  actors: {
+                    lock: machines.locked(
+                      locks === shared ? recorded(shared, name) : locks,
+                      `${name}:hold`,
+                    ),
+                  },
                 })
               : machines.hold,
             { clock: Clock.unref, input: { shared: !!locks } },
@@ -1550,6 +1560,49 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const { hold, name } = registration
         if (hold !== undefined)
           filling.get(name)?.send({ hold, type: 'transaction.failed' })
+      }
+
+      /**
+       * Returns `store`, whose `lock` of the registration `name` enters `locked_remote` until the
+       * store released it. A `local` store releases it in memory, and `Store.file` at the exit of the
+       * process, so neither enters it.
+       */
+      function recorded(
+        store: Store,
+        name: string,
+      ): Pick<Store, 'local' | 'lock'> {
+        if (store.local || store.private) return store
+        return {
+          lock(key, fn, options) {
+            const run = store.lock!(key, fn, options)
+            const ended = run
+              .then(
+                () => undefined,
+                () => undefined,
+              )
+              .finally(() => {
+                if (locked_remote.get(name) === ended)
+                  locked_remote.delete(name)
+              })
+            locked_remote.set(name, ended)
+            return run
+          },
+        }
+      }
+
+      /**
+       * Waits until a store of other processes released the lock of the registration `name`, and
+       * holds its mark, for at most {@link markReadLimit}. Without the wait, a process that exits at
+       * the result of its transaction, such as a CLI, leaves the lock, and the next process waits
+       * until its lease ends. Returns at once while a hold of the registration lasts.
+       */
+      async function released(name: string) {
+        const actor = filling.get(name)
+        if (actor && !machines.free(actor.getSnapshot())) return
+        const lock = locked_remote.get(name)
+        if (!lock) return
+        // The store writes the mark beside the release, so both take one round trip.
+        await wait(Promise.all([lock, writes.get(name)]).then(() => undefined))
       }
 
       /**
@@ -1920,7 +1973,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       .get(sender.claim.name)
                       ?.send({ holder: sender.claim.holder, type: 'send.end' })
                 })
-                .catch((error: unknown) => {
+                .catch(async (error: unknown) => {
                   // Viem sends the transaction of a failed fill, unless the node reverted it, or
                   // refused its authorization as registered or revoked. Its signature then takes the
                   // hold.
@@ -1973,6 +2026,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       signers.set(hash.toLowerCase(), signer)
                     }
                   }
+                  // Viem fills again after a refusal as registered, so that fill waits for no release.
+                  const ended = registration?.name ?? carried
+                  if (ended && !refused) await released(ended)
                   throw error
                 })
               if (signer) {
@@ -2007,6 +2063,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               ) {
                 if (included(result)) mark(registration)
                 else fail(registration)
+                await released(registration.name)
               } else if (registration && typeof result === 'string') {
                 if (landing.size >= registeredLimit)
                   landing.delete(landing.keys().next().value!)
