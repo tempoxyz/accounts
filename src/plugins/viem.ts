@@ -2098,6 +2098,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             reads_mark.set(name, waiting)
           },
           payments,
+          refused(address, transaction) {
+            const { keyAuthorization } = transaction as {
+              keyAuthorization?: KeyAuthorization.KeyAuthorization | undefined
+            }
+            if (!keyAuthorization) return
+            const name = registrationName({
+              accessKey: keyAuthorization.address,
+              address,
+              chainId: Number(keyAuthorization.chainId),
+            })
+            const entry = filled.get(name)
+            if (!entry || entry.key !== nonceName(name, transaction as Nonced))
+              return
+            filled.delete(name)
+            filling.get(name)?.send({ hold: entry.hold, type: 'fill.refused' })
+          },
           track: (account: Account.AccessKeyAccount) =>
             track(account) as Account.AccessKeyAccount,
           turn,
@@ -5438,6 +5454,12 @@ export declare namespace viem {
     ) => void
     /** The payment of each signer and RPC fill, shared only by charges of the same request. */
     payments: WeakMap<object, object>
+    /**
+     * Ends the hold of the filled `transaction` of the account `address`, which the payment refused
+     * before its signature, so the next fill of the access key waits for no signature. Ignores a
+     * transaction that attached no key authorization.
+     */
+    refused: (address: Address.Address, transaction: unknown) => void
     /**
      * Returns `account`, whose key authorization stays unattached once the chain registered its
      * access key.

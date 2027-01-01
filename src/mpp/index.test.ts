@@ -6798,6 +6798,42 @@ describe('mpp', () => {
     `)
   })
 
+  test.each(['mcp', 'pull', 'push'] as const)(
+    "sends no charge of the access key's whole limit whose network fee the same limit pays, in %s",
+    async (kind) => {
+      const outcomes = {
+        // A charge below the whole limit leaves the fee, which the node decides.
+        below: await whole(kind, { amount: '0.9' }),
+        // The endpoint pays the fee of a transaction that it broadcasts.
+        endpoint: await whole(kind === 'push' ? 'pull' : kind, {
+          feePayer: true,
+        }),
+        // The refusal before the signature holds up no later charge.
+        next: await whole(kind, { next: '0.5' }),
+        // The chain raised the limit since the sign-in, so it also holds the fee.
+        raised: await whole(kind, { remaining: 2_000_000n }),
+        // The fill holds the signature of a relay's fee payer.
+        relay: await whole(kind, { relayed: true }),
+        // The chain holds the access key, with its whole limit left.
+        whole: await whole(kind, { remaining: 1_000_000n }),
+        // The chain holds no access key yet.
+        unheld: await whole(kind, {}),
+      }
+
+      expect(outcomes).toMatchInlineSnapshot(`
+        {
+          "below": "paid",
+          "endpoint": "paid",
+          "next": "paid",
+          "raised": "paid",
+          "relay": "paid",
+          "unheld": "mpp.LimitError: The charge of 1 and its network fee exceed the access key's limit of 1 left for token 0x20c0000000000000000000000000000000000000. Sign in with an access key whose limit covers both.",
+          "whole": "mpp.LimitError: The charge of 1 and its network fee exceed the access key's limit of 1 left for token 0x20c0000000000000000000000000000000000000. Sign in with an access key whose limit covers both.",
+        }
+      `)
+    },
+  )
+
   test('holds the amount, the limit that is left, and the token of mpp.LimitError', () => {
     const error = new LimitError({
       amount: '0.5',
@@ -11335,6 +11371,166 @@ function offer(chainId?: number) {
       recipient: '0x00000000000000000000000000000000000000aa',
     },
   })
+}
+
+/**
+ * Returns the outcome of one charge, in the token that pays its network fee, of an access key whose
+ * signed limit is 1: 'paid' once the access key signs it, or the error before its signature.
+ */
+async function whole(
+  kind: 'mcp' | 'pull' | 'push',
+  options: {
+    /** The amount of the charge. Defaults to the whole limit. */
+    amount?: string | undefined
+    /** Whether the endpoint pays the network fee. */
+    feePayer?: boolean | undefined
+    /**
+     * The amount of a second charge, which starts once the first one settles and aborts after 500
+     * milliseconds. Its outcome replaces the one of the first charge.
+     */
+    next?: string | undefined
+    /** Whether a relay's fee payer signs each fill. */
+    relayed?: boolean | undefined
+    /** What the chain holds of the limit. Absent, it holds no access key. */
+    remaining?: bigint | undefined
+  },
+) {
+  const { feePayer, next, relayed, remaining } = options
+  let amount = options.amount ?? '1'
+  const token = '0x20c0000000000000000000000000000000000000'
+  const current = session({
+    expiry: 86_400,
+    limits: [{ limit: 1_000_000n, token }],
+  })
+  const challenge = () =>
+    Challenge.fromMethod(Methods.charge, {
+      id: amount,
+      realm: 'mpp.test',
+      request: {
+        amount,
+        chainId: 42431,
+        currency: token,
+        decimals: 6,
+        ...(feePayer ? { feePayer } : {}),
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+  const transport = custom(
+    {
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string; params?: unknown }) {
+        const [first] = (request.params ?? []) as [Record<string, unknown>]
+        if (request.method === 'eth_fillTransaction')
+          return {
+            tx: {
+              ...first,
+              chainId: '0xa5bf',
+              ...(relayed
+                ? {
+                    feePayerSignature: {
+                      r: `0x${'11'.repeat(32)}`,
+                      s: `0x${'11'.repeat(32)}`,
+                      yParity: '0x0',
+                    },
+                  }
+                : {}),
+              feeToken: token,
+              gas: '0x30d40',
+              maxFeePerGas: '0x4a817c800',
+              maxPriorityFeePerGas: '0x1',
+              type: '0x76',
+            },
+          }
+        if (request.method === 'eth_sendRawTransactionSync')
+          return {
+            blockHash: `0x${'11'.repeat(32)}`,
+            blockNumber: '0x1',
+            contractAddress: null,
+            cumulativeGasUsed: '0x1',
+            effectiveGasPrice: '0x1',
+            from: current.accessKey!.account,
+            gasUsed: '0x1',
+            logs: [],
+            logsBloom: `0x${'00'.repeat(256)}`,
+            status: '0x1',
+            to: token,
+            transactionHash: Hash.keccak256(first as unknown as Hex.Hex),
+            transactionIndex: '0x0',
+            type: '0x76',
+          }
+        if (request.method !== 'eth_call')
+          throw new Error(`The node does not answer ${request.method}.`)
+        const held = remaining !== undefined
+        const { functionName } = decodeFunctionData({
+          abi: Abis.accountKeychain,
+          data: first.data as Hex.Hex,
+        })
+        if (functionName === 'getKey')
+          return encodeFunctionResult({
+            abi: Abis.accountKeychain,
+            functionName,
+            result: {
+              enforceLimits: held,
+              expiry: 0n,
+              isRevoked: false,
+              keyId: held
+                ? (current.accessKey!.keyAuthorization.keyId as Address.Address)
+                : zeroAddress,
+              signatureType: 0,
+            },
+          })
+        return encodeFunctionResult({
+          abi: Abis.accountKeychain,
+          functionName: 'getRemainingLimitWithPeriod',
+          result: [remaining ?? 0n, 0n],
+        })
+      },
+    },
+    { retryCount: 0 },
+  )
+  const payer = instance({
+    fetch: (input, init) => {
+      if (new Request(input, init).headers.has('authorization'))
+        return Promise.resolve(new Response('paid'))
+      return Promise.resolve(
+        new Response(null, {
+          headers: { 'WWW-Authenticate': Challenge.serialize(challenge()) },
+          status: 402,
+        }),
+      )
+    },
+    transport,
+  }).mpp({ ...(kind === 'push' ? { mode: 'push' } : {}), session: current })
+
+  const send = (signal?: AbortSignal) =>
+    (kind === 'mcp'
+      ? payer
+          .mcp({
+            callTool: (params) =>
+              params._meta?.['org.paymentauth/credential'] === undefined
+                ? Promise.reject(
+                    Object.assign(new Error('Payment Required'), {
+                      code: -32042,
+                      data: { challenges: [challenge()] },
+                    }),
+                  )
+                : Promise.resolve({ content: [] }),
+          })
+          .callTool(
+            { arguments: {}, name: 'fortune' },
+            undefined,
+            signal ? { signal } : undefined,
+          )
+      : payer.fetch('https://mpp.test/paid', signal ? { signal } : undefined)
+    ).then(
+      () => 'paid',
+      (error: Error) => `${error.name}: ${error.message}`,
+    )
+
+  const outcome = await send()
+  if (next === undefined) return outcome
+  amount = next
+  return send(AbortSignal.timeout(500))
 }
 
 /**

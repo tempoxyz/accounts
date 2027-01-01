@@ -179,6 +179,9 @@ export class ConfigurableAccountError extends Error {
  * access key pays, such as for a sign-in with `permissions`. If the token also pays network fees,
  * the new limit covers `amount` and the fees. `limit` describes only the current access key.
  *
+ * A charge of the whole limit whose network fee the same limit pays throws it too, before the access
+ * key signs, since the chain would revert the charge and still take the fee.
+ *
  * A session manager throws it for the deposit of its channel, once the chain refuses the deposit for
  * the access key's limit. Its `amount` and `token` then name the deposit.
  */
@@ -200,7 +203,9 @@ export class LimitError extends Error {
     super(
       options.limit === undefined
         ? `The ${payment} is in token ${options.token}, of which the access key holds no limit that a ${payment} spends. Sign in with an access key whose limits name the token.`
-        : `The ${payment} of ${options.amount} exceeds the access key's limit of ${options.limit} left for token ${options.token}. Sign in with an access key whose limit covers the ${payment}.`,
+        : options.fee
+          ? `The ${payment} of ${options.amount} and its network fee exceed the access key's limit of ${options.limit} left for token ${options.token}. Sign in with an access key whose limit covers both.`
+          : `The ${payment} of ${options.amount} exceeds the access key's limit of ${options.limit} left for token ${options.token}. Sign in with an access key whose limit covers the ${payment}.`,
       options.cause === undefined ? undefined : { cause: options.cause },
     )
     this.amount = options.amount
@@ -215,6 +220,8 @@ export declare namespace LimitError {
     amount: string
     /** The chain's refusal of the payment. Absent for a charge that the payer refuses before it signs. */
     cause?: unknown
+    /** Whether the limit covers the payment, but not its network fee too. Defaults to `false`. */
+    fee?: boolean | undefined
     /** The intent of the challenge. Defaults to `'charge'`. */
     intent?: 'charge' | 'session' | undefined
     /**
@@ -1392,6 +1399,7 @@ export function mpp(options: mpp.Options = {}) {
             limits: undefined,
             marks: false,
             pay: undefined,
+            refused: registrations.refused,
             reverts,
             subscribe: (parameters) => subscribe(parameters, { balance }),
             turn: registrations.turn,
@@ -1440,6 +1448,7 @@ export function mpp(options: mpp.Options = {}) {
             limits: undefined,
             marks: false,
             pay: undefined,
+            refused: registrations.refused,
             reverts,
             subscribe: undefined,
             turn: registrations.turn,
@@ -1492,6 +1501,7 @@ export function mpp(options: mpp.Options = {}) {
             marks: false,
             pay: (transfer) =>
               pay(transfer, { chainId, signal: signing.signal }),
+            refused: registrations.refused,
             reverts,
             subscribe: undefined,
             turn: registrations.turn,
@@ -1703,6 +1713,7 @@ export function mpp(options: mpp.Options = {}) {
               limits,
               marks,
               pay: remote,
+              refused: registrations.refused,
               reverts,
               subscribe: subscriber,
               turn: registrations.turn,
@@ -1755,6 +1766,7 @@ export function mpp(options: mpp.Options = {}) {
             limits,
             marks,
             pay: remote,
+            refused: registrations.refused,
             reverts,
             subscribe: subscriber,
             turn: registrations.turn,
@@ -3247,6 +3259,8 @@ async function assertLimit(options: {
    * Absent for a token without one.
    */
   fee: bigint | undefined
+  /** Whether the limit also pays the network fee, so it must exceed the amount. Defaults to `false`. */
+  feeIncluded?: boolean | undefined
   /**
    * The signed limit of the token that the access key sends. Absent for a token that the signed
    * limits do not name, or whose limit pays only fees.
@@ -3254,7 +3268,7 @@ async function assertLimit(options: {
   limit: bigint | undefined
   token: Address.Address
 }) {
-  const { account, amount, client, fee, limit, token } = options
+  const { account, amount, client, fee, feeIncluded, limit, token } = options
   const parameters = {
     accessKey: account.accessKeyAddress,
     account: account.address,
@@ -3274,7 +3288,8 @@ async function assertLimit(options: {
   // No scope calls the token of a limit that pays only fees, so what is left of the signed limit
   // sends nothing. More than the signed limit is a limit that the chain raised.
   const sends = fee === undefined || remaining > fee
-  if (held && sends && amount <= remaining) return
+  const covered = feeIncluded ? amount < remaining : amount <= remaining
+  if (held && sends && covered) return
   // The chain holds no limit of a token that the signed limits do not name, unless `updateLimit`
   // raised one. It reads 0 both for no limit and for a raised limit that is spent, so the error
   // names no limit for either. Its message states only that no limit spends the token, which also
@@ -3283,6 +3298,7 @@ async function assertLimit(options: {
   const left = held && sends && named ? remaining : limit
   throw new LimitError({
     amount: formatUnits(amount, 6),
+    fee: left === amount,
     limit: left === undefined ? undefined : formatUnits(left, 6),
     token,
   })
@@ -3359,6 +3375,8 @@ function create(options: {
     | undefined
   /** The HTTP request of each charge's signer and fill. */
   payments: viem.Registrations['payments']
+  /** Ends the hold of a filled transaction that the payer refuses before its signature. */
+  refused: viem.Registrations['refused']
   resolveAccount: mpp.ResolveAccount | undefined
   /** The reverted receipts of the transactions that the payer sent itself. */
   reverts: Reverts
@@ -3401,6 +3419,7 @@ function create(options: {
     orderChallenges,
     pay,
     payments,
+    refused,
     resolveAccount,
     reverts,
     subscribe,
@@ -3564,6 +3583,45 @@ function create(options: {
   }
 
   /**
+   * Throws {@link LimitError} for a charge of the access key's whole signed limit whose `transaction`
+   * also pays its network fee from that limit. The node fills such a transaction, but the chain
+   * reverts it, and takes the fee. Only such a charge reads the chain's limit here, since
+   * `updateLimit` can raise it. For any other charge, the chain decides.
+   */
+  async function assertFee(
+    challenge: Challenge.Challenge,
+    transaction: unknown,
+  ) {
+    const charge = charged(challenge)
+    if (!keyed || !charge) return
+    const entry = limits?.find((entry) =>
+      Address.isEqual(entry.token, charge.token),
+    )
+    if (!entry || charge.amount !== BigInt(entry.limit)) return
+    if (
+      Retry.sponsored(transaction, { account: keyed.address, relayed: false })
+    )
+      return
+    const { feeToken } = transaction as { feeToken?: unknown }
+    if (
+      typeof feeToken === 'string' &&
+      Address.validate(feeToken) &&
+      !Address.isEqual(feeToken, charge.token)
+    )
+      return
+
+    await assertLimit({
+      account: keyed,
+      amount: charge.amount,
+      client: getClient({ chainId }),
+      fee: undefined,
+      feeIncluded: true,
+      limit: BigInt(entry.limit),
+      token: charge.token,
+    })
+  }
+
+  /**
    * Returns `account` for the credential of `options.challenge`, which reads `options.signal` and
    * the challenge's expiry before each signature and after it. mppx awaits `resolveAccount` and
    * prepares a charge's transaction, such as with RPC reads, before the signature, so an abort or
@@ -3579,12 +3637,27 @@ function create(options: {
     },
   ) {
     const { challenge, signal } = options
-    const signing = checked(account, {
+    const guarded = checked(account, {
       check: () => {
         if (signal?.aborted) throw Signal.aborted(signal)
         if (challenge.expires) Expires.assert(challenge.expires, challenge.id)
       },
     })
+    const signing = {
+      ...guarded,
+      async signTransaction(
+        ...args: Parameters<Account.AccessKeyAccount['signTransaction']>
+      ) {
+        const [transaction] = args
+        await Signal.abortable(assertFee(challenge, transaction), {
+          signal,
+        }).catch((error: unknown) => {
+          refused(account.address, transaction)
+          throw error
+        })
+        return guarded.signTransaction(...args)
+      },
+    } as typeof account
     if (options.payment) payments.set(signing, options.payment)
     if (signal) signals.set(signing, signal)
     return signing
@@ -5093,20 +5166,22 @@ function accessKeyRequired(error: unknown) {
 /**
  * Returns the error that a subscription's dialog threw, such as `Accounts.RequestError` for a denial,
  * in place of Viem's `UnknownRpcError`, which wraps it in the transport. Returns the
- * `Accounts.SignedOutError` or `Accounts.AccessKeyRequiredError` of the charge account's check in
- * place of Viem's error of the action that signs, such as `TransactionExecutionError` in push mode.
- * Returns any other error as it is.
+ * `Accounts.SignedOutError`, `Accounts.AccessKeyRequiredError`, or `LimitError` of the charge
+ * account's check in place of Viem's error of the action that signs, such as
+ * `TransactionExecutionError` in push mode. Returns any other error as it is.
  */
 function refusal(error: unknown) {
   if (!(error instanceof BaseError)) return error
   const checked = error.walk(
     (cause) =>
       cause instanceof Accounts.AccessKeyRequiredError ||
-      cause instanceof Accounts.SignedOutError,
+      cause instanceof Accounts.SignedOutError ||
+      cause instanceof LimitError,
   )
   if (
     checked instanceof Accounts.AccessKeyRequiredError ||
-    checked instanceof Accounts.SignedOutError
+    checked instanceof Accounts.SignedOutError ||
+    checked instanceof LimitError
   )
     return checked
   const wrapped = error.walk((cause) => cause instanceof UnknownRpcError)
