@@ -1167,22 +1167,7 @@ export function create(
           await saved?.catch(() => undefined)
           // A session of another app or Tempo ID deployment on the store ends too, so a logout token
           // that unlinks its ID from the index of a shared `sid` leaves no session behind.
-          const [stored, failure] = await Promise.all([
-            entry(id),
-            // Without `update`, a SIWE sign-in in progress under the ID has a key of its own. Its
-            // deletion ends before the session's starts, so a `save` of another process that writes
-            // the session after that deletion finds no sign-in.
-            options.sid === undefined &&
-            !store.update &&
-            sessionIdPattern.test(id)
-              ? Promise.resolve()
-                  .then(() => store.removeItem(signInKey(store, id)))
-                  .then(
-                    () => undefined,
-                    (error: unknown) => ({ error }),
-                  )
-              : undefined,
-          ])
+          const stored = await entry(id)
           // Under a value that is no session ID, an entry that is no session belongs to another owner,
           // so the store keeps it.
           if (!stored && !sessionIdPattern.test(id)) return
@@ -1256,9 +1241,21 @@ export function create(
             !revoked.has(refreshToken)
               ? refreshToken
               : undefined
-          const [, tag] = await Promise.all([
+          const [, tag, failure] = await Promise.all([
             token ? Api.revoke(auth, { refreshToken: token }) : undefined,
             readTag(),
+            // Without `update`, a SIWE sign-in in progress under the ID has a key of its own. Its
+            // deletion ends before the session's starts, so a `save` of another process that writes
+            // the session after that deletion finds no sign-in. An end that keeps the session returned
+            // above, and keeps the sign-in too.
+            options.sid === undefined && !store.update
+              ? Promise.resolve()
+                  .then(() => store.removeItem(signInKey(store, id)))
+                  .then(
+                    () => undefined,
+                    (error: unknown) => ({ error }),
+                  )
+              : undefined,
           ])
           // A second revocation of the token counts as a reuse. A failed deletion therefore writes an
           // ended marker in place of the session: no tokens, no access key, already expired, and dropped by
@@ -1284,13 +1281,13 @@ export function create(
             })
           // The session is gone, so no call sends its refresh token again.
           if (refreshToken) revoked.delete(refreshToken)
-          // The session ends first, and then the failed deletion of the sign-in surfaces, since its
-          // verification can still sign in.
-          if (failure) throw failure.error
           // Once the session is gone, the index of its `sid` drops its ID. An end of a logout token
           // names `sid`, and `logout` drops its IDs itself. A failed deletion keeps the entry, so a
           // logout token still finds the session.
           if (sid && tag !== undefined) await unindex({ id, sid, tag })
+          // The session and its entry end first, and then the failed deletion of the sign-in surfaces,
+          // since its verification can still sign in.
+          if (failure) throw failure.error
           // Without indexes of its own, the store keeps no index of the `sid`, so the caller that keeps
           // it elsewhere drops the ID, such as `Sessions.durableObject` in the object of the `sid`.
           if (!indexes && stored && 'sid' in stored && stored.sid)
@@ -1452,10 +1449,27 @@ export function create(
               if (!signingIn(current)) throw new PendingNotFoundError()
             })
             .catch(async (error: unknown) => {
-              // The sign-in sets no cookie, so a session that a failed removal leaves expires unread.
+              // A session that another process stored under the ID since the write stays. A failed
+              // read shows none, so the deletion follows it too.
+              const current = await entry(id).catch(() => undefined)
+              if (
+                current &&
+                (current.method !== 'siwe' ||
+                  current.message !== stored.message)
+              )
+                throw error
+              // The page of the token mode holds the ID already, so a failed deletion writes an ended
+              // marker in place of the session, as `end` does. If the store refuses that write too,
+              // its error surfaces, since the session stays.
               await Promise.resolve()
                 .then(() => store.removeItem(sessionKey(id)))
-                .catch(() => undefined)
+                .catch(() =>
+                  store.setItem(
+                    sessionKey(id),
+                    { expiresAt: 0 },
+                    { expiresAt: Date.now() + pendingLifetime },
+                  ),
+                )
               throw error
             })
         }
@@ -1678,7 +1692,9 @@ export declare namespace create {
      * session without its sign-in in progress under `id`: an `end` of `id` ended it, such as at a
      * sign-out, or its challenge expired. If `store` has `update`, the check and the write form one
      * step. Otherwise `save` checks the sign-in again after the write, and deletes a session that an
-     * `end` of another process overtook. An eventually consistent store, such as
+     * `end` of another process overtook, unless a later sign-in replaced it. If the store refuses
+     * that deletion, an ended marker replaces the session. If it refuses the marker too, `save`
+     * throws the store's error, and the session stays. An eventually consistent store, such as
      * `Store.workersKv`, can still return a sign-in that an `end` deleted up to 60 seconds before.
      */
     save: (options: save.Options) => Promise<save.ReturnType>
