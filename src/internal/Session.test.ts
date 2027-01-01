@@ -23,7 +23,7 @@ import {
   test,
 } from 'vite-plus/test'
 import { getShortestPaths } from 'xstate/graph'
-import { create, machines, toChain } from './Session.js'
+import { create, machines, toChain, toChain_switch } from './Session.js'
 
 describe('machines.session', () => {
   /** A saved session whose access key expired, which an authorization renews. */
@@ -3541,6 +3541,53 @@ describe('machines.session', () => {
 
         expect(fields(result)).toEqual(expected)
       })
+
+    test('drops the stored account of a session without `accessKey` whose access keys expired, and keeps the held account of the same user', () => {
+      const lapsed = {
+        account: '0x1',
+        chainId: 1337,
+        keyAuthorization: { expiry: 1, keyId: '0xe' },
+      } as never
+      // Another context read this account on its own chain.
+      const stored = Session.from({
+        ...renewed,
+        accessKeys: [lapsed],
+        account: { address: '0xb' } as never,
+      })
+      const current = Session.from({
+        ...renewed,
+        accessKeys: [lapsed],
+        account: { address: '0xa' } as never,
+      })
+
+      const cold = machines.arranged({
+        chainId: 1337,
+        current: undefined,
+        stored,
+      })
+      const kept = machines.arranged({ chainId: 1337, current, stored })
+      const another = machines.arranged({
+        chainId: 1337,
+        current: { ...current, user: other.user },
+        stored,
+      })
+
+      expect({
+        another: another?.account?.address,
+        cold: cold?.account?.address,
+        kept: kept?.account?.address,
+        keptAccessKeys: kept ? fields(kept).accessKeys : undefined,
+      }).toMatchInlineSnapshot(`
+        {
+          "another": undefined,
+          "cold": undefined,
+          "kept": "0xa",
+          "keptAccessKeys": [
+            "1337:0xe:",
+          ],
+        }
+      `)
+    })
   })
 
   describe('empties', () => {
@@ -7299,6 +7346,93 @@ describe('create', () => {
     `)
   })
 
+  test('revokes the refresh token of a restore that a sign-out overtook when a sign-in followed the sign-out', async () => {
+    const revoked: string[] = []
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: async (session, options) => {
+        if (!session?.refreshToken) return
+        revoked.push(session.refreshToken)
+        await options?.onRevoked?.()
+      },
+      store: Store.memory(),
+    })
+    const session = (id: string) =>
+      Session.from({
+        accessToken: `access-${id}`,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${id}`,
+        user: { email: 'user@example.org', id: 'user' },
+      })
+    await instance.change({ signIn: true }).commit(session('held'))
+
+    const restore = instance.change({ restore: true })
+    await instance.signOut()
+    await instance.change({ signIn: true }).commit(session('next'))
+    const result = await restore.commit(session('restored')).then(
+      () => 'committed',
+      (error: Error) => error.name,
+    )
+
+    expect(result).toMatchInlineSnapshot(`"Accounts.SupersededError"`)
+    expect(instance.get()?.refreshToken).toMatchInlineSnapshot(`"refresh-next"`)
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-held",
+        "refresh-restored",
+      ]
+    `)
+  })
+
+  test('revokes the refresh token of a restore that a sign-out overtook once, when the store refuses its mark and a caller discards the session', async () => {
+    const revoked: string[] = []
+    const memory = Store.memory()
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: async (session, options) => {
+        if (!session?.refreshToken) return
+        revoked.push(session.refreshToken)
+        await options?.onRevoked?.()
+      },
+      store: Store.from({
+        ...memory,
+        async setItem(key, value) {
+          if (key === 'tempo-id:session:revoked')
+            throw new Error('The store refused the write.')
+          await memory.setItem(key, value)
+        },
+      }),
+    })
+    const session = (id: string) =>
+      Session.from({
+        accessToken: `access-${id}`,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${id}`,
+        user: { email: 'user@example.org', id: 'user' },
+      })
+    await instance.change({ signIn: true }).commit(session('held'))
+
+    const restore = instance.change({ restore: true })
+    await instance.signOut()
+    await instance.change({ signIn: true }).commit(session('next'))
+    await restore.commit(session('restored')).catch(() => undefined)
+    instance.discard(session('restored'))
+    // The sign-out takes the lock after the discard's revocation.
+    await instance.signOut()
+
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-held",
+        "refresh-restored",
+        "refresh-next",
+      ]
+    `)
+  })
+
   // Each case signs in `users` in turn. A disconnection of `disconnected` then signs out, before a
   // revocation of a replaced session's refresh token runs.
   const disconnections: [
@@ -7446,7 +7580,34 @@ describe('toChain', () => {
     })
   })
 
-  test('keeps the expired access keys of a session without `accessKey` in `accessKeys`, and drops the account', () => {
+  test('moves the kept expired session of a renewal back to the chain of its access key', () => {
+    const expired = {
+      account: '0x1',
+      chainId: 4217,
+      keyAuthorization: { expiry: 1, keyId: '0xc' },
+    } as never
+    const renewing = { ...base, accessKey: expired }
+    const keeps = (moved: number, session: Session.Any | undefined) =>
+      machines.keeps({
+        context: { moved, renewing: undefined } as never,
+        event: { renewing: session, session: undefined },
+      }).renewing
+
+    const away = keeps(42431, renewing)
+    const back = keeps(4217, away)
+
+    expect({
+      away: away?.accessKey?.chainId,
+      back: back?.accessKey?.chainId,
+    }).toMatchInlineSnapshot(`
+      {
+        "away": undefined,
+        "back": 4217,
+      }
+    `)
+  })
+
+  test('keeps the expired access keys of a session without `accessKey` in `accessKeys` at a switch, and drops the account', () => {
     const expired = {
       account: '0x1',
       chainId: 4217,
@@ -7455,8 +7616,8 @@ describe('toChain', () => {
     const session = { ...base, accessKeys: [expired], account }
     const { refreshToken: _refreshToken, ...withoutRefresh } = session
 
-    const moved = toChain(session, { chainId: 4217 })
-    const unrenewable = toChain(withoutRefresh, { chainId: 4217 })
+    const moved = toChain_switch(session, { chainId: 4217 })
+    const unrenewable = toChain_switch(withoutRefresh, { chainId: 4217 })
 
     expect({
       accessKey: moved.accessKey?.chainId,
@@ -7471,7 +7632,7 @@ describe('toChain', () => {
         "account": undefined,
       }
     `)
-    expect(toChain(moved, { chainId: 4217 })).toBe(moved)
+    expect(toChain_switch(moved, { chainId: 4217 })).toBe(moved)
     expect(unrenewable.accessKey?.chainId).toMatchInlineSnapshot(`4217`)
   })
 

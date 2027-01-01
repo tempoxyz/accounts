@@ -1512,21 +1512,26 @@ export function create(options: create.Options): create.ReturnType {
     },
   }
 
+  /** The digests of the latest 32 refresh tokens that `revoked.write` marked in the instance. */
+  const revokedDigests: string[] = []
+
   /**
    * The refresh tokens that a context revoked, such as another tab, as SHA-256 digests. A second
    * revocation of a rotated token counts as a reuse, which can revoke the app's tokens on the user's
    * other devices. One of a token that no refresh rotated ends nothing more. Reads and writes run
    * under the lock, so a run of the lock reads the digests once, and writes them once. A failed read
-   * returns none. A failed write marks nothing.
+   * returns none. A failed write marks nothing in the store. The instance keeps the digests of each
+   * `write`, so a failed write or read never makes it revoke a token twice.
    */
   const revoked = {
-    /** Returns whether `digests` hold the refresh token of `session`. */
+    /** Returns whether `digests`, or the instance's own marks, hold the refresh token of `session`. */
     has(
       digests: readonly string[],
       session: Pick<Session.Any, 'refreshToken'> | undefined,
     ) {
       if (!session?.refreshToken) return false
-      return digests.includes(digest(session.refreshToken))
+      const entry = digest(session.refreshToken)
+      return digests.includes(entry) || revokedDigests.includes(entry)
     },
     /** Reads the digests, or none when the read fails. */
     async read(): Promise<readonly string[]> {
@@ -1549,6 +1554,12 @@ export function create(options: create.Options): create.ReturnType {
       tokens: readonly string[],
       options: { always?: boolean | undefined } = {},
     ): Promise<void> {
+      // Only a mark ahead of a revocation, through `mark`, can be removed again.
+      const added = tokens.map((token): string => digest(token))
+      revokedDigests.push(
+        ...added.filter((entry) => !revokedDigests.includes(entry)),
+      )
+      revokedDigests.splice(0, Math.max(0, revokedDigests.length - 32))
       await revoked.mark(digests, tokens, options)
     },
     /** Writes as `write` does, and returns whether no store misses the digests. */
@@ -2350,8 +2361,9 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * Revokes the refresh token of `session`, a restore's that a sign-out overtook, under the lock,
-   * unless a logout since `started` can have revoked it, a later change followed the sign-out, or a
-   * context revoked it. It ends no Tempo ID session. A revocation without an answer rejects, and
+   * unless a logout since `started` can have revoked it, or a context revoked it. A sign-in that
+   * followed the sign-out never held the token, so the restore revokes it then too. It ends no Tempo ID
+   * session. A revocation without an answer rejects, and
    * enters the unanswered entry, or the instance's retained tokens when the store refuses the entry,
    * so the next sign-out sends it again.
    */
@@ -2386,7 +2398,6 @@ export function create(options: create.Options): create.ReturnType {
           // A sign-out with `everywhere` that started since waits for the lock, so the restore
           // frees it, and waits for that logout's outcome.
           if (restored === undefined) return false
-          if (current.signedOut !== current.version) return true
           // The mark keeps a caller that discards the session after a later sign-in, such as a
           // retry's renewal, from a second revocation.
           const digests = await revoked.read()
@@ -3861,6 +3872,10 @@ export function create(options: create.Options): create.ReturnType {
     },
     lapsed: () => !!actor && machines.lapsed(actor.getSnapshot()),
     load,
+    async loggedOut() {
+      if (!actor || context().logouts.running === 0) return
+      await waitFor(actor, (snapshot) => snapshot.context.logouts.running === 0)
+    },
     move(chainId) {
       actor?.send({ chainId, type: 'renewing.move' })
     },
@@ -4874,6 +4889,11 @@ export declare namespace create {
      */
     expiring: () => Promise<boolean>
     /**
+     * Resolves once every sign-out with `everywhere` of the instance that runs now settles, with
+     * its logout. Resolves at once without one. Never rejects.
+     */
+    loggedOut: () => Promise<void>
+    /**
      * Starts the one read of the saved session that `load` shares, such as beside a restore's own
      * reads. The next `load` takes its result, a failure too, and a later `load` reads again. Never
      * rejects.
@@ -5129,13 +5149,6 @@ export function toChain(
   if (!session.accessKey && !session.accessKeys?.length) return session
   if (session.accessKey && Number(session.accessKey.chainId) === chainId)
     return session
-  // A session that acts without an access key keeps its expired access keys in `accessKeys`, so
-  // none becomes `accessKey` and ends the session. The account of the earlier chain drops.
-  if (parked(session)) {
-    if (!session.account) return session
-    const { account: _account, ...rest } = session
-    return rest
-  }
 
   // One public access key can act on several chains, so the chain and the key ID identify an entry.
   const id = (entry: NonNullable<Session.Any['accessKey']>) =>
@@ -5166,6 +5179,32 @@ export declare namespace toChain {
     /** The chain to select. */
     chainId: number
   }
+}
+
+/**
+ * Returns `session` on `chainId` at a switch, as {@link toChain} does. A session that acts without an
+ * access key keeps its expired access keys in `accessKeys`, so none becomes `accessKey` and ends the
+ * session. Its account of the earlier chain drops. The kept expired session of a renewal moves with
+ * {@link toChain}, so the renewal requests its access key again.
+ *
+ * @example
+ * ```ts
+ * const next = toChain_switch(session, { chainId: tempoTestnet.id })
+ * ```
+ */
+export function toChain_switch(
+  session: Session.Any,
+  options: toChain.Options,
+): Session.Any {
+  if (!parked(session)) return toChain(session, options)
+  return withoutAccount(session)
+}
+
+/** Returns `session` without its account, or `session` itself when it holds none. */
+function withoutAccount(session: Session.Any): Session.Any {
+  if (!session.account) return session
+  const { account: _account, ...rest } = session
+  return rest
 }
 
 /**
@@ -5211,9 +5250,9 @@ function selected(
 ): Session.Any | undefined {
   const { chainId } = options
   if (!session || Number(session.accessKey?.chainId) === chainId) return session
-  // A session that acts without an access key holds the account of the instance's chain, as a
-  // session without access keys does.
-  if (parked(session)) return session
+  // Each context reads the account of a session that acts without an access key on its own chain,
+  // since the stored one can belong to another context's chain.
+  if (parked(session)) return withoutAccount(session)
   if (!session.accessKeys?.some((entry) => Number(entry.chainId) === chainId))
     return session
   return toChain(session, { chainId })
@@ -8066,8 +8105,18 @@ export namespace machines {
     // A guest session holds no access keys to arrange.
     if (stored && Session.guest(stored)) return stored
     // A session that acts without an access key keeps its layout, so no expired access key becomes
-    // `accessKey` again.
-    if (stored && parked(stored)) return stored
+    // `accessKey` again. Its stored account can belong to another context's chain, so the instance
+    // keeps its own account of the same user, or reads one again.
+    if (stored && parked(stored)) {
+      const rest = withoutAccount(stored)
+      const own =
+        current &&
+        !current.accessKey &&
+        Session.subject(current) === Session.subject(stored)
+          ? current.account
+          : undefined
+      return own && !Session.guest(rest) ? { ...rest, account: own } : rest
+    }
 
     // One public key can act on several chains, so the chain and the key ID identify an entry.
     const id = (entry: NonNullable<Session.Any['accessKey']>) =>

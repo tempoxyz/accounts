@@ -1792,7 +1792,9 @@ export type Accounts<
      * sign-out with the `redirect` plugin and `open` leaves the system browser's session. A
      * sign-in of the instance that commits before the logout starts, such as during the
      * revocation, holds the Tempo ID session, so the sign-out sends no logout. Another
-     * user's sign-in in another context on the store, such as another tab, holds it too. The
+     * user's sign-in in another context on the store, such as another tab, holds it too.
+     * `passkey.signIn` and `email.signIn` wait for the logout before they send the assertion or the
+     * code, so its response never ends their new Tempo ID session. The
      * store holds a signed-out mark of the logout until its answer, so a reload of the page during
      * the logout authorizes nothing. On a page or in a browser worker, a logout that ends the Tempo
      * ID session then clears the mark. Elsewhere, the mark stays until the next sign-in, since a
@@ -2112,8 +2114,9 @@ export declare namespace from {
  * instead.
  *
  * Without `accessKey`, each sign-in without a challenge requests an access key that may transfer up
- * to 5 OUSD, and expires a day after the sign-in. `accessKey: false` requests none. `account: false`
- * signs users in without a Tempo Account and without an access key.
+ * to 5 OUSD, and expires a day after the sign-in. A backend's sign-in without a page, such as with an
+ * emailed code, requests none. `accessKey: false` requests none. `account: false` signs users in
+ * without a Tempo Account and without an access key.
  *
  * @throws {TypeError} For `accessKey` beside `account: false`.
  * @throws {TypeError} For a DPoP key that lasts as long as the process, such as the `dpop` plugin's
@@ -2672,6 +2675,7 @@ export function create<
         ])
         return loaded
       },
+      loggedOut: session.loggedOut,
       name,
       onSignOut(listener) {
         signOutListeners.add(listener)
@@ -4819,7 +4823,7 @@ export function create<
           // A local or guest session's account is the owner key's on every chain, so Tempo ID reads
           // none.
           Session.tempoId(held) &&
-          !InternalSession.toChain(held, { chainId }).accessKey &&
+          !InternalSession.toChain_switch(held, { chainId }).accessKey &&
           !ClientId.thirdParty(config.clientId) &&
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
@@ -4922,7 +4926,7 @@ export function create<
             const latest = await session.reload()
             // A guest session's account is the same on every chain.
             if (!latest || Session.guest(latest)) return
-            const moved = InternalSession.toChain(latest, { chainId })
+            const moved = InternalSession.toChain_switch(latest, { chainId })
             if (Session.guest(moved)) return
             // A session without access keys holds no account of another chain, also when the read
             // found none.
@@ -5228,7 +5232,9 @@ export declare namespace create {
          * expires a day after the sign-in, as one of a sign-in's own `accessKey` does. Defaults to
          * an access key that may transfer up to 5 OUSD, and expires a day after the sign-in. The
          * default applies to no sign-in with a challenge, whose signature stays an EIP-191
-         * signature, and to no page whose `store` has `json`, which cannot keep the access key.
+         * signature, and to no page whose `store` has `json`, which cannot keep the access key. It
+         * also applies to no sign-in of a backend without a page: `email.signIn` with client
+         * authentication, and `backend.exchange`. Only a page signs an access key.
          */
         accessKey?:
           | Permissions
