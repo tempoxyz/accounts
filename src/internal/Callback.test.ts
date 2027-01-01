@@ -671,6 +671,68 @@ describe('Callback.error', () => {
     `)
   })
 
+  test('returns the `reason` of a refused scope, of an access key outside a pushed request, and of a request above the size limit', () => {
+    const refusals = [
+      [
+        'invalid_scope',
+        "Invalid scope: data:read is a resource's own, and the request names no resource. Name the one resource whose scopes the request names. Request only scopes that the app may request of the resource.",
+      ],
+      ['invalid_scope', 'the openid scope is required'],
+      ['invalid_scope', undefined],
+      [
+        'invalid_request',
+        'Pushed authorization request required: the app sends `key_authorization` only through `/oauth2/par`. Push the request, and send its `request_uri` to `/oauth2/authorize`.',
+      ],
+      [
+        'invalid_request',
+        'Invalid authorization request: the page query exceeds the 8192-character maximum. Shorten `state` and `nonce`, or name fewer scopes and recipients in `key_authorization`.',
+      ],
+    ] as const
+
+    const errors = refusals.map(([code, description]) => {
+      const url = new URL('https://app.example/callback')
+      url.searchParams.set('error', code)
+      if (description) url.searchParams.set('error_description', description)
+      url.searchParams.set('state', 's')
+      return Callback.error(url, {
+        redirectUri: 'https://app.example/callback',
+      })
+    })
+
+    expect(errors.map((error) => [error?.reason, error?.field, error?.meta]))
+      .toMatchInlineSnapshot(`
+      [
+        [
+          "invalid_scope",
+          "scope",
+          undefined,
+        ],
+        [
+          "invalid_scope",
+          "scope",
+          undefined,
+        ],
+        [
+          "invalid_scope",
+          "scope",
+          undefined,
+        ],
+        [
+          "pushed_authorization_required",
+          "key_authorization",
+          undefined,
+        ],
+        [
+          "body_too_large",
+          undefined,
+          {
+            "maximum": 8192,
+          },
+        ],
+      ]
+    `)
+  })
+
   test('returns the `reason` and the `field` of an access key that Tempo ID refuses, and none for another description', () => {
     const descriptions = [
       'Invalid `expiry`: Tue, 29 Dec 2026 17:06:07 GMT has passed. Use a future Unix time.',

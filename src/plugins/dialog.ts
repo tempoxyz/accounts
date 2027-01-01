@@ -804,8 +804,11 @@ export function create<const options extends dialog.Options = {}>(
          *     `message` is the `error_description`, or without one, a message that states the fault
          *     and the fix. A rule that only Tempo ID checks sets the `reason` and the `field`:
          *     `expiry_passed`, `unsupported_token`, `scope_without_limit`, `unsupported_call`, or
-         *     `invalid_recipients`. A refused `resource` has the `reason` `invalid_target`, and
-         *     another refused field `invalid_field`, both with the `field`.
+         *     `invalid_recipients`. A refused `resource` has the `reason` `invalid_target`, a refused
+         *     `scope` `invalid_scope`, and another refused field `invalid_field`, each with the
+         *     `field`. An app that requires pushed requests, whose plugin sets no `par`, has
+         *     `pushed_authorization_required`. A request above 8,192 characters, such as for an access
+         *     key with many scopes, has `body_too_large`, with `meta.maximum`.
          *   - With `invalid_grant`, when the code was already redeemed, expired, or carried no key
          *     authorization. Only the first redemption, within 10 minutes of the approval, returns
          *     the access key. Start the sign-in again.
