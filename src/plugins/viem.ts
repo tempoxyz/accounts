@@ -547,6 +547,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const landing = new Map<string, Registration>()
       // The registrations whose waiting fills read the receipt of such a send, so they share one read.
       const confirming = new Set<string>()
+      // The count of fills of each registration that wait for its hold, so the reads of the receipts
+      // end once none waits.
+      const waiters = new Map<string, number>()
       // The hold of the latest fill of each registration that carries its authorization, with the
       // name of its transaction by nonce and calls, which the transaction's signature takes. A
       // later fill replaces the entry, so a slow signature of an earlier fill names no hold.
@@ -1277,10 +1280,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /**
-       * Reads the receipt of the asynchronous send that holds the registration `name` every
-       * `options.interval` milliseconds, until the hold ends. The app can read that receipt with
-       * another client, such as wagmi's own, so only this read shows the instance that the transaction
-       * landed. The fills that wait for one registration share the reads. A failed read changes nothing.
+       * Reads the receipts of the asynchronous sends that carry the registration `name` every
+       * `options.interval` milliseconds, while the hold lasts and a fill waits for it. The app can read
+       * that receipt with another client, such as wagmi's own, so only this read shows the instance
+       * that the transaction landed. The fills that wait for one registration share the reads. A
+       * failed read changes nothing, and a read that does not settle ends no later read after the hold.
        */
       async function confirm(
         name: string,
@@ -1293,16 +1297,40 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const actor = filling.get(name)
         if (!actor || confirming.has(name)) return
         confirming.add(name)
-        while (!machines.free(actor.getSnapshot())) {
-          const hash = [...landing]
-            .filter(([, registration]) => registration.name === name)
-            .at(-1)?.[0]
-          if (hash) land(hash, await read(hash).catch(() => undefined))
-          await waitFor(actor, machines.free, { timeout: interval }).catch(
-            () => undefined,
-          )
+        try {
+          while (
+            !machines.free(actor.getSnapshot()) &&
+            (waiters.get(name) ?? 0) > 0
+          ) {
+            // Send responses arrive in any order, so the latest one can be of an expired hold. Each
+            // hash is a transaction of its own, so the reads of all of them repeat no call.
+            const hashes = [...landing]
+              .filter(([, registration]) => registration.name === name)
+              .map(([hash]) => hash)
+            if (hashes.length)
+              await Promise.race([
+                Promise.all(
+                  hashes.map((hash) =>
+                    // A transport can throw synchronously, which must not end the reads.
+                    Promise.resolve()
+                      .then(() => read(hash))
+                      .then(
+                        (receipt) => land(hash, receipt),
+                        () => undefined,
+                      ),
+                  ),
+                ),
+                waitFor(actor, machines.free, { timeout: turnLimit }).catch(
+                  () => undefined,
+                ),
+              ])
+            await waitFor(actor, machines.free, { timeout: interval }).catch(
+              () => undefined,
+            )
+          }
+        } finally {
+          confirming.delete(name)
         }
-        confirming.delete(name)
       }
 
       /**
@@ -1381,10 +1409,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             taken = context.holds
             break
           }
+          waiters.set(name, (waiters.get(name) ?? 0) + 1)
           options.confirm()
-          await waitFor(actor, machines.free, wait).catch(() => {
-            if (signal?.aborted) throw Signal.aborted(signal)
-          })
+          await waitFor(actor, machines.free, wait)
+            .catch(() => {
+              if (signal?.aborted) throw Signal.aborted(signal)
+            })
+            .finally(() => {
+              const count = (waiters.get(name) ?? 1) - 1
+              if (count > 0) waiters.set(name, count)
+              else waiters.delete(name)
+            })
         }
         if (signal?.aborted) throw Signal.aborted(signal)
         // The transaction that held the registration registered the access key, so the fill
@@ -1783,6 +1818,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // that one lands, Viem fills it again without the authorization.
               const { nonceKey } = (signed ?? {}) as { nonceKey?: unknown }
               const holding = {
+                // The fill waits for the hold, not for the reads, and `confirm` catches each failed
+                // read, so its promise needs no await.
                 confirm: () =>
                   void confirm(carried!, {
                     interval: parameters.pollingInterval ?? 500,
@@ -4879,14 +4916,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const members = {}
       for (const key of Object.keys(sample)) {
         if (internal.has(key) || shadowed.has(key)) continue
-        const value = deferred(sample[key as keyof viem.Client], {
-          path: [key],
-          resolve: () => namespace,
-        })
+        // Each instance has hundreds of actions, and a server can create an instance for each
+        // request, so the first read of a member builds it.
+        let member: { value: unknown } | undefined
         Object.defineProperty(members, key, {
           enumerable: true,
-          // The read builds the default client, so a chain that it cannot build throws at the read.
-          get: () => (namespace[key as keyof viem.Client], value),
+          get: () => {
+            // The read builds the default client, so a chain that it cannot build throws at the read.
+            void namespace[key as keyof viem.Client]
+            member ??= {
+              value: deferred(sample[key as keyof viem.Client], {
+                path: [key],
+                resolve: () => namespace,
+              }),
+            }
+            return member.value
+          },
         })
       }
       return members as viem.Actions
