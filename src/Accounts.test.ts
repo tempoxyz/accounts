@@ -16420,6 +16420,80 @@ describe('session.refresh', () => {
     `)
   }, 20_000)
 
+  test("sends no refresh token at a page's load when the replay window of the earlier page's send passes, or a successor replaces the token, while the page waits for the lock", async () => {
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import { Bytes, Hash } from 'ox'",
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          'const name = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const digest = (token) => Hash.sha256(Bytes.fromString(token), { as: 'Hex' })",
+          // Loads a page whose store holds a send of `age` milliseconds ago without an answer. Another
+          // tab holds the lock, and runs `during` once the page read the rotations.
+          'async function load(age, during) {',
+          '  const memory = Store.memory()',
+          '  const { promise: read, resolve: onRead } = Promise.withResolvers()',
+          '  const store = Store.from({ ...memory, async getItem(key) { const value = await memory.getItem(key); if (key === name + ":rotated") onRead(); return value } })',
+          "  await store.setItem(name, { state: { session: Session.from({ accessToken: 'access-token-0', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token-0', user: { email: 'user@example.com', id: 'user_1' } }) }, version: 0 })",
+          '  const sentAt = Date.now() - age',
+          "  await store.setItem(name + ':rotated', [{ at: sentAt, from: digest('refresh-token-0'), id: 'page-1', sentAt }])",
+          "  const held = navigator.locks.request(name + ':exclusive', async () => { await read; await during(store, sentAt) })",
+          '  const requests = []',
+          '  const accounts = Accounts.create({',
+          '    chain: 1337,',
+          "    clientId: 'tempo-wallet',",
+          '    fetch: async (input, init) => {',
+          "      requests.push(new URL(String(input)).pathname + ' ' + new URLSearchParams(String(init.body)).get('refresh_token'))",
+          "      return Response.json({ access_token: 'access-token-2', expires_in: 3600, refresh_token: 'refresh-token-2', token_type: 'Bearer' })",
+          '    },',
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  await accounts.session.get()',
+          '  await held',
+          // The bound ends a page that sends nothing.
+          '  await new Promise((resolve) => AbortSignal.timeout(1000).addEventListener("abort", resolve))',
+          "  await navigator.locks.request(name + ':exclusive', () => {})",
+          '  return requests',
+          '}',
+          // The other tab holds the lock until the window of the send passes.
+          'const late = await load(19500, async (_, sentAt) => {',
+          '  while (Date.now() - sentAt <= 20100) await new Promise((resolve) => setTimeout(resolve, 50))',
+          '})',
+          // The other tab's refresh of the token records its rotation, and fails to save the session.
+          'const replaced = await load(5000, async (store) => {',
+          "  await store.setItem(name + ':rotated', [{ at: Date.now(), expiresAt: Date.now() + 3600000, from: digest('refresh-token-0'), to: 'refresh-token-1' }])",
+          '})',
+          'console.log(JSON.stringify({ late, replaced }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "late": [],
+        "replaced": [],
+      }
+    `)
+  }, 20_000)
+
   test("sends the saved refresh token, and no recorded successor, when the store's lock rejects", async () => {
     // The program runs without Web Locks, as in React Native, so only the store's lock serializes the
     // refreshes. A lock that rejects can belong to a refresh that still saves the successor's session.
