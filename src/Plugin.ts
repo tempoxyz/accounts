@@ -314,6 +314,13 @@ export type Context = {
       onRead?: (() => void) | undefined
     }) => Promise<Session.Any | undefined>
     /**
+     * Resolves once every sign-out with `everywhere` of the instance that runs now settles, with
+     * its logout. Resolves at once without one. Never rejects. A sign-in waits for it before the
+     * request that starts a Tempo ID session, since the logout's response removes the browser's
+     * session cookie, also the one of a sign-in that Tempo ID answered during the logout.
+     */
+    loggedOut: () => Promise<void>
+    /**
      * The key of the saved session in the instance's `store`. It names the deployment, the app, the
      * configured chain, and the configured resource set, so a plugin's record of the session takes
      * it as the prefix of its own key.

@@ -430,6 +430,13 @@ export function email(options: email.Options = {}) {
             change.release()
             throw new Accounts.SupersededError()
           }
+          // The code starts a Tempo ID session, whose cookie the response of a logout in progress
+          // would remove.
+          await context.session.loggedOut()
+          if (change.overtaken()) {
+            change.release()
+            throw new Accounts.SupersededError()
+          }
           const { challenge, code, link, userIp } = parameters
           const accessKey = SignIn.accessKey(context, parameters.accessKey, {
             account: parameters.account,
