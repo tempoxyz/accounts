@@ -1573,16 +1573,31 @@ test.describe('redirect', () => {
   }) => {
     // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
     await page.goto(`${url}?expiry=15s`)
+    // The expiry, in seconds, of the key authorization that the authorization request sends, in its
+    // URL or its pushed form.
+    let expiry: number | undefined
+    page.on('request', (request) => {
+      if (!request.url().startsWith(`${TempoId.url}/oauth2/`)) return
+      const value =
+        new URL(request.url()).searchParams.get('key_authorization') ??
+        new URLSearchParams(request.postData() ?? '').get('key_authorization')
+      if (value)
+        expiry = (
+          JSON.parse(Buffer.from(value, 'base64url').toString()) as {
+            expiry: number
+          }
+        ).expiry
+    })
     // The exchange reaches Tempo ID only after the expiry, as from a connection that returns late.
     await page.route(`${TempoId.url}/oauth2/token`, async (route) => {
       await expect
-        .poll(() => Date.now(), { timeout: 20_000 })
-        .toBeGreaterThan(started + 16_000)
+        .poll(() => Date.now() - (expiry ?? Number.POSITIVE_INFINITY) * 1000, {
+          timeout: 20_000,
+        })
+        .toBeGreaterThan(1_000)
       await route.continue()
     })
     await Playwright.start(page, { name: 'Sign in' })
-    // The expiry counts from the click, so the wait does too.
-    const started = Date.now()
 
     await test.step('signs in, and returns with a code', async () => {
       await page.waitForURL(`${TempoId.url}/**`)

@@ -503,13 +503,14 @@ describe('handleCallback', () => {
   })
   test('names the expiry of an access key that passed before the code exchange, and revokes the refresh token', async () => {
     const requests: string[] = []
+    let accessToken = 'access'
     // Tempo ID returns the tokens without the key authorization once the access key expired.
     const server = Http.createServer((request, response) => {
       requests.push(`${request.method} ${request.url}`)
       response.writeHead(200, { 'content-type': 'application/json' })
       response.end(
         JSON.stringify({
-          access_token: 'access',
+          access_token: accessToken,
           expires_in: 300,
           id_token: 'id',
           refresh_token: 'refresh',
@@ -534,7 +535,14 @@ describe('handleCallback', () => {
 
     const errors: unknown[] = []
     try {
-      for (const expiry of [1_700_000_000, pending.lifetime!.expiry]) {
+      // The last access token names an `iat` before the expiry, so Tempo ID issued it in time.
+      const issued = `e30.${Buffer.from(JSON.stringify({ iat: 1_699_999_990 })).toString('base64url')}.sig`
+      for (const [expiry, token] of [
+        [1_700_000_000, 'access'],
+        [pending.lifetime!.expiry, 'access'],
+        [1_700_000_000, issued],
+      ] as const) {
+        accessToken = token
         const error = await handleCallback(auth, {
           pending: { ...pending, lifetime: { expiry, seconds: 60 } },
           url,
@@ -574,10 +582,20 @@ describe('handleCallback', () => {
           "signedIn": true,
           "status": 400,
         },
+        {
+          "code": "invalid_grant",
+          "field": undefined,
+          "message": "Missing key authorization in the token response. The code was already redeemed, the access key expired, or the code did not request one. Start sign-in again.",
+          "reason": undefined,
+          "signedIn": true,
+          "status": 400,
+        },
       ]
     `)
     expect(requests).toMatchInlineSnapshot(`
       [
+        "POST /oauth2/token",
+        "POST /oauth2/revoke",
         "POST /oauth2/token",
         "POST /oauth2/revoke",
         "POST /oauth2/token",
