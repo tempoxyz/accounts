@@ -302,8 +302,11 @@ export function create(
    * after it compares as later. Returns the error of a failed store call, so the caller still ends the
    * session.
    */
-  async function endSignIn(id: string, options: { revoke: boolean }) {
-    const endedAt = Date.now()
+  async function endSignIn(
+    id: string,
+    options: { endedAt?: number | undefined; revoke: boolean },
+  ) {
+    const { endedAt = Date.now() } = options
     // A delayed write of an earlier end keeps the latest end.
     const record = (value: unknown) => {
       const stored = value as StoredEnd | null | undefined
@@ -1298,8 +1301,25 @@ export function create(
             ])
           return inProgress.catch(() => undefined).then(run)
         }
+        const suppressing = options.revoke === false && !unrevoked.has(id)
         if (options.revoke === false) unrevoked.add(id)
-        if (inProgress) return inProgress
+        if (inProgress) {
+          if (!suppressing || !endingSignIn.has(id)) return inProgress
+          // The record of the end in progress asks for a revocation, and a callback of another process
+          // reads only the record, so this call records its own end after it.
+          const endedAt = Date.now()
+          return inProgress.then(
+            async (result) => {
+              const unrecorded = await endSignIn(id, { endedAt, revoke: false })
+              if (unrecorded) throw unrecorded.error
+              return result
+            },
+            async (error: unknown) => {
+              await endSignIn(id, { endedAt, revoke: false })
+              throw error
+            },
+          )
+        }
 
         // No refresh or callback starts from here, and one in progress finishes first. The map entry
         // is set before the first await, so every later call shares it.

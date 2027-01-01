@@ -2271,8 +2271,8 @@ describe('fetch', () => {
     `)
   })
 
-  test('sends no revocation for a callback that an end with `revoke: false` ends, also of another process', async () => {
-    async function run(process: 'other' | 'own') {
+  test('sends no revocation for a callback that an end with `revoke: false` ends, also of another process, or one that joins an end in progress there', async () => {
+    async function run(process: 'joined' | 'other' | 'own') {
       const store = Store.memory()
       const token = Promise.withResolvers<void>()
       const { callback, id, other, own, requests } = await redirecting({
@@ -2283,12 +2283,14 @@ describe('fetch', () => {
 
       const redeeming = callback()
       await expect.poll(() => requests).toContain('/oauth2/token')
+      const earlier =
+        process === 'joined' ? other.backend.end({ id }) : undefined
       const ending = (process === 'own' ? own : other).backend.end({
         id,
         revoke: false,
       })
       // An end of the callback's own process waits for the callback.
-      if (process === 'other') await ending
+      if (process !== 'own') await Promise.all([earlier, ending])
       token.resolve()
       const { status } = await redeeming
       await ending
@@ -2297,10 +2299,18 @@ describe('fetch', () => {
     }
 
     expect({
+      joined: await run('joined'),
       other: await run('other'),
       own: await run('own'),
     }).toMatchInlineSnapshot(`
       {
+        "joined": {
+          "callback": 400,
+          "requests": [
+            "/oauth2/token",
+          ],
+          "session": undefined,
+        },
         "other": {
           "callback": 400,
           "requests": [
