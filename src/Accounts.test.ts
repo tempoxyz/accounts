@@ -14382,6 +14382,84 @@ describe('session.get', () => {
       }
     `)
   })
+  test('reads the store up to 5 times before a signature while a change in the instance discards each read, then rejects', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const memory = Store.memory()
+    const signedIn = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      refreshToken: 'refresh-token',
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    // The count of reads that a change of the session overlaps, and the count of all reads.
+    let discards = 0
+    let reads = 0
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            commit: (session: Session.Any) =>
+              context.session.change({ update: true }).commit(session),
+            confirm: () => context.session.confirm(),
+          }),
+          id: 'test',
+        }),
+      ],
+      store: Store.from({
+        async getItem(key) {
+          if (key !== name) return memory.getItem(key)
+          reads += 1
+          if (discards > 0) {
+            discards -= 1
+            await accounts.test.commit({
+              ...signedIn,
+              accessToken: `access-token-${reads}`,
+            })
+          }
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    await memory.setItem(name, { state: { session: signedIn }, version: 0 })
+    await accounts.session.get()
+    const confirm = async (count: number) => {
+      discards = count
+      reads = 0
+      const error = await accounts.test
+        .confirm()
+        .then(() => undefined)
+        .catch((error: unknown) => error)
+      return { error, reads }
+    }
+
+    expect({
+      always: await confirm(5),
+      never: await confirm(0),
+      once: await confirm(1),
+    }).toMatchInlineSnapshot(`
+      {
+        "always": {
+          "error": [Session.ReloadDiscardedError: The session changed during each read of the store. Call again.],
+          "reads": 5,
+        },
+        "never": {
+          "error": undefined,
+          "reads": 1,
+        },
+        "once": {
+          "error": undefined,
+          "reads": 2,
+        },
+      }
+    `)
+  })
   test("returns another context's later tokens from a reload that waits for a save, after a sign-in that commits during the wait", async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'

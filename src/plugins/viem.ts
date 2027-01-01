@@ -244,6 +244,10 @@ export declare namespace RetryClosedError {
  * without a Tempo Account, such as a new user's sign-in with `accessKey: false`, throws it at each
  * read of the client's account.
  *
+ * In a browser without `BroadcastChannel`, no message tells a tab of another tab's sign-out. Each
+ * signature of the session's access key there first reads the stored session. It rejects with
+ * `Accounts.SignedOutError` after a sign-out.
+ *
  * A session without its account, such as after a dialog's sign-in, reads the account at the owner's
  * first signature, with the access token that `session.accessToken` returns. A token that holds for
  * over 5 seconds serves the read while its refresh runs beside it. On a page, without a live token,
@@ -439,6 +443,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       >()
       // The account of `current` for each page's client whose retry renews an expired access key.
       const renewing_accounts = new WeakMap<LocalAccount, LocalAccount>()
+      // The account that each account of `reread` signs with after its read, so `pin` reads the stored
+      // session under a rule of its own.
+      const unread_accounts = new WeakMap<LocalAccount, LocalAccount>()
       // The accounts that `bind` returned, which sign the transactions whose preparation read them,
       // and the session that each was bound in.
       const bounds = new WeakMap<object, Session.Any>()
@@ -2404,23 +2411,29 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (!byChain) accounts.set(chainId, (byChain = new WeakMap()))
         // A guest session's key pair signs as the root account, on every chain, with no access key.
         if (!byChain.has(session) && Session.guest(session))
-          byChain.set(session, GuestKey.account(config, { session }))
+          byChain.set(
+            session,
+            reread(GuestKey.account(config, { session }), { chainId, session }),
+          )
         if (!byChain.has(session))
           byChain.set(
             session,
-            track(
-              expiring(
-                Signer.fromSession(config, session, {
-                  accessToken: () => accessToken(session),
-                  chainId,
-                  signer: 'fallback',
-                }),
-                {
-                  chainId,
-                  refusal: lapse_current,
-                  session,
-                },
+            reread(
+              track(
+                expiring(
+                  Signer.fromSession(config, session, {
+                    accessToken: () => accessToken(session),
+                    chainId,
+                    signer: 'fallback',
+                  }),
+                  {
+                    chainId,
+                    refusal: lapse_current,
+                    session,
+                  },
+                ),
               ),
+              { chainId, session },
             ),
           )
         return byChain.get(session)
@@ -2522,7 +2535,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         chainId: number,
         options: { renews: boolean },
       ): LocalAccount | undefined {
-        const base = accountOf(session, chainId)
+        const held = accountOf(session, chainId)
+        const unread = held && unread_accounts.get(held)
+        const base = unread
+          ? reread(unread, { chainId, pinned: true, session })
+          : held
         if (!base) return undefined
         const account = options.renews
           ? (() => {
@@ -2630,6 +2647,69 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             return await account.signTransaction(...args)
           },
         } as LocalAccount
+      }
+
+      /**
+       * Returns `account`, which reads the stored session before each signature of the access key, or
+       * of a guest session's key pair, in a browser where `Api.unheard` holds. Another tab's
+       * sign-out reaches the instance only through that read, which also empties its session. The
+       * signature then rejects with `Accounts.SignedOutError`, or with {@link AccountChangedError}
+       * after another user's sign-in, or after one of the same user with another access key, which
+       * `options.pinned` allows. A failed read keeps the instance's session. An owner's passkey asks
+       * the user at each signature, and needs the click that asked for it, so it reads nothing.
+       */
+      function reread(
+        account: LocalAccount | undefined,
+        options: {
+          chainId: number
+          /** Whether the account signs on after another access key replaced its own. Defaults to `false`. */
+          pinned?: boolean | undefined
+          session: Session.Any
+        },
+      ) {
+        const { chainId, pinned = false, session } = options
+        if (!account || !Api.unheard()) return account
+        if (account.source !== 'accessKey' && !Session.guest(session))
+          return account
+        const verified =
+          <args extends readonly unknown[], result>(
+            sign: (...args: args) => Promise<result>,
+          ) =>
+          async (...args: args) => {
+            await context.session.confirm({ hooks: true })
+            const held = context.session.get()
+            if (!held) throw new SignedOutError()
+            const latest = Session.same(held, session)
+              ? accountOf(held, chainId)
+              : undefined
+            if (
+              !latest ||
+              !Address.isEqual(latest.address, account.address) ||
+              (!pinned &&
+                (latest as Partial<Account.AccessKeyAccount>)
+                  .accessKeyAddress !==
+                  (account as Partial<Account.AccessKeyAccount>)
+                    .accessKeyAddress)
+            )
+              throw new AccountChangedError()
+            return await sign(...args)
+          }
+        // Viem's own signatures of a voucher and a key authorization call no other method here.
+        const { signKeyAuthorization, signVoucher } =
+          account as Partial<Account.RootAccount>
+        const verifying = {
+          ...account,
+          ...(signKeyAuthorization
+            ? { signKeyAuthorization: verified(signKeyAuthorization) }
+            : {}),
+          ...(signVoucher ? { signVoucher: verified(signVoucher) } : {}),
+          ...(account.sign ? { sign: verified(account.sign) } : {}),
+          signMessage: verified(account.signMessage),
+          signTransaction: verified(account.signTransaction),
+          signTypedData: verified(account.signTypedData),
+        } as LocalAccount
+        unread_accounts.set(verifying, account)
+        return verifying
       }
 
       /**

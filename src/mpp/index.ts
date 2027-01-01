@@ -1353,6 +1353,7 @@ export function mpp(options: mpp.Options = {}) {
           check?: (() => void) | undefined
           initial?: Session.Any | undefined
           page?: boolean | undefined
+          reread?: (() => Promise<void>) | undefined
           resend?: boolean | (() => boolean) | undefined
           signal?: AbortSignal | undefined
         } = {},
@@ -1423,6 +1424,7 @@ export function mpp(options: mpp.Options = {}) {
                 (() => {
                   if (ended()) throw new Accounts.SignedOutError()
                 }),
+              reread: signing.reread,
             },
           )
           return create({
@@ -1445,10 +1447,9 @@ export function mpp(options: mpp.Options = {}) {
             turn: registrations.turn,
             verify: async (options) => {
               if (reads)
-                await Signal.abortable(
-                  context.session.reload().catch(() => undefined),
-                  { signal: options.signal },
-                )
+                await Signal.abortable(context.session.confirm(), {
+                  signal: options.signal,
+                })
               if (ended()) throw new Accounts.SignedOutError()
             },
           })
@@ -1567,10 +1568,9 @@ export function mpp(options: mpp.Options = {}) {
             if (error instanceof Accounts.SignedOutError) throw error
           }
           if (reads)
-            await Signal.abortable(
-              context.session.reload().catch(() => undefined),
-              { signal: options.signal },
-            )
+            await Signal.abortable(context.session.confirm(), {
+              signal: options.signal,
+            })
           if (ended()) throw new Accounts.SignedOutError()
           // The access key can also expire while the store read runs, such as a store's timeout.
           if (AccessKey.expired(accessKey)) throw expired(context.session.get())
@@ -1644,6 +1644,7 @@ export function mpp(options: mpp.Options = {}) {
                 if (AccessKey.expired(accessKey))
                   throw expired(context.session.get())
               }),
+            reread: signing.reread,
           })
         }
         const account = signingAccount(accessKey)
@@ -1966,14 +1967,14 @@ export function mpp(options: mpp.Options = {}) {
         }
         // The calls of `close` in progress, whose final voucher the access key signs.
         const closing = { count: 0 }
-        // The calls of the manager that can sign another credential, as `counted` counts them. mppx
+        // The calls of the manager that can sign another credential, as `counted` adds them. mppx
         // signs one also during a `close`, so the check refuses each signature once the access key
         // expires.
-        const paying = { count: 0 }
+        const paying = new Set<Paying>()
         const manager = counted(
           payer(overrides, {
             check: () => {
-              if (closing.count === 0 || paying.count > 0) check()
+              if (closing.count === 0 || paying.size > 0) check()
             },
           }).session(answered(parameters, { paying })),
           { paying },
@@ -2023,7 +2024,8 @@ export function mpp(options: mpp.Options = {}) {
        * and top-ups throw `Accounts.SignedOutError` before any request. Each one reads the store
        * first outside a browser, so a sign-out of another instance on the store also ends the manager. On a
        * `local` store with `connect`, such as `Store.durableObject`, each sign-out arrives as a message, so
-       * it reads nothing. A failed read
+       * it reads nothing. In a browser without `BroadcastChannel`, each voucher that a stream requests
+       * reads the store too, since it follows the read of the stream's request. A failed read
        * keeps the instance's session. Its access key also refuses each signature after this
        * instance's sign-out, so a payment that a request started before it, such as a voucher that a
        * stream requests, signs nothing. A new access key of the same user, such as a limit's
@@ -2104,19 +2106,29 @@ export function mpp(options: mpp.Options = {}) {
           check()
           if (DefaultStore.messaged(instance.config.store)) return
           if (exempt) return
-          await Signal.abortable(
-            context.session.reload().catch(() => undefined),
-            { signal },
-          )
+          await Signal.abortable(context.session.confirm(), { signal })
           check()
         }
         // The calls of `close` in progress. Their final voucher signs the amount spent, so the access
         // key signs for them.
         const closing = { count: 0 }
-        // The calls of the manager that can sign another credential, as `counted` counts them. mppx
+        // The calls of the manager that can sign another credential, as `counted` adds them. mppx
         // signs one also during a `close`, so the check refuses each signature once the session
         // ends.
-        const paying = { count: 0 }
+        const paying = new Set<Paying>()
+        // A stream requests vouchers long after the request that read the store. A browser without
+        // `BroadcastChannel` tells the instance of no sign-out of another tab since, so each signature
+        // during a read of a stream reads the store first. `close` waits for no read, so a store that
+        // stalls never holds the settlement. A signature names no call, so the wait rejects once every
+        // call in progress aborts. A failed read keeps the session.
+        const reread = async () => {
+          const calls = [...paying]
+          if (closing.count > 0 || !calls.some((call) => call.stream)) return
+          const read = context.session.confirm({ hooks: true })
+          await Promise.any(
+            calls.map(({ signal }) => Signal.abortable(read, { signal })),
+          ).catch((error: AggregateError) => Promise.reject(error.errors[0]))
+        }
         // The requests in progress that go out once, such as one with a streamed body, of which a copy
         // holds the whole upload in memory. mppx sends one request of a manager at a time, so a send
         // during one is its own, or one of a stream or a top-up, whose refusal then goes to the caller.
@@ -2136,9 +2148,10 @@ export function mpp(options: mpp.Options = {}) {
         const manager = counted(
           payer(overrides, {
             check: () => {
-              if (closing.count === 0 || paying.count > 0) check()
+              if (closing.count === 0 || paying.size > 0) check()
             },
             initial: options.initial,
+            reread: Api.unheard() ? reread : undefined,
             resend: () => streaming.count === 0,
           }).session(answered(parameters, { paying })),
           { paying },
@@ -2710,13 +2723,14 @@ export declare namespace mpp {
      * instance's session throws `Accounts.SignedOutError` before any request. The manager stays
      * ended after a later sign-in, also of the same user. Outside a browser, each one reads the
      * store first, so a sign-out of another instance on the store, such as another process of a
-     * server, also ends the manager. A browser's tabs receive each sign-out as a message. If the
-     * other instance signs the same user in again before the next request, the store holds a new
-     * access key of the same user, which counts as a renewal. A payment that a request started
-     * before then, such as a challenge that arrives later or a voucher that a stream requests,
-     * throws `Accounts.SignedOutError` before the access key signs. A new access key of the same
-     * user without a sign-out, such as a limit's renewal, keeps the manager paying with its own
-     * access key.
+     * server, also ends the manager. A browser's tabs receive each sign-out as a message. In a
+     * browser without `BroadcastChannel`, each request reads the store first, and so does each
+     * voucher that a stream requests. If the other instance signs the same user in again before
+     * the next request, the store holds a new access key of the same user, which counts as a
+     * renewal. A payment that a request started before then, such as a challenge that arrives
+     * later or a voucher that a stream requests, throws `Accounts.SignedOutError` before the
+     * access key signs. A new access key of the same user without a sign-out, such as a limit's
+     * renewal, keeps the manager paying with its own access key.
      *
      * If the access key of a fixed `session` expires, each request, stream, and top-up of its
      * manager throws `Accounts.SignedOutError` before any request, and the access key signs
@@ -2966,15 +2980,23 @@ function unwrap(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
   return current
 }
 
+/** A call of a session manager in progress, which can sign a credential. */
+type Paying = {
+  /** The signal whose abort ends the call. Absent without one. */
+  signal?: AbortSignal | undefined
+  /** Whether the call reads a stream, or answers its voucher request, after the stream's request. */
+  stream: boolean
+}
+
 /**
- * Returns `parameters` of a session manager whose WebSocket counts in `paying` each voucher
+ * Returns `parameters` of a session manager whose WebSocket adds to `paying` each voucher
  * request of the endpoint while mppx answers it, so the manager's check reads which signatures
  * answer one. Without a WebSocket implementation, the manager opens no stream, so it returns
  * `parameters` as they are.
  */
 function answered(
   parameters: Parameters<mpp.Payer['session']>[0],
-  options: { paying: { count: number } },
+  options: { paying: Set<Paying> },
 ): Parameters<mpp.Payer['session']>[0] {
   const { paying } = options
   const WebSocket = parameters?.webSocket ?? globalThis.WebSocket
@@ -3015,14 +3037,15 @@ function answered(
         return super.addEventListener(type, listener, options)
       const wrappers = this.#wrappers[phase(options)]
       const answer = listener as (this: WebSocket, event: Event) => unknown
-      const done = () => {
-        paying.count -= 1
-      }
       const wrapper =
         wrappers.get(listener) ??
         ((event: Event) => {
           if (!requests(event)) return answer.call(this, event)
-          paying.count += 1
+          const call = { stream: true }
+          const done = () => {
+            paying.delete(call)
+          }
+          paying.add(call)
           // mppx answers a voucher request in an async listener, which signs before it settles.
           try {
             void Promise.resolve(answer.call(this, event)).then(done, done)
@@ -3075,39 +3098,46 @@ function answered(
 }
 
 /**
- * Returns `manager`, which counts in `options.paying` each request, stream, top-up, and WebSocket
+ * Returns `manager`, which adds to `options.paying` each request, stream, top-up, and WebSocket
  * call until it settles, and each read of a stream. mppx signs each credential but the final
  * voucher of `close` within one of them, so the manager's check reads which signatures `close`
  * does not make.
  */
 function counted(
   manager: mpp.SessionManager,
-  options: { paying: { count: number } },
+  options: { paying: Set<Paying> },
 ): mpp.SessionManager {
   const { paying } = options
-  const count = async <value>(fn: () => Promise<value>) => {
-    paying.count += 1
+  const count = async <value>(call: Paying, fn: () => Promise<value>) => {
+    paying.add(call)
     try {
       return await fn()
     } finally {
-      paying.count -= 1
+      paying.delete(call)
     }
   }
   // The manager's getters read its own state, so the wrapper inherits them.
   return Object.create(manager, {
     fetch: {
       value: (...args: Parameters<mpp.SessionManager['fetch']>) =>
-        count(() => manager.fetch(...args)),
+        count({ signal: SessionManager.signalOf(...args), stream: false }, () =>
+          manager.fetch(...args),
+        ),
     },
     sse: {
       value: async (...args: Parameters<mpp.SessionManager['sse']>) => {
-        const stream = await count(() => manager.sse(...args))
+        const signal = SessionManager.signalOf(...args)
+        const stream = await count({ signal, stream: false }, () =>
+          manager.sse(...args),
+        )
         // mppx answers each voucher request of the stream within the read that receives it.
         return (async function* () {
           const iterator = stream[Symbol.asyncIterator]()
           try {
             while (true) {
-              const result = await count(() => iterator.next())
+              const result = await count({ signal, stream: true }, () =>
+                iterator.next(),
+              )
               if (result.done) return
               yield result.value
             }
@@ -3119,11 +3149,13 @@ function counted(
     },
     topUp: {
       value: (...args: Parameters<mpp.SessionManager['topUp']>) =>
-        count(() => manager.topUp(...args)),
+        count({ stream: false }, () => manager.topUp(...args)),
     },
     ws: {
       value: (...args: Parameters<mpp.SessionManager['ws']>) =>
-        count(() => manager.ws(...args)),
+        count({ signal: args[1]?.signal, stream: false }, () =>
+          manager.ws(...args),
+        ),
     },
   }) as mpp.SessionManager
 }
@@ -3132,11 +3164,15 @@ function counted(
  * Returns `account`, which runs `options.check` before each signature and after it, so a check that
  * throws keeps the access key, or a guest session's key pair, from signing, and a sign-out during an
  * async signature, such as a guest key pair's read or a WebCrypto signature, releases no signature.
+ * With `options.reread`, each signature first waits for that read of the store.
  */
 function checked<
   account extends Account.AccessKeyAccount | Account.RootAccount,
->(account: account, options: { check: () => void }): account {
-  const { check } = options
+>(
+  account: account,
+  options: { check: () => void; reread?: (() => Promise<void>) | undefined },
+): account {
+  const { check, reread } = options
   // A root account signs a hash as an access key account does.
   const { sign } = account as Account.AccessKeyAccount
   return {
@@ -3145,6 +3181,7 @@ function checked<
     ...(sign
       ? {
           async sign(...args: Parameters<typeof sign>) {
+            if (reread) await reread()
             check()
             const signature = await sign(...args)
             check()
@@ -3155,6 +3192,7 @@ function checked<
     async signMessage(
       ...args: Parameters<Account.AccessKeyAccount['signMessage']>
     ) {
+      if (reread) await reread()
       check()
       const signature = await account.signMessage(...args)
       check()
@@ -3163,6 +3201,7 @@ function checked<
     async signTransaction(
       ...args: Parameters<Account.AccessKeyAccount['signTransaction']>
     ) {
+      if (reread) await reread()
       check()
       const signed = await account.signTransaction(...args)
       check()
@@ -3171,6 +3210,7 @@ function checked<
     async signTypedData(
       ...args: Parameters<Account.AccessKeyAccount['signTypedData']>
     ) {
+      if (reread) await reread()
       check()
       const signature = await account.signTypedData(...args)
       check()

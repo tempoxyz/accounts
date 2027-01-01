@@ -1114,6 +1114,15 @@ export function page(): string | undefined {
 }
 
 /**
+ * Returns whether the instance runs in a page or a worker of a browser without `BroadcastChannel`,
+ * such as Safari before 15.4. Another tab's sign-out then sends no message, so an access key reads
+ * the stored session before it signs. A server runtime has no page, so it returns `false` there.
+ */
+export function unheard() {
+  return typeof BroadcastChannel === 'undefined' && page() !== undefined
+}
+
+/**
  * Returns whether `session.get` with `reauthorize: true` authorizes the browser's Tempo ID session
  * for `config`: a first-party app on a page, or outside a page with a web `redirectUri`.
  */
