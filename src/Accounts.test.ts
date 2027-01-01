@@ -21948,7 +21948,7 @@ describe('switchChain', () => {
     `)
   })
 
-  test('keeps the session at a switch to a chain whose access key expired, as a session without an access key there', async () => {
+  test('keeps the session at a switch to a chain whose access key expired, with the access key in `accessKeys`', async () => {
     const store = Store.memory()
     const expiry = Math.floor(Date.now() / 1000) - 60
     // The user switched to 42431 while the access key on 4217 lived, and returns after it expired.
@@ -21971,7 +21971,21 @@ describe('switchChain', () => {
     expect(chains(session)).toMatchInlineSnapshot(`
       {
         "accessKey": undefined,
-        "accessKeys": undefined,
+        "accessKeys": [
+          4217,
+        ],
+      }
+    `)
+    // The access key names the account on the chain, and a transaction renews it.
+    expect(
+      session?.accessKeys?.[0]?.account === owner.address,
+    ).toMatchInlineSnapshot(`true`)
+    expect(chains(restoredSession)).toMatchInlineSnapshot(`
+      {
+        "accessKey": undefined,
+        "accessKeys": [
+          4217,
+        ],
       }
     `)
     expect(restoredSession?.refreshToken).toMatchInlineSnapshot(

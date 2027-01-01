@@ -1214,11 +1214,7 @@ export function create(options: create.Options): create.ReturnType {
       return machines.replaces({
         current,
         failed: writes.failed(),
-        outlived:
-          !!current &&
-          !!stored &&
-          Session.expired(current) &&
-          !Session.expired(stored),
+        outlived: machines.outlives(stored, { current }),
         stored,
       })
     })()
@@ -1234,8 +1230,7 @@ export function create(options: create.Options): create.ReturnType {
     const session_ = machines.arranged({
       chainId: loaded ? chainId() : undefined,
       current,
-      stored:
-        stored && loaded ? unlapsed(stored, { chainId: chainId() }) : stored,
+      stored,
     })
     actor.send({
       grantId: read?.grantId,
@@ -1449,8 +1444,7 @@ export function create(options: create.Options): create.ReturnType {
     const session = machines.arranged({
       chainId: loaded ? chainId() : undefined,
       current: held,
-      stored:
-        stored && loaded ? unlapsed(stored, { chainId: chainId() }) : stored,
+      stored,
     })
     const since = obtained
     const logouts = { ended: obtainedEnded, remote: obtainedLogouts }
@@ -5135,6 +5129,13 @@ export function toChain(
   if (!session.accessKey && !session.accessKeys?.length) return session
   if (session.accessKey && Number(session.accessKey.chainId) === chainId)
     return session
+  // A session that acts without an access key keeps its expired access keys in `accessKeys`, so
+  // none becomes `accessKey` and ends the session. The account of the earlier chain drops.
+  if (parked(session)) {
+    if (!session.account) return session
+    const { account: _account, ...rest } = session
+    return rest
+  }
 
   // One public access key can act on several chains, so the chain and the key ID identify an entry.
   const id = (entry: NonNullable<Session.Any['accessKey']>) =>
@@ -5210,45 +5211,26 @@ function selected(
 ): Session.Any | undefined {
   const { chainId } = options
   if (!session || Number(session.accessKey?.chainId) === chainId) return session
+  // A session that acts without an access key holds the account of the instance's chain, as a
+  // session without access keys does.
+  if (parked(session)) return session
   if (!session.accessKeys?.some((entry) => Number(entry.chainId) === chainId))
     return session
   return toChain(session, { chainId })
 }
 
 /**
- * Returns `session` without its expired access key on `chainId`, when it acts without an access
- * key, such as after a switch to a chain without one. That access key would otherwise end the
- * session on `chainId`, though its refresh token still renews its tokens. The account of the other
- * chain drops too, since its address can differ by chain. A session without a refresh token, with an
- * `accessKey`, or whose access key on another chain lives stays as it is.
- *
- * @example
- * ```ts
- * const next = toChain(unlapsed(session, { chainId }), { chainId })
- * ```
+ * Returns whether `session` acts without an access key, holds only expired access keys, and
+ * renews its tokens with a refresh token, such as after a switch to a chain without an access key.
+ * The expired access keys stay in `accessKeys`: each names its account on its chain, and a
+ * transaction renews it with its permissions. None becomes `accessKey`, which would end the session.
  */
-export function unlapsed(
-  session: Session.Any,
-  options: unlapsed.Options,
-): Session.Any {
-  if (!session.accessKeys || session.accessKey) return session
-  if (!session.refreshToken) return session
-  if (session.accessKeys.some((entry) => !AccessKeyMeta.expired(entry)))
-    return session
-
-  const kept = session.accessKeys.filter(
-    (entry) => Number(entry.chainId) !== options.chainId,
+function parked(session: Session.Any) {
+  if (session.accessKey || !session.refreshToken) return false
+  return (
+    !!session.accessKeys?.length &&
+    session.accessKeys.every((entry) => AccessKeyMeta.expired(entry))
   )
-  if (kept.length === session.accessKeys.length) return session
-  const { accessKeys: _accessKeys, account: _account, ...rest } = session
-  return { ...rest, ...(kept.length ? { accessKeys: kept } : {}) }
-}
-
-export declare namespace unlapsed {
-  type Options = {
-    /** The chain that the session acts on. */
-    chainId: number
-  }
 }
 
 /** Returns the sorted IDs of the access keys of `session`, on every chain, as one string. */
@@ -8083,6 +8065,9 @@ export namespace machines {
     const { chainId, current, stored } = options
     // A guest session holds no access keys to arrange.
     if (stored && Session.guest(stored)) return stored
+    // A session that acts without an access key keeps its layout, so no expired access key becomes
+    // `accessKey` again.
+    if (stored && parked(stored)) return stored
 
     // One public key can act on several chains, so the chain and the key ID identify an entry.
     const id = (entry: NonNullable<Session.Any['accessKey']>) =>
@@ -8178,6 +8163,20 @@ export namespace machines {
     }
 
     type ReturnType = Session.Any | undefined
+  }
+
+  /**
+   * Returns whether `stored` outlives the instance's session: the instance's session expired, and
+   * the stored one did not, such as the copy that another context saved at a switch to a chain
+   * without an access key.
+   */
+  export function outlives(
+    stored: Session.Any | undefined,
+    options: { current: Session.Any | undefined },
+  ): boolean {
+    const { current } = options
+    if (!stored || !current) return false
+    return Session.expired(current) && !Session.expired(stored)
   }
 
   /**

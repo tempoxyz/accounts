@@ -7446,6 +7446,35 @@ describe('toChain', () => {
     })
   })
 
+  test('keeps the expired access keys of a session without `accessKey` in `accessKeys`, and drops the account', () => {
+    const expired = {
+      account: '0x1',
+      chainId: 4217,
+      keyAuthorization: { expiry: 1, keyId: '0xc' },
+    } as never
+    const session = { ...base, accessKeys: [expired], account }
+    const { refreshToken: _refreshToken, ...withoutRefresh } = session
+
+    const moved = toChain(session, { chainId: 4217 })
+    const unrenewable = toChain(withoutRefresh, { chainId: 4217 })
+
+    expect({
+      accessKey: moved.accessKey?.chainId,
+      accessKeys: moved.accessKeys?.map((entry) => entry.chainId),
+      account: moved.account,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessKey": undefined,
+        "accessKeys": [
+          4217,
+        ],
+        "account": undefined,
+      }
+    `)
+    expect(toChain(moved, { chainId: 4217 })).toBe(moved)
+    expect(unrenewable.accessKey?.chainId).toMatchInlineSnapshot(`4217`)
+  })
+
   test('keeps one copy of an access key that a saved session holds in both `accessKey` and `accessKeys`', () => {
     // A copy that the store returns, so an identity check does not find it.
     const session = {

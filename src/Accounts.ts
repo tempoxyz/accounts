@@ -810,6 +810,8 @@ export type Accounts<
        *     rate limited the request. Retry after `Retry-After` seconds.
        *   - `upstream_unavailable`: An upstream service failed or timed out. Retry later.
        *   - `unexpected`: An unexpected failure. Retry the request.
+       * @throws {RequestError} With `server_error` and status 0, when the read receives no response
+       *   and body within 25 seconds, such as offline. Read the account again.
        *
        * @example
        * ```ts
@@ -1897,8 +1899,8 @@ export type Accounts<
      *
      * An access key belongs to one chain. The session's access key on that chain becomes its
      * `accessKey`, and its other access keys move to `accessKeys`. If that access key expired while
-     * the session acted without an access key on another chain, the session drops it and stays
-     * signed in. A session without an access key
+     * the session acted without an access key on another chain, it stays in `accessKeys`, and the
+     * session stays signed in without an access key until a transaction renews it. A session without an access key
      * on the selected chain reads its account there before the selection, with the session's access
      * token, since an account's owners, and its address, can differ by chain. A third-party client ID,
      * such as an origin, sends no read, since Tempo ID returns the account only to a first-party app. A failed read rejects
@@ -4810,9 +4812,6 @@ export function create<
         // access token, so it returns the session user's account, never the account of another
         // user's Tempo ID cookie. A failed read rejects, and selects nothing.
         const held = previous === chainId ? undefined : await session.load()
-        // An expired access key on the selected chain never ends a session that acts without one.
-        const lapsing =
-          !!held && InternalSession.unlapsed(held, { chainId }) !== held
         // Tempo ID returns the account only for a first-party app's access token, and the page of a
         // third-party app has no CORS grant for the read, so the switch sends no read.
         const account =
@@ -4820,10 +4819,7 @@ export function create<
           // A local or guest session's account is the owner key's on every chain, so Tempo ID reads
           // none.
           Session.tempoId(held) &&
-          !InternalSession.toChain(
-            InternalSession.unlapsed(held, { chainId }),
-            { chainId },
-          ).accessKey &&
+          !InternalSession.toChain(held, { chainId }).accessKey &&
           !ClientId.thirdParty(config.clientId) &&
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
@@ -4926,10 +4922,7 @@ export function create<
             const latest = await session.reload()
             // A guest session's account is the same on every chain.
             if (!latest || Session.guest(latest)) return
-            const moved = InternalSession.toChain(
-              InternalSession.unlapsed(latest, { chainId }),
-              { chainId },
-            )
+            const moved = InternalSession.toChain(latest, { chainId })
             if (Session.guest(moved)) return
             // A session without access keys holds no account of another chain, also when the read
             // found none.
@@ -4943,8 +4936,7 @@ export function create<
               }
               return moved
             })()
-            // The reload dropped a lapsed access key from this copy only, so the store takes it too.
-            if (next === latest && !lapsing) return
+            if (next === latest) return
             await session
               .change({ hold, locked: true, update: true })
               .commit(next)
