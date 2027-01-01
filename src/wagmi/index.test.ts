@@ -4041,6 +4041,61 @@ describe('tempoId', () => {
     }
   })
 
+  test('ends an account read without a response after 25 seconds at `connect`, whose next call reads the account again, on a local chain', async () => {
+    const requests: string[] = []
+    // The first read receives no response, as on a stalled network.
+    const server = await serve((request, response) => {
+      recordRequest(requests, request)
+      if (requests.length > 1) writeTempoAccount(response)
+    })
+    onTestFinished(server.close)
+    const store = Store.memory()
+    await saveSession(store, { url: server.url })
+    const config = createConfig({
+      chains: [tempoLocalnet],
+      connectors: [
+        tempoId({
+          clientId: 'client_1',
+          store,
+          url: server.url,
+        }),
+      ],
+      transports: { [tempoLocalnet.id]: http() },
+    })
+    const connector = config.connectors[0]!
+
+    const stalled = await Promise.race([
+      connect(config, { connector }).catch(
+        (error: Accounts.RequestError) => error,
+      ),
+      new Promise((resolve) => setTimeout(() => resolve('pending'), 30_000)),
+    ])
+    const status = getConnection(config).status
+    const retried = await Promise.race([
+      connect(config, { connector }).then((result) => result.accounts),
+      new Promise((resolve) => setTimeout(() => resolve('pending'), 1_000)),
+    ])
+
+    expect({
+      code: stalled instanceof Accounts.RequestError ? stalled.code : stalled,
+      requests: requests.length,
+      retried,
+      status,
+      statusCode:
+        stalled instanceof Accounts.RequestError ? stalled.status : undefined,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "requests": 2,
+        "retried": [
+          "0x000000000000000000000000000000000000dEaD",
+        ],
+        "status": "disconnected",
+        "statusCode": 0,
+      }
+    `)
+  }, 40_000)
+
   test('throws the refusal of a session that a refresh after a refused Tempo Account read issued in another instance on the store, on a local chain', async () => {
     const requests: string[] = []
     const server = await serve((request, response) => {

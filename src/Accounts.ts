@@ -810,6 +810,8 @@ export type Accounts<
        *     rate limited the request. Retry after `Retry-After` seconds.
        *   - `upstream_unavailable`: An upstream service failed or timed out. Retry later.
        *   - `unexpected`: An unexpected failure. Retry the request.
+       * @throws {RequestError} With `server_error` and status 0, when the read receives no response
+       *   and body within 25 seconds, such as offline. Read the account again.
        *
        * @example
        * ```ts

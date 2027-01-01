@@ -4827,14 +4827,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       const members = {}
       for (const key of Object.keys(sample)) {
         if (internal.has(key) || shadowed.has(key)) continue
-        const value = deferred(sample[key as keyof viem.Client], {
-          path: [key],
-          resolve: () => namespace,
-        })
+        // Each instance has hundreds of actions, and a server can create an instance for each
+        // request, so the first read of a member builds it.
+        let member: { value: unknown } | undefined
         Object.defineProperty(members, key, {
           enumerable: true,
-          // The read builds the default client, so a chain that it cannot build throws at the read.
-          get: () => (namespace[key as keyof viem.Client], value),
+          get: () => {
+            // The read builds the default client, so a chain that it cannot build throws at the read.
+            void namespace[key as keyof viem.Client]
+            member ??= {
+              value: deferred(sample[key as keyof viem.Client], {
+                path: [key],
+                resolve: () => namespace,
+              }),
+            }
+            return member.value
+          },
         })
       }
       return members as viem.Actions
